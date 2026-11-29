@@ -14,6 +14,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.Button
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -58,30 +59,10 @@ fun MetricValueInput(
     val context = LocalContext.current
     var inputValue by rememberSaveable { mutableStateOf("") }
     var noteValue by rememberSaveable { mutableStateOf("") }
-    var validationError by rememberSaveable { mutableStateOf<String?>(null) }
-
-    /**
-     * Formats and validates the numeric input.
-     * Returns the parsed Double if valid, null otherwise.
-     */
-    fun parseAndValidate(input: String): Double? {
-        if (input.isEmpty()) {
-            validationError = null
-            return null
-        }
-
-        val trimmed = input.trim()
-
-        // Check for valid number format
-        val doubleValue = NumericInputUtils.parseFiniteDouble(trimmed)
-        if (doubleValue == null) {
-            validationError = context.getString(R.string.metric_input_error_invalid_number)
-            return null
-        }
-
-        validationError = null
-        return doubleValue
-    }
+    val currentBusy by rememberUpdatedState(busy)
+    val parsedValue = NumericInputUtils.parseFiniteDouble(inputValue)
+    val validationError = if (inputValue.isNotEmpty() && parsedValue == null)
+        stringResource(R.string.metric_input_error_invalid_number) else null
 
     // Build context text showing current/target info
     val contextText = buildString {
@@ -134,8 +115,7 @@ fun MetricValueInput(
                     enabled = !busy,
                     value = inputValue,
                     onValueChange = { newValue ->
-                        inputValue = NumericInputUtils.filterNumericInput(newValue, decimalPlaces)
-                        parseAndValidate(inputValue)
+                        if (!currentBusy) inputValue = NumericInputUtils.editMetricValue(newValue, decimalPlaces)
                     },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
@@ -152,7 +132,7 @@ fun MetricValueInput(
                 OutlinedTextField(
                     enabled = !busy,
                     value = noteValue,
-                    onValueChange = { noteValue = it },
+                    onValueChange = { if (!currentBusy) noteValue = it },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     placeholder = { Text(stringResource(R.string.metric_input_note_optional)) },
@@ -161,10 +141,9 @@ fun MetricValueInput(
             }
         },
         confirmButton = {
-            val parsedValue = parseAndValidate(inputValue)
             Button(
                 onClick = {
-                    parsedValue?.let { value ->
+                    if (!currentBusy) NumericInputUtils.parseFiniteDouble(inputValue)?.let { value ->
                         onConfirm(value, noteValue.trim())
                     }
                 },

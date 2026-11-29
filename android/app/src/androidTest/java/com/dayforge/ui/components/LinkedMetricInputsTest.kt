@@ -1,5 +1,6 @@
 package com.dayforge.ui.components
 
+import com.dayforge.util.NumericInputUtils.editMetricValue
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.ui.metrics.SavedMetricSubmission
 import kotlinx.coroutines.CompletableDeferred
@@ -19,7 +20,7 @@ class LinkedMetricInputsTest {
 
     @Test fun eachInvalidNonblankValueBlocksTheWholeGroupAndRetainsItsText() {
         for (raw in listOf("-", ".", "-.", "broken", "NaN", "-Infinity", "9".repeat(400))) {
-            val edited = linkedMetricEdit(raw, 0)
+            val edited = editMetricValue(raw, 0)
             assertEquals(raw, edited)
             val result = LinkedMetricInputs.validate(listOf(field(1, "12"), field(2, edited), field(3, "-")))
             assertEquals(setOf(2L, 3L), result.invalidIds)
@@ -28,15 +29,15 @@ class LinkedMetricInputsTest {
     }
 
     @Test fun completingAndEditingScientificInputPreservesTheValueAndSpelling() {
-        val prefix = linkedMetricEdit("1e", 0)
+        val prefix = editMetricValue("1e", 0)
         assertEquals("1e", prefix)
         assertNull(LinkedMetricInputs.validate(listOf(field(1, prefix))).submission)
-        val complete = linkedMetricEdit(prefix + "2", 0)
+        val complete = editMetricValue(prefix + "2", 0)
         assertEquals("1e2", complete)
         val restored = field(2, "-1.5E-3", "retained note")
-        val edited = restored.copy(inputValue = linkedMetricEdit(restored.inputValue + "0", 0))
+        val edited = restored.copy(inputValue = editMetricValue(restored.inputValue + "0", 0))
         assertEquals("-1.5E-30", edited.inputValue)
-        val spaced = linkedMetricEdit("  -12.75  ", 0)
+        val spaced = editMetricValue("  -12.75  ", 0)
         assertEquals("  -12  ", spaced)
         val actual = LinkedMetricInputs.validate(listOf(field(1, complete), edited, field(3, spaced))).submission
         assertEquals(listOf(MetricValueInput(1, 100.0), MetricValueInput(2, -1.5E-30, "retained note"),
@@ -47,9 +48,9 @@ class LinkedMetricInputsTest {
         for ((raw, expected) in listOf("-12.75" to "-12", " -12.75 " to " -12 ",
             " +12.75 " to " +12 ", "+.5" to "+0", " -.5 " to " -0 ", " -0.0 " to " -0 ",
             " +1.25E-4 " to " +1.25E-4 ")) {
-            assertEquals(raw, expected, linkedMetricEdit(raw, 0))
+            assertEquals(raw, expected, editMetricValue(raw, 0))
         }
-        assertEquals("  +12.34  ", linkedMetricEdit("  +12.349  ", 2))
+        assertEquals("  +12.34  ", editMetricValue("  +12.349  ", 2))
         assertEquals(-12.75, LinkedMetricInputs.validate(listOf(field(1, " -12.75 "))).submission!!.single().value, 0.0)
     }
 
@@ -85,16 +86,16 @@ class LinkedMetricInputsTest {
     }
 
     @Test fun truncatingALeadingDotFractionToZeroNeverDropsTheFieldOrSign() {
-        assertEquals(".", linkedMetricEdit(".", 0))
-        assertEquals("-.", linkedMetricEdit("-.", 0))
-        assertEquals(".5", linkedMetricEdit(".5", 1))
-        assertEquals("-.5", linkedMetricEdit("-.5", 1))
-        val positive = linkedMetricEdit(".5", 0)
-        val negative = linkedMetricEdit("-.5", 0)
+        assertEquals(".", editMetricValue(".", 0))
+        assertEquals("-.", editMetricValue("-.", 0))
+        assertEquals(".5", editMetricValue(".5", 1))
+        assertEquals("-.5", editMetricValue("-.5", 1))
+        val positive = editMetricValue(".5", 0)
+        val negative = editMetricValue("-.5", 0)
         assertEquals("0", positive)
         assertEquals("-0", negative)
         val actual = requireNotNull(LinkedMetricInputs.validate(listOf(field(1, positive), field(2, negative),
-            field(3, linkedMetricEdit("-0.0", 0)), field(4, linkedMetricEdit(" -0.0 ", 0)))).submission)
+            field(3, editMetricValue("-0.0", 0)), field(4, editMetricValue(" -0.0 ", 0)))).submission)
         assertEquals(listOf(0.0, -0.0, -0.0, -0.0).map { it.toRawBits() }, actual.map { it.value.toRawBits() })
     }
 
@@ -109,7 +110,7 @@ class LinkedMetricInputsTest {
         assertEquals((-0.0).toRawBits(), values.first().value.toRawBits())
         assertEquals("original", values.first().note)
         assertEquals(listOf(0.000125, Double.MAX_VALUE, -27.0), values.drop(1).map { it.value })
-        assertEquals("12", linkedMetricEdit("12.9", 0))
-        assertEquals("-0.12", linkedMetricEdit("-0.129", 2))
+        assertEquals("12", editMetricValue("12.9", 0))
+        assertEquals("-0.12", editMetricValue("-0.129", 2))
     }
 }

@@ -1,5 +1,6 @@
 package com.dayforge.ui.components
 
+import com.dayforge.util.NumericInputUtils.editMetricValue
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -199,7 +200,7 @@ fun PostCheckInDialog(
                         onValueChange = input@ { newValue ->
                             if (busyNow() || savedNow()) return@input
                             state.value = state.value.copy(
-                                inputValue = linkedMetricEdit(newValue, state.value.decimalPlaces)
+                                inputValue = editMetricValue(newValue, state.value.decimalPlaces)
                             )
                             val draft = inputStates.map { it.value }
                             val previous = draftJob

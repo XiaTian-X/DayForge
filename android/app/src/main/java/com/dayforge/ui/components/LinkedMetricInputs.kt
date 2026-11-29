@@ -6,21 +6,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 
-/** Apply the field's existing precision only to complete, ordinary decimal edits.
- * An incomplete draft and other spellings accepted by the storage parser keep their text. */
-internal fun linkedMetricEdit(text: String, decimalPlaces: Int): String {
-    val trimmed = text.trim()
-    val decimal = trimmed.removePrefix("+")
-    if (decimal.any { it !in '0'..'9' && it != '.' && it != '-' } ||
-        NumericInputUtils.parseFiniteDouble(trimmed) == null) return text
-    val filtered = NumericInputUtils.filterNumericInput(decimal, decimalPlaces)
-    // At zero precision, truncating a leading-dot fraction must still produce a signed value.
-    val result = if (filtered.isEmpty() || filtered == "-") filtered + "0" else filtered
-    if (result == decimal) return text
-    val start = text.indexOf(trimmed) + trimmed.length - decimal.length
-    return text.replaceRange(start, start + decimal.length, result)
-}
-
 /** A completed delivery may still have outer preference/close work. In-flight or missing
  * submissions cannot be continued by a stale rendered button. */
 internal fun canLeaveSavedLinkedMetrics(phase: MetricSubmissionPhase?) =

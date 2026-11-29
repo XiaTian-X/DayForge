@@ -6,6 +6,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.lifecycle.SavedStateHandle
@@ -84,6 +86,47 @@ class IndependentMetricConsumerPhysicalTest {
             assertEquals(1, graph.database.syncOutboxDao().getAll().count { it.recordType == "metric_log" && it.entityUuid == saved.uuid })
             assertEquals(listOf(saved), frame.trendLogs)
             assertEquals(1L, frame.totalLogCount)
+        }
+    }
+    @Test(timeout = 150_000) fun retainedConfirmUsesCurrentCompleteValueAndNoteBeforeRedraw() = runBlocking<Unit> {
+        val metric = seed()
+        show(metric)
+        val recordLabel = app.getString(R.string.metric_record_value)
+        compose.onNodeWithText(recordLabel).performScrollTo().performClick()
+        val fields = compose.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog()))
+        val value = fields[0]
+        value.performTextReplacement(" -12.3459 ")
+        value.assertTextContains(" -12.345 ")
+        val record = compose.onNode(hasText(recordLabel) and hasClickAction() and hasAnyAncestor(isDialog()))
+        val click = requireNotNull(record.assertIsEnabled().fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        val setIncomplete = requireNotNull(value.fetchSemanticsNode().config[SemanticsActions.SetText].action)
+        compose.runOnIdle {
+            assertTrue(setIncomplete(AnnotatedString("1e")))
+            click()
+        }
+        value.assertTextContains("1e")
+        record.assertIsNotEnabled()
+        compose.onNodeWithText(app.getString(R.string.metric_input_error_invalid_number), useUnmergedTree = true).assertIsDisplayed()
+        epochs.current { graph ->
+            assertTrue(graph.metricLogDao.getAllLogsForMetric(metric.id).isEmpty())
+            assertFalse(graph.database.syncOutboxDao().getAll().any { it.recordType == "metric_log" })
+        }
+        val setValue = requireNotNull(value.fetchSemanticsNode().config[SemanticsActions.SetText].action)
+        val setNote = requireNotNull(fields[1].fetchSemanticsNode().config[SemanticsActions.SetText].action)
+        compose.runOnIdle {
+            assertTrue(setValue(AnnotatedString(" -1.25e2 ")))
+            assertTrue(setNote(AnnotatedString("  current note  ")))
+            click()
+        }
+        compose.waitUntil(45_000) { model.uiState.value.let {
+            it.metricSaved && !it.isRecording && !it.metricSavePendingDelivery && it.totalLogCount == 1L
+        } }
+        epochs.current { graph ->
+            val saved = graph.metricLogDao.getAllLogsForMetric(metric.id).single()
+            assertEquals(-125.0, saved.value, 0.0)
+            assertEquals("current note", saved.note)
+            val outbox = graph.database.syncOutboxDao().getAll().single { it.recordType == "metric_log" }
+            assertEquals(saved.uuid, outbox.entityUuid)
         }
     }
     @Test(timeout = 150_000) fun firstHistoryPageCannotReplaceCompleteOriginalChartInputOrItsOrder() = runBlocking<Unit> {

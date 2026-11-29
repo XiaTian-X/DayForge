@@ -12,6 +12,21 @@ object NumericInputUtils {
     fun parseFiniteDouble(input: String): Double? =
         input.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
 
+    /** Apply the field's existing precision only to complete, ordinary decimal edits.
+     * An incomplete draft and other spellings accepted by the storage parser keep their text. */
+    internal fun editMetricValue(text: String, decimalPlaces: Int): String {
+        val trimmed = text.trim()
+        val decimal = trimmed.removePrefix("+")
+        if (decimal.any { it !in '0'..'9' && it != '.' && it != '-' } ||
+            parseFiniteDouble(trimmed) == null) return text
+        val filtered = filterNumericInput(decimal, decimalPlaces)
+        // At zero precision, truncating a leading-dot fraction must still produce a signed value.
+        val result = if (filtered.isEmpty() || filtered == "-") filtered + "0" else filtered
+        if (result == decimal) return text
+        val start = text.indexOf(trimmed) + trimmed.length - decimal.length
+        return text.replaceRange(start, start + decimal.length, result)
+    }
+
     /**
      * Filter numeric input based on decimal places, preserving negative sign.
      *
