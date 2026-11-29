@@ -42,7 +42,7 @@ internal class GraphSecondOriginReadOnly : SupportSQLiteOpenHelper.Factory {
             EXISTS(SELECT 1 FROM next_request_origins o JOIN sync_outbox q
                    ON q.id=o.queueId AND q.operationId=o.requestId WHERE o.requestId=?),
             EXISTS(SELECT 1 FROM sync_outbox WHERE operationId=? AND id=?)""",
-            arrayOf(first, original, queue)).use { cursor ->
+            arrayOf<Any>(first, original, queue)).use { cursor ->
             check(cursor.moveToFirst())
             val staged = (0..5).map(cursor::getInt)
             check(staged == listOf(5, 1, 4, 1, 1, 1)) { "Unexpected graph, outbox or origin state before second INSERT: $staged" }
