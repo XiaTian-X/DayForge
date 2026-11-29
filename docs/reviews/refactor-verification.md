@@ -164,3 +164,11 @@ Mi 6 使用提交 `98c1e788` 的 Android 输入运行指标 ACK 差分完整类�
 | 真实后端素材与调度 | 5/5（`b5ef6015b95c4d949afd7cd51a2a58ee`）。通过 USB 回环核对 v5 服务器终态、活跃计时归零、端口映射及双包清理，JUnit 总计 654.10 秒。 |
 | 受控读会话、普通结果接纳 | 同一批 17/19（`7c085ed506734d8bad8af8ae3358283a`）。读会话 7/7，普通结果接纳 10/12。两项旧夹具曾在主库增加触发器，分别先遇到旧库 schema 和主库绑定的真实拒绝。原件保留；需要验证事务末尾故障的测试必须证明它确实到达该边界。 |
 | SQL 观察者和同步持久性 | 两个完整单元分别为 1/1（`8330d1366b59402fa8ccbaa7224dbf29`）和 23/23（`ef3a3d0288d849c78141c0a3ec8a7e37`）。 |
+
+### 父删除证明复核期间取消子请求
+
+Mi 6 在同一 Room 写事务中实际写入子回执、移除子 outbox 并检查子请求已经缺席。两项测试分别在接下来重读父删除来源和父队列时取消调用方。只读观察器按线程、嵌套事务深度、查询顺序与请求身份识别该时点。外层事务结束后冷重开，完整业务表与事务前逐项相等，原发送字节和父删除来源均保留。用同一应答重试可提交，再次重开后重放没有新增 HTTP 请求。强化后的完整类为 2/2（`ee8931a9cd3f4da68448eb130c575c02`）。[取消测试](../../android/app/src/androidTest/java/com/dayforge/data/repository/NextParentDeletionReadCancellationTest.kt)
+
+普通结果接纳类此前为 11/12。删除 ACK 的原生约束失败、实际回滚及重试已经通过；另一个用例在旧夹具修改主库结构时提前遇到 `COMMAND_OLD_COUNT_SCHEMA_INVALID`。上面的取消用例保持父数据原值。旧用例要求验证的数据在事务中发生变化时的拒绝仍待验。[普通结果接纳测试](../../android/app/src/androidTest/java/com/dayforge/data/repository/NextOrdinaryResultStoreTest.kt)
+
+Mi 6 系统更新后，Keystore 完整类 6/6 通过（`31840391895c4442bc544b305938abe4`），覆盖密钥不可导出、随机 IV、密文损坏、丢钥、并发解密和凭据冷重开。旧系统的 ProviderException 原件继续保留。
