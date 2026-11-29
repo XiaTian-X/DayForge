@@ -220,7 +220,7 @@ class MetricOwnerPhysicalSourceTest {
         awaitEdit(model, source)
         compose.onNodeWithText("-0.125").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("3000000000.25").performScrollTo().assertIsDisplayed()
-        val beforeCount = runBlocking { epochs.current { it.database.syncOutboxDao().getAll().size } }
+        val before = runBlocking { epochs.current { it.database.syncOutboxDao().getAll() } }
         compose.onNodeWithText(label(R.string.edit_metric_name_required)).performScrollTo()
             .performTextReplacement("Renamed range")
         compose.onNodeWithText(label(R.string.edit_metric_save_changes)).performScrollTo().performClick()
@@ -230,7 +230,12 @@ class MetricOwnerPhysicalSourceTest {
             assertEquals("Renamed range", saved.name)
             assertEquals(metric.targetValue, saved.targetValue)
             assertEquals(metric.targetValueUpper, saved.targetValueUpper)
-            assertEquals(beforeCount + 1, graph.database.syncOutboxDao().getAll().size)
+            val queue = graph.database.syncOutboxDao().getAll()
+            assertTrue(queue.containsAll(before))
+            val added = (queue - before.toSet()).single()
+            assertEquals("metric", added.recordType)
+            assertEquals("upsert", added.action)
+            assertEquals(metric.uuid, added.entityUuid)
         } }
     }
 
