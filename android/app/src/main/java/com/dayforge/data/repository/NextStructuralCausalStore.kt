@@ -295,18 +295,7 @@ internal class NextStructuralCausalStore(private val database: HabitDatabase,
         }
         val watermark = NextRequestSql.watermark(sql, "sync_outbox")
         require(ids.size <= 10000 && ids.all { it <= watermark })
-        // The selected IDs, raw audit and Room rows all belong to this same transaction.
-        // An active evidence session keeps its owner checks and existing single-row cache.
-        val session = currentCoroutineContext()[NextEvidenceReadSession]
-        val proofs = mutableMapOf<Long, String>()
-        for (chunk in ids.chunked(128)) {
-            val batch = if (session == null && chunk.size > 1)
-                NextRequestSql.boundedRowHashes(sql, "sync_outbox", "id", chunk) else null
-            for (id in chunk) {
-                val hash = if (batch == null) rowHash("sync_outbox", "id=?", arrayOf(id)) else batch.getValue(id)
-                proofs[id] = requireNotNull(hash)
-            }
-        }
+        val proofs = ids.associateWith { requireNotNull(rowHash("sync_outbox", "id=?", arrayOf(it))) }
         return outbox.getEntityIntents(type, uuid).also { rows ->
             require(rows.associate { it.id to NextRequestSql.sourceHash(it) } == proofs)
         }
