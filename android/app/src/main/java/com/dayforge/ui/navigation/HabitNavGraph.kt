@@ -1,5 +1,6 @@
 package com.dayforge.ui.navigation
 
+import androidx.activity.ComponentActivity
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -19,6 +20,7 @@ import androidx.navigation.navArgument
 import androidx.navigation.navigation
 import androidx.navigation.NavDestination.Companion.hierarchy
 import com.dayforge.data.local.TokenManager
+import com.dayforge.domain.service.ReplicaDisplayPermit
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.reminder.ReminderDetailRequest
 import com.dayforge.ui.screens.createhabit.CreateHabitScreen
@@ -32,7 +34,6 @@ import com.dayforge.ui.screens.edithabit.EditHabitScreen
 import com.dayforge.ui.screens.editgoal.EditGoalScreen
 import com.dayforge.ui.screens.editmetric.EditMetricScreen
 import com.dayforge.ui.screens.habitdetail.HabitDetailScreen
-import com.dayforge.ui.screens.login.LoginScreen
 import com.dayforge.ui.screens.metricdetail.MetricDetailScreen
 import com.dayforge.ui.screens.metrics.MetricsScreen
 import com.dayforge.ui.screens.metrics.MetricsViewModel
@@ -111,7 +112,10 @@ internal const val BUSINESS_GRAPH = "authenticated-business"
  * back stack management.
  */
 @Composable
-fun HabitNavGraph(
+internal fun HabitNavGraph(
+    activity: ComponentActivity,
+    loginStore: LoginNavigationStore,
+    permit: ReplicaDisplayPermit,
     navController: NavHostController,
     tokenManager: TokenManager,
     selectedTab: Int,
@@ -126,7 +130,7 @@ fun HabitNavGraph(
 
     LaunchedEffect(Unit) {
         val accessToken = tokenManager.accessToken.first()
-        startDestination = if (accessToken != null) BUSINESS_GRAPH else Screen.Login.route
+        startDestination = if (accessToken != null && !loginStore.resumesLogin()) BUSINESS_GRAPH else Screen.Login.route
     }
 
     // Show loading while determining start destination
@@ -158,13 +162,11 @@ fun HabitNavGraph(
         // Login screen
         composable(Screen.Login.route) { entry ->
             val navigation = remember(entry) { EntryNavigation(navController, entry) }
-            LoginScreen(
-                onLoginSuccess = {
-                    navigation.navigate(BUSINESS_GRAPH) {
-                        popUpTo(Screen.Login.route) { inclusive = true }
-                    }
+            OwnedLoginScreen(activity, loginStore, permit, isCurrentPage = { navController.currentBackStackEntry === entry }) {
+                navigation.navigate(BUSINESS_GRAPH) {
+                    popUpTo(Screen.Login.route) { inclusive = true }
                 }
-            )
+            }
         }
 
         navigation(startDestination = Screen.Dashboard.route, route = BUSINESS_GRAPH) {

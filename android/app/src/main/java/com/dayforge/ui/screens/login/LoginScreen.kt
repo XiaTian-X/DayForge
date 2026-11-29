@@ -34,13 +34,14 @@ import com.dayforge.ui.screens.recovery.LocalReplicaRecoveryEntry
 @Composable
 fun LoginScreen(
     viewModel: LoginViewModel = hiltViewModel(),
-    onLoginSuccess: () -> Unit,
+    onLoginSuccess: () -> Boolean,
     modifier: Modifier = Modifier
 ) {
     val openReplicaRecovery = LocalReplicaRecoveryEntry.current
     val username by viewModel.username.collectAsState()
     val password by viewModel.password.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val activationBusy by viewModel.activationBusy.collectAsState(initial = viewModel.isActivationBusy)
     val errorMessage by viewModel.errorMessage.collectAsState()
     val showSyncPrompt by viewModel.showSyncPrompt.collectAsState()
     val syncErrorMessage by viewModel.syncErrorMessage.collectAsState()
@@ -51,12 +52,22 @@ fun LoginScreen(
     val showServerSettings by viewModel.showServerSettings.collectAsState()
 
     // Handle login events
-    LaunchedEffect(Unit) {
+    LaunchedEffect(viewModel) {
         viewModel.loginEvent.collect { event ->
             when (event) {
-                is LoginViewModel.LoginEvent.Success -> onLoginSuccess()
+                is LoginViewModel.LoginEvent.Success ->
+                    if (viewModel.canDeliverLoginSuccess() && onLoginSuccess()) viewModel.acknowledgeLoginSuccess()
             }
         }
+    }
+
+    if (activationBusy) {
+        Column(modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center) {
+            CircularProgressIndicator()
+            Text(stringResource(R.string.common_loading))
+        }
+        return
     }
 
     // Password visibility state

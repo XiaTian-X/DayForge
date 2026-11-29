@@ -47,6 +47,8 @@ import com.dayforge.data.appearance.DeviceThemeLoadState
 import com.dayforge.ui.theme.ThemeLoadScreen
 import com.dayforge.ui.theme.ThemeRecoveryScreen
 import com.dayforge.ui.navigation.HabitNavGraph
+import com.dayforge.ui.navigation.LoginNavigationStore
+import com.dayforge.domain.service.ReplicaDisplayPermit
 import com.dayforge.ui.navigation.Screen
 import com.dayforge.ui.navigation.ReplicaPresentationGate
 import com.dayforge.ui.navigation.ReplicaNavigationLifetime
@@ -69,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     // Survives removal of the frozen business graph; never a business navigation store.
     private val recoveryModel: ReplicaRecoveryViewModel by viewModels()
     private val preparationModel: SessionPreparationViewModel by viewModels()
+    private val loginStore: LoginNavigationStore by viewModels()
 
     private var reminderRequest by mutableStateOf<ReminderDetailRequest?>(null)
 
@@ -96,7 +99,7 @@ class MainActivity : AppCompatActivity() {
 
         setContent {
             ReplicaRecoveryRoot(replicaPresentation, recoveryModel) {
-                SessionPreparationRoot(preparationModel, recoveryModel::show) {
+                SessionPreparationRoot(this@MainActivity, preparationModel, recoveryModel::show) {
                     ReplicaPresentationGate(replicaPresentation) { permit ->
                         val themeState by themeController.state.collectAsState()
 
@@ -114,6 +117,8 @@ class MainActivity : AppCompatActivity() {
                                     val navController = rememberNavController()
                                     MainScreen(
                                         activity = this@MainActivity,
+                                        loginStore = loginStore,
+                                        permit = permit,
                                         navController = navController,
                                         tokenManager = tokenManager,
                                         preferencesManager = preferencesManager,
@@ -143,8 +148,10 @@ class MainActivity : AppCompatActivity() {
 }
 
 @Composable
-fun MainScreen(
+internal fun MainScreen(
     activity: ComponentActivity,
+    loginStore: LoginNavigationStore,
+    permit: ReplicaDisplayPermit,
     navController: NavHostController,
     tokenManager: TokenManager,
     preferencesManager: PreferencesManager,
@@ -233,6 +240,9 @@ fun MainScreen(
             com.dayforge.ui.recovery.CountCommandRecoveryPanel(androidx.hilt.navigation.compose.hiltViewModel(owner))
         }
         HabitNavGraph(
+            activity = activity,
+            loginStore = loginStore,
+            permit = permit,
             navController = navController,
             tokenManager = tokenManager,
             selectedTab = selectedTab,

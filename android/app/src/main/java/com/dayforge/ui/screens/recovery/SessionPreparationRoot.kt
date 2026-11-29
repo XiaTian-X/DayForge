@@ -1,9 +1,11 @@
 package com.dayforge.ui.screens.recovery
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -12,19 +14,24 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dayforge.R
 import com.dayforge.data.local.SessionPreparationAttempt
 import com.dayforge.data.local.SessionPreparationState
-import com.dayforge.ui.screens.login.LoginScreen
+import com.dayforge.ui.navigation.LoginNavigationStore
+import com.dayforge.ui.navigation.OwnedLoginScreen
 
 /** Outside the disposable business graph: original login and replica recovery remain reachable. */
 @Composable
-internal fun SessionPreparationRoot(model: SessionPreparationViewModel, openRecovery: () -> Unit,
+internal fun SessionPreparationRoot(activity: ComponentActivity, model: SessionPreparationViewModel, openRecovery: () -> Unit,
     content: @Composable () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
     val initializationFailed by model.initializationFailed.collectAsStateWithLifecycle()
-    var login by remember { mutableStateOf(false) }
+    var login by rememberSaveable { mutableStateOf(false) }
     when {
         login -> {
             BackHandler { login = false; model.inspect() }
-            MaterialTheme { LoginScreen(onLoginSuccess = { login = false; model.inspect() }) }
+            val store = androidx.lifecycle.viewmodel.compose.viewModel<LoginNavigationStore>(
+                viewModelStoreOwner = activity, key = "session-preparation-login")
+            MaterialTheme {
+                OwnedLoginScreen(activity, store, isCurrentPage = { login }) { login = false; model.inspect() }
+            }
         }
         state is SessionPreparationState.Satisfied -> content()
         else -> SessionPreparationContent(state, initializationFailed, model::retry,

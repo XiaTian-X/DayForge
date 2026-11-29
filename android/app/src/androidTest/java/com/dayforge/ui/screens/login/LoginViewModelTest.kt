@@ -93,7 +93,7 @@ class LoginViewModelTest {
         endpointResolver = mockk(relaxed = true)
         coEvery { endpointResolver.resolve() } returns null
         coEvery { syncManager.hasLocalData() } returns false
-        coEvery { syncManager.sync(any()) } returns Result.success(Unit)
+        coEvery { syncManager.syncForAuthentication(any()) } returns Result.success(Unit)
         viewModel = LoginViewModel(
             authApi,
             endpointResolver,
@@ -212,11 +212,14 @@ class LoginViewModelTest {
         assertNull(tokenManager.syncEpoch.first())
         assertFalse(tokenManager.isSyncBootstrapped.first())
         coVerify(exactly = 0) { syncManager.sync(any()) }
+        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
 
         // Model offline edits followed by expired credentials, before any registration/pull.
         coEvery { syncManager.hasLocalData() } returns true
         tokenManager.clearAuthenticationTokens()
         loginResponse = response.copy(userId = "another-account", username = "another")
+        viewModel.onUsernameChange("another")
+        viewModel.onPasswordChange("password123")
         viewModel.onLoginClick()
         awaitNotLoading()
         assertEquals(false, viewModel.localDataPrompt.value?.canMerge)
@@ -309,7 +312,8 @@ class LoginViewModelTest {
         viewModel.onPasswordChange("password123")
         viewModel.onLoginClick()
         awaitNotLoading()
-        coEvery { syncManager.sync(any()) } returns Result.failure(IllegalStateException("offline"))
+        val original = requireNotNull(tokenManager.authenticationSnapshot()).session
+        coEvery { syncManager.syncForAuthentication(original) } returns Result.failure(IllegalStateException("offline"))
         val event = async(start = CoroutineStart.UNDISPATCHED) { viewModel.loginEvent.first() }
 
         viewModel.onSyncConfirm()
@@ -319,13 +323,76 @@ class LoginViewModelTest {
         assertTrue(viewModel.showSyncPrompt.value)
         assertNotNull(viewModel.syncErrorMessage.value)
 
-        coEvery { syncManager.sync(any()) } returns Result.success(Unit)
+        coEvery { syncManager.syncForAuthentication(original) } returns Result.success(Unit)
         viewModel.onSyncConfirm()
         awaitNotLoading()
 
         assertEquals(LoginViewModel.LoginEvent.Success, event.await())
         assertFalse(viewModel.showSyncPrompt.value)
         assertNull(viewModel.syncErrorMessage.value)
+        coVerify(exactly = 2) { syncManager.syncForAuthentication(original) }
+    }
+
+    @Test
+    fun savedLoginDeliversTheExplicitChoiceOnceAcrossCollectors() = runTest(dispatcher.scheduler) {
+        viewModel.onUsernameChange("member")
+        viewModel.onPasswordChange("password123")
+        viewModel.onLoginClick()
+        awaitNotLoading()
+        assertTrue(viewModel.canResumeLoginTransition())
+        assertFalse(viewModel.canDeliverLoginSuccess())
+
+        // The original login screen is gone while the accepted transition owns its result.
+        viewModel.onSyncSkip()
+        awaitNotLoading()
+        assertEquals(LoginViewModel.LoginEvent.Success, viewModel.loginEvent.first())
+        assertTrue(viewModel.canDeliverLoginSuccess())
+        viewModel.acknowledgeLoginSuccess()
+        assertFalse(viewModel.retainsLoginTransition)
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        val later = async(start = CoroutineStart.UNDISPATCHED) { viewModel.loginEvent.first() }
+        try { assertFalse(later.isCompleted) } finally { later.cancelAndJoin() }
+    }
+
+    @Test
+    fun oldInitialSyncChoiceCannotUseANewLoginOfTheSameUser() = runTest(dispatcher.scheduler) {
+        viewModel.onUsernameChange("member")
+        viewModel.onPasswordChange("password123")
+        viewModel.onLoginClick()
+        awaitNotLoading()
+        val first = requireNotNull(tokenManager.authenticationSnapshot()).session
+        tokenManager.saveLoginSession("replacement", "refresh", "member", first.userId, false)
+        val replacement = requireNotNull(tokenManager.authenticationSnapshot()).session
+        assertNotEquals(first, replacement)
+        assertFalse(viewModel.canResumeLoginTransition())
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        assertEquals(replacement, tokenManager.authenticationSnapshot()?.session)
+    }
+
+    @Test
+    fun acceptedInitialSyncCanFinishAcrossItsOwnDisplayInvalidation() = runTest(dispatcher.scheduler) {
+        viewModel.onUsernameChange("member")
+        viewModel.onPasswordChange("password123")
+        viewModel.onLoginClick()
+        awaitNotLoading()
+        val saved = requireNotNull(tokenManager.authenticationSnapshot()).session
+        coEvery { syncManager.syncForAuthentication(saved) } coAnswers {
+            tokenManager.withLocalReplicaDisplayTransition {
+                assertTrue(viewModel.isActivationBusy)
+                assertTrue(viewModel.canResumeLoginTransition())
+                assertFalse(viewModel.canDeliverLoginSuccess())
+                assertEquals("", viewModel.username.value)
+                assertEquals("", viewModel.password.value)
+            }
+            Result.success(Unit)
+        }
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertFalse(viewModel.isActivationBusy)
+        assertTrue(viewModel.canDeliverLoginSuccess())
     }
 
     @Test

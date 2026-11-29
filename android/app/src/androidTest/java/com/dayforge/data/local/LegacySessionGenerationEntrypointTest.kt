@@ -175,6 +175,75 @@ class LegacySessionGenerationEntrypointTest {
     private fun failOnce() { preferences.store.observeNextGenerationChange(afterTransform = { throw IOException("synthetic local preparation failure") }) }
     private suspend fun control() = epochs.host.withGraph(DatabaseRuntimeHost.Work.CONTROL) { it }
 
+    @Test fun firstLoginSurvivesRevocationOfTheGuestDisplayAndKeepsTheInitialSyncChoice() = preparedTest {
+        epochs.sessions.exclusive { epochs.tokens.clearTokens() }
+        val user = legacyGenerationId(71)
+        val delivered = java.util.concurrent.atomic.AtomicBoolean()
+        val identity = """{"server_instance_id":"${legacyGenerationId(72)}","sync_epoch":"${legacyGenerationId(73)}","protocol_version":5,"capabilities":[],"server_time":"2026-01-01T00:00:00Z"}"""
+        val credentials = """{"access_token":"synthetic-first-access","refresh_token":"synthetic-first-refresh","user_id":"$user","username":"first-member","is_admin":false}"""
+        MaterialSocketServer { request, _ ->
+            when (request.path) {
+                "/api/v2/system/identity" -> MaterialSocketServer.Reply(identity.toByteArray())
+                "/health" -> MaterialSocketServer.Reply("""{"status":"ok"}""".toByteArray())
+                "/api/v1/auth/login" -> {
+                    check(request.method == "POST")
+                    val login = kotlinx.serialization.json.Json.decodeFromString<com.dayforge.data.api.dto.LoginRequest>(request.body.decodeToString())
+                    check(login.username == "first-member" && login.password == "synthetic-password")
+                    delivered.set(true)
+                    MaterialSocketServer.Reply(credentials.toByteArray())
+                }
+                else -> MaterialSocketServer.Reply(byteArrayOf(), status = 503)
+            }
+        }.use { server ->
+            settings.setServerUrl(server.origin.toString())
+            activity = ActivityScenario.launch(MainActivity::class.java)
+            fun awaitText(id: Int) = compose.waitUntil(45_000) {
+                compose.onAllNodesWithText(app.getString(id)).fetchSemanticsNodes().isNotEmpty()
+            }
+            awaitText(R.string.login_username)
+            compose.onNodeWithContentDescription(app.getString(R.string.login_content_description_expand)).performScrollTo().performClick()
+            compose.waitUntil(45_000) { compose.onAllNodesWithText("127.0.0.1:${server.origin.port}").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText(app.getString(R.string.login_username)).performScrollTo().performTextInput("first-member")
+            compose.onNodeWithText(app.getString(R.string.login_password_label)).performScrollTo().performTextInput("synthetic-password")
+
+            val original = requireNotNull(epochs.tokens.capturePersonalDisplayStamp())
+            val release = CompletableDeferred<Unit>()
+            val observer = object : PersonalDataDisplayMemory.Listener {
+                val revoked = CompletableDeferred<Unit>()
+                override fun transition(blocked: Boolean) {
+                    if (blocked && delivered.get() && !revoked.isCompleted) {
+                        // Hold the next real preference edit while the old navigation lifetime is revoked.
+                        check(preferences.store.beforeTransform.compareAndSet(null) { release.await() })
+                        revoked.complete(Unit)
+                    }
+                }
+            }
+            epochs.tokens.registerPersonalDisplay(observer)
+            try {
+                compose.onNode(hasText(app.getString(R.string.login_button)) and hasClickAction()).performScrollTo().performClick()
+                withTimeout(45_000) { observer.revoked.await() }
+                compose.runOnIdle { assertFalse(epochs.tokens.isCurrentPersonalDisplayStamp(original)) }
+            } finally { release.complete(Unit) }
+
+            awaitText(R.string.login_sync_data_title)
+            compose.onNodeWithText(app.getString(R.string.login_sync_button)).assertIsDisplayed()
+            val session = requireNotNull(epochs.tokens.authenticationSnapshot()).session
+            assertEquals(user, session.userId)
+            assertEquals(user, epochs.tokens.syncAccountId.first())
+            compose.onNodeWithText(app.getString(R.string.login_skip)).performClick()
+            awaitText(R.string.count_recovery_open)
+            activity?.close()
+            activity = ActivityScenario.launch(MainActivity::class.java)
+            awaitText(R.string.count_recovery_open)
+            compose.onNodeWithText(app.getString(R.string.login_username)).assertDoesNotExist()
+            compose.onNodeWithText(app.getString(R.string.login_sync_data_title)).assertDoesNotExist()
+            assertEquals(session, requireNotNull(epochs.tokens.authenticationSnapshot()).session)
+            assertEquals(1, server.requests.count { it.path == "/api/v1/auth/login" })
+            // The display listener is weakly registered and remains owned by this method.
+            assertTrue(observer.revoked.isCompleted)
+        }
+    }
+
     @Test fun actualDefaultAutoSyncWorkerCannotTreatLocalPreparationFailureAsNetworkRetryOrSuccess() = preparedTest {
         MaterialSocketServer { _, _ -> error("Preparation failure must not open a network request") }.use { server ->
             settings.setServerUrl(server.origin.toString())

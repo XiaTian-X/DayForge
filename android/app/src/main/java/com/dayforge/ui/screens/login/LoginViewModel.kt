@@ -9,6 +9,8 @@ import com.dayforge.data.api.EndpointResolver
 import com.dayforge.data.api.dto.LoginRequest
 import com.dayforge.data.api.dto.TokenResponse
 import com.dayforge.data.local.PreferencesManager
+import com.dayforge.data.local.AuthenticationSession
+import com.dayforge.data.local.PersonalDataDisplayMemory
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.domain.service.AccountSessionCoordinator
@@ -17,13 +19,15 @@ import com.dayforge.domain.service.SyncManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.net.URI
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -69,7 +73,8 @@ class LoginViewModel private constructor(
     private val _localDataPrompt = MutableStateFlow<LocalDataPrompt?>(null)
     val localDataPrompt: StateFlow<LocalDataPrompt?> = _localDataPrompt.asStateFlow()
 
-    private var pendingLoginResponse: TokenResponse? = null
+    private data class PendingLogin(val response: TokenResponse, val source: PersonalDataDisplayMemory.Stamp)
+    private var pendingLoginResponse: PendingLogin? = null
 
     private val _serverUrl = MutableStateFlow("")
     val serverUrl: StateFlow<String> = _serverUrl.asStateFlow()
@@ -82,8 +87,39 @@ class LoginViewModel private constructor(
     private val _showServerSettings = MutableStateFlow(false)
     val showServerSettings: StateFlow<Boolean> = _showServerSettings.asStateFlow()
 
-    private val _loginEvent = MutableSharedFlow<LoginEvent>()
-    val loginEvent: SharedFlow<LoginEvent> = _loginEvent.asSharedFlow()
+    private sealed interface Transition {
+        data object Activating : Transition
+        data class Syncing(val session: AuthenticationSession) : Transition
+        data class Saved(val session: AuthenticationSession, val stamp: PersonalDataDisplayMemory.Stamp,
+            val readyToNavigate: Boolean) : Transition
+    }
+    private val transition = MutableStateFlow<Transition?>(null)
+    private fun Transition?.isBusy() = this == Transition.Activating || this is Transition.Syncing
+    internal val isActivationBusy: Boolean get() = transition.value.isBusy()
+    internal val activationBusy: Flow<Boolean> = transition.map { it.isBusy() }.distinctUntilChanged()
+    internal val retainsLoginTransition: Boolean get() = transition.value != null
+
+    internal fun canResumeLoginTransition(): Boolean = when (val current = transition.value) {
+        Transition.Activating -> true
+        is Transition.Syncing -> true // No private fields are rendered while this session-bound operation finishes.
+        is Transition.Saved -> tokenManager.isCurrentPersonalDisplayStamp(current.stamp)
+        null -> false
+    }
+
+    internal fun canDeliverLoginSuccess(): Boolean {
+        val current = transition.value as? Transition.Saved ?: return false
+        return current.readyToNavigate && tokenManager.isCurrentPersonalDisplayStamp(current.stamp)
+    }
+
+    val loginEvent: Flow<LoginEvent> = transition.mapNotNull { state ->
+        if (state is Transition.Saved && state.readyToNavigate && tokenManager.isCurrentPersonalDisplayStamp(state.stamp))
+            LoginEvent.Success else null
+    }
+
+    internal fun acknowledgeLoginSuccess() {
+        val current = transition.value as? Transition.Saved ?: return
+        if (current.readyToNavigate) transition.compareAndSet(current, null)
+    }
 
     init {
         viewModelScope.launch {
@@ -120,17 +156,25 @@ class LoginViewModel private constructor(
     }
 
     fun onUsernameChange(value: String) {
+        if (canResumeLoginTransition()) return
         _username.value = value
         _errorMessage.value = null
     }
 
     fun onPasswordChange(value: String) {
+        if (canResumeLoginTransition()) return
         _password.value = value
         _errorMessage.value = null
     }
 
     fun onLoginClick() {
         if (_isLoading.value) return
+        if (canResumeLoginTransition()) return
+        val source = tokenManager.capturePersonalDisplayStamp() ?: return
+        transition.value = null
+        _showSyncPrompt.value = false
+        _localDataPrompt.value = null
+        pendingLoginResponse = null
         val username = _username.value.trim()
         val password = _password.value
         if (username.isEmpty()) {
@@ -152,24 +196,23 @@ class LoginViewModel private constructor(
                 check(health.status == "ok") { "Server is not ready" }
                 val response = authApi.login(LoginRequest(username, password))
 
-                val needsLocalDataDecision = withControlGraph { accountSessionCoordinator.exclusive {
+                withControlGraph { accountSessionCoordinator.exclusive {
+                    check(tokenManager.isCurrentPersonalDisplayStamp(source)) { "Login session expired" }
                     val localDataOwner = tokenManager.syncAccountId.first()
                     val accountChanged = localDataOwner != response.userId
                     if (accountChanged && syncManager.hasLocalData()) {
-                        pendingLoginResponse = response
+                        pendingLoginResponse = PendingLogin(response, source)
                         _localDataPrompt.value = LocalDataPrompt(
                             accountName = response.username,
                             canMerge = localDataOwner == null
                         )
-                        true
                     } else {
-                        if (accountChanged) clearLocalAccountData()
-                        saveCredentials(response)
-                        false
+                        activate(response, clearLocal = accountChanged)
                     }
                 }
                 }
-                if (!needsLocalDataDecision) _showSyncPrompt.value = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 _errorMessage.value = parseLoginError(e)
             } finally {
@@ -178,35 +221,55 @@ class LoginViewModel private constructor(
         }
     }
 
-    fun onSyncConfirm() {
-        if (_isLoading.value) return
+    fun onSyncConfirm() = finishLogin(sync = true)
+
+    fun onSyncSkip() = finishLogin(sync = false)
+
+    private fun finishLogin(sync: Boolean) {
+        val saved = transition.value as? Transition.Saved ?: return
+        if (_isLoading.value || saved.readyToNavigate || !_showSyncPrompt.value) return
         _isLoading.value = true
         viewModelScope.launch {
             _showSyncPrompt.value = false
             _syncErrorMessage.value = null
             try {
-                val result = syncManager.sync()
-                if (result.isSuccess) {
-                    _loginEvent.emit(LoginEvent.Success)
-                } else {
-                    val detail = result.exceptionOrNull()?.message
-                        ?.takeIf { it.isNotBlank() }
-                        ?: context.getString(R.string.common_error)
-                    _syncErrorMessage.value = context.getString(R.string.login_sync_failed, detail)
-                    _showSyncPrompt.value = true
+                val valid = accountSessionCoordinator.exclusive {
+                    tokenManager.authenticationSnapshot()?.session == saved.session &&
+                        tokenManager.publishPersonalDisplayStamp(saved.stamp) {
+                            if (sync) transition.value = Transition.Syncing(saved.session)
+                            true
+                        }
                 }
+                if (!valid) {
+                    transition.value = null
+                    return@launch
+                }
+                val result = if (sync) syncManager.syncForAuthentication(saved.session) else Result.success(Unit)
+                accountSessionCoordinator.exclusive {
+                    // Initial registration can change the device's display stamp during this same login.
+                    // Rebind the result only to its original, freshly authenticated session.
+                    val stamp = if (sync) tokenManager.capturePersonalDisplayStamp() else saved.stamp
+                    val currentSession = tokenManager.authenticationSnapshot()?.session
+                    val error = result.exceptionOrNull()?.let {
+                        context.getString(R.string.login_sync_failed, it.message?.takeIf(String::isNotBlank)
+                            ?: context.getString(R.string.common_error))
+                    }
+                    if (stamp == null || currentSession != saved.session ||
+                        !tokenManager.publishPersonalDisplayStamp(stamp) {
+                            _syncErrorMessage.value = error
+                            _showSyncPrompt.value = result.isFailure
+                            transition.value = Transition.Saved(saved.session, stamp, result.isSuccess)
+                            true
+                        }) transition.value = null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                transition.value = null
+                _errorMessage.value = context.getString(R.string.common_error)
             } finally {
                 _isLoading.value = false
             }
-        }
-    }
-
-    fun onSyncSkip() {
-        if (_isLoading.value || !_showSyncPrompt.value) return
-        _showSyncPrompt.value = false
-        viewModelScope.launch {
-            _syncErrorMessage.value = null
-            _loginEvent.emit(LoginEvent.Success)
         }
     }
 
@@ -237,28 +300,50 @@ class LoginViewModel private constructor(
             _errorMessage.value = null
             try {
                 withControlGraph { accountSessionCoordinator.exclusive {
-                    val response = checkNotNull(pendingLoginResponse) {
+                    val pending = checkNotNull(pendingLoginResponse) {
                         "Login session expired"
                     }
-                    if (discardLocalData) {
-                        clearLocalAccountData()
-                    } else {
+                    check(tokenManager.isCurrentPersonalDisplayStamp(pending.source)) { "Login session expired" }
+                    if (!discardLocalData) {
                         check(tokenManager.syncAccountId.first() == null) {
                             "Local data is already assigned to another account"
                         }
                     }
-                    saveCredentials(response)
+                    activate(pending.response, clearLocal = discardLocalData)
                     pendingLoginResponse = null
                     _localDataPrompt.value = null
                 }
                 }
-                _syncErrorMessage.value = null
-                _showSyncPrompt.value = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 _errorMessage.value = parseLoginError(e)
             } finally {
                 _isLoading.value = false
             }
+        }
+    }
+
+    /** Only called within the control graph and account lock, after any required user consent. */
+    private suspend fun activate(response: TokenResponse, clearLocal: Boolean) {
+        transition.value = Transition.Activating
+        try {
+            if (clearLocal) clearLocalAccountData()
+            saveCredentials(response)
+            _password.value = ""
+            _username.value = ""
+            pendingLoginResponse = null
+            _localDataPrompt.value = null
+            val stamp = checkNotNull(tokenManager.capturePersonalDisplayStamp())
+            val session = checkNotNull(tokenManager.authenticationSnapshot()).session
+            check(session.userId == response.userId && tokenManager.publishPersonalDisplayStamp(stamp) {
+                _syncErrorMessage.value = null
+                _showSyncPrompt.value = true
+                transition.value = Transition.Saved(session, stamp, false)
+                true
+            }) { "Login session expired" }
+        } finally {
+            transition.compareAndSet(Transition.Activating, null)
         }
     }
 

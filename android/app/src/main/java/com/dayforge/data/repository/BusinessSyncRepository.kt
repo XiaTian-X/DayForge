@@ -7,6 +7,7 @@ import com.dayforge.data.api.EndpointResolver
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.dto.DeviceRegisterRequest
 import com.dayforge.data.api.dto.DeviceResponse
+import com.dayforge.data.local.AuthenticationSession
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.model.SyncProgress
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import com.dayforge.data.local.LocalDataSession
 
 internal data class BusinessSyncCompletion(val session: LocalDataSession?, val sequence: Long)
+internal class StaleLoginSyncException : IllegalStateException("SYNC_ACCOUNT_CHANGED")
 
 /** Shared manual/background entry. Server metadata still defaults to v4 until coordinated release. */
 @Singleton
@@ -50,6 +52,8 @@ class BusinessSyncRepository private constructor(
     suspend fun setCurrentDeviceStructuralEditing(enabled: Boolean): DeviceResponse = operation { it.setCurrentDeviceStructuralEditing(enabled) }
     suspend fun sync(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null): Unit =
         operation { it.sync(progress, afterSync) }
+    internal suspend fun syncForAuthentication(expected: AuthenticationSession, progress: (SyncProgress) -> Unit): Unit =
+        operation { it.sync(progress, expectedAuthentication = expected) }
     suspend fun retrySync(progress: (SyncProgress) -> Unit = {}): Unit = operation { it.retrySync(progress) }
 }
 
@@ -135,18 +139,21 @@ internal class EpochBusinessSyncRepository(
         }
     }
 
-    suspend fun sync(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null): Unit =
-        synchronize(progress, afterSync, retryRejected = false)
+    suspend fun sync(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null,
+        expectedAuthentication: AuthenticationSession? = null): Unit =
+        synchronize(progress, afterSync, retryRejected = false, expectedAuthentication = expectedAuthentication)
 
     /** A user retry shares discovery/account capture; v5 always retains original requests and rejection proofs. */
     suspend fun retrySync(progress: (SyncProgress) -> Unit = {}): Unit =
         synchronize(progress, null, retryRejected = true)
 
     private suspend fun synchronize(progress: (SyncProgress) -> Unit, afterSync: (suspend () -> Unit)?,
-        retryRejected: Boolean): Unit = mutex.withLock {
+        retryRejected: Boolean, expectedAuthentication: AuthenticationSession? = null): Unit = mutex.withLock {
         replica.requireOrdinaryAccess()
         val (original, originalCore, originalSync) = sessions.exclusive {
-            Triple(tokens.authenticationSnapshot()?.session, tokens.localCoreWriteAccess(), tokens.localSyncAccess())
+            val authentication = tokens.authenticationSnapshot()?.session
+            if (expectedAuthentication != null && authentication != expectedAuthentication) throw StaleLoginSyncException()
+            Triple(authentication, tokens.localCoreWriteAccess(), tokens.localSyncAccess())
         }
         val identity = endpoints.resolve()
         when (identity?.protocolVersion) {

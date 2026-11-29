@@ -83,15 +83,25 @@ class SyncManager private constructor(
         withProblemSource(frame, recovery = true) { businessSyncRepository.confirmRecovery(ticket) }
 
     suspend fun sync(progressCallback: (SyncProgress) -> Unit = {}): Result<Unit> = synchronize(progressCallback, false)
+    internal suspend fun syncForAuthentication(expected: AuthenticationSession): Result<Unit> =
+        synchronize({}, false, expected)
     suspend fun retrySync(progressCallback: (SyncProgress) -> Unit = {}): Result<Unit> = synchronize(progressCallback, true)
-    private suspend fun synchronize(progressCallback: (SyncProgress) -> Unit, retryRejected: Boolean): Result<Unit> =
+    private suspend fun synchronize(progressCallback: (SyncProgress) -> Unit, retryRejected: Boolean,
+        expectedAuthentication: AuthenticationSession? = null): Result<Unit> =
         withDatabases {
             try {
                 val report: (SyncProgress) -> Unit = { progress -> _syncProgress.value = progress; progressCallback(progress) }
-                if (retryRejected) businessSyncRepository.retrySync(report) else businessSyncRepository.sync(progress = report)
+                when {
+                    retryRejected -> businessSyncRepository.retrySync(report)
+                    expectedAuthentication != null -> businessSyncRepository.syncForAuthentication(expectedAuthentication, report)
+                    else -> businessSyncRepository.sync(progress = report)
+                }
                 _syncProgress.value = SyncProgress.Success
                 progressCallback(SyncProgress.Success)
                 Result.success(Unit)
+            } catch (expired: com.dayforge.data.repository.StaleLoginSyncException) {
+                // A retired login choice must not publish an error in the replacement account.
+                Result.failure(expired)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (pending: NextMaterialPending) {
