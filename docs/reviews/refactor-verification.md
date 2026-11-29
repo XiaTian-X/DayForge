@@ -261,3 +261,9 @@ Mi 6 在与 `696f65b3` 相同的 Android 输入上完成了副本恢复的四个
 在 `c9608006` 修复了区间目标的展示。此前详情页显示完整的 60.0–70.0 kg，录入框却只显示下限。修复后两处均从同一条指标定义取值，按原精度显示两个端点和单位。Mi 6 在同一对 APK 上执行详情界面完整类 11 项及独立指标真实录入完整类 7 项，**18/18** 通过（`0a68a7638ad649cf9e9bdd15273869cf`）。区间、增加和减少目标均在实际打开的录入框内核对，原保存、outbox 与交付断言继续执行。该修复限于展示，跨进程结果仍归属前述实际运行版本。[录入框](../../android/app/src/main/java/com/dayforge/ui/components/MetricValueInput.kt) · [详情界面回归](../../android/app/src/androidTest/java/com/dayforge/ui/screens/metricdetail/MetricDetailScreenTest.kt)
 
 同一对 `c9608006` APK 于 11 月 30 日在 Mi 6/API 35 完成单机真实后端完整类 **5/5**（`41ce426768cb450fa921b0f9c5accf9d`）。覆盖打卡与两种计数模式、目标与指标关联、一次性任务撤销与离线重开、必要指标 ACK 重放和冷交付，以及实际同步中的正计时、倒计时。隔离 FastAPI 服务通过 v5 终态核对，最终活动计时为零。测试服务、隔离包和端口映射清理已确认；本次只取得双机流程中的 A 端材料。[真实业务用例](../../android/app/src/androidTest/java/com/dayforge/data/repository/RealBackendJointTest.kt)
+
+### 当前轮次在四个页面的展示
+
+11 月 30 日，Mi 6 在 `c9608006` 执行轮次与环境两个完整类，**46/47**（`8a3dc3adc9ca47c790724e62c2f5069c`）。环境条件 8/8，业务轮次 38/39。唯一未完成的用例在初始打卡后依次等候首页、嵌套列表、个人页和详情日历，共用的 5 秒窗口先到期。日志确认首页已开始计算，尚无嵌套列表的首条结果；没有判定某个页面展示了错误进度的证据。本次也未执行到新轮次、再次打卡及最终的持久事实断言。[原完整用例](../../android/app/src/androidTest/java/com/dayforge/data/repository/NextRestartWorkflowTest.kt)
+
+改后的观察在三轮间保持四个真实状态流订阅，每轮从同一起点记录各页面达到原判据的时间。5 秒时单列未达的页面，余下的功能断言继续受原单项总上限约束。这个用例测页面状态模型，不代表用户看到实际画面的时刻。

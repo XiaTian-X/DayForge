@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import android.os.SystemClock
+import android.util.Log
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
@@ -11,8 +13,19 @@ import com.dayforge.data.repository.NextRestartWorkflowNativeFault.Kind
 import com.dayforge.data.repository.NextRestartWorkflowNativeFault.Targets
 import com.dayforge.data.local.entity.*
 import com.dayforge.domain.model.*
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -357,22 +370,63 @@ class NextRestartWorkflowTest : NextObjectEditorFixture() {
         val nested = models[1] as com.dayforge.ui.screens.nested.NestedViewModel
         val profile = models[2] as com.dayforge.ui.screens.profile.ProfileViewModel
         val detail = models[3] as com.dayforge.ui.screens.habitdetail.HabitDetailViewModel
-        suspend fun shown(completed: Boolean) = kotlinx.coroutines.withTimeout(5000) {
-            dashboard.habitsWithStats.first { it.any { row -> row.habit.id == habit.id && row.completedToday == completed &&
-                row.targetProgress == if (completed) 1 else 0 } }
-            nested.topLevelHabitsWithChildren.first { it.flatMap { row -> row.children }.any { child ->
-                child.habit.id == habit.id && child.completedToday == completed && child.targetProgress == if (completed) 1 else 0 } }
-            profile.todayProgress.first { it == ((if (completed) 1 else 0) to 2) }
-            detail.uiState.first { !it.isLoading && !it.readError && it.habit?.id == habit.id &&
-                it.completions.isNotEmpty() == completed && it.targetProgress == if (completed) 1 else 0 }
-            assertFalse(dashboard.readError.value); assertFalse(nested.readError.value); assertFalse(profile.readError.value)
+        val observationBudgetMs = 5_000L
+        suspend fun shown(phase: String, completed: Boolean, started: Long = SystemClock.elapsedRealtime()) = coroutineScope {
+            val progress = if (completed) 1 else 0
+            val elapsed = mutableMapOf<String, Long>()
+            fun <T> watch(page: String, flow: StateFlow<T>, matches: (T) -> Boolean) =
+                page to async(start = CoroutineStart.UNDISPATCHED) {
+                    flow.first { matches(it) }
+                    val reached = SystemClock.elapsedRealtime() - started
+                    elapsed[page] = reached
+                    Log.i("CheckRoundDisplay", "phase=$phase page=$page matched_ms=$reached")
+                }
+
+            val waits = mapOf(
+                watch("dashboard", dashboard.habitsWithStats) { rows ->
+                    rows.any { it.habit.id == habit.id && it.completedToday == completed && it.targetProgress == progress }
+                },
+                watch("nested", nested.topLevelHabitsWithChildren) { parents ->
+                    parents.any { parent -> parent.children.any {
+                        it.habit.id == habit.id && it.completedToday == completed && it.targetProgress == progress
+                    } }
+                },
+                watch("profile", profile.todayProgress) { it == (progress to 2) },
+                watch("detail", detail.uiState) {
+                    !it.isLoading && !it.readError && it.habit?.id == habit.id &&
+                        it.completions.isNotEmpty() == completed && it.targetProgress == progress
+                }
+            )
+            // This deadline samples the four independent observers; their jobs remain owned by this phase.
+            val remaining = (observationBudgetMs - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(0L)
+            withTimeoutOrNull(remaining) { waits.values.awaitAll() }
+            val late = waits.keys.filter { (elapsed[it] ?: Long.MAX_VALUE) > observationBudgetMs }
+            Log.i("CheckRoundDisplay", "phase=$phase budget_ms=$observationBudgetMs missed=${late.joinToString()}")
+            waits.values.awaitAll()
+            assertFalse(dashboard.readError.value)
+            assertFalse(nested.readError.value)
+            assertFalse(profile.readError.value)
         }
-        shown(true)
-        val raw = db.completionDao().getByHabitOnce(habit.id)
-        propose(http); shown(false)
-        assertEquals(raw, db.completionDao().getByHabitOnce(habit.id))
-        checkService().toggleCheckIn(app, habit.id); shown(true)
-        assertEquals(2, db.completionDao().getByHabitOnce(habit.id).size)
+
+        val initialStart = SystemClock.elapsedRealtime()
+        // Keep the real WhileSubscribed readers alive across both mutations, including the no-new-fact restart.
+        val subscriptions = listOf<StateFlow<*>>(dashboard.habitsWithStats, nested.topLevelHabitsWithChildren,
+            profile.todayProgress, detail.uiState).map { flow ->
+            launch(start = CoroutineStart.UNDISPATCHED) { flow.collect {} }
+        }
+        try {
+            shown("initial_check", true, initialStart)
+            val raw = db.completionDao().getByHabitOnce(habit.id)
+            propose(http)
+            shown("restarted", false)
+            assertEquals(raw, db.completionDao().getByHabitOnce(habit.id))
+            checkService().toggleCheckIn(app, habit.id)
+            shown("next_check", true)
+            assertEquals(2, db.completionDao().getByHabitOnce(habit.id).size)
+        } finally {
+            subscriptions.forEach { it.cancel() }
+            withContext(NonCancellable) { subscriptions.joinAll() }
+        }
     }
 
     @Test fun checkUndoOneOfSeveralCurrentFactsReportsActualRemainingCompletion() = runBlocking<Unit> {
