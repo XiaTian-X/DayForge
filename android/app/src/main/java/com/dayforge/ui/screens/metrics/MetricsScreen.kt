@@ -138,6 +138,7 @@ fun MetricsScreen(
                         CompactMetricCard(
                             metric = metricWithLatest.metric,
                             latestValue = metricWithLatest.latestValue,
+                            latestUnit = metricWithLatest.latestUnit.orEmpty(),
                             onClick = { com.dayforge.ui.navigateRenderedDatabaseInput(context, !viewModel.usesSourceEpoch,
                                 metricWithLatest.metric.id, metricWithLatest.renderedSelection(), onMetricClick, onMetricSelection) },
                             cardColorStyle = cardColorStyle,
@@ -159,6 +160,7 @@ fun MetricsScreen(
                             metric = metricWithLatest.metric,
                             cardColorStyle = cardColorStyle,
                             latestValue = metricWithLatest.latestValue,
+                            latestUnit = metricWithLatest.latestUnit.orEmpty(),
                             latestLogDate = metricWithLatest.latestLogDate,
                             logs = metricWithLatest.logs,
                             onClick = { com.dayforge.ui.navigateRenderedDatabaseInput(context, !viewModel.usesSourceEpoch,

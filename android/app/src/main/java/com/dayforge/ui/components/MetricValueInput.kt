@@ -56,7 +56,8 @@ fun MetricValueInput(
     onConfirm: (value: Double, note: String) -> Unit,
     onDismiss: () -> Unit,
     busy: Boolean = false,
-    targetValueUpper: Double? = null
+    targetValueUpper: Double? = null,
+    currentValueUnit: String = unit
 ) {
     val context = LocalContext.current
     var inputValue by rememberSaveable { mutableStateOf("") }
@@ -69,7 +70,7 @@ fun MetricValueInput(
     // Build context text showing current/target info
     val contextText = buildString {
         currentValue?.let { current ->
-            append(context.getString(R.string.metric_input_current, formatMetricValue(current, decimalPlaces), unit))
+            append(context.getString(R.string.metric_input_current, formatMetricValue(current, decimalPlaces), currentValueUnit))
         }
         targetValue?.let { target ->
             if (isNotEmpty()) append(" | ")

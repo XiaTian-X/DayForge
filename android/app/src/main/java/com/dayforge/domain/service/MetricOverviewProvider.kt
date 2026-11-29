@@ -28,6 +28,7 @@ class MetricOverviewProvider private constructor(
                 metric = metric,
                 latestValue = latestLog?.value,
                 latestLogDate = latestLog?.date,
+                latestUnit = latestLog?.unit,
                 logs = metricRepository.getLogsInRange(
                     metricId = metric.id,
                     startInclusive = startInclusive,

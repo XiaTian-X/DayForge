@@ -22,6 +22,7 @@ import com.dayforge.data.local.entity.MetricEntity
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -88,6 +89,42 @@ class IndependentMetricConsumerPhysicalTest {
             assertEquals(1L, frame.totalLogCount)
         }
     }
+    @Test(timeout = 150_000) fun changedDefinitionKeepsLatestRecordedUnitInOverviewDetailAndEntry() = runBlocking<Unit> {
+        val metric = seed()
+        val recordedAt = System.currentTimeMillis() - 40L * 24 * 60 * 60 * 1000
+        val edited = epochs.current { graph ->
+            graph.metricRepository.recordValue(metric.id, -2.5, "original", recordedAt, expectedMetricUuid = metric.uuid)
+            val original = graph.metricRepository.getMetricForEditing(metric.id)
+            val changed = requireNotNull(original.value).copy(unit = "lb", targetDirection = "increase", targetValue = 0.0)
+            graph.metricRepository.updateMetric(changed, original.authority)
+            val overview = graph.metricOverviewProvider.observe().first().single()
+            assertTrue(overview.logs.isEmpty()) // Independent of the overview chart's recent window.
+            assertEquals(-2.5, requireNotNull(overview.latestValue), 0.0)
+            assertEquals(recordedAt, overview.latestLogDate)
+            assertEquals("kg", overview.latestUnit)
+            assertEquals("lb", overview.metric.unit)
+            changed
+        }
+        show(edited)
+        val value = String.format(java.util.Locale.getDefault(), "%.3f", -2.5)
+        val target = String.format(java.util.Locale.getDefault(), "%.3f", 0.0)
+        compose.onAllNodesWithText("$value kg").onFirst().assertIsDisplayed()
+        compose.onNodeWithText("$value lb").assertDoesNotExist()
+        compose.onNodeWithText(app.getString(R.string.metric_record_value)).performScrollTo().performClick()
+        val currentAndTarget = app.getString(R.string.metric_input_current, value, "kg") + " | " +
+            app.getString(R.string.metric_input_target_format, target, "lb")
+        compose.onNode(hasText(currentAndTarget) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.metric_input_enter_value)).performTextInput("1")
+        compose.onNode(hasText(app.getString(R.string.metric_record_value)) and hasAnyAncestor(isDialog())).performClick()
+        compose.waitUntil(45_000) { model.uiState.value.let {
+            it.metricSaved && !it.metricSavePendingDelivery && it.totalLogCount == 2L && it.latestUnit == "lb"
+        } }
+        epochs.current { graph ->
+            val logs = graph.metricLogDao.getAllLogsForMetric(metric.id)
+            assertEquals(listOf(1.0 to "lb", -2.5 to "kg"), logs.map { it.value to it.unit })
+        }
+    }
+
     @Test(timeout = 150_000) fun retainedConfirmUsesCurrentCompleteValueAndNoteBeforeRedraw() = runBlocking<Unit> {
         val metric = seed()
         show(metric)

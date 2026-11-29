@@ -75,7 +75,8 @@ fun CompactMetricCard(
     latestValue: Double?,
     onClick: () -> Unit,
     cardColorStyle: CardColorStyle = CardColorStyle.DEFAULT,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    latestUnit: String = metric.unit
 ) {
     // Resolve card colors based on style preference
     val colorScheme = MaterialTheme.colorScheme
@@ -123,7 +124,7 @@ fun CompactMetricCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "${formatMetricValue(latestValue, metric.decimalPlaces)} ${metric.unit}",
+                        text = "${formatMetricValue(latestValue, metric.decimalPlaces)} $latestUnit",
                         style = MaterialTheme.typography.titleLarge,
                         color = resolvedColors.textColor,
                         modifier = Modifier.weight(1f, fill = false),

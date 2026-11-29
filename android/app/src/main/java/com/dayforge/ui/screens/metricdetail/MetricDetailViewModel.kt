@@ -56,6 +56,7 @@ data class MetricDetailUiState(
     val trendLogs: List<MetricLogEntity>? = null,
     val totalLogCount: Long? = null,
     val latestLogDate: Long? = null,
+    val latestUnit: String? = null,
     val metricSaveReference: com.dayforge.data.repository.CountCommandReference? = null,
     val metricSaveUnknown: Boolean = false,
     val metricSaved: Boolean = false,
@@ -157,7 +158,7 @@ class MetricDetailViewModel internal constructor(
         independentAttempt = null; independentSaved = null; deliveryAttempted = null
         independentEnded = null; endDeliveryAttempted = null
         _uiState.update { it.copy(metric = null, writeAuthority = null, latestValue = null,
-            logs = emptyList(), trendLogs = null, totalLogCount = null, latestLogDate = null,
+            logs = emptyList(), trendLogs = null, totalLogCount = null, latestLogDate = null, latestUnit = null,
             metricSaveReference = null, metricSaveUnknown = false, metricSaved = false, metricEntryEnded = false, metricSavedValue = null, metricSavedUnit = null, metricSavePendingDelivery = false,
             links = emptyList(), availableHabits = emptyList(), selectedHabitIds = emptySet(),
             showValueInput = false, showDeleteConfirm = false, showUnlinkConfirm = null, showLinkHabit = false,
@@ -239,13 +240,13 @@ class MetricDetailViewModel internal constructor(
                         if (readGeneration === generation && boundSelection === selection) {
                             val data = frame.value
                             _uiState.update { old -> if (data.metric == null) old.copy(metric = null, writeAuthority = null,
-                                logs = emptyList(), trendLogs = null, totalLogCount = null, latestLogDate = null,
+                                logs = emptyList(), trendLogs = null, totalLogCount = null, latestLogDate = null, latestUnit = null,
                                 links = emptyList(), latestValue = null, showValueInput = false,
                                 showDeleteConfirm = false, showUnlinkConfirm = null, showLinkHabit = false,
                                 availableHabits = emptyList(), selectedHabitIds = emptySet(),
                                 sourceSelection = selection, sourceExpired = false, isLoading = false,
                                 errorMessage = context.getString(R.string.metric_error_not_found))
-                            else old.copy(metric = data.metric, writeAuthority = data.authority, latestValue = data.latest?.value,
+                            else old.copy(metric = data.metric, writeAuthority = data.authority, latestValue = data.latest?.value, latestUnit = data.latest?.unit,
                                 logs = data.logs, trendLogs = data.trendLogs, totalLogCount = data.totalLogCount,
                                 latestLogDate = data.latestLogDate ?: data.latest?.date, links = data.links.map { HabitMetricLinkWithHabit(it.value,
                                     it.habitName ?: context.getString(R.string.metric_error_unknown_habit)) },
@@ -303,10 +304,6 @@ class MetricDetailViewModel internal constructor(
                     writeAuthority = captured?.authority,
                     isLoading = false
                 )
-
-                val latestLog = reads.latestLog(metricId)
-                _uiState.value = _uiState.value.copy(latestValue = latestLog?.value)
-
             }
         }
     }
@@ -318,7 +315,8 @@ class MetricDetailViewModel internal constructor(
     private fun observeLogs(scope: CoroutineScope) {
         scope.launch {
             reads.observeLogs(metricId).collect { logs ->
-                _uiState.value = _uiState.value.copy(logs = logs)
+                val latest = logs.firstOrNull() // The fixed reader returns the complete history, latest first.
+                _uiState.update { it.copy(logs = logs, latestValue = latest?.value, latestUnit = latest?.unit, latestLogDate = latest?.date) }
             }
         }
     }
@@ -365,7 +363,7 @@ class MetricDetailViewModel internal constructor(
                     if (metric.appearance != null) metricRepository.recordValue(metric.id, value, note,
                         authority = requireNotNull(authority), expectedMetricUuid = metric.uuid)
                     else metricRepository.recordValue(metric.id, value, note)
-                    publish(captured) { it.copy(showValueInput = false, valueInputRequest = null, latestValue = value) }
+                    publish(captured) { it.copy(showValueInput = false, valueInputRequest = null) }
                 } else withInput(captured) {
                     val attempt = metricRepository.beginIndependentValue(metric.id, value, note,
                         authority = authority, expectedMetricUuid = metric.uuid)

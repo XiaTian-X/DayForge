@@ -223,7 +223,7 @@ fun MetricDetailScreen(
                             // Latest value display
                             uiState.latestValue?.let { value ->
                                 Text(
-                                    text = "${formatMetricValue(value, metric.decimalPlaces)} ${metric.unit}",
+                                    text = "${formatMetricValue(value, metric.decimalPlaces)} ${uiState.latestUnit.orEmpty()}",
                                     style = MaterialTheme.typography.displayMedium,
                                     color = MaterialTheme.colorScheme.onBackground
                                 )
@@ -503,6 +503,7 @@ fun MetricDetailScreen(
                     unit = metric.unit,
                     decimalPlaces = metric.decimalPlaces,
                     currentValue = uiState.latestValue,
+                    currentValueUnit = uiState.latestUnit.orEmpty(),
                     targetValue = metric.targetValue,
                     targetDirection = metric.targetDirection,
                     targetValueUpper = metric.targetValueUpper,

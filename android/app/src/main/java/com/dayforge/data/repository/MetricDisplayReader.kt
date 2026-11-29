@@ -37,7 +37,7 @@ internal class MetricDisplayReader(private val database: HabitDatabase, private 
             database.metricDao().getVisibleMetricsOnce().filter { it.isActive }.map { metric ->
                 val latest = database.metricLogDao().getLatestLog(metric.id)
                 MetricWithLatestValue(metric, latest?.value, latest?.date,
-                    database.metricLogDao().getLogsInRange(metric.id, start, now))
+                    database.metricLogDao().getLogsInRange(metric.id, start, now), latestUnit = latest?.unit)
             }
         }
         return read { scope ->
@@ -45,7 +45,7 @@ internal class MetricDisplayReader(private val database: HabitDatabase, private 
             val now = System.currentTimeMillis()
             database.metricDao().getVisibleMetricsOnce().filter { it.isActive }.map { metric ->
                 val current = window(scope, metric, now)
-                MetricWithLatestValue(metric, current.latest?.value, current.latest?.date, current.logs)
+                MetricWithLatestValue(metric, current.latest?.value, current.latest?.date, current.logs, latestUnit = current.latest?.unit)
             }
         }
     }

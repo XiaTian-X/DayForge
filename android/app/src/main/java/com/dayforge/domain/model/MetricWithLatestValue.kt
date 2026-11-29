@@ -9,5 +9,6 @@ data class MetricWithLatestValue(
     val latestValue: Double?,
     val latestLogDate: Long?,
     val logs: List<MetricLogEntity> = emptyList(),
-    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
+    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null,
+    val latestUnit: String? = null
 )

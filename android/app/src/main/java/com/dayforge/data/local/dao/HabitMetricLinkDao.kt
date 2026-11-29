@@ -110,6 +110,7 @@ interface HabitMetricLinkDao {
                    metrics.uuid AS metricUuid,
                    metrics.name AS metricName,
                    latest.value AS latestValue,
+                   latest.unit AS latestUnit,
                    metrics.unit AS unit,
                    metrics.decimalPlaces AS decimalPlaces,
                    links.showInHabitDetail AS showInHabitDetail,

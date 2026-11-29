@@ -295,8 +295,9 @@ class LinkedMetricCoordinator private constructor(
             val proof = FactMetricPrompt(source.claim, source.habit, prepared.metrics, source, command, restored?.reference)
             val state = LinkedMetricPromptState(source.habit.id, source.habit.name, prepared.metrics.map { entry ->
                 val metric = requireNotNull(entry.value)
-                LinkedMetricInfo(metric.name, metric.id, prepared.links.single { it.metricId == metric.id }.latestValue,
-                    metric.unit, metric.decimalPlaces, metricUuid = metric.uuid)
+                val latest = prepared.links.single { it.metricId == metric.id }
+                LinkedMetricInfo(metric.name, metric.id, latest.latestValue, metric.unit, metric.decimalPlaces,
+                    metricUuid = metric.uuid, latestUnit = latest.latestUnit.orEmpty())
             }, factPrompt = proof, habitUuid = proof.habit.uuid, restoredChildId = restored?.reference?.commandId,
                 restoredInputs = restored?.inputs(prepared.metrics.map { requireNotNull(it.value) }).orEmpty())
             synchronized(presentationMonitor) {
@@ -397,8 +398,9 @@ class LinkedMetricCoordinator private constructor(
             publishPrepared(LinkedMetricPromptState(habit.id, habit.name,
                 snapshots.map { snapshot ->
                     val metric = requireNotNull(snapshot.value)
-                    LinkedMetricInfo(metric.name, metric.id, infos.single { it.metricId == metric.id }.latestValue,
-                        metric.unit, metric.decimalPlaces, metricUuid = metric.uuid)
+                    val latest = infos.single { it.metricId == metric.id }
+                    LinkedMetricInfo(metric.name, metric.id, latest.latestValue, metric.unit, metric.decimalPlaces,
+                        metricUuid = metric.uuid, latestUnit = latest.latestUnit.orEmpty())
                 }, factPrompt = proof, habitUuid = proof.habit.uuid), generation)
         }
     }
@@ -484,7 +486,9 @@ class LinkedMetricCoordinator private constructor(
                 habitName = habitName,
                 linkedMetrics = (timerProof?.metrics ?: habitProof?.metrics)?.map { snapshot ->
                     val row = requireNotNull(snapshot.value)
-                    LinkedMetricInfo(row.name, row.id, metricInfos.single { it.metricId == row.id }.latestValue, row.unit, row.decimalPlaces, metricUuid = row.uuid)
+                    val latest = metricInfos.single { it.metricId == row.id }
+                    LinkedMetricInfo(row.name, row.id, latest.latestValue, row.unit, row.decimalPlaces,
+                        metricUuid = row.uuid, latestUnit = latest.latestUnit)
                 } ?: metricInfos,
                 show = true,
                 isTempTask = isTempTask,
@@ -880,7 +884,8 @@ class LinkedMetricCoordinator private constructor(
         latestValue = latestValue,
         unit = unit,
         decimalPlaces = decimalPlaces,
-        metricUuid = metricUuid
+        metricUuid = metricUuid,
+        latestUnit = latestUnit.orEmpty()
     )
 
     private companion object {
