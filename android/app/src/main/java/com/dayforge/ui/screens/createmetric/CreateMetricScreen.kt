@@ -110,7 +110,7 @@ fun CreateMetricScreen(
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = uiState.isStepValid && !uiState.isSaving
+                enabled = uiState.isStepValid && uiState.targetInputsValid && !uiState.isSaving
             ) {
                 if (uiState.isSaving) {
                     CircularProgressIndicator(
@@ -381,6 +381,9 @@ private fun MetricBasicInfoStep(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = keyboardType)
             )
+        }
+        if (!uiState.targetInputsValid) {
+            Text(stringResource(R.string.metric_input_error_invalid_number), color = MaterialTheme.colorScheme.error)
         }
     }
 }

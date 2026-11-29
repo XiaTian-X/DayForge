@@ -71,7 +71,10 @@ data class CreateMetricUiState(
 
     // Error handling
     val errorMessage: String? = null
-)
+) {
+    internal val targetInputsValid: Boolean
+        get() = NumericInputUtils.validOptionalTargets(targetValueInput, targetValueUpperInput)
+}
 
 /**
  * ViewModel for creating metrics.
@@ -147,7 +150,7 @@ class CreateMetricViewModel private constructor(
         val currentState = _uiState.value
         if (step == 1) {
             _uiState.value = currentState.copy(currentStep = step)
-        } else if (step == 2 && validateStep1(currentState)) {
+        } else if (step == 2 && currentState.targetInputsValid && validateStep1(currentState)) {
             // Check for duplicate name before proceeding to step 2
             viewModelScope.launch {
                 val trimmedName = currentState.name.trim()
@@ -216,12 +219,12 @@ class CreateMetricViewModel private constructor(
     }
 
     fun updateTargetValueInput(value: String) {
-        val filtered = NumericInputUtils.filterNumericInput(value, _uiState.value.decimalPlaces)
+        val filtered = NumericInputUtils.editMetricTarget(value, _uiState.value.decimalPlaces)
         _uiState.value = _uiState.value.copy(targetValueInput = filtered)
     }
 
     fun updateTargetValueUpperInput(value: String) {
-        val filtered = NumericInputUtils.filterNumericInput(value, _uiState.value.decimalPlaces)
+        val filtered = NumericInputUtils.editMetricTarget(value, _uiState.value.decimalPlaces)
         _uiState.value = _uiState.value.copy(targetValueUpperInput = filtered)
     }
 
@@ -323,7 +326,7 @@ class CreateMetricViewModel private constructor(
         if (isSavingInProgress || _uiState.value.savedMetricId != null) return
 
         val currentState = _uiState.value
-        if (!validateStep1(currentState) || !validateStep2(currentState)) return
+        if (!currentState.targetInputsValid || !validateStep1(currentState) || !validateStep2(currentState)) return
 
         isSavingInProgress = true
         _uiState.value = currentState.copy(isSaving = true)

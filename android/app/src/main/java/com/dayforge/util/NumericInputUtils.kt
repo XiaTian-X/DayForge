@@ -1,5 +1,9 @@
 package com.dayforge.util
 
+import java.math.BigDecimal
+import java.text.DecimalFormatSymbols
+import java.util.Locale
+
 /**
  * Utility object for numeric input filtering.
  *
@@ -11,6 +15,23 @@ object NumericInputUtils {
     /** Reject overflow and non-finite values that cannot be synchronized as JSON numbers. */
     fun parseFiniteDouble(input: String): Double? =
         input.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+
+    /** An editable target must parse back to the stored value even when only its name is edited. */
+    internal fun metricTargetText(value: Double?): String {
+        if (value == null) return ""
+        val text = value.toString()
+        return if ('E' in text) BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
+        else text.removeSuffix(".0")
+    }
+
+    internal fun editMetricTarget(text: String, decimalPlaces: Int, locale: Locale = Locale.getDefault()): String {
+        val separator = DecimalFormatSymbols.getInstance(locale).decimalSeparator
+        val draft = if (separator != '.' && '.' !in text) text.replace(separator, '.') else text
+        return editMetricValue(draft, decimalPlaces)
+    }
+
+    internal fun validOptionalTargets(lower: String, upper: String): Boolean =
+        listOf(lower, upper).all { it.isBlank() || parseFiniteDouble(it) != null }
 
     /** Apply the field's existing precision only to complete, ordinary decimal edits.
      * An incomplete draft and other spellings accepted by the storage parser keep their text. */

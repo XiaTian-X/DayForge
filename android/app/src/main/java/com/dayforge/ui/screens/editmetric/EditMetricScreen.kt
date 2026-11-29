@@ -308,6 +308,9 @@ fun EditMetricScreen(
                             keyboardOptions = KeyboardOptions(keyboardType = keyboardType)
                         )
                     }
+                    if (!uiState.targetInputsValid) {
+                        Text(stringResource(R.string.metric_input_error_invalid_number), color = MaterialTheme.colorScheme.error)
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -415,7 +418,7 @@ fun EditMetricScreen(
                 Button(
                     onClick = { viewModel.saveMetric(uiState) },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = uiState.isValid && !uiState.isSaving && !uiState.sourceExpired
+                    enabled = uiState.isValid && uiState.targetInputsValid && !uiState.isSaving && !uiState.sourceExpired
                 ) {
                     if (uiState.isSaving) {
                         CircularProgressIndicator(

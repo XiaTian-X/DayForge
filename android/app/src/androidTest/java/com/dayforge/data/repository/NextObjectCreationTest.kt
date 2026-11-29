@@ -247,6 +247,16 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
         val model = withContext(Dispatchers.Main) { own(CreateMetricViewModel(app, creatingMetrics(), db.metricDao(), db.habitDao())) }
         withContext(Dispatchers.Main) {
             model.beginCreation(ticket); model.updateName("New metric"); model.updateUnit("kg")
+            model.updateTargetDirection("increase"); model.updateTargetValueInput("-")
+            model.goToStep(2); model.saveMetric()
+            assertEquals(1, model.uiState.value.currentStep)
+            assertEquals("-", model.uiState.value.targetValueInput)
+            assertFalse(model.uiState.value.isSaving)
+            assertNull(model.uiState.value.savedMetricId)
+        }
+        assertEquals(0, count("next_request_origins"))
+        assertNull(db.metricDao().getMetricByName("New metric"))
+        withContext(Dispatchers.Main) {
             model.updateAggregationType("sum"); model.updateDecimalPlaces(2); model.updateTargetDirection("range")
             model.updateTargetValueInput("1.25"); model.updateTargetValueUpperInput("9.75")
             model.toggleHabitSelection(habit.id); model.updateAppearance(appearance("metric.weight")); model.saveMetric()

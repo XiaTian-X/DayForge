@@ -209,6 +209,31 @@ class MetricOwnerPhysicalSourceTest {
         } }
     }
 
+    @Test fun editingOnlyTheNamePreservesBothStoredTargetsThroughTheActualForm() {
+        val metric = MetricEntity(name = "Original range", unit = "kg", decimalPlaces = 0,
+            targetDirection = "range", targetValue = -0.125, targetValueUpper = 3_000_000_000.25,
+            iconResId = 1, colorHex = "#123456", uuid = "ac491000-0000-4000-8000-000000000051")
+        val id = runBlocking { epochs.current { it.metricRepository.createMetric(metric) } }
+        val source = selection(id)
+        val model = edit(id)
+        show { EditMetricScreen(id, model, {}, sourceSelection = source) }
+        awaitEdit(model, source)
+        compose.onNodeWithText("-0.125").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("3000000000.25").performScrollTo().assertIsDisplayed()
+        val beforeCount = runBlocking { epochs.current { it.database.syncOutboxDao().getAll().size } }
+        compose.onNodeWithText(label(R.string.edit_metric_name_required)).performScrollTo()
+            .performTextReplacement("Renamed range")
+        compose.onNodeWithText(label(R.string.edit_metric_save_changes)).performScrollTo().performClick()
+        compose.waitUntil(10_000) { model.uiState.value.isSaved }
+        runBlocking { epochs.current { graph ->
+            val saved = requireNotNull(graph.metricDao.getMetricById(id))
+            assertEquals("Renamed range", saved.name)
+            assertEquals(metric.targetValue, saved.targetValue)
+            assertEquals(metric.targetValueUpper, saved.targetValueUpper)
+            assertEquals(beforeCount + 1, graph.database.syncOutboxDao().getAll().size)
+        } }
+    }
+
     @Test fun retainedEditSaveCannotAdoptNewSourceAndRevocationClearsItsDraft() {
         val old = oldMetric(); val oldSource = selection(old.id); val oldModel = edit(old.id)
         show { EditMetricScreen(old.id, oldModel, {}, sourceSelection = oldSource) }

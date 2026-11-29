@@ -22,7 +22,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
-import java.util.Locale
 
 /**
  * UI state for the metric edit screen.
@@ -67,7 +66,10 @@ data class EditMetricUiState(
     val errorMessage: String? = null,
     val sourceSelection: DatabaseObjectSelection? = null,
     val sourceExpired: Boolean = false
-)
+) {
+    internal val targetInputsValid: Boolean
+        get() = NumericInputUtils.validOptionalTargets(targetValueInput, targetValueUpperInput)
+}
 
 /**
  * ViewModel for editing existing metrics.
@@ -169,8 +171,8 @@ class EditMetricViewModel internal constructor(
                     description = metric.description, unit = metric.unit, isUnitCustom = isCustom,
                     customUnit = if (isCustom) metric.unit else "", decimalPlaces = metric.decimalPlaces,
                     aggregationType = metric.aggregationType, targetDirection = metric.targetDirection,
-                    targetValueInput = formatDoubleToString(metric.targetValue, metric.decimalPlaces),
-                    targetValueUpperInput = formatDoubleToString(metric.targetValueUpper, metric.decimalPlaces),
+                    targetValueInput = NumericInputUtils.metricTargetText(metric.targetValue),
+                    targetValueUpperInput = NumericInputUtils.metricTargetText(metric.targetValueUpper),
                     iconResId = metric.iconResId, appearance = metric.appearance, editAuthority = snapshot.authority,
                     colorHex = metric.appearance?.accentColor ?: metric.colorHex, isActive = metric.isActive,
                     isLoaded = true, isValid = validateState(metric.name, metric.unit),
@@ -182,19 +184,6 @@ class EditMetricViewModel internal constructor(
                     expireSource(); reportInput(error)
                 }
             }
-        }
-    }
-
-    /**
-     * Format Double to String based on decimal places.
-     * Returns empty string if null, otherwise formats without trailing .0 for integers.
-     */
-    private fun formatDoubleToString(value: Double?, decimalPlaces: Int): String {
-        if (value == null) return ""
-        return if (decimalPlaces == 0) {
-            value.toInt().toString()
-        } else {
-            String.format(Locale.getDefault(), "%.${decimalPlaces}f", value).trimEnd('0').trimEnd('.')
         }
     }
 
@@ -236,11 +225,11 @@ class EditMetricViewModel internal constructor(
     }
 
     fun updateTargetValueInput(value: String) {
-        editDraft { it.copy(targetValueInput = NumericInputUtils.filterNumericInput(value, it.decimalPlaces)) }
+        editDraft { it.copy(targetValueInput = NumericInputUtils.editMetricTarget(value, it.decimalPlaces)) }
     }
 
     fun updateTargetValueUpperInput(value: String) {
-        editDraft { it.copy(targetValueUpperInput = NumericInputUtils.filterNumericInput(value, it.decimalPlaces)) }
+        editDraft { it.copy(targetValueUpperInput = NumericInputUtils.editMetricTarget(value, it.decimalPlaces)) }
     }
 
     fun updateIcon(iconResId: Int) {
@@ -291,7 +280,7 @@ class EditMetricViewModel internal constructor(
                 "DATABASE_EPOCH_INPUT_EXPIRED"
             }
         } catch (error: Exception) { reportInput(error); return }
-        if (!currentState.isValid) return
+        if (!currentState.isValid || !currentState.targetInputsValid) return
         val source = currentState.sourceSelection
         isSavingInProgress = true
         if (!publish(source) { it.copy(isSaving = true) }) { isSavingInProgress = false; return }
