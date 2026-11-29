@@ -115,7 +115,8 @@ class IndependentMetricConsumerPhysicalTest {
             app.getString(R.string.metric_input_target_format, target, "lb")
         compose.onNode(hasText(currentAndTarget) and hasAnyAncestor(isDialog())).assertIsDisplayed()
         compose.onNodeWithText(app.getString(R.string.metric_input_enter_value)).performTextInput("1")
-        compose.onNode(hasText(app.getString(R.string.metric_record_value)) and hasAnyAncestor(isDialog())).performClick()
+        compose.onNode(hasText(app.getString(R.string.metric_record_value)) and hasClickAction() and
+            hasAnyAncestor(isDialog())).assertIsEnabled().performClick()
         compose.waitUntil(45_000) { model.uiState.value.let {
             it.metricSaved && !it.metricSavePendingDelivery && it.totalLogCount == 2L && it.latestUnit == "lb"
         } }
