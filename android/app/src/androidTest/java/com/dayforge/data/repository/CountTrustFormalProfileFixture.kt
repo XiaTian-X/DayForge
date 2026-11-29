@@ -120,7 +120,7 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
             "deleted_at" to JsonNull)), serverInstant, id(4))
 
     private suspend fun openFormal(history: Int, metricCount: Int = 1, historyFromBootstrap: Boolean = false, countdown: Boolean = false,
-        compactGrowth: Boolean = false) {
+        compactGrowth: Boolean = false, nestedHistory: Boolean = false) {
         require(metricCount in 1..2)
         require(if (compactGrowth) history in setOf(80, 730) && historyFromBootstrap else history == 0 || history == 8)
         require(!historyFromBootstrap || history == 8 || compactGrowth)
@@ -129,9 +129,15 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         val rowsPerDayForCompactGrowth = 2L
         // Only the new formal growth diagnostic extends the declared creation horizon;
         // all original zero/eight-history fixtures keep their exact five-day initial plan.
-        val born = today.minusDays(if (compactGrowth) history / rowsPerDayForCompactGrowth + 1L else 5L).atStartOfDay(zone).toInstant()
+        val born = (if (nestedHistory) today.minusMonths(2) else today)
+            .minusDays(if (compactGrowth) history / rowsPerDayForCompactGrowth + 1L else 5L).atStartOfDay(zone).toInstant()
+        val parent = if (nestedHistory) habit.copy(id = 0, uuid = id(4850), name = "Nested count parent",
+            habitType = com.dayforge.data.model.HabitType.GOAL, targetValue = 1, completionPolicy = null,
+            appearance = ObjectAppearance(IconReference.Role("goal.default"), "#123456", "object"),
+            createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(),
+            planMetadata = requireNotNull(habit.planMetadata).copy(creationTimestamp = born.toString(), timezone = null)) else null
         val first = habit.copy(id = 0, name = "Formal daily A", targetValue = if (countdown) 1 else 3, isCountdown = countdown, targetCycles = null,
-            createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(), isActive = true,
+            createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(), isActive = true, parentHabitId = parent?.uuid,
             planMetadata = requireNotNull(habit.planMetadata).copy(creationTimestamp = born.toString(), timezone = zone.id))
         val second = first.copy(uuid = id(4801), name = "Formal daily B", targetValue = 7)
         val remoteMetric = metric.copy(id = 0, createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli())
@@ -146,7 +152,8 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         // The original fixture default still performs every historical local SEND and ACK.
         val bootstrapFacts = if (!historyFromBootstrap) emptyList() else (0 until history).map { index ->
             val row = rows[index % rows.size]
-            val date = today.minusDays(index / rows.size.toLong() + 1)
+            val date = if (nestedHistory && index == 0) today.minusMonths(2)
+                else today.minusDays(index / rows.size.toLong() + 1)
             val at = date.atTime(12, 0).atZone(zone).toInstant().toString()
             val uuid = id(9900 + index)
             births[uuid] = ChallengeBirth("activity_event", uuid, initialChallengeRoundHead(row.uuid))
@@ -191,7 +198,7 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
                     "/api/v2/sync/rounds/bootstrap" -> {
                         assertTrue(input.target.contains("challenge_contract=1"))
                         val meta = metadata()
-                        val changes = rows.map { canonical("plan_node", it.uuid, NextStructureMapper.writePlan(it), born.toString()) } +
+                        val changes = (listOfNotNull(parent) + rows).map { canonical("plan_node", it.uuid, NextStructureMapper.writePlan(it), born.toString()) } +
                             remoteMetrics.map { canonical("metric", it.uuid, NextStructureMapper.writeMetric(it), born.toString()) } +
                             links.map { canonical("activity_metric_link", it.uuid, SyncV2Mapper.link(it), born.toString()) } + bootstrapFacts
                         MaterialSocketServer.Reply(json.encodeToString(RoundSyncBootstrapResponse(changes, 20,
@@ -2074,6 +2081,41 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
     }
 
     internal enum class CompactDamage { GLOBAL_MISSING, GLOBAL_BYTES, YEAR_BYTES, INVALID_COVERAGE }
+    internal suspend fun nestedCountStillChecksOldMonthDetail() {
+        openFormal(8, historyFromBootstrap = true, nestedHistory = true)
+        val graph = graph()
+        val parent = requireNotNull(db.habitDao().getHabitByUuid(id(4850)))
+        val tree = com.dayforge.ui.screens.nested.NestedHabitTreeBuilder(db.habitDao(), db.completionDao(), db.timeLogDao(),
+            FailureChecker(db.completionDao(), db.timeLogDao(), graph.counts), countHistoryReader = graph.counts)
+        suspend fun treeRows() = tree.build(listOf(parent), db.completionDao().getAllCompletionsOnce()).single()
+        suspend fun projection() = RecurringDisplayReadScope.withSnapshot(db, tokens, sessions,
+            AccountSessionCoordinator.Work.FACT_HISTORY_READ) { scope ->
+                val time = ZonedDateTime.now(zone)
+                requireNotNull(scope.countProjection(CountTrustKernel(db, tokens, sessions), habit,
+                    time.toLocalDate(), time.zone, time.toInstant().toEpochMilli()))
+            }
+        graph.counts.readSummary(habit)
+        val baseline = treeRows()
+        assertEquals(rows.map { it.id }.toSet(), baseline.children.map { it.habit.id }.toSet())
+        val card = projection()
+        val fact = requireNotNull(db.completionDao().getCompletionByUuid(id(9900)))
+        assertEquals(today.minusMonths(2), fact.businessDate)
+        val name = CountTrustRows(db.openHelper.writableDatabase).read("completions", "id=?", arrayOf(fact.id)).single().name
+        val bytes = compactValue(name).toString().toByteArray(Charsets.UTF_8)
+        assertTrue(bytes.size <= com.dayforge.data.history.CountTrustIndex.CHUNK_BYTES)
+        val digest = com.dayforge.data.history.CountTrustIndex.hash(bytes)
+        assertArrayEquals(bytes, compactBody(digest))
+        compactBody(digest, bytes.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() })
+        try {
+            val before = contents()
+            // The same authenticated root still qualifies a card whose evidence does not read this leaf.
+            assertEquals(card, projection())
+            assertEquals("COUNT_TRUST_NODE_CHANGED", rejected { treeRows() }.message)
+            assertEquals(before, contents())
+        } finally { compactBody(digest, bytes) }
+        assertEquals(baseline, treeRows())
+    }
+
     private suspend fun compactEdit(values: Map<String, JsonElement?>) = sessions.exclusive {
         db.withTransaction {
             val owner = requireNotNull(CountTrustRuntime.forDatabase(db))

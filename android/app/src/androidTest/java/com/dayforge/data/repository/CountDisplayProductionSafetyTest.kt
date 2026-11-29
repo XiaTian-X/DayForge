@@ -8,6 +8,9 @@ import org.junit.runner.RunWith
 /** Actual Room/Keystore/producer/source guards. Complete original classes are retained. */
 @RunWith(AndroidJUnit4::class)
 class CountDisplayProductionSafetyTest : CountTrustFormalProfileFixture() {
+    @Test fun nestedCountsRefuseAnUnreadablePriorMonthFactBeforeReturningParentProgress() = runBlocking<Unit> {
+        nestedCountStillChecksOldMonthDetail()
+    }
     @Test fun claimedGlobalLossFailsWithoutMintingAnEmptyProjection() = runBlocking<Unit> {
         compactRelatedBlockRejectsAndRestores(CompactDamage.GLOBAL_MISSING)
     }
