@@ -9,6 +9,7 @@ import com.dayforge.data.api.dto.NextSyncPushResponse
 import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.*
 import com.dayforge.data.model.*
+import com.dayforge.data.repository.StructuralCausalNativeFault.Fault
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -173,12 +174,18 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
         db.withTransaction {
             val sql = db.openHelper.writableDatabase
             assertNull(NextRequestSql.boundedRowHashes(sql, "sync_outbox", "id", rows.map { it.id }))
+            val causal = NextStructuralCausalStore(db)
+            causal.requireHead(rows.first())
+            assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,
+                (rejected { causal.requireHead(rows.last()) } as NextRequestException).reason)
             val expected = rows.associate { it.id to NextRequestSql.sourceHash(it) }
             assertEquals(expected, NextRequestSql.sources(sql, "sync_outbox"))
             rows.forEach { row ->
                 assertEquals(NextRequestSql.sourceHash(row), NextRequestSql.rowHash(sql, "sync_outbox", "id=?", arrayOf(row.id)))
             }
             sql.execSQL("UPDATE sync_outbox SET payloadJson=CAST(zeroblob(2097153) AS TEXT) WHERE id=?", arrayOf<Any>(rows[1].id))
+            assertEquals(NextRequestException.Reason.INVALID_LOCAL_STATE,
+                (rejected { causal.requireHead(rows.first()) } as NextRequestException).reason)
             assertEquals(NextRequestException.Reason.INVALID_LOCAL_STATE,
                 (rejected { NextRequestSql.boundedRowHashes(sql, "sync_outbox", "id", rows.map { it.id }) } as NextRequestException).reason)
             assertEquals(NextRequestException.Reason.INVALID_LOCAL_STATE,
@@ -415,64 +422,68 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
         assertEquals(1, server.requests.count { it.path.endsWith("/push") })
     }
 
+    private fun installCausalFault(): StructuralCausalNativeFault {
+        val fault = StructuralCausalNativeFault()
+        storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, fault, storage.queryCallback) }
+        storage.reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
+        return fault
+    }
+
+    private fun assertCausalFaultAbsent() {
+        db.openHelper.writableDatabase.query("SELECT count(*) FROM temp.sqlite_master WHERE name GLOB 'causal_fault_*'").use {
+            assertTrue(it.moveToFirst()); assertEquals(0L, it.getLong(0))
+        }
+    }
+
     @Test fun causalCaptureFaultsRollbackBusinessSourceOriginAndDependency() = runBlocking<Unit> {
-        val faults = listOf("BEFORE INSERT ON next_structural_dependencies BEGIN SELECT RAISE(ABORT,'capture failed'); END",
-            "BEFORE INSERT ON next_structural_dependencies BEGIN SELECT RAISE(IGNORE); END",
-            "AFTER INSERT ON next_structural_dependencies BEGIN UPDATE sync_outbox SET lastError='rewritten'; END",
-            "AFTER INSERT ON next_structural_dependencies BEGIN UPDATE next_request_origins SET sourceHash='rewritten'; END",
-            "AFTER INSERT ON next_structural_dependencies BEGIN UPDATE next_structural_dependencies SET originHash='rewritten'; END")
+        val native = installCausalFault()
+        val faults = listOf(Fault.CAPTURE_ABORT, Fault.CAPTURE_IGNORE, Fault.CAPTURE_QUEUE,
+            Fault.CAPTURE_ORIGIN, Fault.CAPTURE_DEPENDENCY)
         for (fault in faults) {
-            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER causal_capture_fault $fault")
-            assertNotNull(rejected { editMetric("must rollback") })
+            native.arm(fault, metric.uuid)
+            native.requireReached(rejected { editMetric("must rollback") })
             assertEquals(metric, db.metricDao().getMetricById(metric.id))
             assertEquals(0, count("sync_outbox")); assertEquals(0, count("next_request_origins")); assertEquals(0, count("next_structural_dependencies"))
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER causal_capture_fault")
         }
         editMetric("real edit"); assertEquals(1, count("next_structural_dependencies"))
     }
 
     @Test fun replacementInsertRetirementAndLateTransmissionFaultsRollbackWithoutBusinessHttp() = runBlocking<Unit> {
+        val native = installCausalFault()
         val a = editMetric("A"); val b = editMetric("B"); register()
         val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
         val store = sender(http); store.sendAndAcceptOperation(access(), a.operationId)
         val origin = originalIntent(b); val parentOrigin = originalIntent(a)
         val parentReceipt = db.nextRequestDao().acceptance(NEXT_OPERATION, a.operationId)
-        val faults = listOf("BEFORE INSERT ON next_structural_supersessions BEGIN SELECT RAISE(ABORT,'replacement failed'); END",
-            "BEFORE INSERT ON next_structural_supersessions BEGIN SELECT RAISE(IGNORE); END",
-            "AFTER INSERT ON next_structural_supersessions BEGIN UPDATE next_structural_supersessions SET originalSourceHash='rewritten'; END",
-            "AFTER INSERT ON next_structural_supersessions BEGIN UPDATE next_acceptances SET resultHash='rewritten'; END",
-            "BEFORE DELETE ON sync_outbox BEGIN SELECT RAISE(IGNORE); END",
-            "AFTER INSERT ON next_transmissions BEGIN UPDATE next_structural_supersessions SET deviceId='rewritten'; END",
-            "AFTER INSERT ON next_transmissions BEGIN UPDATE next_request_origins SET intentJson=replace(intentJson,'\"name\":\"B\"','\"name\":\"Changed\"'); END",
-            "AFTER INSERT ON next_transmissions BEGIN UPDATE next_request_origins SET intentJson=replace(intentJson,'\"name\":\"A\"','\"name\":\"Changed\"'); END")
+        val faults = listOf(Fault.REPLACE_ABORT, Fault.REPLACE_IGNORE, Fault.REPLACE_SOURCE,
+            Fault.REPLACE_RECEIPT, Fault.RETIRE_IGNORE, Fault.JOURNAL_DEVICE, Fault.JOURNAL_B, Fault.JOURNAL_A)
         for (fault in faults) {
-            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER causal_replace_fault $fault")
-            assertNotNull(rejected { store.sendAndAcceptOperation(access(), b.operationId) })
+            native.arm(fault, b.operationId)
+            native.requireReached(rejected { store.sendAndAcceptOperation(access(), b.operationId) })
             assertEquals(b, db.syncOutboxDao().getById(b.id)); assertEquals(origin, originalIntent(b))
             assertEquals(parentOrigin, originalIntent(a))
             assertEquals(parentReceipt, db.nextRequestDao().acceptance(NEXT_OPERATION, a.operationId))
             assertEquals(0, count("next_structural_supersessions")); assertEquals(1, count("next_transmissions"))
             assertEquals(1, server.requests.count { it.path.endsWith("/push") })
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER causal_replace_fault")
         }
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), b.operationId))
     }
 
     @Test fun replacementFinalCommitFailureColdReopenRetainsOriginalAndAllowsRealRetry() = runBlocking<Unit> {
+        val native = installCausalFault()
         val a = editMetric("A"); val b = editMetric("B"); register()
         val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
         val store = sender(http); store.sendAndAcceptOperation(access(), a.operationId)
         val origin = originalIntent(b)
-        val sql = db.openHelper.writableDatabase
-        sql.execSQL("CREATE TABLE causal_parent(id INTEGER PRIMARY KEY)")
-        sql.execSQL("CREATE TABLE causal_child(id INTEGER REFERENCES causal_parent(id) DEFERRABLE INITIALLY DEFERRED)")
-        sql.execSQL("CREATE TRIGGER causal_commit_fault AFTER INSERT ON next_structural_supersessions BEGIN INSERT INTO causal_child VALUES(1); END")
-        assertTrue(rejected { store.sendAndAcceptOperation(access(), b.operationId) } is SQLiteConstraintException)
+        native.arm(Fault.COMMIT, b.operationId)
+        val failure = rejected { store.sendAndAcceptOperation(access(), b.operationId) }
+        native.requireReached(failure)
+        assertTrue(failure is SQLiteConstraintException)
         storage.reopen()
         assertEquals(b, db.syncOutboxDao().getById(b.id)); assertEquals(origin, originalIntent(b))
-        assertEquals(0, count("causal_child")); assertEquals(0, count("next_structural_supersessions")); assertEquals(1, count("next_transmissions"))
+        assertCausalFaultAbsent(); assertEquals(0, count("next_structural_supersessions")); assertEquals(1, count("next_transmissions"))
         assertEquals(1, server.requests.count { it.path.endsWith("/push") })
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER causal_commit_fault")
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), b.operationId))
         storage.reopen()
         assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), b.operationId))
@@ -543,6 +554,7 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun replacementAcceptanceFaultRollsBackReceiptAndKeepsExactPreparedReplacement() = runBlocking<Unit> {
+        val native = installCausalFault()
         val a = editMetric("A"); val b = editMetric("B"); register()
         val (http, _) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
         val store = sender(http); store.sendAndAcceptOperation(access(), a.operationId)
@@ -550,13 +562,13 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
         val sup = db.nextStructuralCausalDao().supersession(b.operationId)!!
         val source = db.syncOutboxDao().getById(sup.replacementQueueId)
         val bytes = transmission(NEXT_OPERATION, delivery.requestId).wireBytes.copyOf()
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER causal_accept_fault AFTER INSERT ON next_acceptances BEGIN UPDATE next_structural_supersessions SET originalSourceHash='bad'; END")
-        assertNotNull(rejected { store.acceptOperation(delivery) })
+        native.arm(Fault.RECEIPT_SOURCE, delivery.requestId)
+        native.requireReached(rejected { store.acceptOperation(delivery) })
         storage.reopen()
         assertEquals(sup, db.nextStructuralCausalDao().supersession(b.operationId)); assertEquals(source, db.syncOutboxDao().getById(sup.replacementQueueId))
         assertArrayEquals(bytes, transmission(NEXT_OPERATION, delivery.requestId).wireBytes)
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, delivery.requestId))
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER causal_accept_fault")
+        assertCausalFaultAbsent()
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
     }
 
@@ -828,7 +840,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
         val habitA = db.syncOutboxDao().getAll().single()
         producer().write(local()) { habits().updateHabit(db.habitDao().getHabitById(habit.id)!!.copy(name = "Habit B")) }
         val habitB = db.syncOutboxDao().getAll().last()
-        producer().write(local()) { metrics().linkHabits(metric, setOf(habit.id)) }
+        writePlainMetric { repository, selected, authority ->
+            repository.linkHabits(selected, setOf(habit.id), authority, mapOf(habit.id to habit.uuid))
+        }
         val linkA = db.syncOutboxDao().getAll().last()
         val link = db.habitMetricLinkDao().getLinkByUuid(linkA.entityUuid)!!
         producer().write(local()) { db.habitMetricLinkDao().upsert(link.copy(promptOnComplete = false)) }

@@ -15,6 +15,7 @@ import com.dayforge.data.local.entity.*
 import com.dayforge.data.model.*
 import com.dayforge.domain.model.IconReference
 import com.dayforge.domain.model.ObjectAppearance
+import com.dayforge.domain.service.AccountIconController
 import com.dayforge.domain.service.AccountSessionCoordinator
 import java.io.File
 import java.nio.file.Files
@@ -157,9 +158,49 @@ abstract class NextCoreRequestFixture internal constructor(
         throw AssertionError("Must reject")
     }
 
+    /** Typed ordinary writes own their account lock through the editor. Only the legacy
+     * repository needs the surrounding producer to journal its source and outbox. */
+    internal suspend fun <T> writePlainMetric(
+        write: suspend (MetricRepository, MetricEntity, ObjectEditAuthority?) -> T
+    ): T {
+        val icons = AccountIconController(app, tokens, sessions)
+        try {
+            val editor = NextObjectEditor(db, tokens, sessions, icons)
+            val repository = MetricRepository(db, db.metricDao(), db.metricLogDao(), db.habitDao(),
+                db.habitMetricLinkDao(), nextObjectEditor = editor)
+            val selection = repository.getMetricForEditing(metric.id)
+            val selected = requireNotNull(selection.value)
+            assertEquals(metric.uuid, selected.uuid)
+            if (selected.appearance == null) {
+                assertNull(selection.authority)
+                return producer().write(local()) { write(repository, selected, null) }
+            }
+            val authority = requireNotNull(selection.authority)
+            assertNull("Ordinary request fixture requires a plain edit ticket", authority.rounds)
+            return write(repository, selected, authority)
+        } finally {
+            icons.close()
+        }
+    }
+
     internal suspend fun observation(): SyncOutboxEntity {
-        producer().write(local()) { metrics().recordValue(metric.id, 21.125, "captured\nvalue", millis) }
-        return db.syncOutboxDao().getAll().last()
+        val logId = writePlainMetric { repository, selected, authority ->
+            repository.recordValue(selected.id, 21.125, "captured\nvalue", millis, authority, selected.uuid)
+        }
+        return db.withTransaction {
+            val log = requireNotNull(db.metricLogDao().getById(logId))
+            assertEquals(metric.id, log.metricId)
+            val queued = db.syncOutboxDao().getEntityIntents("metric_log", log.uuid).single()
+            val origin = originalIntent(queued)
+            assertEquals("upsert", queued.action)
+            assertEquals(queued.id, origin.queueId)
+            assertEquals(NextRequestSql.sourceHash(queued), origin.sourceHash)
+            val operation = decodeNextOperationIntent(origin.intentJson)
+            assertEquals("metric_observation", operation.entityType)
+            assertEquals(log.uuid, operation.entityUuid)
+            assertEquals(queued.operationId, operation.operationId)
+            queued
+        }
     }
 
     internal suspend fun start(session: Int = 20, command: Int = 21): TimerCommandEntity {
