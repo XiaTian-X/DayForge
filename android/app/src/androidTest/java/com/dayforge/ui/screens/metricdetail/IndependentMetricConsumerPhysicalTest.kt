@@ -191,7 +191,9 @@ class IndependentMetricConsumerPhysicalTest {
         val held = LateDelivery(failA); delivery = held
         val metric = seed(); show(metric); confirm("1.5")
         try {
-            withTimeout(45_000) { held.aOutside.await() }
+            // The saved-result layout starts delivery. Allow real Compose test frames while waiting.
+            compose.waitUntil(45_000) { held.aOutside.isCompleted }
+            held.aOutside.await()
             // These real operations can only finish after A released both original scopes.
             withTimeout(5_000) { epochs.sessions.exclusive { }; epochs.current { } }
             val a = requireNotNull(held.aSaved.reference)
@@ -202,7 +204,8 @@ class IndependentMetricConsumerPhysicalTest {
             }
             compose.waitUntil(45_000) { model.uiState.value.metricSaved && !model.uiState.value.isRecording }
             confirm("2.5")
-            withTimeout(45_000) { held.bOutside.await() }
+            compose.waitUntil(45_000) { held.bOutside.isCompleted }
+            held.bOutside.await()
             val b = requireNotNull(held.bSaved.reference)
             val visibleB = model.uiState.value
             assertNotEquals(a, b); assertEquals(b, visibleB.metricSaveReference)
