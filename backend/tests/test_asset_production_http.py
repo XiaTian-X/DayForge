@@ -3,15 +3,16 @@
 import asyncio
 import base64
 import json
+from io import BytesIO
 from pathlib import Path
 import sqlite3
-from threading import Event
+from threading import Event, current_thread
 from urllib.parse import urlencode
 from types import SimpleNamespace
 
 from httpx import ASGITransport, AsyncClient, Client
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from src.auth.models import User
 from src.auth.service import account_token_claims, create_access_token
@@ -909,6 +910,86 @@ async def test_deferred_cleanup_success_and_backoff_then_real_recovery(
     assert downloaded.status_code == 200 and downloaded.content == SVG
     assert scans == 2
     assert (directory(root, owner) / blob().sha256).read_bytes() == SVG
+
+
+async def test_lifespan_waits_for_recovery_sqlite_connection_before_disposal(
+    runtime_engine, tmp_path, monkeypatch
+):
+    from src.database import dispose_engine
+
+    sessions, contexts = await setup(runtime_engine)
+    await write_asset(sessions, asset(contexts[1], light=blob(), dark=blob()))
+    owner = (await sessions_user(sessions, 1)).public_id
+    root = tmp_path / "recover-on-shutdown"
+    root.mkdir()
+    files = AssetFiles(root)
+    with BytesIO(SVG) as source:
+        files.publish(owner, source, blob())
+    assert len(intents(files, owner)) == 1
+    monkeypatch.setattr(
+        "src.main.get_settings",
+        lambda: SimpleNamespace(
+            ASSET_ROOT=root, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
+        ),
+    )
+
+    loop = asyncio.get_running_loop()
+    connecting, closing, release = asyncio.Event(), asyncio.Event(), Event()
+    workers = []
+
+    def held_connection(*args, **kwargs):
+        workers.append(current_thread())
+        loop.call_soon_threadsafe(connecting.set)
+        assert release.wait(5), "native test connection was never released"
+        return sqlite3.Connection(*args, **kwargs)
+
+    def gate_connection(_dialect, _record, _args, params):
+        params["factory"] = held_connection
+
+    disposal = []
+
+    async def checked_dispose():
+        disposal.append((release.is_set(), len(intents(files, owner))))
+        await dispose_engine()
+
+    monkeypatch.setattr("src.main.dispose_engine", checked_dispose)
+    event.listen(runtime_engine.sync_engine, "do_connect", gate_connection)
+    lifespan = app.router.lifespan_context(app)
+    shutdown = None
+    entered = False
+    try:
+        await lifespan.__aenter__()
+        entered = True
+        lifecycle = app.state.appearance
+        finish_close = lifecycle._finish_close
+
+        async def closing_entered():
+            closing.set()
+            await finish_close()
+
+        monkeypatch.setattr(lifecycle, "_finish_close", closing_entered)
+        await asyncio.wait_for(connecting.wait(), 5)
+        shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None))
+        await asyncio.wait_for(closing.wait(), 5)
+        # Only a premature close can complete while the native connector is held.
+        # The durable intent below also detects a cancelled scan on a slow host.
+        done, _ = await asyncio.wait({shutdown}, timeout=0.2)
+    finally:
+        release.set()
+        try:
+            if shutdown is not None:
+                await asyncio.wait_for(asyncio.shield(shutdown), 5)
+            elif entered:
+                await lifespan.__aexit__(None, None, None)
+        finally:
+            event.remove(runtime_engine.sync_engine, "do_connect", gate_connection)
+            for worker in workers:
+                await asyncio.to_thread(worker.join, 5)
+
+    assert not done, "appearance shutdown returned with the SQLite connector held"
+    assert len(workers) == 1 and not workers[0].is_alive()
+    assert disposal == [(True, 0)], "engine disposal preceded recovery of the intent"
+    assert intents(files, owner) == []
 
 
 async def test_lifespan_cancelled_shutdown_joins_actual_io_before_database_disposal(
