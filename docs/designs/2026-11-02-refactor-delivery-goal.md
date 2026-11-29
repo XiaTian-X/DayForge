@@ -29,7 +29,7 @@ DayForge 在已登录且有权限的设备上通过 Room/SQLite 保存日常操�
 
 已保存计数的必要指标尚在填写时，同一有效提示在页面重建后恢复原始输入、已有备注和“不再询问”的选择。草稿仅在内存中归属原提示。新提示、账户切换或数据库实例失效会使旧草稿失效。勾选偏好仍按原提交或显式跳过流程生效。[提示协调器](../../android/app/src/main/java/com/dayforge/ui/metrics/LinkedMetricCoordinator.kt)
 
-编辑指标名称或描述时，原目标上下限要能精确读回，包括大整数和原先保存的较高精度小数。非空且无效的目标输入保留在表单内供修正。指标改用新单位后，最近值和历史记录沿用该笔记录的单位。目标和下一笔新录入使用当前定义的单位。[指标编辑器](../../android/app/src/main/java/com/dayforge/ui/screens/editmetric/EditMetricViewModel.kt) · [指标读模型](../../android/app/src/main/java/com/dayforge/data/repository/MetricDisplayReader.kt)
+编辑指标名称或描述时，原目标上下限要能精确读回，包括大整数和原先保存的较高精度小数。非空且无效的目标输入保留在表单内供修正。指标改用新单位后，最近值和历史记录沿用该笔记录的单位。目标和下一笔新录入使用当前定义的单位。趋势仍按原数值聚合。跨单位窗口的目标比较需要另行确定换算口径。[指标编辑器](../../android/app/src/main/java/com/dayforge/ui/screens/editmetric/EditMetricViewModel.kt) · [指标读模型](../../android/app/src/main/java/com/dayforge/data/repository/MetricDisplayReader.kt)
 
 ## 哪些结果可以复用
 
