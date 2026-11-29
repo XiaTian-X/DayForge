@@ -281,16 +281,43 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
     }
 
     @Test fun lateGraphOriginFailureRollsBackEverythingAndExactDraftRetryWorks() = runBlocking<Unit> {
+        val fault = GraphSecondOriginReadOnly()
+        storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) }
+        storage.reopen()
+        editor = NextObjectEditor(db, tokens, sessions, icons)
+        creator = NextObjectCreator(db, tokens, sessions, icons)
         val ticket = creator.capture()
         val goal = draft(100, HabitType.GOAL)
         val children = listOf(draft(101), draft(102).copy(selectedMetricIds = setOf(metric.id)))
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER fail_graph_origin BEFORE INSERT ON next_request_origins WHEN NEW.queueId > 1 BEGIN SELECT RAISE(ABORT, 'synthetic late origin'); END")
-        rejected { creatingHabits().createGoal(goal, children, app, ticket) }
+        val repo = creatingHabits()
+        val originalHabits = db.habitDao().getAllHabitsOnce().associateBy { it.uuid }
+        fault.arm()
+        val failure = rejected { repo.createGoal(goal, children, app, ticket) }
+        val readOnly = fault.nativeFailure ?: throw AssertionError("The second native origin INSERT did not reject", failure)
+        if (generateSequence(failure) { it.cause }.none { it === readOnly }) {
+            throw AssertionError("Graph creation did not return the original native failure", failure)
+        }
+        assertEquals(originalHabits, db.habitDao().getAllHabitsOnce().associateBy { it.uuid })
         assertEquals(2, count("habits")); assertEquals(0, count("habit_metric_links")); assertEquals(0, count("next_request_origins"))
         assertEquals(0, count("sync_outbox")); assertEquals(0, widgetRefresh.requestCount)
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_graph_origin")
-        creatingHabits().createGoal(goal, children, app, ticket)
+        for (draft in listOf(goal) + children) assertNull(db.habitDao().getHabitByUuid(draft.id))
+
+        val saved = repo.createGoal(goal, children, app, ticket)
         assertEquals(5, count("habits")); assertEquals(4, count("next_request_origins")); assertEquals(1, widgetRefresh.requestCount)
+        assertEquals(goal.id, requireNotNull(db.habitDao().getHabitById(saved)).uuid)
+        val savedChildren = children.map { requireNotNull(db.habitDao().getHabitByUuid(it.id)) }
+        assertTrue(savedChildren.all { it.parentHabitId == goal.id })
+        val link = requireNotNull(db.habitMetricLinkDao().getLink(savedChildren.last().id, metric.id))
+        assertEquals(1, count("habit_metric_links"))
+        assertEquals(metric.uuid, link.metricUuid)
+        val outbox = db.syncOutboxDao().getAll()
+        assertEquals(4, outbox.size)
+        assertEquals(setOf(goal.id, children[0].id, children[1].id, link.uuid), outbox.map { it.entityUuid }.toSet())
+        for (row in outbox) {
+            val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, row.operationId))
+            assertEquals(row.id, origin.queueId)
+            assertEquals(id(1), origin.accountId)
+        }
     }
 
     @Test fun staleAccountAndRevokedPermissionsCannotCreateOrAdoptSavedGoalDraft() = runBlocking<Unit> {
