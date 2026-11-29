@@ -225,7 +225,11 @@ class CountButtonCommandPhysicalTest {
                 compose.onAllNodesWithTag("count-companion-saved", useUnmergedTree = true)
                     .fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
             }
-            val decoration = saved.assertIsDisplayed().fetchSemanticsNode().config
+            val image = saved.assertIsDisplayed().fetchSemanticsNode()
+            val imageBounds = image.boundsInRoot
+            val actionBounds = compose.onNode(hasText(label) and hasClickAction()).fetchSemanticsNode().boundsInRoot
+            assertFalse("The companion must leave the count button unobstructed", imageBounds.overlaps(actionBounds))
+            val decoration = image.config
             assertFalse(decoration.contains(SemanticsProperties.ContentDescription))
             assertFalse(decoration.contains(SemanticsProperties.StateDescription))
             assertFalse(decoration.contains(SemanticsActions.OnClick))
