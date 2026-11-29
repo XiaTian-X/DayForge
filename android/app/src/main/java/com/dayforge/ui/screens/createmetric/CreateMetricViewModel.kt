@@ -20,6 +20,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -146,22 +149,41 @@ class CreateMetricViewModel private constructor(
 
     // ========== Step Navigation ==========
 
+    private var pendingNameCheck: Job? = null
+
     fun goToStep(step: Int) {
-        val currentState = _uiState.value
+        pendingNameCheck?.cancel()
+        val initial = _uiState.value
         if (step == 1) {
-            _uiState.value = currentState.copy(currentStep = step)
-        } else if (step == 2 && currentState.targetInputsValid && validateStep1(currentState)) {
-            // Check for duplicate name before proceeding to step 2
-            viewModelScope.launch {
-                val trimmedName = currentState.name.trim()
-                val existingMetric = _uiState.withGraph { reads.metricByName(trimmedName) }
-                if (existingMetric != null) {
-                    _uiState.value = _uiState.value.copy(showDuplicateDialog = true)
-                } else {
-                    _uiState.value = currentState.copy(currentStep = step)
-                    // Lazy load habits when entering step 2
-                    loadHabitsIfNeeded()
+            _uiState.value = initial.copy(currentStep = 1)
+            return
+        }
+        if (step != 2 || initial.currentStep != 1 || !_uiState.isCurrent() ||
+            !initial.targetInputsValid || !validateStep1(initial)) return
+
+        val checkedName = initial.name.trim()
+        pendingNameCheck = viewModelScope.launch {
+            val existing = try {
+                _uiState.withGraph { reads.metricByName(checkedName) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                ensureActive()
+                if (_uiState.isCurrent()) {
+                    _uiState.value = _uiState.value.copy(errorMessage = com.dayforge.ui.actionFailureMessage(context, error))
                 }
+                return@launch
+            }
+            ensureActive()
+            // The name check covers only its key. All other fields can still be edited while Room reads.
+            val latest = _uiState.value
+            if (!_uiState.isCurrent() || latest.currentStep != 1 || latest.creationAuthority !== initial.creationAuthority ||
+                latest.name.trim() != checkedName || !latest.targetInputsValid || !validateStep1(latest)) return@launch
+            if (existing != null) {
+                _uiState.value = latest.copy(showDuplicateDialog = true)
+            } else {
+                _uiState.value = latest.copy(currentStep = 2, errorMessage = null)
+                loadHabitsIfNeeded()
             }
         }
     }
@@ -173,7 +195,9 @@ class CreateMetricViewModel private constructor(
     // ========== Field Updates ==========
 
     fun updateName(name: String) {
-        val newState = _uiState.value.copy(
+        val current = _uiState.value
+        if (name.trim() != current.name.trim()) pendingNameCheck?.cancel()
+        val newState = current.copy(
             name = name,
             errorMessage = null
         )

@@ -98,6 +98,9 @@ fun CreateMetricScreen(
                 )
             }
 
+            uiState.errorMessage?.let { message ->
+                Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
             Spacer(modifier = Modifier.height(24.dp))
 
             // Bottom button
