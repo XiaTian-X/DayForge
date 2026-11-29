@@ -403,7 +403,8 @@ internal class NextCoreRequestNativeFault : SupportSQLiteOpenHelper.Factory {
                     Kind.ORIGIN_ABORT, Kind.JOURNAL_ABORT, Kind.RECEIPT_ABORT, Kind.QUEUE_ABORT -> "SELECT RAISE(ABORT,'${tag(kind)}');"
                     Kind.RECEIPT_IGNORE, Kind.QUEUE_IGNORE -> "SELECT RAISE(IGNORE);"
                     Kind.JOURNAL_END, Kind.ACCEPTANCE_END -> "INSERT INTO core_request_fault_child VALUES(1,99);"
-                    Kind.RECEIPT_HASH, Kind.QUEUE_RECEIPT_HASH -> "UPDATE next_acceptances SET resultHash='changed';"
+                    Kind.RECEIPT_HASH -> "UPDATE next_acceptances SET resultHash='changed';"
+                    Kind.QUEUE_RECEIPT_HASH -> "UPDATE next_acceptances SET resultHash='changed' WHERE kind='$NEXT_OPERATION' AND requestId=OLD.operationId;"
                     Kind.RECEIPT_QUEUE_ERROR -> "UPDATE sync_outbox SET lastError='changed';"
                     Kind.QUEUE_WIRE_HASH -> "UPDATE next_transmissions SET wireHash='changed';"
                     Kind.QUEUE_DELETE_RECEIPT -> "DELETE FROM next_acceptances;"
@@ -522,7 +523,12 @@ internal class NextCoreRequestNativeFault : SupportSQLiteOpenHelper.Factory {
             Actor.QUEUE -> check(scalar(raw, "SELECT count(*) FROM main.sync_outbox WHERE id=?", arrayOf(queueId)) == if (a.kind.ignored) 1L else 0L)
         }
         when (a.kind) {
-            Kind.RECEIPT_HASH, Kind.QUEUE_RECEIPT_HASH -> check(text(raw, "SELECT resultHash FROM main.next_acceptances WHERE kind=? AND requestId=?", arrayOf(NEXT_OPERATION, requestId)) == "changed")
+            Kind.RECEIPT_HASH, Kind.QUEUE_RECEIPT_HASH -> {
+                check(text(raw, "SELECT resultHash FROM main.next_acceptances WHERE kind=? AND requestId=?", arrayOf(NEXT_OPERATION, requestId)) == "changed")
+                if (a.kind == Kind.QUEUE_RECEIPT_HASH) {
+                    check(scalar(raw, "SELECT count(*) FROM main.next_acceptances WHERE resultHash='changed'") == 1L)
+                }
+            }
             Kind.RECEIPT_QUEUE_ERROR -> check(text(raw, "SELECT lastError FROM main.sync_outbox WHERE id=?", arrayOf(queueId)) == "changed")
             Kind.QUEUE_WIRE_HASH -> check(text(raw, "SELECT wireHash FROM main.next_transmissions WHERE kind=? AND requestId=?", arrayOf(NEXT_OPERATION, requestId)) == "changed")
             Kind.QUEUE_DELETE_RECEIPT -> check(scalar(raw, "SELECT count(*) FROM main.next_acceptances") == 0L)
