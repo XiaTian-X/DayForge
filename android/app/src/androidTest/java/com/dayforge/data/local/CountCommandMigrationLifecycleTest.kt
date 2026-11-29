@@ -310,6 +310,13 @@ class CountCommandMigrationLifecycleTest {
             return object : SupportSQLiteOpenHelper by delegate {
                 override val readableDatabase: SupportSQLiteDatabase get() = wrap(delegate.readableDatabase)
                 override val writableDatabase: SupportSQLiteDatabase get() = wrap(delegate.writableDatabase)
+
+                override fun close() {
+                    // Room can close the helper without calling close() on the wrapped database.
+                    val openHandle = synchronized(lock) { original?.takeIf { it.isOpen } }
+                    delegate.close()
+                    if (openHandle != null && !openHandle.isOpen) closes.incrementAndGet()
+                }
             }
         }
     }
