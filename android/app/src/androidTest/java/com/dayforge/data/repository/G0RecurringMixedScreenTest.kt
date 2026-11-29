@@ -74,13 +74,13 @@ open class G0RecurringMixedScreenTest:G0InteractionContentionScreenTest() {
     }
     override suspend fun afterSyncedScreen(sample:Int) { recurring.awaitSettled();assertContent() }
     override suspend fun verifyDurable(expected:Int) {
-        recurring.detach();recurring.awaitSettled();originalDatabase()
+        recurring.detach();recurring.awaitSettled();closeForTerminalInspection()
         val after=pageNativeState()
         for(table in listOf("habits","completions","count_days","timelogs","metric_logs","habit_metric_links","sync_outbox"))
             assertEquals(table,before[table],after[table])
         val foreign=recurringHistory+2 // check plan plus count/check facts, all remain unsent.
-        assertEquals(expected+foreign,count("next_request_origins"));assertEquals(expected,count("next_acceptances"))
-        assertEquals(foreign,count("sync_outbox"));assertEquals(if(retainRecurringResults) 0 else 1,readAdapter.reader.fullReads)
+        assertEquals(expected+foreign,terminalCount("next_request_origins"));assertEquals(expected,terminalCount("next_acceptances"))
+        assertEquals(foreign,terminalCount("sync_outbox"));assertEquals(if(retainRecurringResults) 0 else 1,readAdapter.reader.fullReads)
         assertEquals(if(retainRecurringResults) 1 else 0,readAdapter.reader.coldHits)
         Log.i("G0RecurringScreenDurable",buildJsonObject {
             put("candidate",retainRecurringResults);put("cold_hits",readAdapter.reader.coldHits);put("metric_acceptances",expected);put("foreign_origins",foreign);put("foreign_outbox",foreign)

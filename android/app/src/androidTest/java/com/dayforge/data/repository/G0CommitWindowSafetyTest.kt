@@ -21,6 +21,6 @@ class G0CommitWindowSafetyTest : G0DeferredRefreshTest() {
             assertEquals(0,summary.events.count { it.kind=="refresh_deferred" })
             assertEquals(2,trace.count("decrypt_access"));assertEquals(1,trace.count("tx_begin_outer"))
         } finally { close(summary) }
-        originalDatabase();assertEquals(1,count("next_request_origins"));assertEquals(1,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("next_request_origins"));assertEquals(1,terminalCount("sync_outbox"))
     }
 }

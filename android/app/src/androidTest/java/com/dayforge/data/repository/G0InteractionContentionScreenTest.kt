@@ -37,7 +37,7 @@ open class G0InteractionContentionScreenTest : G0InteractionFixture() {
     internal open suspend fun observeContent(state:G0InteractionSession.State,prior:G0ScreenObservation.Seen?):G0ScreenObservation.Seen =
         if(prior?.version==state.version) prior else observation.await(state.version)
     protected open suspend fun verifyDurable(expected:Int) {
-        originalDatabase();assertEquals(expected,count("next_request_origins"));assertEquals(expected,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(expected,terminalCount("next_request_origins"));assertEquals(expected,terminalCount("next_acceptances"));assertEquals(0,terminalCount("sync_outbox"))
     }
     protected open fun extraPerformanceFailures():List<String> = emptyList()
     internal fun traceJson(trace:G0PhaseTrace,origin:Long)=buildJsonArray {

@@ -35,11 +35,15 @@ internal suspend fun G0SealedDomainFixture.seedPageFacts(history:Int):List<Long>
 
 /** Independent native, typed snapshot. Used only by the fixture, never the screen/owner. */
 internal fun G0SealedDomainFixture.pageNativeState():Map<String,List<String>> = SQLiteDatabase.openDatabase(
-    app.getDatabasePath("habit_database").path,null,SQLiteDatabase.OPEN_READONLY).use { raw ->
+    app.getDatabasePath("habit_database").path,null,SQLiteDatabase.OPEN_READONLY).use { it.g0NativeTableRows() }
+
+internal fun SQLiteDatabase.g0NativeTableRows(): Map<String,List<String>> {
+    check(isReadOnly)
+    val raw = this
     val tables=raw.rawQuery("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",null).use { c ->
         buildList { while(c.moveToNext()) add(c.getString(0)) }
     }
-    tables.associateWith { table -> raw.rawQuery("SELECT * FROM `$table`",null).use { c -> buildList {
+    return tables.associateWith { table -> raw.rawQuery("SELECT * FROM `$table`",null).use { c -> buildList {
         while(c.moveToNext()) add((0 until c.columnCount).joinToString("|") { i -> when(c.getType(i)) {
             Cursor.FIELD_TYPE_NULL -> "N"
             Cursor.FIELD_TYPE_INTEGER -> "I${c.getLong(i)}"

@@ -39,7 +39,7 @@ class G0BackgroundPublicationTest : G0InteractionFixture() {
         assertEquals("Pending history",fresh.publication!!.value.name)
         assertTrue(interaction.confirm());phase(G0InteractionSession.Phase.SAVED);interaction.awaitSettled()
         assertEquals("Uncommitted user draft",interaction.state.value.publication!!.value.name)
-        originalDatabase();assertEquals(2,count("next_request_origins"));assertEquals(1,count("next_acceptances"));assertEquals(1,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(2,terminalCount("next_request_origins"));assertEquals(1,terminalCount("next_acceptances"));assertEquals(1,terminalCount("sync_outbox"))
     }
     @Test fun changedBusinessContentCannotSilentlyReplaceDraftBaseline()=runBlocking<Unit> {
         openPending();draft("User draft")
@@ -49,8 +49,8 @@ class G0BackgroundPublicationTest : G0InteractionFixture() {
         withTimeout(2_000) { interaction.state.first { it.phase==G0InteractionSession.Phase.RECOVERY } }
         interaction.awaitSettled()
         assertFalse(interaction.confirm());assertNull(interaction.state.value.publication)
-        originalDatabase();assertEquals("Other committed content",db.metricDao().getMetricById(metric.id)!!.name)
-        assertEquals(2,count("next_request_origins"));assertEquals(2,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals("Other committed content",terminalMetricName(metric.id))
+        assertEquals(2,terminalCount("next_request_origins"));assertEquals(2,terminalCount("sync_outbox"))
     }
     @Test fun cancelBackgroundRefreshCannotPublishLateDraft()=runBlocking<Unit> {
         val delivery=openPending();draft("Cancelled background draft")
@@ -63,7 +63,7 @@ class G0BackgroundPublicationTest : G0InteractionFixture() {
         interaction.awaitSettled()
         assertEquals(G0InteractionSession.Phase.CANCELLED,interaction.state.value.phase)
         assertNull(interaction.state.value.publication)
-        originalDatabase();assertEquals(1,count("next_request_origins"));assertEquals(1,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("next_request_origins"));assertEquals(1,terminalCount("next_acceptances"));assertEquals(0,terminalCount("sync_outbox"))
     }
     @Test fun authorityChangeDuringBackgroundRefreshCannotRepublishOldAccount()=runBlocking<Unit> {
         val delivery=openPending();draft("Revoked background draft")
@@ -76,7 +76,7 @@ class G0BackgroundPublicationTest : G0InteractionFixture() {
         finally { release.complete(Unit) }
         phase(G0InteractionSession.Phase.RECOVERY);interaction.awaitSettled()
         assertFalse(held.renderable());assertFalse(interaction.confirm());assertNull(interaction.state.value.publication)
-        originalDatabase();assertEquals(1,count("next_request_origins"));assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("next_request_origins"));assertEquals(0,terminalCount("sync_outbox"))
     }
 
 }

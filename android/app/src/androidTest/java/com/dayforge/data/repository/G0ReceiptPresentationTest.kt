@@ -26,7 +26,7 @@ class G0ReceiptPresentationTest : G0InteractionFixture() {
             interaction.detach()
             assertFalse("G0_HELD_RECEIPT_AFTER_DETACH",held.renderable())
         } finally { release.complete(Unit);interaction.awaitSettled() }
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
     }
     @Test fun heldReceiptIsRevokedAtAuthorityReservationBeforePersistence()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Revoked receipt")
@@ -47,7 +47,7 @@ class G0ReceiptPresentationTest : G0InteractionFixture() {
             interaction.awaitSettled()
         }
         assertTrue(interaction.events.none { it.kind=="state_SAVED" })
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
     }
     @Test fun failedRefreshRetainsReceiptRevocationFence()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Failed refresh receipt")
@@ -57,7 +57,7 @@ class G0ReceiptPresentationTest : G0InteractionFixture() {
         val held=interaction.state.value
         assertTrue(held.renderable())
         assertRevokedDuringReservation(held)
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
     }
     @Test fun syncingReceiptRetainsFenceAfterAckCommit()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Syncing receipt")
@@ -71,7 +71,7 @@ class G0ReceiptPresentationTest : G0InteractionFixture() {
         try { assertRevokedDuringReservation(held) }
         finally { release.complete(Unit);interaction.awaitSettled() }
         assertTrue(interaction.events.none { it.kind=="state_SYNCED" })
-        originalDatabase();assertEquals(1,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("next_acceptances"));assertEquals(0,terminalCount("sync_outbox"))
     }
     @Test fun failedSyncRefreshRetainsReceiptRevocationFence()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Failed sync refresh")
@@ -81,7 +81,7 @@ class G0ReceiptPresentationTest : G0InteractionFixture() {
         val held=interaction.state.value
         assertTrue(held.renderable())
         assertRevokedDuringReservation(held)
-        originalDatabase();assertEquals(1,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("next_acceptances"));assertEquals(0,terminalCount("sync_outbox"))
     }
     private suspend fun assertRevokedDuringReservation(held:G0InteractionSession.State)=coroutineScope {
         val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()

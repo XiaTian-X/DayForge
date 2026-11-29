@@ -44,7 +44,7 @@ open class G0DeferredRefreshTest : G0InteractionFixture() {
             assertEquals(2,trace.count("decrypt_access"));assertEquals(1,trace.count("tx_begin_outer"))
             assertEquals(1,summary.events.count { it.kind=="refresh_deferred" })
         } finally { close(summary) }
-        originalDatabase();assertEquals(2,count("next_request_origins"));assertEquals(2,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(2,terminalCount("next_request_origins"));assertEquals(2,terminalCount("sync_outbox"))
     }
     @Test fun stuckForegroundCannotRenewWindowAndStarveSummary()=runBlocking<Unit> {
         setupInteraction();openReady()
@@ -106,6 +106,6 @@ open class G0DeferredRefreshTest : G0InteractionFixture() {
             assertNull(summary.state.value.publication);assertFalse(interaction.confirm())
             assertTrue(interaction.events.none { it.kind=="committed" })
         } finally { release.complete(Unit);close(summary) }
-        originalDatabase();assertEquals(2,count("next_request_origins"));assertEquals(2,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(2,terminalCount("next_request_origins"));assertEquals(2,terminalCount("sync_outbox"))
     }
 }

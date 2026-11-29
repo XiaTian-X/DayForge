@@ -56,7 +56,7 @@ class G0SharedRuntimeTest : G0InteractionFixture() {
             rejected { runtime.acquire(access()) }
         } finally { release.complete(Unit);request.join() }
         assertFalse(db.inTransaction());rejected { runtime.acquire(access()) };assertEquals(1,builds)
-        originalDatabase();assertEquals(0,count("next_request_origins"));assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(0,terminalCount("next_request_origins"));assertEquals(0,terminalCount("sync_outbox"))
     }
     @Test fun runtimeRejectsDifferentDeviceAndPermissionBindingBeforeStarting()=runBlocking<Unit> {
         setupInteraction();val current=access();val before=decryptCount.get()
@@ -100,7 +100,7 @@ class G0SharedRuntimeTest : G0InteractionFixture() {
             phase(G0InteractionSession.Phase.SYNCED);summaryState("Shared committed value",0)
             interaction.awaitSettled();summary.awaitSettled();assertEquals(1,builds)
         } finally { withContext(Dispatchers.Main) { summary.detach() };summary.awaitSettled() }
-        originalDatabase();assertEquals(1,count("next_request_origins"));assertEquals(1,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("next_request_origins"));assertEquals(1,terminalCount("next_acceptances"));assertEquals(0,terminalCount("sync_outbox"))
     }
     @Test fun terminalInspectionWaitsForOldReadCleanupBeforeClosingRoom()=runBlocking<Unit> {
         setupInteraction();val previous=db
@@ -110,13 +110,13 @@ class G0SharedRuntimeTest : G0InteractionFixture() {
             try { awaitCancellation() } finally { withContext(NonCancellable) { unwinding.complete(Unit);release.await() } }
         }
         withContext(Dispatchers.Main) { interaction.open() };withTimeout(5_000) { entered.await() }
-        val inspection=async(Dispatchers.IO) { originalDatabase() }
+        val inspection=async(Dispatchers.IO) { closeForTerminalInspection() }
         try {
             withTimeout(5_000) { unwinding.await() }
             assertFalse(inspection.isCompleted);assertTrue(previous.isOpen)
         } finally { release.complete(Unit);inspection.await() }
         assertFalse(previous.isOpen);assertTrue(operationOwner.coroutineContext.job.isCancelled)
-        assertEquals(0,count("sync_outbox"));assertEquals(0,count("next_request_origins"))
+        assertEquals(0,terminalCount("sync_outbox"));assertEquals(0,terminalCount("next_request_origins"))
     }
 
 }

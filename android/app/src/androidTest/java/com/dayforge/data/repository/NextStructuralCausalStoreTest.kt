@@ -19,30 +19,32 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
+/** Independent original encoder; do not compare two calls sharing the new buffered encoder. */
+internal fun originalSqlRowHash(table: String, cursor: android.database.Cursor): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    fun bytes(value: ByteArray) {
+        digest.update(java.nio.ByteBuffer.allocate(4).putInt(value.size).array())
+        digest.update(value)
+    }
+    bytes(table.toByteArray(Charsets.UTF_8))
+    for (column in 0 until cursor.columnCount) {
+        bytes(cursor.getColumnName(column).toByteArray(Charsets.UTF_8))
+        val type = cursor.getType(column); digest.update(type.toByte())
+        when (type) {
+            android.database.Cursor.FIELD_TYPE_NULL -> Unit
+            android.database.Cursor.FIELD_TYPE_INTEGER -> bytes(java.nio.ByteBuffer.allocate(8).putLong(cursor.getLong(column)).array())
+            android.database.Cursor.FIELD_TYPE_STRING -> bytes(cursor.getString(column).toByteArray(Charsets.UTF_8))
+            android.database.Cursor.FIELD_TYPE_BLOB -> bytes(cursor.getBlob(column))
+            else -> error("Unexpected fixture SQL type")
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
 /** D-015 file Room/DataStore + actual HTTP causal-successor regressions. */
 @RunWith(AndroidJUnit4::class)
 class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
-    /** Independent original encoder; do not compare two calls sharing the new buffered encoder. */
-    private fun originalSqlRowHash(table: String, cursor: android.database.Cursor): String {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        fun bytes(value: ByteArray) {
-            digest.update(java.nio.ByteBuffer.allocate(4).putInt(value.size).array())
-            digest.update(value)
-        }
-        bytes(table.toByteArray(Charsets.UTF_8))
-        for (column in 0 until cursor.columnCount) {
-            bytes(cursor.getColumnName(column).toByteArray(Charsets.UTF_8))
-            val type = cursor.getType(column); digest.update(type.toByte())
-            when (type) {
-                android.database.Cursor.FIELD_TYPE_NULL -> Unit
-                android.database.Cursor.FIELD_TYPE_INTEGER -> bytes(java.nio.ByteBuffer.allocate(8).putLong(cursor.getLong(column)).array())
-                android.database.Cursor.FIELD_TYPE_STRING -> bytes(cursor.getString(column).toByteArray(Charsets.UTF_8))
-                android.database.Cursor.FIELD_TYPE_BLOB -> bytes(cursor.getBlob(column))
-                else -> error("Unexpected fixture SQL type")
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
+
 
     @Test fun bufferedSourceHashesKeepOriginalFramingAcrossChunkBoundariesAndSignedIntegers() = runBlocking<Unit> {
         val rows = listOf(0, 1, 4067, 4095, 4096, 4097, 8192, 65_536, 262_144).mapIndexed { index, length ->

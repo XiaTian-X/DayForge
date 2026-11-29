@@ -160,7 +160,7 @@ class G0InteractionScreenTest : G0InteractionFixture() {
             put("feedback_observation_over_100ms",savingSeen.observed-saveAt>100_000_000)
             put("exact_first_presentation",false);put("formal_latency_gate",false)
         }.toString())
-        originalDatabase();assertEquals(9,count("next_request_origins"));assertEquals(9,count("next_acceptances"))
-        assertEquals(0,count("sync_outbox"));assertEquals("P1 visible change",db.metricDao().getMetricById(metric.id)!!.name)
+        closeForTerminalInspection();assertEquals(9,terminalCount("next_request_origins"));assertEquals(9,terminalCount("next_acceptances"))
+        assertEquals(0,terminalCount("sync_outbox"));assertEquals("P1 visible change",terminalMetricName(metric.id))
     }
 }

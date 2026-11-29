@@ -55,8 +55,8 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         assertEquals(1L,interaction.state.value.inputVersion)
         release.complete(Unit);phase(G0InteractionSession.Phase.SAVED);interaction.awaitSettled()
         assertEquals("Frozen input",interaction.state.value.publication!!.value.name)
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
-        assertEquals("Frozen input",db.metricDao().getMetricById(metric.id)!!.name)
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
+        assertEquals("Frozen input",terminalMetricName(metric.id))
     }
     @Test fun pageDetachAfterHandoffDoesNotPublishOrReplayCommittedWork()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Detached result")
@@ -67,7 +67,7 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         assertEquals(G0InteractionSession.Phase.CLOSED,interaction.state.value.phase)
         assertNull(interaction.state.value.publication)
         assertFalse(interaction.confirm())
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
     }
     @Test fun authorityChangeRevokesQueuedAndAlreadyIssuedPublication()=runBlocking<Unit> {
         setupInteraction();openReady();val old=interaction.state.value.publication!!
@@ -80,7 +80,7 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         assertFalse(old.valid());assertEquals(G0InteractionSession.Phase.RECOVERY,interaction.state.value.phase)
         assertNull(interaction.state.value.publication);assertTrue(interaction.state.value.name.isEmpty())
         assertFalse(interaction.confirm());compose.onNodeWithText(metric.name).assertDoesNotExist()
-        originalDatabase();assertEquals(0,count("sync_outbox"))
+        closeForTerminalInspection();assertEquals(0,terminalCount("sync_outbox"))
     }
     @Test fun unknownCommitCannotBePresentedAsFailureAndRetried()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Unknown persisted")
@@ -89,8 +89,8 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         assertNull(interaction.state.value.publication);assertFalse(interaction.confirm())
         assertTrue(interaction.events.none { it.kind=="committed" || it.kind=="state_SAVED_REFRESHING" })
         compose.onNodeWithText("已保存，正在更新显示").assertDoesNotExist()
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
-        assertEquals("Unknown persisted",db.metricDao().getMetricById(metric.id)!!.name)
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
+        assertEquals("Unknown persisted",terminalMetricName(metric.id))
     }
     @Test fun committedWriteWithRefreshFailureCannotBeSavedAgain()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Saved despite refresh")
@@ -98,7 +98,7 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         assertTrue(interaction.confirm());phase(G0InteractionSession.Phase.SAVED_REFRESH_FAILED);interaction.awaitSettled()
         assertEquals(1,interaction.events.count { it.kind=="committed" });assertFalse(interaction.confirm())
         compose.onNodeWithText("已保存，显示更新失败，请勿重复保存").assertIsDisplayed()
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
     }
     @Test fun committedWriteKeepsSafeBusyFeedbackWhileRefreshIsPending()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Saved before refresh")
@@ -115,7 +115,7 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         } finally { release.complete(Unit) }
         phase(G0InteractionSession.Phase.SAVED);interaction.awaitSettled()
         assertEquals("Saved before refresh",interaction.state.value.publication!!.value.name)
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
     }
     @Test fun ackCommittedThenRefreshCancelledCannotReplayLocalSave()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Saved before ack")
@@ -126,8 +126,8 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         assertEquals(1,interaction.events.count { it.kind=="committed" })
         assertNull(interaction.state.value.publication)
         compose.onNodeWithText("已保存，同步结果待恢复，请勿重复保存").assertIsDisplayed()
-        originalDatabase();assertEquals(1,count("next_request_origins"));assertEquals(1,count("next_acceptances"))
-        assertEquals(0,count("sync_outbox"));assertEquals("Saved before ack",db.metricDao().getMetricById(metric.id)!!.name)
+        closeForTerminalInspection();assertEquals(1,terminalCount("next_request_origins"));assertEquals(1,terminalCount("next_acceptances"))
+        assertEquals(0,terminalCount("sync_outbox"));assertEquals("Saved before ack",terminalMetricName(metric.id))
     }
     @Test fun unchangedSaveSyncsOlderPendingOnlyAfterActualAck()=runBlocking<Unit> {
         register();val original=editMetric("Earlier pending change")
@@ -145,8 +145,8 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         } finally { release.complete(Unit) }
         phase(G0InteractionSession.Phase.SYNCED);interaction.awaitSettled()
         assertEquals(1,adapter.spans.count { it.stage=="ack" && it.completed })
-        originalDatabase();assertEquals(0,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
-        assertEquals(1,count("next_acceptances"));assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION,original.operationId))
+        closeForTerminalInspection();assertEquals(0,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
+        assertEquals(1,terminalCount("next_acceptances"));assertNotNull(terminalAcceptance(original.operationId))
     }
     @Test fun authorityChangeWhileCommittedRefreshIsPendingRevokesReceiptAndLateResult()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Committed before revoke")
@@ -164,8 +164,8 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         assertEquals(G0InteractionSession.Phase.RECOVERY,interaction.state.value.phase)
         assertNull(interaction.state.value.publication);assertFalse(interaction.confirm())
         assertTrue(interaction.events.none { it.kind=="state_SAVED" })
-        originalDatabase();assertEquals(1,count("sync_outbox"));assertEquals(1,count("next_request_origins"))
-        assertEquals("Committed before revoke",db.metricDao().getMetricById(metric.id)!!.name)
+        closeForTerminalInspection();assertEquals(1,terminalCount("sync_outbox"));assertEquals(1,terminalCount("next_request_origins"))
+        assertEquals("Committed before revoke",terminalMetricName(metric.id))
     }
-    private suspend fun countAfterReopen(table:String):Int { originalDatabase();return count(table) }
+    private suspend fun countAfterReopen(table:String):Int { closeForTerminalInspection();return terminalCount(table) }
 }
