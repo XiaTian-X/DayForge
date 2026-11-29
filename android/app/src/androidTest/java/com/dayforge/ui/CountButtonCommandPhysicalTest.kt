@@ -257,11 +257,11 @@ class CountButtonCommandPhysicalTest {
             duplicate.admitted()
             duplicate.committed(added)
             assertNull(duplicate.drawable(habit.uuid, added))
-            admitted.clear()
             assertNull(admitted.drawable(habit.uuid, added))
             page.leave(); page.enter()
             declined.admitted()
             assertNull(page.current)
+            assertNull(declined.drawable(habit.uuid, added))
 
             preferences.setCountCompanionEnabled(false)
             compose.onNodeWithText(label).assertIsEnabled().performClick()

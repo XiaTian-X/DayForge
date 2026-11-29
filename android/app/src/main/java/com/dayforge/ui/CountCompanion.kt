@@ -64,7 +64,7 @@ internal class CountCompanionAttempt(private val selection: DatabaseObjectSelect
     fun clear() { savedCommandId = null; recording = false }
 
     fun drawable(habitUuid: String, result: CountButtonModel?): Int? {
-        if (habitUuid != selection.uuid || !selection.publication.isCurrentInMemory()) return null
+        if (page.current !== this || habitUuid != selection.uuid || !selection.publication.isCurrentInMemory()) return null
         return when {
             recording -> R.drawable.count_companion_recording
             result?.kind == CountButtonModel.Kind.SAVED_ADD && result.commandId == savedCommandId ->
