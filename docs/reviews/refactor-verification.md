@@ -333,3 +333,7 @@ Mi 6 从新装应用的登录页访问同一台临时 FastAPI 服务。原 APK �
 用户在详情录入 **73 kg** 及备注，界面显示已保存在本机。离线重开进程后，数值、事实身份和待同步操作均保留；服务端此时还没有该笔读数。恢复同一端口和服务后，从原错误弹窗重试。本地接纳记录与服务端操作对应同一请求和同一指标事实，队列排空。再次同步和查看详情后两端仍各有一笔。原始记录覆盖单机到隔离服务的断联；NAS、外网及另一设备上的可见性各自验收。
 
 同版登录及同步四个完整类首轮 **52/53**（`cec62981a84a47178b515d529b565f93`）。唯一失败发生在一个手动同步与后台 Worker 联合用例。该夹具清库并执行 `ANALYZE` 后仍持有旧数据库对象。使用同一生产 APK 的独立诊断在 bootstrap 准备写入时取得 `COUNT_TRUST_ALLOCATOR_WRITE_CONTEXT`。正式用例在原分析步骤后重开同一个文件，检查退休的旧实例、新实例和仍存在的 SQLite 统计表，再执行原注册、后台 Worker、引导次数及安装身份断言。[手动与后台同步用例](../../android/app/src/androidTest/java/com/dayforge/data/repository/BusinessSyncRepositoryTest.kt)
+
+`22b0f3fe` 沿用与离线旅程逐字节相同的应用 APK。登录与同步四类 **53/53**（`ccc6ab0eb3c84549bc93de4b9bdbed69`），旧会话与恢复入口四类 **31/31**（`0c4ab2e1d9384b1bb5baf014355bcc7d`），真实后端完整业务类 **5/5**（`8479c457d9ac4bcab3a68caae85f089e`）。前述首次登录从正式界面选择立即同步；回归用例另行核对显式跳过后重新打开页面不会重发登录请求。
+
+同版副本恢复普通前置为 **8/9**（`497a413448814f59a356a57da5603760`）。副本完成后，夹具仍保留连接旧 Room 的展示观察者。模拟冷重开时，SQLite 报告旧连接池仍有一个连接在用，新开库写入 `sync_control` 时返回 `SQLITE_BUSY`。原日志无法识别实际持锁线程。夹具改为先关闭并等待旧观察者退出，再替换 DataStore 和 Room，并检查原展示许可已经失效。[冷重开夹具](../../android/app/src/androidTest/java/com/dayforge/data/repository/NextReplicaDestinationFixture.kt)

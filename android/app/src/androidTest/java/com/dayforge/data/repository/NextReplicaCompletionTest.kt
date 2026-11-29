@@ -178,7 +178,9 @@ class NextReplicaCompletionTest : NextReplicaDestinationFixture() {
             assertNotNull(rejected { workflow().cancel(completed) })
             tokens.saveSyncCursor(21) // Normal progress is allowed, not tied forever to bootstrap hash/cursor.
             assertNull(ReplicaPresentationRepository(db, tokens, sessions).inspect().problem)
-            timed(Phase.COLD_REOPEN) { coldReopen() }; assertEquals(completed, workflow().resume(completed)); assertEquals(21L, tokens.syncCursor.first())
+            timed(Phase.COLD_REOPEN) { coldReopen() }
+            assertFalse(fresh.canRender())
+            assertEquals(completed, workflow().resume(completed)); assertEquals(21L, tokens.syncCursor.first())
             tokens.clearAuthenticationTokens(); assertNotNull(rejected { workflow().resume(completed) })
             assertTrue(peer.requests.all { it.method == "GET" })
         } finally { controller.close(); controller.awaitClosed() }

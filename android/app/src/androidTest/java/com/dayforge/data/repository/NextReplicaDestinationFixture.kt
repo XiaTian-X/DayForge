@@ -63,6 +63,11 @@ abstract class NextReplicaDestinationFixture internal constructor(
     internal fun ownRecoveryController(controller: ReplicaPresentationController) {
         recoveryControllers += controller
     }
+    private suspend fun closeRecoveryControllers() {
+        recoveryControllers.forEach { it.close() }
+        recoveryControllers.forEach { it.awaitClosed() }
+        recoveryControllers.clear()
+    }
 
     internal fun materialParticipants() {
         icons = AccountIconRepository(iconDb, tokens, sessions); files = AccountIconFiles(directory)
@@ -80,7 +85,7 @@ abstract class NextReplicaDestinationFixture internal constructor(
             // The presentation observer owns an independent SupervisorJob. The method's
             // cancelled finally requests close but cannot prove that its await joined.
             withTimeout(5_000) {
-                recoveryControllers.forEach { it.close(); it.awaitClosed() }
+                closeRecoveryControllers()
             }
             if (::iconDb.isInitialized) iconDb.close()
             storage.afterDatabaseClose {
@@ -172,6 +177,8 @@ abstract class NextReplicaDestinationFixture internal constructor(
     internal fun archive(stage: ReplicaSwitchStage) = File(directory,
         "replica-archives-v1/${stage.accountId}/${stage.serverInstanceId}/${stage.oldEpoch}/${stage.archive!!.archiveId}.candidate")
     internal suspend fun coldReopen() {
+        // The old process's observers must release their Room transactions before its pool is closed.
+        closeRecoveryControllers()
         scope.coroutineContext[Job]!!.cancelAndJoin(); scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         dataStore = PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(directory, "auth.preferences_pb") })
         tokens = TokenManager(dataStore); preferences = PreferencesManager(dataStore, tokens = tokens); storage.reopen(); materialParticipants()
