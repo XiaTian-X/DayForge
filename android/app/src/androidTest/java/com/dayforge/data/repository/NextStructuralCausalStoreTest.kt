@@ -199,6 +199,7 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     @Test fun completeSourceAuditsCoverMultipleChunksAndFreshWritesForBothQueues() = runBlocking<Unit> {
         db.withTransaction {
             val sql = db.openHelper.writableDatabase
+            val causal = NextStructuralCausalStore(db)
             for (table in listOf("sync_outbox", "timer_command_outbox")) {
                 val ids = (0..128).map { index ->
                     if (table == "sync_outbox") db.syncOutboxDao().insert(SyncOutboxEntity(
@@ -211,11 +212,22 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
                 val expected = ids.associateWith { requireNotNull(NextRequestSql.rowHash(sql, table, "id=?", arrayOf(it))) }
                 assertEquals(expected, NextRequestSql.sources(sql, table))
                 assertEquals(ids, NextRequestSql.sources(sql, table).keys.toList())
+                val head = if (table == "sync_outbox") requireNotNull(db.syncOutboxDao().getById(ids.first())) else null
+                if (head != null) {
+                    causal.requireHead(head)
+                    val successor = requireNotNull(db.syncOutboxDao().getById(ids.last()))
+                    assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,
+                        (rejected { causal.requireHead(successor) } as NextRequestException).reason)
+                }
                 // The second chunk is still audited before Room can coerce a damaged integer.
                 val last = ids.last()
                 sql.execSQL("UPDATE $table SET attemptCount='bad' WHERE id=?", arrayOf<Any>(last))
                 assertEquals(NextRequestException.Reason.INVALID_LOCAL_STATE,
                     (rejected { NextRequestSql.sources(sql, table) } as NextRequestException).reason)
+                if (head != null) {
+                    assertEquals(NextRequestException.Reason.INVALID_LOCAL_STATE,
+                        (rejected { causal.requireHead(head) } as NextRequestException).reason)
+                }
                 sql.query("SELECT typeof(attemptCount) FROM $table WHERE id=?", arrayOf(last)).use {
                     assertTrue(it.moveToFirst()); assertEquals("text", it.getString(0))
                 }
@@ -223,6 +235,7 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
                 val changed = requireNotNull(NextRequestSql.rowHash(sql, table, "id=?", arrayOf(last)))
                 assertNotEquals(expected.getValue(last), changed)
                 assertEquals(expected + (last to changed), NextRequestSql.sources(sql, table))
+                if (head != null) causal.requireHead(head)
                 sql.execSQL("DELETE FROM $table WHERE id=?", arrayOf<Any>(last))
                 assertEquals(expected.minus(last), NextRequestSql.sources(sql, table))
                 assertEquals(last, NextRequestSql.watermark(sql, table))
@@ -430,7 +443,7 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
         return fault
     }
 
-    private fun assertCausalFaultAbsent() {
+    private suspend fun assertCausalFaultAbsent() = db.withTransaction {
         db.openHelper.writableDatabase.query("SELECT count(*) FROM temp.sqlite_master WHERE name GLOB 'causal_fault_*'").use {
             assertTrue(it.moveToFirst()); assertEquals(0L, it.getLong(0))
         }
