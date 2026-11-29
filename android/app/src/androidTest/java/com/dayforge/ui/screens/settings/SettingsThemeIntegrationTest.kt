@@ -14,6 +14,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
 import androidx.lifecycle.ViewModelStore
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -152,6 +153,25 @@ class SettingsThemeIntegrationTest {
         }
         if (::controller.isInitialized) controller.close()
         source?.let { assertTrue(it.delete()) }
+    }
+
+    @Test fun countCompanionStartsOffAndTheAppearanceSwitchPersistsOnlyTheDeviceChoice() = runBlocking<Unit> {
+        val key = androidx.datastore.preferences.core.booleanPreferencesKey("count_companion_enabled")
+        val old = preferences.data.first()[key]
+        try {
+            preferences.edit { it.remove(key) }
+            val reader = PreferencesManager(preferences)
+            assertFalse(reader.countCompanionEnabled.first())
+            val switch = compose.onNodeWithTag("settings-count-companion")
+            compose.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("settings-count-companion"))
+            switch.assertIsOff().performClick()
+            withTimeout(5_000) { reader.countCompanionEnabled.first { it } }
+            switch.assertIsOn().performClick()
+            withTimeout(5_000) { PreferencesManager(preferences).countCompanionEnabled.first { !it } }
+            switch.assertIsOff()
+        } finally {
+            preferences.edit { if (old == null) it.remove(key) else it[key] = old }
+        }
     }
 
     @Test fun settingsTouchesPersistCompleteChoicesAndShareTheHiltWidgetSource() {

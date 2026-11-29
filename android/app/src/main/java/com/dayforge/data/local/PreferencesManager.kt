@@ -54,6 +54,7 @@ class PreferencesManager @Inject constructor(
         return result
     }
     companion object {
+        private val COUNT_COMPANION_ENABLED = booleanPreferencesKey("count_companion_enabled")
         private val LAST_SYNC_TIMESTAMP_KEY = longPreferencesKey("last_sync_timestamp")
         private val BATTERY_GUIDANCE_SHOWN = booleanPreferencesKey("battery_guidance_shown")
         private val PENDING_METRIC_HABITS_KEY = stringPreferencesKey("pending_metric_habits")
@@ -69,6 +70,13 @@ class PreferencesManager @Inject constructor(
 
         // Notification settings keys (NOTIFY-04)
         private val GLOBAL_NOTIFICATIONS_ENABLED_KEY = booleanPreferencesKey("global_notifications_enabled")
+    }
+
+    /** Device presentation choice only; no account, command, or personal result is stored here. */
+    val countCompanionEnabled: Flow<Boolean> = dataStore.data.map { it[COUNT_COMPANION_ENABLED] ?: false }
+
+    suspend fun setCountCompanionEnabled(enabled: Boolean) {
+        editOrdinary { it[COUNT_COMPANION_ENABLED] = enabled }
     }
 
     /**

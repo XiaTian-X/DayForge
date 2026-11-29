@@ -898,18 +898,21 @@ class DashboardViewModel internal constructor(
         }
     }
 
+    internal val countCompanionEnabled = preferencesManager.countCompanionEnabled
     private val countButtonModels = com.dayforge.ui.CountButtonModels(viewModelScope, databaseHost)
     val countButtonFrame = countButtonModels.frames
     val fixedCountButtonModels = countButtonModels.fixedState
 
     private suspend fun acceptCountButtonResult(habitUuid: String,
         receipt: com.dayforge.data.repository.CountCommandReceipt?,
-        original: com.dayforge.data.local.DatabaseEpochPublication?): Boolean {
+        original: com.dayforge.data.local.DatabaseEpochPublication?, companion: com.dayforge.ui.CountCompanionAttempt? = null): Boolean {
         if (receipt == null) return true
-        if (!countButtonModels.accept(habitUuid, com.dayforge.ui.CountButtonModel.committed(receipt), original)) return false
+        val model = com.dayforge.ui.CountButtonModel.committed(receipt)
+        if (!countButtonModels.accept(habitUuid, model, original)) return false
         if (!receipt.requiresMetricFollowUp) com.dayforge.domain.service.afterCommittedAction {
             completionCoordinator.acknowledgeCountResultDelivery(receipt)
         }
+        companion?.committed(model)
         return true
     }
 
@@ -923,12 +926,14 @@ class DashboardViewModel internal constructor(
         isCount: Boolean = false, timing: com.dayforge.domain.service.CompletionActionTiming.Operation? = null,
         selection: com.dayforge.data.local.DatabaseObjectSelection? = null,
         sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = selection?.publication,
+        companion: com.dayforge.ui.CountCompanionAttempt? = null,
         block: suspend (HabitEntity?) -> Unit) {
         val operation: suspend () -> Unit = {
             try {
                 if (isCount) (identity?.habitUuid ?: selection?.uuid)?.let { countButtonModels.begin(it, sourceEpoch) }
                 val admitted: suspend () -> Unit = {
                     withRenderedInput(habitId, selection, sourceEpoch) { verifiedHabit ->
+                        companion?.admitted()
                         val reader = dashboardReadRepository
                         if (timing == null || reader == null) block(verifiedHabit)
                         else reader.withInteractiveReadPriority { block(verifiedHabit) }
@@ -939,11 +944,12 @@ class DashboardViewModel internal constructor(
                 else com.dayforge.domain.service.CompletionActionTiming.withOperation(timing, admitted)
             }
             catch (error: Exception) {
+                companion?.clear()
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 Log.e(TAG, "Completion operation failed", error)
                 android.widget.Toast.makeText(context, com.dayforge.ui.actionFailureMessage(context, error),
                     android.widget.Toast.LENGTH_LONG).show()
-            }
+            } finally { companion?.finished() }
         }
         if (isCount && countActions != null) {
             if (identity != null && countActions.launch(viewModelScope, identity, operation) == null) {
@@ -961,17 +967,21 @@ class DashboardViewModel internal constructor(
      * Triggers goal completion dialog if targetCycles reached.
      * Triggers post-check-in dialog for linked metrics.
      */
-    fun incrementCount(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null) {
+    fun incrementCount(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null) =
+        incrementCount(habitId, selection, null)
+
+    internal fun incrementCount(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection?,
+        companion: com.dayforge.ui.CountCompanionAttempt?) {
         if (!acceptsRenderedInput(habitId, selection)) return
         val displayed = habitsWithStats.value.find { it.habit.id == habitId } ?: return
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
-            timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection) {
+            timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection, companion = companion) {
             val prompt = linkedMetricCoordinator.captureCompletionPrompt()
             val outcome = completionCoordinator.incrementCount(habitId, displayed.countActionIdentity) {
                 displayed.habit
             }
             if (countActions != null && displayed.countActionIdentity?.let(countActions::isCurrent) != true) return@launchCompletion
-            if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication)) return@launchCompletion
+            if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication, companion)) return@launchCompletion
             if (publishCompletionFollowUp(outcome, displayed.habit, prompt)) return@launchCompletion
             outcome.goalProgress?.let { progress -> onGoalReached(displayed.habit, progress) }
             outcome.metricPromptHabit?.let { habit ->

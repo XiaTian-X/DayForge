@@ -185,6 +185,10 @@ class CountButtonCommandPhysicalTest {
         decrement()
         val undo = accepted(CountButtonModel.Kind.SAVED_UNDO)
         assertNotEquals(added.commandId, undo.commandId)
+        val undoPage = CountCompanionPage().also { it.enter() }
+        val undoFeedback = requireNotNull(undoPage.request(selection()))
+        undoFeedback.admitted(); undoFeedback.committed(undo)
+        assertNull(undoFeedback.drawable(habit.uuid, undo))
         compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, context.getString(R.string.count_action_saved_undo))).assertExists()
         assertNative(0, 2)
         assertEquals(CountCommandRecords.Delivery.DELIVERED, status(requireNotNull(undo.commandId)).delivery)
@@ -196,10 +200,82 @@ class CountButtonCommandPhysicalTest {
         compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, context.getString(R.string.count_action_no_effect))).assertExists()
         assertNative(0, 0)
         epochs.current { assertEquals(queued, it.database.syncOutboxDao().getAll()) }
+        val floorPage = CountCompanionPage().also { it.enter() }
+        val floorFeedback = requireNotNull(floorPage.request(selection()))
+        floorFeedback.admitted(); floorFeedback.committed(noEffect)
+        assertNull(floorFeedback.drawable(habit.uuid, noEffect))
         val stored = status(requireNotNull(noEffect.commandId))
         assertEquals(CountCommandRecords.Execution.NO_EFFECT, stored.execution)
         assertEquals(CountCommandRecords.Delivery.DELIVERED, stored.delivery)
     }
+    @Test(timeout = 150_000) fun optionalDashboardCompanionOnlyShowsANewlyAdmittedAndCommittedAddition() = runBlocking<Unit> {
+        val previous = preferences.countCompanionEnabled.first()
+        try {
+            preferences.setCountCompanionEnabled(true)
+            open(false)
+            val label = context.getString(R.string.action_check_in)
+            compose.waitUntil(45_000) { compose.onAllNodesWithText(label).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty() }
+            val saved = compose.onNodeWithTag("count-companion-saved", useUnmergedTree = true)
+            val writing = compose.onNodeWithTag("count-companion-recording", useUnmergedTree = true)
+            saved.assertDoesNotExist()
+            writing.assertDoesNotExist()
+            compose.onNodeWithText(label).performClick()
+            val added = accepted(CountButtonModel.Kind.SAVED_ADD)
+            compose.waitUntil(45_000) {
+                compose.onAllNodesWithTag("count-companion-saved", useUnmergedTree = true)
+                    .fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
+            }
+            val decoration = saved.assertIsDisplayed().fetchSemanticsNode().config
+            assertFalse(decoration.contains(SemanticsProperties.ContentDescription))
+            assertFalse(decoration.contains(SemanticsProperties.StateDescription))
+            assertFalse(decoration.contains(SemanticsActions.OnClick))
+            val savedStatus = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,
+                context.getString(R.string.count_action_saved_add))
+            compose.onAllNodes(savedStatus).assertCountEquals(1)
+
+            // The real visit and its retained model are independent. Resuming cannot replay that result.
+            val screen = requireNotNull(activity)
+            screen.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            screen.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+            compose.onNodeWithText(label).assertIsDisplayed()
+            assertEquals(added.commandId, frames.value?.value?.get(habit.uuid)?.commandId)
+            saved.assertDoesNotExist()
+            writing.assertDoesNotExist()
+
+            val original = selection()
+            val page = CountCompanionPage()
+            page.enter()
+            val admitted = requireNotNull(page.request(original))
+            assertNull(page.current)
+            admitted.admitted()
+            assertEquals(R.drawable.count_companion_recording, admitted.drawable(habit.uuid, added))
+            val declined = requireNotNull(page.request(original))
+            assertSame(admitted, page.current)
+            admitted.committed(added)
+            assertEquals(R.drawable.count_companion_saved, admitted.drawable(habit.uuid, added))
+            val duplicate = requireNotNull(page.request(original))
+            duplicate.admitted()
+            duplicate.committed(added)
+            assertNull(duplicate.drawable(habit.uuid, added))
+            admitted.clear()
+            assertNull(admitted.drawable(habit.uuid, added))
+            page.leave(); page.enter()
+            declined.admitted()
+            assertNull(page.current)
+
+            preferences.setCountCompanionEnabled(false)
+            compose.onNodeWithText(label).assertIsEnabled().performClick()
+            withTimeout(45_000) { frames.first { fresh -> fresh?.value?.get(habit.uuid)?.let {
+                it.kind == CountButtonModel.Kind.SAVED_ADD && it.commandId != added.commandId
+            } == true } }
+            withTimeout(45_000) { counts.busyHabitIds.first { habit.id !in it } }
+            compose.onAllNodes(savedStatus).assertCountEquals(1)
+            saved.assertDoesNotExist()
+            writing.assertDoesNotExist()
+            assertNative(2, 2)
+        } finally { preferences.setCountCompanionEnabled(previous) }
+    }
+
     @Test(timeout = 150_000) fun originalVisibleCallbackAfterCredentialReplacementCannotCreateOrDeliverACommand() = runBlocking<Unit> {
         open(false)
         val label = context.getString(R.string.action_check_in)

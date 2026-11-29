@@ -120,6 +120,16 @@ fun DashboardScreen(
     // Capture actual rendered values now; callbacks must not consult a newer StateFlow by ID.
     val renderedHabits = habitsWithStats
     fun habitSelection(id: Long): DatabaseObjectSelection? = renderedHabits.find { it.habit.id == id }?.renderedSelection()
+    val companionEnabled by viewModel.countCompanionEnabled.collectAsStateWithLifecycle(initialValue = false)
+    val companionPage = remember(viewModel, companionEnabled) { if (companionEnabled) com.dayforge.ui.CountCompanionPage() else null }
+    androidx.lifecycle.compose.LifecycleStartEffect(companionPage) {
+        companionPage?.enter()
+        onStopOrDispose { companionPage?.leave() }
+    }
+    fun incrementVisibleCount(id: Long) {
+        val selection = habitSelection(id)
+        viewModel.incrementCount(id, selection, selection?.let { companionPage?.request(it) })
+    }
     fun navigateHabit(id: Long, edit: Boolean = false) = com.dayforge.ui.navigateRenderedDatabaseInput(
         context, viewModel.fixedGraphConstruction, id, habitSelection(id),
         if (edit) onEditHabitClick else onHabitClick, if (edit) onEditHabitSelection else onHabitSelection)
@@ -198,7 +208,8 @@ fun DashboardScreen(
     }
 
     CompositionLocalProvider(com.dayforge.ui.LocalInFlightHabitIds provides busyHabitIds,
-        com.dayforge.ui.LocalCountButtonModels provides countButtons) {
+        com.dayforge.ui.LocalCountButtonModels provides countButtons,
+        com.dayforge.ui.LocalCountCompanion provides companionPage?.current) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -330,12 +341,12 @@ fun DashboardScreen(
                             }
                         }
                     },
-                    onIncrement = { habitId -> viewModel.incrementCount(habitId, selection = habitSelection(habitId)) },
+                    onIncrement = { habitId -> incrementVisibleCount(habitId) },
                     onDecrement = { habitId ->
                         // Find habit for countdown vs countup logic
                         val stats = renderedHabits.find { it.habit.id == habitId }
                         if (stats?.displayIsCountdown == true) {
-                            viewModel.incrementCount(habitId, selection = habitSelection(habitId))  // Countdown: - button = increment (reduce remaining)
+                            incrementVisibleCount(habitId)  // Countdown: - button = increment (reduce remaining)
                         } else {
                             viewModel.decrementCount(habitId, selection = habitSelection(habitId))  // Countup: - button = decrement
                         }
@@ -413,12 +424,12 @@ fun DashboardScreen(
                                     }
                                 }
                             },
-                            onIncrement = { viewModel.incrementCount(habit.id, selection = habitSelection(habit.id)) },
+                            onIncrement = { incrementVisibleCount(habit.id) },
                             onDecrement = {
                                 // Countdown mode: - button = increment count (reduce remaining)
                                 // Countup mode: - button = decrement count
                                 if (habitWithStats.displayIsCountdown) {
-                                    viewModel.incrementCount(habit.id, selection = habitSelection(habit.id))
+                                    incrementVisibleCount(habit.id)
                                 } else {
                                     viewModel.decrementCount(habit.id, selection = habitSelection(habit.id))
                                 }

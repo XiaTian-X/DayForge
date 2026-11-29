@@ -344,15 +344,26 @@ fun HabitCard(
                             )
                         }
 
-                        // Streak Indicator (Only if no targetCycles and timer not taking full width)
+                        val companion = if (habit.habitType == HabitType.COUNTING)
+                            com.dayforge.ui.LocalCountCompanion.current?.drawable(habit.uuid,
+                                com.dayforge.ui.LocalCountButtonModels.current[habit.uuid]) else null
+                        // Keep the original action and streak measured first. Only use the remaining space for decoration.
                         if (!isTimerActive && habit.targetCycles == null && habit.completionPolicy != "one_and_done") {
                             Spacer(modifier = Modifier.width(16.dp))
-                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                            Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.End) {
+                                if (companion != null) Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                    com.dayforge.ui.CountCompanionImage(companion)
+                                }
                                 StreakIndicator(
                                     activityRate = activityRate,
                                     textColor = resolvedColors.textColor,
                                     modifier = Modifier
                                 )
+                            }
+                        } else if (companion != null) {
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                com.dayforge.ui.CountCompanionImage(companion)
                             }
                         }
                     }

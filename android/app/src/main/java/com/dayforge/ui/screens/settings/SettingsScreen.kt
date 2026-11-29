@@ -19,6 +19,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.testTag
 import com.dayforge.R
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -132,6 +134,7 @@ fun SettingsScreen(
     var showCardColorStyleDialog by remember { mutableStateOf(false) }
 
     // Global notifications enabled state (NOTIFY-04)
+    val countCompanionEnabled by viewModel.countCompanionEnabled.collectAsState(initial = false)
     val globalNotificationsEnabled by viewModel.globalNotificationsEnabled.collectAsState()
 
     // Theme import/export state
@@ -450,6 +453,23 @@ fun SettingsScreen(
                         allThemes = allDarkThemes,
                         onThemeClick = { showDarkThemeDialog = true }
                     )
+                }
+            }
+
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.fillMaxWidth().testTag("settings-count-companion")
+                        .toggleable(value = countCompanionEnabled, role = Role.Switch,
+                            onValueChange = viewModel::setCountCompanionEnabled).padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stringResource(R.string.settings_count_companion_title), style = MaterialTheme.typography.bodyLarge)
+                            Text(stringResource(R.string.settings_count_companion_summary), style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Spacer(Modifier.width(16.dp))
+                        Switch(checked = countCompanionEnabled, onCheckedChange = null)
+                    }
                 }
             }
 

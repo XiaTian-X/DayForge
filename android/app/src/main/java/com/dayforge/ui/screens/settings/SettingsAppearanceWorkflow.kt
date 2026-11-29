@@ -124,6 +124,16 @@ class SettingsAppearanceWorkflow @Inject constructor(
     }) }
     private fun choice(id: String) = _choices.value.singleOrNull { it.id == id && it.available }
         ?: throw ThemeCatalogException("THEME_NOT_AVAILABLE")
+    suspend fun setCountCompanionEnabled(enabled: Boolean) = mutations.withLock {
+        _themeActionError.value = null
+        try {
+            preferencesManager.setCountCompanionEnabled(enabled)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            _themeActionError.value = error
+        }
+    }
+
     suspend fun setGlobalNotificationsEnabled(enabled: Boolean) = preferencesManager.setGlobalNotificationsEnabled(enabled)
 
     suspend fun importTheme(uri: Uri) = mutations.withLock {

@@ -231,6 +231,11 @@ class SettingsViewModel private constructor(
     internal val themePreview = appearanceWorkflow.themePreview
     val themeActionError = appearanceWorkflow.themeActionError
 
+    internal val countCompanionEnabled = preferencesManager.countCompanionEnabled
+    internal fun setCountCompanionEnabled(enabled: Boolean) {
+        viewModelScope.launch { appearanceWorkflow.setCountCompanionEnabled(enabled) }
+    }
+
     // Global notifications enabled state (NOTIFY-04)
     val globalNotificationsEnabled: StateFlow<Boolean> = preferencesManager.globalNotificationsEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
