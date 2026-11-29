@@ -33,7 +33,7 @@ import org.junit.runners.model.TestTimedOutException
 @RunWith(AndroidJUnit4::class)
 class CountCommandMigrationLifecycleTest {
     @Test(timeout = 150_000) fun poisonedSetupStillRunsAftersWithoutClosingOrDeletingThePreviousScene() {
-        val fixture = Fixture()
+        val fixture = Fixture(PhysicalDatabaseRule.CleanupFence())
         val original = IllegalStateException("MIGRATION_PRIOR_OWNER_END_UNCONFIRMED")
         var primary: Throwable? = null
         try {
@@ -54,7 +54,7 @@ class CountCommandMigrationLifecycleTest {
     }
 
     @Test(timeout = 150_000) fun successfulCaseJoinsItsActualPreferencesActorThenClosesAndDeletesItsOwnScene() {
-        val fixture = Fixture()
+        val fixture = Fixture(PhysicalDatabaseRule.CleanupFence())
         val actorEnded = CountDownLatch(1)
         val actorScene = AtomicReference<List<Boolean>?>()
         var child: Job? = null
@@ -90,7 +90,7 @@ class CountCommandMigrationLifecycleTest {
     }
 
     @Test(timeout = 150_000) fun preferencesActorUnknownEndPreservesFilesAndProviderAndRejectsFollowingSetup() {
-        val fixture = Fixture()
+        val fixture = Fixture(PhysicalDatabaseRule.CleanupFence())
         val release = CompletableDeferred<Unit>()
         val joining = CountDownLatch(1)
         var child: Job? = null
@@ -129,7 +129,7 @@ class CountCommandMigrationLifecycleTest {
     }
 
     @Test(timeout = 150_000) fun actualUnknownNativeEndPreservesAllResourcesAndDoesNotBecomeSuccessfulCleanup() {
-        val fixture = Fixture()
+        val fixture = Fixture(PhysicalDatabaseRule.CleanupFence())
         var bodyError: Throwable? = null
         var image: ByteArray? = null
         var primary: Throwable? = null
@@ -156,7 +156,7 @@ class CountCommandMigrationLifecycleTest {
     }
 
     @Test(timeout = 150_000) fun originalTimedMethodIsNotClosedOrDeletedWhileItsRealRoomChildStillOwnsEnd() {
-        val fixture = Fixture()
+        val fixture = Fixture(PhysicalDatabaseRule.CleanupFence())
         val release = CompletableDeferred<Unit>()
         val entered = CountDownLatch(1)
         val exited = CountDownLatch(1)
@@ -222,7 +222,7 @@ class CountCommandMigrationLifecycleTest {
     }
 
     /** Public for JUnit FrameworkMethod invocation of the subclass After observer. */
-    class Fixture internal constructor(internal val fence: PhysicalDatabaseRule.CleanupFence = PhysicalDatabaseRule.CleanupFence()) :
+    class Fixture internal constructor(internal val fence: PhysicalDatabaseRule.CleanupFence) :
         CountCommandMigrationFixture(fence) {
         internal val native = NativeProbe()
         val afterCalls = AtomicInteger()
