@@ -118,7 +118,8 @@ class MetricDetailScreenTest {
         val expected = "${label(labelRes)}: $lowerText$range kg"
         compose.onNodeWithText(expected).performScrollTo().assertIsDisplayed()
         runBlocking { assertTrue(storage.database.metricLogDao().getAllLogsForMetric(id).isEmpty()) }
-        submitValue()
+        val inputLabel = if (direction == "range") R.string.metric_input_target_range_format else R.string.metric_input_target_format
+        submitValue(expectedTarget = context.getString(inputLabel, "$lowerText$range", "kg"))
         compose.onNodeWithText(expected).performScrollTo().assertIsDisplayed()
         runBlocking {
             val stored = requireNotNull(storage.database.metricDao().getMetricById(id))
@@ -139,8 +140,11 @@ class MetricDetailScreenTest {
     @Test fun rangeTargetIsVisibleBeforeAndAfterFirstRecord() =
         assertTargetBeforeAndAfterRecording("range", R.string.metric_target_range, 70.0)
 
-    private fun submitValue() {
+    private fun submitValue(expectedTarget: String? = null) {
         compose.onNodeWithText(label(R.string.metric_record_value)).performScrollTo().performClick()
+        if (expectedTarget != null) {
+            compose.onNode(hasText(expectedTarget) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        }
         compose.onNodeWithText(label(R.string.metric_input_enter_value)).performTextInput("12.5")
         compose.onNodeWithText(label(R.string.metric_input_note_optional)).performTextInput("device entry")
         compose.onNode(hasText(label(R.string.metric_record_value)) and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()

@@ -505,6 +505,7 @@ fun MetricDetailScreen(
                     currentValue = uiState.latestValue,
                     targetValue = metric.targetValue,
                     targetDirection = metric.targetDirection,
+                    targetValueUpper = metric.targetValueUpper,
                     onConfirm = { value, note ->
                         viewModel.recordValue(value, note, uiState)
                     },

@@ -41,6 +41,7 @@ import java.util.Locale
  * @param currentValue Latest recorded value, null if none
  * @param targetValue Optional target value for context display
  * @param targetDirection Optional direction ("increase", "decrease", "range") for display
+ * @param targetValueUpper Upper endpoint when the metric has a range target
  * @param onConfirm Callback with (value, note) when user confirms
  * @param onDismiss Callback when user dismisses dialog
  */
@@ -54,7 +55,8 @@ fun MetricValueInput(
     targetDirection: String?,
     onConfirm: (value: Double, note: String) -> Unit,
     onDismiss: () -> Unit,
-    busy: Boolean = false
+    busy: Boolean = false,
+    targetValueUpper: Double? = null
 ) {
     val context = LocalContext.current
     var inputValue by rememberSaveable { mutableStateOf("") }
@@ -71,13 +73,13 @@ fun MetricValueInput(
         }
         targetValue?.let { target ->
             if (isNotEmpty()) append(" | ")
-            val directionLabel = when (targetDirection) {
-                "increase" -> context.getString(R.string.metric_input_target_format, formatMetricValue(target, decimalPlaces), unit)
-                "decrease" -> context.getString(R.string.metric_input_target_format, formatMetricValue(target, decimalPlaces), unit)
-                "range" -> context.getString(R.string.metric_input_target_range_format, formatMetricValue(target, decimalPlaces), unit)
-                else -> context.getString(R.string.metric_input_target_format, formatMetricValue(target, decimalPlaces), unit)
+            val lower = formatMetricValue(target, decimalPlaces)
+            if (targetDirection == "range") {
+                val bounds = targetValueUpper?.let { "$lower - ${formatMetricValue(it, decimalPlaces)}" } ?: lower
+                append(context.getString(R.string.metric_input_target_range_format, bounds, unit))
+            } else {
+                append(context.getString(R.string.metric_input_target_format, lower, unit))
             }
-            append(directionLabel)
         }
     }
 
