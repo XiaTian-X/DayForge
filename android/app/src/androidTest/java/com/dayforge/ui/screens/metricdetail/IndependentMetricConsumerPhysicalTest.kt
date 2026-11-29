@@ -244,7 +244,9 @@ class IndependentMetricConsumerPhysicalTest {
             iconResId = 1, colorHex = "#123456", uuid = "af559000-0000-4000-8000-000000000001",
             appearance = com.dayforge.domain.model.ObjectAppearance(
                 com.dayforge.domain.model.IconReference.Role("metric.custom"), "#123456", "object"))
-        requireNotNull(graph.metricDao.getMetricById(graph.metricRepository.createMetric(row)))
+        val authority = graph.nextObjectCreator.capture()
+        val metricId = graph.metricRepository.createMetric(row, creationAuthority = authority)
+        requireNotNull(graph.metricDao.getMetricById(metricId))
     }
     private suspend fun preparedRejected(metric: MetricEntity): com.dayforge.data.repository.CountCommandReference {
         show(metric)
