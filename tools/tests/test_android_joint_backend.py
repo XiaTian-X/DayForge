@@ -20,7 +20,19 @@ from tools.android_joint_backend import (
 )
 
 
-class AndroidJointBackendTest(unittest.TestCase):
+class OwnedHostTestCase(unittest.TestCase):
+    def sync_environment(self, argv, **kwargs):
+        self.assertEqual(
+            ["uv", "sync", "--frozen", "--project", str(self.root / "backend")], argv
+        )
+        self.assertTrue(kwargs["check"])
+        self.assertEqual(self.root, kwargs["cwd"])
+        self.assertEqual(
+            str(self.root / "backend/.venv"), kwargs["env"]["UV_PROJECT_ENVIRONMENT"]
+        )
+
+
+class AndroidJointBackendTest(OwnedHostTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -40,6 +52,7 @@ class AndroidJointBackendTest(unittest.TestCase):
         self.proof = {"valid": True, "active_timer_count": 0, "protocol_version": 5}
         self.url = "http://127.0.0.1:45001"
         for target, replacement in (
+            ("tools.android_joint_backend.subprocess.run", self.sync_environment),
             ("tools.android_joint_backend.subprocess.Popen", self.start),
             ("tools.android_joint_backend.os.killpg", Mock()),
             ("tools.android_joint_backend.urlopen", lambda *_a, **_k: self.identity()),
@@ -66,17 +79,11 @@ class AndroidJointBackendTest(unittest.TestCase):
         self.assertTrue(kwargs["start_new_session"])
         self.assertEqual(
             [
-                "uv",
-                "run",
-                "--frozen",
-                "--no-env-file",
-                "--project",
-                str(self.root / "backend"),
-                "python",
+                str(self.root / "backend/.venv/bin/python"),
                 "-m",
                 "tests.android_joint_server",
             ],
-            argv[:9],
+            argv[:3],
         )
         self.directory = Path(argv[-1])
         self.directory.mkdir()
@@ -96,6 +103,18 @@ class AndroidJointBackendTest(unittest.TestCase):
             self.assertEqual([], args)
         self.gate.adb_command.assert_not_called()
         self.assertFalse((self.root / "joint-backend").exists())
+
+    def test_failed_frozen_sync_never_starts_peer_or_touches_phone(self):
+        failure = subprocess.CalledProcessError(1, ["uv", "sync"])
+        with (
+            patch("tools.android_joint_backend.subprocess.run", side_effect=failure),
+            patch("tools.android_joint_backend.subprocess.Popen") as launch,
+            self.assertRaises(subprocess.CalledProcessError),
+            backend_for_cases(self.gate, self.expected),
+        ):
+            self.fail("failed preparation yielded a peer")
+        launch.assert_not_called()
+        self.gate.adb_command.assert_not_called()
 
     def test_material_joint_class_alone_provisions_the_actual_owned_peer(self):
         with backend_for_cases(
@@ -224,7 +243,7 @@ class AndroidJointBackendTest(unittest.TestCase):
         )
 
 
-class AndroidRecoveryBackendTest(unittest.TestCase):
+class AndroidRecoveryBackendTest(OwnedHostTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -264,6 +283,7 @@ class AndroidRecoveryBackendTest(unittest.TestCase):
         self.process.wait.side_effect = self.wait
         self.corrupt_proof = False
         for target, replacement in (
+            ("tools.android_joint_backend.subprocess.run", self.sync_environment),
             ("tools.android_joint_backend.subprocess.Popen", self.start),
             ("tools.android_joint_backend.os.killpg", Mock()),
             ("tools.android_joint_backend.urlopen", self.identity),
@@ -276,7 +296,14 @@ class AndroidRecoveryBackendTest(unittest.TestCase):
         self.addCleanup(output.stop)
 
     def start(self, argv, **kwargs):
-        self.assertEqual("tests.android_replica_recovery_server", argv[8])
+        self.assertEqual(
+            [
+                str(self.root / "backend/.venv/bin/python"),
+                "-m",
+                "tests.android_replica_recovery_server",
+            ],
+            argv[:3],
+        )
         self.assertEqual(self.root, kwargs["cwd"])
         self.assertTrue(kwargs["start_new_session"])
         self.directory = Path(argv[-1])

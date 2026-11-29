@@ -48,7 +48,7 @@ def serve(directory: Path) -> None:
         connection.commit()
     assets = directory / "assets"
     assets.mkdir()
-    # uv and the owned process group may both deliver a stop signal. A handler
+    # Group and direct stop signals may arrive together. A handler
     # must not take Event/Condition locks while interrupting that same thread.
     stopping = False
 
@@ -57,7 +57,7 @@ def serve(directory: Path) -> None:
         stopping = True
 
     # This is an owned CLI process, not an in-process fixture. Keep its handlers
-    # through interpreter exit: a late uv relay after serve() returns must not
+    # through interpreter exit: a late signal after serve() returns must not
     # restore KeyboardInterrupt/SIGTERM between the terminal proof and exit(0).
     for kind in (signal.SIGTERM, signal.SIGINT):
         signal.signal(kind, request_stop)
