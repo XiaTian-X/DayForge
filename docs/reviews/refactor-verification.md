@@ -259,3 +259,5 @@ Mi 6 在与 `696f65b3` 相同的 Android 输入上完成了副本恢复的四个
 修订版 `240fddb1` 还在单台 Mi 6 通过了实际后端备份恢复完整类 1/1（`5912d097a8f74ddfb877f0b1580d4c78`）。隔离 FastAPI 源服务停机后生成数据库和素材备份，恢复服务沿用原服务身份并取得新的同步代次。恢复后新增的指标仅出现在恢复端，两端保留各自应有的习惯。已核对备份内容、服务退出、USB 回环端口和隔离包清理。本次实际服务在测试主机上运行，同账户双机、NAS 和外网仍需各自验收。
 
 在 `c9608006` 修复了区间目标的展示。此前详情页显示完整的 60.0–70.0 kg，录入框却只显示下限。修复后两处均从同一条指标定义取值，按原精度显示两个端点和单位。Mi 6 在同一对 APK 上执行详情界面完整类 11 项及独立指标真实录入完整类 7 项，**18/18** 通过（`0a68a7638ad649cf9e9bdd15273869cf`）。区间、增加和减少目标均在实际打开的录入框内核对，原保存、outbox 与交付断言继续执行。该修复限于展示，跨进程结果仍归属前述实际运行版本。[录入框](../../android/app/src/main/java/com/dayforge/ui/components/MetricValueInput.kt) · [详情界面回归](../../android/app/src/androidTest/java/com/dayforge/ui/screens/metricdetail/MetricDetailScreenTest.kt)
+
+同一对 `c9608006` APK 于 11 月 30 日在 Mi 6/API 35 完成单机真实后端完整类 **5/5**（`41ce426768cb450fa921b0f9c5accf9d`）。覆盖打卡与两种计数模式、目标与指标关联、一次性任务撤销与离线重开、必要指标 ACK 重放和冷交付，以及实际同步中的正计时、倒计时。隔离 FastAPI 服务通过 v5 终态核对，最终活动计时为零。测试服务、隔离包和端口映射清理已确认；本次只取得双机流程中的 A 端材料。[真实业务用例](../../android/app/src/androidTest/java/com/dayforge/data/repository/RealBackendJointTest.kt)
