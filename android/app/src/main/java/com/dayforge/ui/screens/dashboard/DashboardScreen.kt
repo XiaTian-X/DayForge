@@ -590,6 +590,7 @@ fun DashboardScreen(
             PostCheckInDialog(
                 habitName = state.habitName,
                 linkedMetrics = state.linkedMetrics,
+                countInputDraft = state.countInputDraft,
                 submissionProgress = state.factPrompt?.submissionPhase,
                 savedSubmission = { state.factPrompt?.savedSubmissionForDisplay() },
                 onContinue = if (state.factPrompt?.submissionPhase != null) ({

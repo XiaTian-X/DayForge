@@ -102,7 +102,44 @@ data class LinkedMetricPromptState(
     val habitUuid: String? = null,
     val restoredChildId: String? = null,
     val restoredInputs: Map<Long, Pair<String, String>> = emptyMap()
-)
+) {
+    // This instance belongs to one published account/command/metric proof. Never look it up by local ID.
+    internal val countInputDraft = if (factPrompt?.command != null || habitPrompt?.command != null)
+        CountMetricInputDraft(linkedMetrics, restoredInputs) else null
+}
+
+/** Editable display text only. Its owner retires it before publishing a replacement or clearing the account. */
+class CountMetricInputDraft internal constructor(
+    metrics: List<LinkedMetricInfo>, initial: Map<Long, Pair<String, String>>
+) {
+    private val fields = metrics.toList()
+    private var inputs: MutableMap<Long, Pair<String, String>>? = initial.toMutableMap()
+
+    private var neverAskAgain = false
+
+    internal data class Snapshot(val inputs: Map<Long, Pair<String, String>>, val neverAskAgain: Boolean)
+
+    @Synchronized internal fun snapshot(metrics: List<LinkedMetricInfo>): Snapshot? =
+        inputs?.takeIf { metrics == fields }?.let { Snapshot(it.toMap(), neverAskAgain) }
+
+    @Synchronized internal fun edit(metrics: List<LinkedMetricInfo>, index: Int, value: String, note: String): Boolean {
+        val current = inputs ?: return false
+        if (metrics != fields) return false
+        current[fields[index].metricId] = value to note
+        return true
+    }
+
+    @Synchronized internal fun selectNeverAskAgain(metrics: List<LinkedMetricInfo>, selected: Boolean): Boolean {
+        if (inputs == null || metrics != fields) return false
+        neverAskAgain = selected
+        return true
+    }
+
+    @Synchronized internal fun retire() {
+        inputs = null
+        neverAskAgain = false
+    }
+}
 
 /** Coordinates linked-metric card, prompt, and recording behavior for habit screens. */
 class LinkedMetricCoordinator private constructor(
@@ -204,6 +241,7 @@ class LinkedMetricCoordinator private constructor(
         }
     }
     private fun clearPublishedPrompt() {
+        _postCheckInState.value?.countInputDraft?.retire()
         clearMetricSubmission()
         _postCheckInState.value = null
         _postCheckInFrames.value = null
@@ -250,6 +288,7 @@ class LinkedMetricCoordinator private constructor(
 
     private fun publishPrepared(state: LinkedMetricPromptState, generation: Long) = synchronized(presentationMonitor) {
         if (!presentationBlocked && generation == promptGeneration.get()) {
+            if (_postCheckInState.value !== state) _postCheckInState.value?.countInputDraft?.retire()
             if (_postCheckInState.value !== state || databases != null) clearMetricSubmission()
             if (databases == null) _postCheckInState.value = state
             else {

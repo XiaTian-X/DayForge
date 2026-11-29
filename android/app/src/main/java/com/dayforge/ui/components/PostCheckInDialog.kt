@@ -17,6 +17,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.dayforge.R
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
@@ -91,7 +92,8 @@ fun PostCheckInDialog(
     presentation: PostCheckInDialogPresentation? = null,
     submissionProgress: StateFlow<MetricSubmissionPhase?>? = null,
     savedSubmission: (() -> com.dayforge.ui.metrics.SavedMetricSubmission?)? = null,
-    onContinue: (suspend () -> Unit)? = null
+    onContinue: (suspend () -> Unit)? = null,
+    countInputDraft: com.dayforge.ui.metrics.CountMetricInputDraft? = null
 ) {
     val showContent = presentation?.showContent != false
     val submissionPhase = submissionProgress?.let { progress ->
@@ -102,18 +104,21 @@ fun PostCheckInDialog(
     val savedPhase = submissionPhase in setOf(MetricSubmissionPhase.SAVED_DELIVERING,
         MetricSubmissionPhase.SAVED_PENDING, MetricSubmissionPhase.DELIVERED)
     val saved = if (savedPhase) savedSubmission?.invoke() else null
-    var neverAskAgain by remember(promptIdentity, showContent) { mutableStateOf(false) }
-    var busy by remember(promptIdentity, showContent) { mutableStateOf(false) }
+    val editorIdentity: Any? = countInputDraft ?: promptIdentity
+    val retainedDraft = remember(editorIdentity, linkedMetrics, showContent) {
+        if (showContent) countInputDraft?.snapshot(linkedMetrics) else null
+    }
+    var neverAskAgain by remember(editorIdentity, showContent) { mutableStateOf(retainedDraft?.neverAskAgain == true) }
+    var busy by remember(editorIdentity, showContent) { mutableStateOf(false) }
     fun busyNow() = busy || submissionProgress?.value in setOf(MetricSubmissionPhase.SAVING, MetricSubmissionPhase.SAVED_DELIVERING)
     val processing = busy || submissionPhase in setOf(MetricSubmissionPhase.SAVING, MetricSubmissionPhase.SAVED_DELIVERING)
-    // Ordinary callers retain the original scope. The optional presentation path
-    // retires old draft/submission jobs without replacing the AlertDialog window.
-    val scope = if (presentation == null) rememberCoroutineScope()
-        else key(promptIdentity, showContent) { rememberCoroutineScope() }
+    // Retire the previous editor’s callbacks when its count prompt or presentation is replaced.
+    val scope = if (presentation == null && countInputDraft == null) rememberCoroutineScope()
+        else key(editorIdentity, showContent) { rememberCoroutineScope() }
     val context = androidx.compose.ui.platform.LocalContext.current
-    var draftJob by remember(promptIdentity, showContent) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var draftJob by remember(editorIdentity, showContent) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     fun submit(block: suspend () -> Unit) {
-        if (busyNow()) return
+        if (!scope.isActive || busyNow()) return
         busy = true // Set before launching: even two callbacks before recomposition cannot submit twice.
         scope.launch {
             try {
@@ -130,16 +135,18 @@ fun PostCheckInDialog(
     }
 
     // State for each metric's input
-    val inputStates = remember(promptIdentity, linkedMetrics, showContent) {
-        if (!showContent) emptyList() else linkedMetrics.map { info ->
+    val inputStates = remember(editorIdentity, linkedMetrics, showContent) {
+        if (!showContent) return@remember emptyList()
+        val inputs = if (countInputDraft == null) initialInputs else retainedDraft?.inputs.orEmpty()
+        linkedMetrics.map { info ->
             mutableStateOf(
                 MetricInputState(
                     metricId = info.metricId,
                     name = info.metricName,
                     unit = info.unit,
                     decimalPlaces = info.decimalPlaces,
-                    inputValue = initialInputs[info.metricId]?.first.orEmpty(),
-                    note = initialInputs[info.metricId]?.second.orEmpty()
+                    inputValue = inputs[info.metricId]?.first.orEmpty(),
+                    note = inputs[info.metricId]?.second.orEmpty()
                 )
             )
         }
@@ -199,9 +206,9 @@ fun PostCheckInDialog(
                             else state.value.inputValue,
                         onValueChange = input@ { newValue ->
                             if (busyNow() || savedNow()) return@input
-                            state.value = state.value.copy(
-                                inputValue = editMetricValue(newValue, state.value.decimalPlaces)
-                            )
+                            val edited = editMetricValue(newValue, state.value.decimalPlaces)
+                            if (!scope.isActive || countInputDraft?.edit(linkedMetrics, index, edited, state.value.note) == false) return@input
+                            state.value = state.value.copy(inputValue = edited)
                             val draft = inputStates.map { it.value }
                             val previous = draftJob
                             previous?.cancel()
@@ -256,7 +263,10 @@ fun PostCheckInDialog(
                     Checkbox(
                         enabled = !processing && !savedPhase,
                         checked = saved?.neverAskAgain ?: neverAskAgain,
-                        onCheckedChange = { if (!busyNow() && !savedNow()) neverAskAgain = it }
+                        onCheckedChange = { selected ->
+                            if (scope.isActive && !busyNow() && !savedNow() &&
+                                countInputDraft?.selectNeverAskAgain(linkedMetrics, selected) != false) neverAskAgain = selected
+                        }
                     )
                     Text(stringResource(R.string.post_checkin_dont_ask_again))
                 }

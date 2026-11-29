@@ -116,6 +116,7 @@ fun HabitDetailScreen(
     countPrompt?.takeIf { it.habitId == habitId && it.show && it.linkedMetrics.isNotEmpty() }?.let { prompt ->
         com.dayforge.ui.components.PostCheckInDialog(
             habitName = prompt.habitName, linkedMetrics = prompt.linkedMetrics,
+            countInputDraft = prompt.countInputDraft,
             submissionProgress = prompt.factPrompt?.submissionPhase,
             savedSubmission = { prompt.factPrompt?.savedSubmissionForDisplay() },
             onContinue = if (prompt.factPrompt?.submissionPhase != null) ({

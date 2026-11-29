@@ -9,6 +9,9 @@ import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.DpSize
@@ -311,6 +314,79 @@ class SavedMetricDeliveryConsumerTest {
         assertEquals(1, native.trace.ends.count { it.kind == CountJourneyNativeTrace.Kind.T0 })
         assertTrue(native.trace.observationFailures.isEmpty())
         native.requireHealthy()
+    }
+
+    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
+    @Test(timeout = 150_000) fun dashboardRecreationKeepsOnlyTheCurrentUnsubmittedCountDraft() = runBlocking<Unit> {
+        prepare(Entry.DASHBOARD)
+        val original = requireNotNull(frame.value)
+        val draft = requireNotNull(original.countInputDraft)
+        val metric = original.linkedMetrics.first()
+        val other = original.linkedMetrics.last()
+        fun input() = field(metric.metricName, metric.unit)
+        fun text(value: String) = input().assert(SemanticsMatcher.expectValue(
+            SemanticsProperties.EditableText, AnnotatedString(value)))
+        val beforeEditing = epochs.exactMain()
+        input().performTextReplacement("-")
+        field(other.metricName, other.unit).performTextReplacement("4")
+        text("-")
+        compose.onNode(isToggleable() and inPrompt).performClick()
+        compose.onNode(isToggleable() and inPrompt).assertIsOn()
+        val oldEdit = requireNotNull(input().fetchSemanticsNode().config[SemanticsActions.SetText].action)
+        val scenario = requireNotNull(activity)
+        lateinit var first: ComponentActivity
+        scenario.onActivity { first = it }
+        scenario.recreate()
+        scenario.onActivity { recreated ->
+            assertNotSame(first, recreated)
+            recreated.setContent { MaterialTheme {
+                DashboardScreen(model as DashboardViewModel, WindowSizeClass.calculateFromSize(DpSize(400.dp, 800.dp)), {}, {}, {}, {})
+            } }
+        }
+        compose.waitUntil(45_000) {
+            compose.onAllNodes(hasText("${metric.metricName} (${metric.unit})") and inPrompt)
+                .fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
+        }
+        text("-")
+        field(other.metricName, other.unit).assert(SemanticsMatcher.expectValue(
+            SemanticsProperties.EditableText, AnnotatedString("4")))
+        compose.onNode(isToggleable() and inPrompt).assertIsOn()
+        assertFalse(preferences.getNeverAskAgain(source.claim.session(), habit.uuid).first())
+        assertSame(frame, coordinator.postCheckInFrames.value)
+        input().performTextReplacement("12")
+        compose.runOnIdle { oldEdit(AnnotatedString("99")) }
+        text("12")
+        assertEquals("12", draft.snapshot(original.linkedMetrics)?.inputs?.get(metric.metricId)?.first)
+        assertEquals(beforeEditing, epochs.exactMain())
+
+        // Even re-opening the same pending command creates a separate original presentation.
+        epochs.current { coordinator.closePrompt(original, frame) }
+        compose.waitUntil(45_000) { compose.onAllNodes(isDialog()).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty() }
+        assertNull(draft.snapshot(original.linkedMetrics))
+        epochs.current { coordinator.showCompletionPrompt(source, coordinator.captureCompletionPrompt(), command = parent) }
+        val replacement = requireNotNull(coordinator.postCheckInFrames.value?.value)
+        assertEquals(parent.reference, replacement.factPrompt?.command?.reference)
+        val freshDraft = requireNotNull(replacement.countInputDraft)
+        assertNotSame(draft, freshDraft)
+        compose.waitUntil(45_000) {
+            compose.onAllNodes(hasText("${metric.metricName} (${metric.unit})") and inPrompt)
+                .fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
+        }
+        text("")
+        field(other.metricName, other.unit).assert(SemanticsMatcher.expectValue(
+            SemanticsProperties.EditableText, AnnotatedString("")))
+        compose.onNode(isToggleable() and inPrompt).assertIsOff()
+        input().performTextReplacement("7")
+        compose.runOnIdle { oldEdit(AnnotatedString("88")) }
+        text("7")
+        assertFalse(draft.edit(original.linkedMetrics, 0, "88", "old"))
+        assertEquals("7", freshDraft.snapshot(replacement.linkedMetrics)?.inputs?.get(metric.metricId)?.first)
+
+        epochs.login()
+        assertNull(coordinator.postCheckInFrames.value)
+        assertNull(freshDraft.snapshot(replacement.linkedMetrics))
+        assertFalse(freshDraft.edit(replacement.linkedMetrics, 0, "88", "old account"))
+        assertEquals(beforeEditing, epochs.exactMain())
     }
 
     @Test(timeout = 150_000) fun dashboardContinuesOriginalSavedMetricChild() = runBlocking { runScene(Entry.DASHBOARD, Action.CONTINUE) }

@@ -127,6 +127,27 @@ class PostCheckInDialogTest {
         compose.runOnIdle { assertEquals(true, skipped); assertFalse(recorded) }
     }
 
+    @Test fun reopenedCountDraftRetainsItsExistingNoteAndRejectsChangedMetricMetadata() {
+        val draft = com.dayforge.ui.metrics.CountMetricInputDraft(metrics, mapOf(7L to ("11" to "prior note")))
+        var showing by mutableStateOf(true)
+        var recorded = emptyList<MetricValueInput>()
+        compose.setContent { MaterialTheme {
+            if (showing) PostCheckInDialog("Count", metrics, { values, _ -> recorded = values }, {}, {},
+                countInputDraft = draft)
+        } }
+        val field = compose.onNodeWithText("Weight (kg)")
+        field.performTextReplacement("12")
+        compose.runOnIdle { showing = false }
+        compose.waitForIdle()
+        val changed = metrics.map { it.copy(metricUuid = "replacement-metric") }
+        assertNull(draft.snapshot(changed))
+        assertFalse(draft.edit(changed, 0, "99", "other metric"))
+        compose.runOnIdle { showing = true }
+        field.assertTextContains("12")
+        compose.onNodeWithText(compose.activity.getString(R.string.post_checkin_record)).performClick()
+        compose.runOnIdle { assertEquals(listOf(MetricValueInput(7, 12.0, "prior note")), recorded) }
+    }
+
     @Test fun durable_prompt_restores_raw_input_publishes_edits_and_explicit_metadata_refresh() {
         var drafts = emptyList<MetricInputState>()
         var refreshes = 0
