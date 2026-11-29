@@ -323,6 +323,91 @@ class PostCheckInDialogTest {
         }
     }
 
+    @Test fun skipWaitingForDraftCleanupDoesNotSkipOrDismissAnAlreadySavedPrompt() {
+        val phases = kotlinx.coroutines.flow.MutableStateFlow<MetricSubmissionPhase?>(null)
+        val editing = CompletableDeferred<Unit>()
+        val draining = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var skipped = 0
+        var dismissed = 0
+        compose.setContent { MaterialTheme {
+            PostCheckInDialog("Count", metrics, { _, _ -> fail("Unexpected recording") },
+                { skipped++ }, { dismissed++ }, submissionProgress = phases, onDraftChange = {
+                    editing.complete(Unit)
+                    try { kotlinx.coroutines.awaitCancellation() }
+                    finally { withContext(NonCancellable) { draining.complete(Unit); release.await() } }
+                })
+        } }
+        try {
+            compose.onNodeWithText("Weight (kg)").performTextInput("1")
+            compose.waitUntil(5_000) { editing.isCompleted }
+            compose.onNodeWithText(compose.activity.getString(R.string.post_checkin_skip)).performClick()
+            compose.waitUntil(5_000) { draining.isCompleted }
+            compose.runOnIdle { phases.value = MetricSubmissionPhase.SAVED_PENDING }
+        } finally { release.complete(Unit) }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(0, skipped); assertEquals(0, dismissed) }
+        compose.onNodeWithText(compose.activity.getString(R.string.metric_submission_later)).assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(0, skipped); assertEquals(1, dismissed) }
+    }
+
+    @Test fun phaseChangingDuringFinalDraftFlushCannotRecordOrContinueOnItsOwn() {
+        val phases = kotlinx.coroutines.flow.MutableStateFlow<MetricSubmissionPhase?>(null)
+        val saved = com.dayforge.ui.metrics.SavedMetricSubmission(listOf(MetricValueInput(7, 12.5)), false)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var records = 0
+        var continuations = 0
+        compose.setContent { MaterialTheme {
+            PostCheckInDialog("Count", metrics, { _, _ -> records++ }, {}, {},
+                initialInputs = mapOf(7L to ("12.5" to "")), submissionProgress = phases,
+                savedSubmission = { saved }, onContinue = { continuations++ },
+                onDraftChange = { entered.complete(Unit); release.await() })
+        } }
+        try {
+            compose.onNodeWithText(compose.activity.getString(R.string.post_checkin_record)).performClick()
+            compose.waitUntil(5_000) { entered.isCompleted }
+            compose.runOnIdle { phases.value = MetricSubmissionPhase.SAVED_PENDING }
+        } finally { release.complete(Unit) }
+        val resume = compose.onNodeWithText(compose.activity.getString(R.string.metric_submission_continue))
+        resume.assertIsEnabled()
+        compose.runOnIdle { assertEquals(0, records); assertEquals(0, continuations) }
+        resume.performClick()
+        compose.runOnIdle { assertEquals(0, records); assertEquals(1, continuations) }
+    }
+
+    @Test fun savedContinuationCannotUseAReplacementThatArrivesWhileItsOldDraftDrains() {
+        val phases = kotlinx.coroutines.flow.MutableStateFlow<MetricSubmissionPhase?>(null)
+        val old = com.dayforge.ui.metrics.SavedMetricSubmission(listOf(MetricValueInput(7, 12.5)), false)
+        var saved by mutableStateOf(old)
+        val draft = CompletableDeferred<Unit>()
+        val draining = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var continuations = 0
+        compose.setContent { MaterialTheme {
+            PostCheckInDialog("Count", metrics, { _, _ -> fail("Unexpected new write") }, {}, {},
+                submissionProgress = phases, savedSubmission = { saved }, onContinue = { continuations++ },
+                onDraftChange = {
+                    draft.complete(Unit)
+                    try { kotlinx.coroutines.awaitCancellation() }
+                    finally { withContext(NonCancellable) { draining.complete(Unit); release.await() } }
+                })
+        } }
+        try {
+            compose.onNodeWithText("Weight (kg)").performTextInput("12.5")
+            compose.waitUntil(5_000) { draft.isCompleted }
+            compose.runOnIdle { phases.value = MetricSubmissionPhase.SAVED_PENDING }
+            compose.onNodeWithText(compose.activity.getString(R.string.metric_submission_continue)).performClick()
+            compose.waitUntil(5_000) { draining.isCompleted }
+            compose.runOnIdle { saved = com.dayforge.ui.metrics.SavedMetricSubmission(old.values, old.neverAskAgain) }
+        } finally { release.complete(Unit) }
+        val resume = compose.onNodeWithText(compose.activity.getString(R.string.metric_submission_continue))
+        resume.assertIsEnabled()
+        compose.runOnIdle { assertEquals(0, continuations) }
+        resume.performClick()
+        compose.runOnIdle { assertEquals(1, continuations) }
+    }
+
     @Test fun savedRetryUsesOriginalValuesAndChoiceAfterRecreationWithoutRecordOrDraft() {
         val phases = kotlinx.coroutines.flow.MutableStateFlow<MetricSubmissionPhase?>(MetricSubmissionPhase.SAVED_PENDING)
         val saved = com.dayforge.ui.metrics.SavedMetricSubmission(listOf(MetricValueInput(7, 12.5, "original")), true)

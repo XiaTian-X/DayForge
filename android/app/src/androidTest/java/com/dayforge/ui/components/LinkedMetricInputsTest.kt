@@ -1,6 +1,12 @@
 package com.dayforge.ui.components
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.ui.metrics.SavedMetricSubmission
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -31,10 +37,51 @@ class LinkedMetricInputsTest {
         val edited = restored.copy(inputValue = linkedMetricEdit(restored.inputValue + "0", 0))
         assertEquals("-1.5E-30", edited.inputValue)
         val spaced = linkedMetricEdit("  -12.75  ", 0)
-        assertEquals("  -12.75  ", spaced)
+        assertEquals("  -12  ", spaced)
         val actual = LinkedMetricInputs.validate(listOf(field(1, complete), edited, field(3, spaced))).submission
         assertEquals(listOf(MetricValueInput(1, 100.0), MetricValueInput(2, -1.5E-30, "retained note"),
-            MetricValueInput(3, -12.75)), actual)
+            MetricValueInput(3, -12.0)), actual)
+    }
+
+    @Test fun ordinaryDecimalPrecisionUsesTheSignedNumberInsideItsOriginalWhitespace() {
+        for ((raw, expected) in listOf("-12.75" to "-12", " -12.75 " to " -12 ",
+            " +12.75 " to " +12 ", "+.5" to "+0", " -.5 " to " -0 ", " -0.0 " to " -0 ",
+            " +1.25E-4 " to " +1.25E-4 ")) {
+            assertEquals(raw, expected, linkedMetricEdit(raw, 0))
+        }
+        assertEquals("  +12.34  ", linkedMetricEdit("  +12.349  ", 2))
+        assertEquals(-12.75, LinkedMetricInputs.validate(listOf(field(1, " -12.75 "))).submission!!.single().value, 0.0)
+    }
+
+    @Test fun anInFlightOrSavedOwnerPreventsFreshDraftFlushAndAnOwnershipChangePreventsRecording() = runBlocking {
+        for (phase in MetricSubmissionPhase.entries) {
+            val progress = MutableStateFlow<MetricSubmissionPhase?>(phase)
+            withEditableLinkedMetricDraft(progress, { fail("Existing owner must not flush") }, { fail("Unexpected record") })
+            progress.value = null
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var records = 0
+            val attempt = async(start = CoroutineStart.UNDISPATCHED) {
+                withEditableLinkedMetricDraft(progress, { entered.complete(Unit); release.await() }, { records++ })
+            }
+            try { entered.await(); progress.value = phase } finally { release.complete(Unit) }
+            attempt.await()
+            assertEquals(phase.name, 0, records)
+        }
+        var records = 0
+        withEditableLinkedMetricDraft(null, {}, { records++ })
+        assertEquals(1, records)
+    }
+
+    @Test fun savedContinuationRequiresAnAvailableOriginalAndAUserControlledPhase() {
+        val saved = SavedMetricSubmission(listOf(MetricValueInput(1, 3.0)), false)
+        val another = SavedMetricSubmission(saved.values, saved.neverAskAgain)
+        for (phase in listOf(null) + MetricSubmissionPhase.entries) {
+            val allowed = phase == MetricSubmissionPhase.SAVED_PENDING || phase == MetricSubmissionPhase.DELIVERED
+            assertEquals(allowed, canContinueLinkedMetrics(phase, saved) { saved })
+            assertFalse(canContinueLinkedMetrics(phase, saved) { another })
+            assertFalse(canContinueLinkedMetrics(phase, saved) { null })
+        }
     }
 
     @Test fun truncatingALeadingDotFractionToZeroNeverDropsTheFieldOrSign() {

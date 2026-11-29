@@ -21,6 +21,8 @@ DayForge 在已登录且有权限的设备上通过 Room/SQLite 保存日常操�
 
 取消、真实事务结束异常或进程终止时保留未知结果。恢复按原命令身份检查持久回执、效果、outbox 与依赖，禁止把超时当作回滚或以新命令重复写入。关闭必要提示表示稍后处理。只有完整证据确认已保存计数的后续处理因合法变化失去资格，用户明确要求结束且提交前复核通过，才可结束该后续处理。保留原事实；证据缺失、损坏和未知提交继续走恢复。独立指标命令的显式结束另须符合其准备状态及完整无效果证明。[命令存储](../../android/app/src/main/java/com/dayforge/data/repository/CountCommandStore.kt) · [恢复流程](../../android/app/src/main/java/com/dayforge/domain/service/CountCommandRecoveryWorkflow.kt)
 
+关联指标允许留空。只要任一已填写的数值仍不完整或超出有限数值范围，表单就标出该字段，保留草稿并等待修正。确认前以一次点击时的输入核对全部数值，同时捕获对应备注和“不再询问”的选择。用户仍可显式跳过。已保存但待交付的指标从原提交继续，原提交的展示信息缺失时保留“稍后处理”。[关联指标表单](../../android/app/src/main/java/com/dayforge/ui/components/PostCheckInDialog.kt)
+
 ## 哪些结果可以复用
 
 持久根和成员目录绑定数据身份、验证规则及覆盖范围。计数计算块按对象、轮次与业务日所属月份组织；已封存块可重用原结果，活跃块可从上次已提交的结果推进。撤销、回填、跨日变化、同步后继和删除可能影响多个块。成员存在、应当缺席的成员、来源关系及原始字节内容都属于相应证明范围。正式写入、后台合并与恢复应维护相关依赖，或撤销资格并由完整验证重新建立。没有已维护证据的业务路径继续原验证。[可信内核](../../android/app/src/main/java/com/dayforge/data/repository/CountTrustKernel.kt) · [计算块](../../android/app/src/main/java/com/dayforge/data/history/CountCalculationBlocks.kt)

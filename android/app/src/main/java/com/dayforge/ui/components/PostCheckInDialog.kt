@@ -151,8 +151,10 @@ fun PostCheckInDialog(
         onDismissRequest = {
             if (!showContent) requireNotNull(presentation).onWaitingDismiss()
             else submit {
-                if (!savedNow()) onDraftChange(inputStates.map { it.value })
-                onDismiss()
+                if (savedPhase) {
+                    if (canLeaveSavedLinkedMetrics(submissionProgress?.value)) onDismiss()
+                } else withEditableLinkedMetricDraft(submissionProgress,
+                    flush = { onDraftChange(inputStates.map { it.value }) }, action = { onDismiss() })
             }
         },
         title = {
@@ -204,6 +206,7 @@ fun PostCheckInDialog(
                             previous?.cancel()
                             draftJob = scope.launch {
                                 previous?.join()
+                                if (submissionProgress?.value != null) return@launch
                                 try {
                                     onDraftChange(draft)
                                 } catch (error: Exception) {
@@ -227,8 +230,8 @@ fun PostCheckInDialog(
 
                 onRefreshMetadata?.let { refresh ->
                     TextButton(onClick = { submit {
-                        onDraftChange(inputStates.map { it.value })
-                        refresh()
+                        withEditableLinkedMetricDraft(submissionProgress,
+                            flush = { onDraftChange(inputStates.map { it.value }) }, action = refresh)
                     } }, enabled = !processing && !savedPhase) { Text(stringResource(R.string.once_refresh_metrics)) }
                 }
 
@@ -263,22 +266,21 @@ fun PostCheckInDialog(
                 enabled = !processing && if (savedPhase) saved != null && onContinue != null
                     else validation?.submission != null,
                 onClick = click@ {
-                    if (savedPhase || savedNow()) {
+                    if (savedPhase) {
                         val continuation = onContinue ?: return@click
-                        if (!savedNow() || savedSubmission?.invoke() == null) return@click
-                        submit {
-                            // Draining a draft can suspend; recheck the saved presentation before handing off.
-                            if (savedNow() && savedSubmission.invoke() != null) continuation()
-                        }
+                        fun canContinue() = canContinueLinkedMetrics(submissionProgress?.value, saved, savedSubmission)
+                        if (!canContinue()) return@click
+                        submit { if (canContinue()) continuation() }
                         return@click
                     }
+                    if (submissionProgress?.value != null) return@click
                     val draft = inputStates.map { it.value }
                     val values = LinkedMetricInputs.validate(draft).submission ?: return@click
                     val capturedNeverAskAgain = neverAskAgain
                     submit {
                         // Flush the draft and submit the values and choice captured by the same click.
-                        onDraftChange(draft)
-                        onRecord(values, capturedNeverAskAgain)
+                        withEditableLinkedMetricDraft(submissionProgress, flush = { onDraftChange(draft) },
+                            action = { onRecord(values, capturedNeverAskAgain) })
                     }
                 }
             ) {
@@ -307,8 +309,12 @@ fun PostCheckInDialog(
             } else TextButton(
                 enabled = !processing,
                 onClick = {
-                    if (savedNow()) submit { onDismiss() }
-                    else submit { onSkip(neverAskAgain) }
+                    val choice = neverAskAgain
+                    submit {
+                        if (savedPhase) {
+                            if (canLeaveSavedLinkedMetrics(submissionProgress?.value)) onDismiss()
+                        } else if (submissionProgress?.value == null) onSkip(choice)
+                    }
                 }
             ) {
                 Text(stringResource(if (savedPhase) R.string.metric_submission_later else R.string.post_checkin_skip))
