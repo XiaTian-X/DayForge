@@ -10,11 +10,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.dayforge.R
-import com.dayforge.util.NumericInputUtils
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
@@ -143,6 +144,8 @@ fun PostCheckInDialog(
         }
     }
 
+    val validation = if (showContent && !savedPhase) LinkedMetricInputs.validate(inputStates.map { it.value }) else null
+
     AlertDialog(
         modifier = modifier,
         onDismissRequest = {
@@ -182,15 +185,19 @@ fun PostCheckInDialog(
                 // Inline input for each metric (D-17)
                 if (!savedPhase || saved != null) linkedMetrics.forEachIndexed { index, info ->
                     val state = inputStates[index]
+                    val invalid = validation?.invalidIds?.contains(info.metricId) == true
+                    val inputError = if (invalid) stringResource(R.string.metric_input_error_invalid_number) else null
 
                     OutlinedTextField(
+                        isError = invalid,
+                        supportingText = inputError?.let { { Text(it) } },
                         enabled = !processing && !savedPhase,
                         value = if (savedPhase) saved?.values?.singleOrNull { it.metricId == info.metricId }?.value?.toString().orEmpty()
                             else state.value.inputValue,
                         onValueChange = input@ { newValue ->
                             if (busyNow() || savedNow()) return@input
                             state.value = state.value.copy(
-                                inputValue = NumericInputUtils.filterNumericInput(newValue, state.value.decimalPlaces)
+                                inputValue = linkedMetricEdit(newValue, state.value.decimalPlaces)
                             )
                             val draft = inputStates.map { it.value }
                             val previous = draftJob
@@ -212,6 +219,7 @@ fun PostCheckInDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 4.dp)
+                            .semantics { if (inputError != null) error(inputError) }
                     )
                 }
 
@@ -253,27 +261,24 @@ fun PostCheckInDialog(
         confirmButton = {
             if (showContent) Button(
                 enabled = !processing && if (savedPhase) saved != null && onContinue != null
-                    else inputStates.any { NumericInputUtils.parseFiniteDouble(it.value.inputValue) != null },
+                    else validation?.submission != null,
                 onClick = click@ {
-                    if (savedNow()) {
+                    if (savedPhase || savedNow()) {
                         val continuation = onContinue ?: return@click
-                        submit { continuation() }
+                        if (!savedNow() || savedSubmission?.invoke() == null) return@click
+                        submit {
+                            // Draining a draft can suspend; recheck the saved presentation before handing off.
+                            if (savedNow() && savedSubmission.invoke() != null) continuation()
+                        }
                         return@click
                     }
-                    val values = inputStates.mapNotNull { state ->
-                        NumericInputUtils.parseFiniteDouble(state.value.inputValue)?.let { value ->
-                            MetricValueInput(
-                                metricId = state.value.metricId,
-                                value = value,
-                                note = state.value.note
-                            )
-                        }
-                    }
+                    val draft = inputStates.map { it.value }
+                    val values = LinkedMetricInputs.validate(draft).submission ?: return@click
+                    val capturedNeverAskAgain = neverAskAgain
                     submit {
-                        // Flush exact visible text before submission; cancelled superseded drafts
-                        // cannot trail the final write. Durable identities/time remain repository-owned.
-                        onDraftChange(inputStates.map { it.value })
-                        onRecord(values, neverAskAgain)
+                        // Flush the draft and submit the values and choice captured by the same click.
+                        onDraftChange(draft)
+                        onRecord(values, capturedNeverAskAgain)
                     }
                 }
             ) {

@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -77,6 +78,41 @@ class PostCheckInDialogTest {
         compose.runOnIdle { assertEquals(listOf(MetricValueInput(7, 68.5)) to true, result) }
     }
 
+    @Test fun invalidNonblankMetricKeepsTheWholePromptEditableUntilCorrected() {
+        val recorded = mutableListOf<List<MetricValueInput>>()
+        var dismissed = false
+        compose.setContent { MaterialTheme {
+            PostCheckInDialog("Walk", metrics, { values, _ -> recorded += values }, { fail("Unexpected skip") },
+                { dismissed = true })
+        } }
+        val weight = compose.onNodeWithText("Weight (kg)")
+        val steps = compose.onNodeWithText("Steps (steps)")
+        val record = compose.onNodeWithText(compose.activity.getString(R.string.post_checkin_record))
+        weight.performTextInput("0")
+        record.assertIsEnabled()
+        val click = requireNotNull(record.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        val change = requireNotNull(steps.fetchSemanticsNode().config[SemanticsActions.SetText].action)
+        compose.runOnIdle {
+            assertTrue(change(AnnotatedString("-")))
+            click() // Tap the previously enabled control before recomposition can disable it.
+        }
+        record.assertIsNotEnabled()
+        steps.assertTextContains("-").assertIsEnabled()
+        val error = compose.activity.getString(R.string.metric_input_error_invalid_number)
+        steps.assert(SemanticsMatcher.expectValue(SemanticsProperties.Error, error))
+        compose.onNodeWithText(error, useUnmergedTree = true).assertIsDisplayed()
+        compose.runOnIdle { assertTrue(recorded.isEmpty()); assertFalse(dismissed) }
+        steps.performTextReplacement("-2e")
+        record.assertIsNotEnabled()
+        steps.performTextReplacement("-2e0")
+        steps.assertTextContains("-2e0")
+        record.assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(listOf(MetricValueInput(7, 0.0), MetricValueInput(9, -2.0))), recorded)
+            assertFalse(dismissed)
+        }
+    }
+
     @Test fun skip_preserves_checkbox_choice_and_never_records_typed_values() {
         var recorded = false
         var skipped: Boolean? = null
@@ -84,6 +120,8 @@ class PostCheckInDialogTest {
             PostCheckInDialog("Walk", metrics, { _, _ -> recorded = true }, { skipped = it }, {})
         } } }
         compose.onNodeWithText("Weight (kg)").performTextInput("68.5")
+        compose.onNodeWithText("Steps (steps)").performTextReplacement("-")
+        compose.onNodeWithText(compose.activity.getString(R.string.post_checkin_record)).assertIsNotEnabled()
         compose.onNode(isToggleable()).performClick()
         compose.onNodeWithText(compose.activity.getString(R.string.post_checkin_skip)).performClick()
         compose.runOnIdle { assertEquals(true, skipped); assertFalse(recorded) }
@@ -297,7 +335,7 @@ class PostCheckInDialogTest {
                 onRecord = { _, _ -> fail("Saved values cannot be recorded again") },
                 onSkip = { fail("Later cannot skip/acknowledge the original pending command") },
                 onDismiss = { dismissed++ },
-                initialInputs = mapOf(7L to ("999" to "new draft")),
+                initialInputs = mapOf(7L to ("999" to "new draft"), 9L to ("-" to "unfinished draft")),
                 onDraftChange = { fail("Continuation/close cannot flush a new draft") },
                 submissionProgress = phases, savedSubmission = { saved },
                 onContinue = { continued++; release.await() })
@@ -336,7 +374,13 @@ class PostCheckInDialogTest {
             InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             compose.runOnIdle { assertEquals(0, dismissed) }
         }
-        compose.runOnIdle { phases.value = MetricSubmissionPhase.SAVED_PENDING; available = false }
+        compose.runOnIdle { phases.value = MetricSubmissionPhase.SAVED_PENDING }
+        val resume = compose.onNodeWithText(compose.activity.getString(R.string.metric_submission_continue)).assertIsEnabled()
+        val staleResume = requireNotNull(resume.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+        compose.runOnIdle {
+            available = false
+            staleResume() // An old enabled callback cannot deliver a missing saved submission.
+        }
         compose.onNodeWithText(compose.activity.getString(R.string.metric_submission_saved_input_missing)).assertIsDisplayed()
         compose.onNodeWithText(compose.activity.getString(R.string.metric_submission_continue)).assertIsNotEnabled()
         compose.onAllNodes(hasSetTextAction(), useUnmergedTree = true).assertCountEquals(0)
