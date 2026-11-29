@@ -1,6 +1,9 @@
 package com.dayforge.data.local
 
+import android.app.KeyguardManager
 import android.content.Context
+import android.os.PowerManager
+import android.view.WindowManager
 import android.database.Cursor
 import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
@@ -93,6 +96,7 @@ abstract class RetainedSessionJourneyFixture {
     private val models = ViewModelStore()
     private val modelOwners = mutableListOf<ViewModel>()
     private var activity: ActivityScenario<ComponentActivity>? = null
+    private var windowPrepared = false
     private var consumersClosed = false
     private var closeFailure: Throwable? = null
     private var originalRows: JsonElement? = null
@@ -313,11 +317,34 @@ abstract class RetainedSessionJourneyFixture {
         assertTrue(published)
     }
 
+    /** Keep the same test window visible through the data preparation leading up to its first real input. */
+    protected fun prepareInteractiveJourneyWindow() {
+        check(activity == null)
+        val power = requireNotNull(app.getSystemService(PowerManager::class.java))
+        val keyguard = requireNotNull(app.getSystemService(KeyguardManager::class.java))
+        check(power.isInteractive && !keyguard.isKeyguardLocked) { "Journey UI requires an awake, unlocked device" }
+        val scenario = ActivityScenario.launch(ComponentActivity::class.java)
+        activity = scenario
+        scenario.onActivity {
+            it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            check(power.isInteractive && !keyguard.isKeyguardLocked) { "Journey UI lost its interactive window" }
+        }
+        windowPrepared = true
+    }
+
+    private fun takeJourneyWindow(): ActivityScenario<ComponentActivity> {
+        if (windowPrepared) {
+            windowPrepared = false
+            return requireNotNull(activity)
+        }
+        check(activity == null)
+        return ActivityScenario.launch(ComponentActivity::class.java).also { activity = it }
+    }
+
     internal fun showLinkedPrompt(frame: DatabaseEpochValue<LinkedMetricPromptState?>): CompletableDeferred<Boolean> {
         val state = requireNotNull(frame.value)
-        check(activity == null)
         val submitted = CompletableDeferred<Boolean>()
-        activity = ActivityScenario.launch(ComponentActivity::class.java).also { scenario -> scenario.onActivity {
+        takeJourneyWindow().onActivity {
             it.setContent { MaterialTheme {
                 PostCheckInDialog(state.habitName, state.linkedMetrics,
                     onRecord = { values, neverAsk ->
@@ -333,10 +360,10 @@ abstract class RetainedSessionJourneyFixture {
                     onDismiss = { error("Unexpected dismissal in fixed linked submission") },
                     promptIdentity = requireNotNull(state.habitPrompt?.command).reference.commandId)
             } }
-        } }
+        }
         compose.waitUntil(45_000) {
             compose.onAllNodes(hasText(app.getString(R.string.post_checkin_record)) and hasClickAction() and hasAnyAncestor(isDialog()))
-                .fetchSemanticsNodes().size == 1
+                .fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
         }
         return submitted
     }
@@ -347,10 +374,9 @@ abstract class RetainedSessionJourneyFixture {
                 models.put("retained-recovery-${modelOwners.size}", it); modelOwners += it
             }
         }
-        check(activity == null)
-        activity = ActivityScenario.launch(ComponentActivity::class.java).also { scenario -> scenario.onActivity {
+        takeJourneyWindow().onActivity {
             it.setContent { MaterialTheme { CountCommandRecoveryPanel(model) } }
-        } }
+        }
         compose.onNodeWithText(app.getString(R.string.count_recovery_open)).performClick()
         compose.waitUntil(45_000) { model.frames.value != null && !model.busy.value }
         assertFalse(model.failed.value)

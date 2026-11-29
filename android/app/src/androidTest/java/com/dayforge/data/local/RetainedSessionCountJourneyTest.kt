@@ -33,6 +33,7 @@ import org.junit.runner.RunWith
 @HiltAndroidTest @UninstallModules(DatabaseModule::class) @RunWith(AndroidJUnit4::class)
 class RetainedSessionCountJourneyTest : RetainedSessionJourneyFixture() {
     @Test(timeout = 150_000) fun missingGenerationAndOldRawCountReachSharedDisplayRequiredPromptAndChildDelivery() = auth.ownedTest {
+        prepareInteractiveJourneyWindow()
         historical(); readyAndEnroll()
         val originalGeneration = generation()
         val objects = legacyObjects()
@@ -83,6 +84,7 @@ class RetainedSessionCountJourneyTest : RetainedSessionJourneyFixture() {
     }
 
     @Test(timeout = 150_000) fun failedMetadataAdmitsNoBusinessThenExplicitRetrySavesAndRecoversOneIndependentMetric() = auth.ownedTest {
+        prepareInteractiveJourneyWindow()
         historical(); readyAndEnroll(failFirstMetadata = true)
         val objects = legacyObjects(); val selected = objects.metrics.first()
         val baselineOutbox = captureOutbox()
