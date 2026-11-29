@@ -353,7 +353,7 @@ class DualPrivateDeviceBinding(unittest.TestCase):
 
     def test_api27_prerequisite_and_actual_device_proof_bind_exact_admitted_b(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory); item, sources, artifacts = self.ordinary(root)
+            root = Path(directory).resolve(); item, sources, artifacts = self.ordinary(root)
             result = D.validate_ordinary(root, item, sources, artifacts, api27_serial=SYNTHETIC_SERIALS["B"])
             self.assertEqual(identity(501), result["run"])
             for wrong in (SYNTHETIC_SERIALS["A"], "other-synthetic-B"):
@@ -369,7 +369,7 @@ class DualPrivateDeviceBinding(unittest.TestCase):
 
     def test_fake_runtime_uses_admitted_serial_in_command_and_failure_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory); serials = {"B": "runtime-synthetic-B", "A": "runtime-synthetic-A"}
+            root = Path(directory).resolve(); serials = {"B": "runtime-synthetic-B", "A": "runtime-synthetic-A"}
             body = self.body(serials); args = self.args(root, body)
             fake = D.subprocess.CompletedProcess([], 0, b"offline\n", b"")
             with mock.patch.object(D, "load_admission", return_value=(body, {})), \
@@ -384,6 +384,21 @@ class DualPrivateDeviceBinding(unittest.TestCase):
             self.assertEqual(serials, plan["serials"]); self.assertEqual(serials, result["serials"])
             self.assertEqual(serials["A"], command["argv"][2]); self.assertFalse(result["success"])
             self.assertEqual({"A": "not_acquired", "B": "not_acquired"}, result["cleanup"])
+
+    def test_linked_report_parent_is_refused_before_any_device_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            body = self.body(dict(SYNTHETIC_SERIALS)); args = self.args(root, body)
+            reports = args.output.parent
+            reports.mkdir(parents=True)
+            (reports / "real").mkdir()
+            (reports / "linked").symlink_to(reports / "real", target_is_directory=True)
+            args.output = reports / "linked" / "run"
+            with mock.patch.object(D, "load_admission", return_value=(body, {})), \
+                 mock.patch.object(D, "check_global_arguments"), mock.patch.object(D, "Device") as device:
+                with self.assertRaisesRegex(D.P.Failed, "Linked report parent"): D.run(args)
+                device.assert_not_called()
+            self.assertFalse((reports / "real" / "run").exists())
 
     def test_device_argument_and_pid_record_use_the_same_explicit_binding(self):
         class Process:
