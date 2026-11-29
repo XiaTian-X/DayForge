@@ -304,8 +304,8 @@ class EditMetricViewModel internal constructor(
                     val updatedMetric = existingMetric.copy(name = trimmedName,
                         description = currentState.description.trim(), unit = currentState.unit,
                         decimalPlaces = currentState.decimalPlaces, aggregationType = currentState.aggregationType,
-                        targetDirection = currentState.targetDirection, targetValue = currentState.targetValueInput.toDoubleOrNull(),
-                        targetValueUpper = currentState.targetValueUpperInput.toDoubleOrNull(), iconResId = currentState.iconResId,
+                        targetDirection = currentState.targetDirection, targetValue = NumericInputUtils.parseFiniteDouble(currentState.targetValueInput),
+                        targetValueUpper = NumericInputUtils.parseFiniteDouble(currentState.targetValueUpperInput), iconResId = currentState.iconResId,
                         appearance = currentState.appearance, colorHex = currentState.colorHex, isActive = currentState.isActive,
                         updatedAt = System.currentTimeMillis())
                     metricRepository.updateMetric(updatedMetric, currentState.editAuthority)

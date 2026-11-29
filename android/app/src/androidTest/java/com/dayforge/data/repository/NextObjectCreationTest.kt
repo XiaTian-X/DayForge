@@ -258,7 +258,7 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
         assertNull(db.metricDao().getMetricByName("New metric"))
         withContext(Dispatchers.Main) {
             model.updateAggregationType("sum"); model.updateDecimalPlaces(2); model.updateTargetDirection("range")
-            model.updateTargetValueInput("1.25"); model.updateTargetValueUpperInput("9.75")
+            model.updateTargetValueInput("\u00a01.25\u00a0"); model.updateTargetValueUpperInput("9.75")
             model.toggleHabitSelection(habit.id); model.updateAppearance(appearance("metric.weight")); model.saveMetric()
         }
         val state = withTimeout(5000) { model.uiState.first { it.savedMetricId != null || it.errorMessage != null } }
