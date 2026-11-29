@@ -21,7 +21,11 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
+import com.dayforge.data.local.DatabaseEpochGraph
 import com.dayforge.data.local.DatabaseEpochValue
+import com.dayforge.data.repository.CountTrustKernel
+import com.dayforge.data.repository.NextReplicaStorageProof
+import com.dayforge.data.local.PhysicalDatabaseMainProof
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.data.local.PhysicalDatabaseEpochFixture
 import com.dayforge.data.local.PreferencesManager
@@ -40,6 +44,7 @@ import javax.inject.Inject
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.junit.After
 import org.junit.Assert.*
@@ -124,6 +129,31 @@ class MetricOwnerPhysicalSourceTest {
     }
     private fun selection(id: Long) = runBlocking { epochs.metricSelection(id) }
     private fun proof() = runBlocking { epochs.exactMain() }
+    private suspend fun fullMain(graph: DatabaseEpochGraph) = graph.database.withTransaction {
+        val snapshot = NextReplicaStorageProof(graph.database).readInTransaction()
+        PhysicalDatabaseMainProof(snapshot.contents, snapshot.hash)
+    }
+
+    /** The next UI action starts with the current proof installed. Verify its account-bound
+     * seal, native control generation, and every reachable node/value in the owning transaction. */
+    private suspend fun preparedMetricProof(source: DatabaseObjectSelection, verifyRead: suspend (DatabaseEpochGraph) -> Unit) =
+        epochs.host.withSourceGraph(source.publication) { graph ->
+            verifyRead(graph)
+            epochs.sessions.exclusive {
+                val access = requireNotNull(epochs.tokens.localCoreWriteAccess())
+                graph.database.withTransaction {
+                    CountTrustKernel(graph.database, epochs.tokens, epochs.sessions).withOpen(access) { context ->
+                        val authenticated = requireNotNull(context)
+                        assertEquals(access, authenticated.access)
+                        authenticated.index.verifyContents()
+                    }
+                    assertEquals(access, epochs.tokens.localCoreWriteAccess())
+                    assertTrue(source.publication.isCurrentInMemory())
+                    fullMain(graph)
+                }
+            }
+        }
+
     private fun awaitDetail(model: MetricDetailViewModel, uuid: String) {
         compose.waitUntil(10_000) { model.uiState.value.let { !it.isLoading && !it.sourceExpired && it.metric?.uuid == uuid } }
         assertNull("A fresh source must not retain the initial unbound-frame error", model.uiState.value.errorMessage)
@@ -355,23 +385,43 @@ class MetricOwnerPhysicalSourceTest {
     }
 
     @Test fun selectedHabitNumericReuseIsRejectedByActualRepositoryUuidGuard() {
-        val row = oldMetric(); val source = selection(row.id); val model = detail(row.id)
+        val row = oldMetric(); val source = selection(row.id)
         val oldHabit = HabitEntity(id = 73L, name = "Original choice", habitType = HabitType.CHECK_IN,
             iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily,
             uuid = "ac492000-0000-4000-8000-000000000001")
-        runBlocking { epochs.current { graph -> graph.database.withTransaction { graph.habitDao.insert(oldHabit) } } }
+        val replacement = oldHabit.copy(name = "Replacement choice", uuid = "ac492000-0000-4000-8000-000000000002")
+        // Exercise the same production UUID guard while the directory is dirty and no detail reader exists.
+        runBlocking { epochs.host.withSourceGraph(source.publication) { graph ->
+            graph.database.withTransaction { graph.habitDao.insert(replacement) }
+            val previous = graph.metricDetailSourceReader.availableHabits(source).single { it.id == oldHabit.id }
+            assertEquals(replacement, previous)
+            graph.database.withTransaction { graph.habitDao.delete(previous); graph.habitDao.insert(oldHabit) }
+            graph.database.openHelper.readableDatabase.query("SELECT dirty FROM count_trust_control WHERE id=1").use {
+                assertTrue(it.moveToFirst()); assertEquals(1, it.getInt(0)); assertFalse(it.moveToNext())
+            }
+            val dirty = fullMain(graph)
+            val denied = runCatching {
+                graph.metricRepository.linkHabits(row, setOf(previous.id), expectedHabitUuids = mapOf(previous.id to previous.uuid))
+            }.exceptionOrNull()
+            assertEquals("OBJECT_WRITE_LINK_CHANGED", denied?.message)
+            assertEquals(dirty, fullMain(graph))
+        } }
+        val model = detail(row.id)
         compose.runOnIdle { model.resumeReads(source) }; awaitDetail(model, row.uuid)
         compose.runOnIdle { model.showLinkHabitDialog(model.uiState.value) }
         compose.waitUntil(10_000) { model.uiState.value.showLinkHabit && !model.uiState.value.isMutating }
         compose.runOnIdle { model.toggleHabitSelection(oldHabit.id, model.uiState.value) }
         val originalChoice = model.uiState.value
         assertEquals(oldHabit.uuid, originalChoice.availableHabits.single().uuid)
-        val replacement = oldHabit.copy(name = "Replacement choice", uuid = "ac492000-0000-4000-8000-000000000002")
         runBlocking { epochs.current { graph -> graph.database.withTransaction {
             graph.habitDao.delete(oldHabit); graph.habitDao.insert(replacement)
         } } }
         assertTrue(source.publication.isCurrentInMemory())
-        val before = proof()
+        val before = runBlocking { preparedMetricProof(source) { graph ->
+            val current = graph.metricDetailSourceReader.observe(source).first()
+            assertEquals(row, current.metric); assertTrue(current.links.isEmpty())
+            assertEquals(replacement, graph.metricDetailSourceReader.availableHabits(source).single { it.id == oldHabit.id })
+        } }
         invokeAndJoinNewChildren(model, immediately = { assertTrue(model.uiState.value.isMutating) }) {
             model.clearError(); assertNull(model.uiState.value.errorMessage)
             model.linkSelectedHabits(originalChoice)
@@ -418,16 +468,24 @@ class MetricOwnerPhysicalSourceTest {
             }
         } finally { release.complete(Unit); withTimeout(5_000) { barrier.join() } }
         compose.waitUntil(10_000) { !model.uiState.value.isRecording }
-        epochs.current { graph ->
+        val accepted = epochs.current { graph ->
             val log = graph.metricLogDao.getAllLogsForMetric(row.id).single()
             assertEquals(4.0, log.value, 0.0); assertEquals("accepted before hide", log.note)
             assertEquals(1, graph.database.syncOutboxDao().getAll().count {
                 it.recordType == "metric_log" && it.entityUuid == log.uuid
             })
+            log
         }
-        val committed = proof()
+        // The screen still has its readers paused. First qualify the new committed observation
+        // independently; re-showing the editor must leave that entire physical image unchanged.
+        val committed = preparedMetricProof(source) { graph ->
+            val current = graph.metricDetailSourceReader.observe(source).first()
+            assertEquals(row, current.metric); assertEquals(accepted, current.latest)
+            assertEquals(listOf(accepted), current.logs)
+        }
         compose.runOnIdle { model.resumeReads(source) }; awaitDetail(model, row.uuid)
         compose.waitUntil(10_000) { model.uiState.value.logs.size == 1 }
+        assertEquals(accepted, model.uiState.value.logs.single())
         assertEquals(committed, proof())
     }
 
@@ -506,9 +564,10 @@ class MetricOwnerPhysicalSourceTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         auxiliary += requireNotNull(scope.coroutineContext[Job])
         var held = false
+        val oldResumed = CompletableDeferred<Unit>()
         val source = epochs.host.observe { graph -> graph.metricOverviewProvider.observe() }.map { frame ->
             if (!held && frame.value.any { it.metric.uuid == old.uuid }) {
-                held = true; captured.complete(Unit); release.await()
+                held = true; captured.complete(Unit); release.await(); oldResumed.complete(Unit)
             }
             DatabaseEpochValue(frame.value.map { it.metric.uuid }, frame.publication)
         }
@@ -516,7 +575,15 @@ class MetricOwnerPhysicalSourceTest {
         withTimeout(10_000) { captured.await() }
         val fresh = replacement(); val seen = mutableListOf<List<String>>()
         val collector = scope.launch { state.collect { seen += it } }; auxiliary += collector
-        val before = proof(); release.complete(Unit)
+        val currentSource = selection(fresh.id)
+        val before = preparedMetricProof(currentSource) { graph ->
+            val visible = graph.metricOverviewProvider.observe().first().single()
+            assertEquals(fresh.uuid, currentSource.uuid); assertEquals(fresh, visible.metric)
+            assertNull(visible.latestValue); assertTrue(visible.logs.isEmpty())
+        }
+        assertFalse(oldResumed.isCompleted)
+        release.complete(Unit)
+        withTimeout(10_000) { oldResumed.await() }
         compose.waitUntil(10_000) { state.value == listOf(fresh.uuid) }
         withContext(Dispatchers.Main.immediate) { assertTrue(seen.none { old.uuid in it }) }
         assertEquals(before, proof())
