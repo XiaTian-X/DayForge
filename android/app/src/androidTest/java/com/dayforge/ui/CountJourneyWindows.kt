@@ -68,8 +68,7 @@ internal class CountJourneyWindows(private val directory: File, private val insp
         val busyBefore: Boolean, val busyAfter: Boolean, val window: Int, val rawX: Float, val rawY: Float, val handled: Boolean)
     private val inputCallbacks = IdentityHashMap<Window, Pair<Window.Callback, Window.Callback>>()
     private val dispatched = arrayListOf<Dispatch>()
-    private val pointerAttempts = mutableListOf<JourneyPointerAttempt>()
-    @Volatile private var awaitingPointer: JourneyPointerAttempt? = null
+    private val pointerInput = JourneyWindowInput()
     /** Installed before setContent/first input. Transparent original Window dispatch, never
      * consumes an event or invokes a Compose callback; timestamps describe actual delivery. */
     fun observeInput(window: Window, busy: () -> Boolean) {
@@ -81,15 +80,8 @@ internal class CountJourneyWindows(private val directory: File, private val insp
                 val entered = SystemClock.elapsedRealtimeNanos(); val before = busy()
                 val rawX = event.rawX; val rawY = event.rawY
                 val windowId = System.identityHashCode(window.decorView)
-                val attempt = awaitingPointer?.takeIf { it.downTime == event.downTime }
-                val matches = attempt?.matches(windowId, event) == true
-                val handled = original.dispatchTouchEvent(event)
+                val handled = pointerInput.observe(windowId, event) { original.dispatchTouchEvent(event) }
                 val returned = SystemClock.elapsedRealtimeNanos()
-                attempt?.let {
-                    it.receipt = JourneyPointerAttempt.Receipt(entered, returned, handled, windowId, event.actionMasked,
-                        event.eventTime, rawX, rawY, event.source, event.deviceId, event.getToolType(0), event.getPointerId(0))
-                    if (matches) it.matchingReceipts++
-                }
                 dispatched += Dispatch(event.downTime, event.actionMasked, entered, returned,
                     before, busy(), System.identityHashCode(window.decorView), rawX, rawY, handled)
                 return handled
@@ -495,24 +487,8 @@ internal class CountJourneyWindows(private val directory: File, private val insp
         }
     }
 
-    /** One attempt per sample. Retain both injection and original callback times, including partial gestures. */
-    fun <T> withPointer(windowId: Int, down: MotionEvent, label: String, body: ((MotionEvent) -> Unit) -> T): T {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        fun send(event: MotionEvent): Boolean {
-            check(awaitingPointer == null)
-            val observation = JourneyPointerAttempt(windowId, label, event)
-            pointerAttempts.add(observation)
-            awaitingPointer = observation
-            try {
-                instrumentation.sendPointerSync(event)
-                observation.injectionReturnedAt = SystemClock.elapsedRealtimeNanos()
-                return observation.matchingReceipts == 1
-            } finally { awaitingPointer = null }
-        }
-        return dispatchJourneyPointer(down, label, ::send, { cancel ->
-            check(send(cancel)) { "Original window did not confirm cancellation" }
-        }, body)
-    }
+    fun <T> withPointer(windowId: Int, down: MotionEvent, label: String, body: ((MotionEvent) -> Unit) -> T): T =
+        pointerInput.gesture(windowId, down, label, body)
 
     /** A second actual input at the original coordinates may be ignored by the disabled
      * button. Do not invoke its callback or simulate a successful queued command. */
@@ -539,8 +515,8 @@ internal class CountJourneyWindows(private val directory: File, private val insp
             if (window.callback === callbacks.second) window.callback = callbacks.first
         }
         inputCallbacks.clear()
-        if (pointerAttempts.isNotEmpty()) File(directory, "original-window-input.json").writeText(
-            JsonArray(pointerAttempts.map { attempt -> buildJsonObject {
+        if (pointerInput.attempts.isNotEmpty()) File(directory, "original-window-input.json").writeText(
+            JsonArray(pointerInput.attempts.map { attempt -> buildJsonObject {
                 put("gesture", attempt.label); put("window", attempt.window); put("action", attempt.action)
                 put("device_id", -1); put("source", android.view.InputDevice.SOURCE_TOUCHSCREEN)
                 put("tool_type", MotionEvent.TOOL_TYPE_FINGER); put("pointer_id", 0)

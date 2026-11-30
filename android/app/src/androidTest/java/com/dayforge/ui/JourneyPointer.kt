@@ -6,6 +6,7 @@ import android.util.Log
 import android.view.Display
 import android.view.InputDevice
 import android.view.MotionEvent
+import androidx.test.platform.app.InstrumentationRegistry
 
 /** Model the same virtual finger for every sample, including its terminal event. */
 internal fun journeyFinger(downTime: Long, action: Int, x: Float, y: Float): MotionEvent {
@@ -46,6 +47,44 @@ internal class JourneyPointerAttempt(val window: Int, val label: String, event: 
                 actual.getHistoricalX(i) + (actual.rawX - actual.x),
                 actual.getHistoricalY(i) + (actual.rawY - actual.y))
         }
+    }
+}
+
+/** Both screen fixtures forward their original callbacks and require the same UID-targeted receipts. */
+internal class JourneyWindowInput {
+    val attempts = mutableListOf<JourneyPointerAttempt>()
+    @Volatile private var awaiting: JourneyPointerAttempt? = null
+
+    fun observe(window: Int, event: MotionEvent, original: () -> Boolean): Boolean {
+        val attempt = awaiting?.takeIf { it.downTime == event.downTime } ?: return original()
+        val entered = SystemClock.elapsedRealtimeNanos()
+        val matches = attempt.matches(window, event)
+        val rawX = event.rawX
+        val rawY = event.rawY
+        val handled = original()
+        attempt.receipt = JourneyPointerAttempt.Receipt(entered, SystemClock.elapsedRealtimeNanos(), handled,
+            window, event.actionMasked, event.eventTime, rawX, rawY, event.source, event.deviceId,
+            event.getToolType(0), event.getPointerId(0))
+        if (matches) attempt.matchingReceipts++
+        return handled
+    }
+
+    fun <T> gesture(window: Int, down: MotionEvent, label: String, body: ((MotionEvent) -> Unit) -> T): T {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        fun send(event: MotionEvent): Boolean {
+            check(awaiting == null)
+            val attempt = JourneyPointerAttempt(window, label, event)
+            attempts.add(attempt)
+            awaiting = attempt
+            try {
+                instrumentation.sendPointerSync(event)
+                attempt.injectionReturnedAt = SystemClock.elapsedRealtimeNanos()
+                return attempt.matchingReceipts == 1
+            } finally { awaiting = null }
+        }
+        return dispatchJourneyPointer(down, label, ::send, { cancel ->
+            check(send(cancel)) { "Original window did not confirm cancellation" }
+        }, body)
     }
 }
 
