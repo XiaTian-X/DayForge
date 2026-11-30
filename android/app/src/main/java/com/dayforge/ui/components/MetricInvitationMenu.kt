@@ -87,8 +87,9 @@ internal fun MetricInvitationMenu(items: List<MetricInvitation>, onOpen: (Metric
 
 @Composable
 private fun stopLabel(entry: PageTimerStop): String {
+    if (entry is PageTimerStop.LegacyReminder) return stringResource(R.string.timer_review_old_reminder, entry.name)
     val whenStopped = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
-        .format(java.util.Date(entry.stoppedAt))
+        .format(java.util.Date(requireNotNull(entry.stoppedAt)))
     val action = when {
         entry is PageTimerStop.Earlier -> R.string.timer_review_previous_stop
         entry is PageTimerStop.Active && entry.stop.goalPending -> R.string.followup_timer_goal

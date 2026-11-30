@@ -6,6 +6,7 @@ import com.dayforge.data.local.DatabaseEpochValue
 import com.dayforge.data.local.DatabaseRuntimeHost
 import com.dayforge.data.repository.HistoricalTimerStop
 import com.dayforge.data.repository.LegacyTimerGoalReview
+import com.dayforge.data.repository.LegacyTimerReminder
 import com.dayforge.data.repository.TimerMetricStop
 import com.dayforge.domain.model.TimerStopOrigin
 import com.dayforge.ui.VisibleScreenSharing
@@ -14,18 +15,22 @@ import com.dayforge.widget.checkin.GoalCompletionActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 
-internal sealed class PageTimerStop(val habitId: Long, val habitUuid: String, val name: String, val stoppedAt: Long,
+internal sealed class PageTimerStop(val habitId: Long, val habitUuid: String, val name: String, val stoppedAt: Long?,
     val publication: DatabaseEpochPublication) {
     class Active(val stop: TimerMetricStop, publication: DatabaseEpochPublication) :
         PageTimerStop(stop.habitId, stop.habitUuid, stop.habit.name, stop.stoppedAt, publication)
     class Earlier(val history: HistoricalTimerStop, publication: DatabaseEpochPublication) :
         PageTimerStop(history.habitId, history.habitUuid, history.name, history.stoppedAt, publication)
+    class LegacyReminder(val reminder: LegacyTimerReminder, publication: DatabaseEpochPublication) :
+        PageTimerStop(reminder.habitId, reminder.habitUuid, reminder.name, null, publication)
 
     fun matches(other: PageTimerStop): Boolean = when (this) {
         is Active -> other is Active && stop.row == other.stop.row
         is Earlier -> other is Earlier && history == other.history
+        is LegacyReminder -> other is LegacyReminder && reminder == other.reminder
     }
 }
 
@@ -34,20 +39,27 @@ internal class TimerStopEntries(private val context: Context, scope: CoroutineSc
     private val host: DatabaseRuntimeHost?, private val metrics: LinkedMetricCoordinator) {
     val entries: StateFlow<List<PageTimerStop>> = if (host == null) MutableStateFlow(emptyList())
     else epochPublishedState(scope, host, VisibleScreenSharing, emptyList(), host.observe { graph ->
-        graph.nextTimerWriter.pendingStopChanges.map {
+        val receipts = graph.nextTimerWriter.pendingStopChanges.map {
             graph.nextTimerWriter.pageStopCatalog()
         }
+        combine(receipts, graph.habitPreferenceRepository.pendingTimerReminders) { catalog, reminders -> catalog to reminders }
     }.map { frame ->
-        val (active, historical) = frame.value
+        val (catalog, reminders) = frame.value
+        val (active, historical) = catalog
         val entries = active.map { PageTimerStop.Active(it, frame.publication) } +
             historical.map { PageTimerStop.Earlier(it, frame.publication) }
-        DatabaseEpochValue(entries.sortedBy { it.stoppedAt }, frame.publication)
+        DatabaseEpochValue(entries.sortedBy { it.stoppedAt } + reminders.map { PageTimerStop.LegacyReminder(it, frame.publication) },
+            frame.publication)
     })
 
     suspend fun open(entry: PageTimerStop, complete: Boolean? = null): LegacyTimerGoalReview? =
         requireNotNull(host).withSourceGraph(entry.publication) { graph ->
             val writer = graph.nextTimerWriter
             val selected = when (entry) {
+                is PageTimerStop.LegacyReminder -> {
+                    if (complete == null) metrics.showLegacyTimerReminder(entry.reminder)
+                    return@withSourceGraph null
+                }
                 is PageTimerStop.Active -> entry.stop
                 is PageTimerStop.Earlier -> return@withSourceGraph LegacyTimerGoalReview.PREVIOUS_LOGIN.takeIf {
                     complete == null && entry.history in writer.pageStopCatalog().second

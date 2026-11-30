@@ -504,6 +504,8 @@ Room v21 为每一笔已完成的本机 Stop 保存独立跟进凭据。主键�
 
 v20 旧提醒只保留账户、习惯和 epoch，旧观察记录也只关联指标。升级时保留全部旧事实和偏好，增加空凭据表。旧提醒单独显示近期观察，供用户比对指标详情的完整历史，明确核实后才清除；同一习惯的新 Stop 交付不会清掉旧提醒。换账号、设备或副本时重新核验原范围，复制源库中的凭据不能授予当前账户写入权限。后端接纳、下载和恢复不根据历史 Stop 或观察反推本机待办。[迁移](../android/app/src/main/java/com/dayforge/data/local/TimerMetricStopMigration.kt) · [进程重建验收](PROCESS_RECOVERY_TESTING.md#计时指标待办跨进程续办)
 
+首页和目标页的待办菜单按习惯名称列出仍有效的旧提醒，隔日仍可打开。打开和清除时均重验原登录、当前副本、可见习惯 UUID 和原标记。用户可从核对框返回「指标」查看完整历史，确认漏记后在该指标详情明确录入一条独立记录。[真机升级用例](../android/app/src/androidTest/java/com/dayforge/ui/metrics/LegacyTimerHintUpgradeTest.kt)
+
 ## 未来扩展
 
 - iOS 恢复开发时直接增加 `ios/` 模块并复用服务端契约，不复制 Android 的实现细节。

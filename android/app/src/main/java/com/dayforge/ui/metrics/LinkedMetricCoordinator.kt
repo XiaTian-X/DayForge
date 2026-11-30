@@ -11,6 +11,8 @@ import com.dayforge.data.model.HabitType
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.dao.LinkedMetricSnapshot
 import com.dayforge.data.repository.HabitRepository
+import com.dayforge.data.repository.HabitPreferenceClaim
+import com.dayforge.data.repository.LegacyTimerReminder
 import com.dayforge.data.repository.MetricRepository
 import com.dayforge.data.repository.MetricDefinitionChanged
 import com.dayforge.data.repository.MetricValueDraft
@@ -729,10 +731,20 @@ class LinkedMetricCoordinator private constructor(
             return
         }
         if (options.isEmpty() && !legacy) return
-        val history = if (legacy) metricRepository.recentLinkedMetricHistory(habit.id) else emptyList()
+        val history = if (legacy) metricRepository.recentLinkedMetricHistory(claim) else emptyList()
         preferences.publish(claim) {
             publishPrepared(LinkedMetricPromptState(habit.id, habit.name, emptyList(), preferenceClaim = claim, habitUuid = habit.uuid,
                 timerReview = TimerStopReview(options, legacy, history)), generation)
+        }
+    }
+
+    internal suspend fun showLegacyTimerReminder(reminder: LegacyTimerReminder) {
+        val claim = HabitPreferenceClaim(reminder.session, reminder.habitId, reminder.habitUuid)
+        requireNotNull(habitPreferences).withPendingTimerReminder(claim) { habit ->
+            val generation = beginPrompt()
+            val history = metricRepository.recentLinkedMetricHistory(claim)
+            publishPrepared(LinkedMetricPromptState(habit.id, habit.name, emptyList(), preferenceClaim = claim, habitUuid = habit.uuid,
+                timerReview = TimerStopReview(emptyList(), true, history)), generation)
         }
     }
 
@@ -789,7 +801,7 @@ class LinkedMetricCoordinator private constructor(
     internal suspend fun resolveLegacyTimer(state: LinkedMetricPromptState, frame: DatabaseEpochValue<LinkedMetricPromptState?>?) {
         requirePromptFrame(frame)
         check(state === _postCheckInState.value && state.timerReview?.legacy == true)
-        requireNotNull(habitPreferences).removePending(requireNotNull(state.preferenceClaim))
+        requireNotNull(habitPreferences).clearPendingTimerReminder(requireNotNull(state.preferenceClaim))
         closePrompt(state, frame)
     }
 

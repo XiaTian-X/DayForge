@@ -2,7 +2,8 @@
 <resources>
     <string name="timer_metrics_definition_changed">A metric changed. Reopen the timer’s metrics to review the updated definition.</string>
     <string name="timer_metrics_saved_message">These metrics were saved. Finish this follow-up without recording them again.</string>
-    <string name="timer_metrics_historical_message">This older reminder does not identify a timer session. Check the recent records below or the full metric history before clearing the reminder.</string>
+    <string name="timer_review_old_reminder">Review old reminder · %1$s</string>
+    <string name="timer_metrics_historical_message">This older reminder does not identify a timer session. Check the recent records below before clearing it. For the full history, close this reminder and open the metric in Metrics. If a value is missing, choose Record Value there to add a separate measurement.</string>
     <string name="timer_metrics_no_history">No recent records for the current linked metrics.</string>
     <string name="timer_metrics_finish_time">Finish saved metrics · %1$s</string>
     <string name="timer_metrics_fill_time">Enter metrics · %1$s</string>

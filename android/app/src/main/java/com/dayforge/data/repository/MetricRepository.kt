@@ -80,11 +80,16 @@ class MetricRepository @Inject constructor(
     ): List<MetricLogEntity> =
         metricLogDao.getLogsInRange(metricId, startInclusive, endExclusive)
 
-    internal suspend fun recentLinkedMetricHistory(habitId: Long): List<String> = database.withTransaction {
-        linkDao.getLinkedMetricSnapshots(habitId).flatMap { link ->
+    internal suspend fun recentLinkedMetricHistory(claim: HabitPreferenceClaim): List<String> = database.withTransaction {
+        val habit = habitDao.getVisibleHabitById(claim.habitId)
+        check(habit != null && habit.uuid == claim.habitUuid && habit.habitType == com.dayforge.data.model.HabitType.TIMER) {
+            "TIMER_LEGACY_REMINDER_CHANGED"
+        }
+        linkDao.getVisibleLinksForHabit(habit.id).filter { it.isActive && it.habitUuid == habit.uuid }.flatMap { link ->
+            val metric = metricDao.getVisibleMetricById(link.metricId)?.takeIf { it.uuid == link.metricUuid } ?: return@flatMap emptyList()
             metricLogDao.recentForReview(link.metricId).map { log ->
                 val time = java.time.Instant.ofEpochMilli(log.date).atZone(java.time.ZoneId.of(log.recordedTimezone)).toLocalDateTime()
-                "${link.metricName}  $time  ${log.value} ${log.unit}  ${log.note}"
+                "${metric.name}  $time  ${log.value} ${log.unit}  ${log.note}"
             }
         }
     }

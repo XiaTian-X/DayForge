@@ -3,7 +3,9 @@ package com.dayforge.data.local
 import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
@@ -48,6 +50,8 @@ abstract class CountCommandMigrationFixture internal constructor(
         private set
     internal val migrationAuthenticationJob: Job get() = authScope.coroutineContext[Job]!!
     internal val migrationAuthenticationDirectory: File get() = authDirectory
+    internal lateinit var migrationPreferenceStore: DataStore<Preferences>
+        private set
 
     /** Outside JUnit's original Before -> timed method -> After statement. After alone
      * cannot know that FailOnTimeout returned while the original method still owns work.
@@ -98,6 +102,7 @@ abstract class CountCommandMigrationFixture internal constructor(
         authDirectory = Files.createTempDirectory(context.filesDir.toPath(), "command-migration-").toFile()
         authScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val data = PreferenceDataStoreFactory.create(scope = authScope, produceFile = { File(authDirectory, "auth.preferences_pb") })
+        migrationPreferenceStore = data
         tokens = TokenManager(data, PlaintextTokenCipher)
         commandMigrationPreferences = PreferencesManager(data, tokens = tokens)
         tokens.saveLoginSession("synthetic-migration-access", "synthetic-migration-refresh", "member", id(1), false)
