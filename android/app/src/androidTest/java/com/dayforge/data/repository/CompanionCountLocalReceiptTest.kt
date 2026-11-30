@@ -3,6 +3,7 @@ package com.dayforge.data.repository
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.model.CheckInResult
+import com.dayforge.domain.model.CountActionIdentity
 import com.dayforge.domain.service.CheckInService
 import com.dayforge.domain.service.CountLocalFact
 import com.dayforge.domain.service.CommittedActionRefreshFailed
@@ -34,6 +35,14 @@ class CompanionCountLocalReceiptTest : NextObjectEditorFixture() {
         val repo = creatingHabits()
         val service = CheckInService(repo, db.completionDao(), db.timeLogDao())
         val reader = CountActionReader(db, tokens, sessions)
+        val firstIdentity = reader.legacy(habit)
+        suspend fun currentIdentity(): CountActionIdentity {
+            // Each later gesture originates on the new row; the preceding write updates
+            // its activity rate and timestamp. Keep the original habit and account pinned.
+            val row = requireNotNull(db.habitDao().getVisibleHabitById(habit.id))
+            assertEquals(habit.uuid, row.uuid)
+            return reader.legacy(row).also { assertEquals(firstIdentity.session, it.session) }
+        }
         val facts = mutableListOf<CountLocalFact>()
         val deliveryAtObservation = mutableListOf<String>()
         val observer: (CountLocalFact) -> Unit = { fact ->
@@ -47,7 +56,7 @@ class CompanionCountLocalReceiptTest : NextObjectEditorFixture() {
             // A failed optional renderer cannot turn a committed operation into a failed action.
             throw IllegalStateException("Fixture display failure")
         }
-        val added = service.incrementCount(app, habit.id, reader.legacy(habit), observer) as CheckInResult.Success
+        val added = service.incrementCount(app, habit.id, firstIdentity, observer) as CheckInResult.Success
         val add = requireNotNull(added.command)
         assertEquals(listOf(add.commandId), facts.map { it.commandId })
         assertEquals(habit.uuid, facts.single().habitUuid)
@@ -61,14 +70,16 @@ class CompanionCountLocalReceiptTest : NextObjectEditorFixture() {
         CountLocalFact.observe(unexpected::add, add, java.util.UUID.randomUUID().toString(), CountCommandRecords.Action.COUNT_ADD)
         CountLocalFact.observe(unexpected::add, null, habit.uuid, CountCommandRecords.Action.COUNT_ADD)
         assertTrue(unexpected.isEmpty())
-        val undone = service.decrementCount(app, habit.id, reader.legacy(habit), observer) as CheckInResult.Success
+        val stale = rejected { reader.legacy(habit) }
+        assertEquals("COUNT_ACTIVITY_CHANGED", stale.message)
+        val undone = service.decrementCount(app, habit.id, currentIdentity(), observer) as CheckInResult.Success
         val undo = requireNotNull(undone.command)
         assertTrue(undo.recorded)
         assertNotEquals(add.commandId, undo.commandId)
         assertEquals(listOf(add.commandId, undo.commandId), facts.map { it.commandId })
         assertTrue(facts.last().undone)
         assertEquals(listOf("FOLLOW_UP_PENDING", "RESULT_PENDING"), deliveryAtObservation)
-        val floor = service.decrementCount(app, habit.id, reader.legacy(habit), observer) as CheckInResult.Success
+        val floor = service.decrementCount(app, habit.id, currentIdentity(), observer) as CheckInResult.Success
         assertFalse(requireNotNull(floor.command).recorded)
         CountLocalFact.observe(unexpected::add, floor.command, habit.uuid, CountCommandRecords.Action.COUNT_UNDO)
         assertTrue(unexpected.isEmpty())
