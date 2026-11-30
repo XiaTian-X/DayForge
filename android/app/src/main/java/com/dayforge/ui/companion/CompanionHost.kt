@@ -174,6 +174,8 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                 }
             }
         }
+        val offCardSave = attempt?.hasSavedReceipt == true && summary <= 1 &&
+            (attempt.receiptPlace == CompanionReceiptPlace.HEADER || !places.hasVisibleCard(attempt.selection.uuid))
         if (full && resting != null) {
             val local = resting - viewport.topLeft
             val artModifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
@@ -192,12 +194,10 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                 .semantics { contentDescription = moveLabel; customActions = listOf(
                     CustomAccessibilityAction(leftLabel) { drop(Offset(viewport.left, resting?.y ?: desired.y), false); true },
                     CustomAccessibilityAction(rightLabel) { drop(Offset(viewport.right - side, resting?.y ?: desired.y), false); true }) }
-            CompanionArt(phase?.pose ?: visit.timerPose ?: "idle", state.appearance, 64.dp, artModifier)
+            val pose = if (offCardSave) visit.timerPose ?: "idle" else phase?.pose ?: visit.timerPose ?: "idle"
+            CompanionArt(pose, state.appearance, 64.dp, artModifier)
         }
-        val headerReceipt = attempt?.hasSavedReceipt == true && (attempt.activity != CompanionActivity.COUNT || summary == 1) &&
-            (attempt.receiptPlace == CompanionReceiptPlace.HEADER ||
-                attempt.receiptPlace == null && !places.hasVisibleCard(attempt.selection.uuid))
-        if (!moving && attempt != null && !headerReceipt && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
+        if (!moving && attempt != null && !offCardSave && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
             (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED)) {
             val language = LocalConfiguration.current.locales[0].language
             val milestone = attempt.targetProgress != null || attempt.weekShown == true

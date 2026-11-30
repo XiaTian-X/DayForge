@@ -486,6 +486,79 @@ class CountButtonCommandPhysicalTest {
         assertNative(1, 1)
     }
 
+    @Test(timeout = 150_000) fun compactCheckableFilterRemovesTheSavedCheckAndShowsItsOneNamedReceipt() = runBlocking<Unit> {
+        val previous = preferences.filterMode.first()
+        try {
+            preferences.setFilterMode("all")
+            openCompanion(child = false)
+            choose(CompanionMode.COMPACT)
+            val check = habit.copy(id = 803, uuid = UUID.randomUUID().toString(), name = "Read after lunch",
+                habitType = HabitType.CHECK_IN, targetValue = 1, createdAt = System.currentTimeMillis())
+            epochs.current { graph -> graph.database.withTransaction {
+                val sql = graph.database.openHelper.writableDatabase
+                sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
+                assertEquals(check.id, graph.habitDao.insert(check))
+                sql.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
+            } }
+            val vm = requireNotNull(dashboard)
+            val checkTag = "dashboard-habit-${check.uuid}"
+            val button = compose.onNode(hasText(context.getString(R.string.action_check_in)) and hasClickAction() and
+                hasAnyAncestor(hasTestTag(checkTag)))
+            fun filter(label: Int) {
+                compose.onNodeWithContentDescription(context.getString(R.string.dashboard_filter_content_desc)).performClick()
+                compose.onNodeWithText(context.getString(label)).performClick()
+            }
+            filter(R.string.filter_mode_checkable)
+            withTimeout(45_000) {
+                vm.filterMode.first { it == "checkable" }
+                vm.habitsWithStats.first { rows -> rows.any { it.habit.uuid == check.uuid && !it.completedForDisplay } &&
+                    rows.any { it.habit.uuid == habit.uuid } }
+            }
+            button.assertIsEnabled().assertIsDisplayed()
+            val header = compose.onNodeWithTag("companion-header-receipt", useUnmergedTree = true)
+            header.assertDoesNotExist()
+            // Deterministic adverse draw order: admit the actual touch, then let the database and the original
+            // Checkable filter publish before the next Compose frame. This tests a missed source frame, not latency.
+            epochs.sessions.exclusive {
+                button.performTouchInput { click(center) }
+                withTimeout(15_000) { vm.busyHabitIds.first { check.id in it } }
+                compose.mainClock.autoAdvance = false
+            }
+            try {
+                withTimeout(45_000) {
+                    vm.habitsWithStats.first { rows -> rows.none { it.habit.uuid == check.uuid } &&
+                        rows.any { it.habit.uuid == habit.uuid && it.sourceEpoch?.isCurrentInMemory() == true } }
+                    vm.busyHabitIds.first { check.id !in it }
+                }
+            } finally { compose.mainClock.autoAdvance = true }
+            waitForTag("companion-header-receipt")
+            val named = "${check.name} · ${context.getString(R.string.companion_confirmed)}"
+            header.assertIsDisplayed().assertContentDescriptionEquals(named)
+            val receiptNode = header.fetchSemanticsNode().id
+            val announced = hasContentDescription(named) and SemanticsMatcher.expectValue(
+                SemanticsProperties.LiveRegion, androidx.compose.ui.semantics.LiveRegionMode.Polite)
+            compose.onAllNodes(announced, useUnmergedTree = true).assertCountEquals(1)
+            compose.onNodeWithTag(checkTag, useUnmergedTree = true).assertDoesNotExist()
+            compose.onNodeWithTag("dashboard-habit-${habit.uuid}", useUnmergedTree = true).assertIsDisplayed()
+            compose.onNodeWithTag("companion-bubble", useUnmergedTree = true).assertDoesNotExist()
+            compose.onNodeWithTag("companion-character", useUnmergedTree = true).assertDoesNotExist()
+
+            filter(R.string.filter_mode_all)
+            withTimeout(45_000) { vm.habitsWithStats.first { rows -> rows.any { it.habit.uuid == check.uuid && it.completedForDisplay } } }
+            waitForTag(checkTag)
+            val remaining = compose.onAllNodesWithTag("companion-header-receipt", useUnmergedTree = true).fetchSemanticsNodes()
+            assertTrue(remaining.isEmpty() || remaining.single().id == receiptNode)
+            epochs.current { graph -> graph.database.withTransaction {
+                val fact = graph.completionDao.getAllCompletionsOnce().single()
+                assertEquals(check.id, fact.habitId)
+                assertEquals(check.uuid, fact.habitUuid)
+                assertEquals(1, fact.value)
+                val queued = graph.syncOutboxDao.getAll().single { it.recordType == "completion" }
+                assertEquals(fact.uuid, queued.entityUuid)
+            } }
+        } finally { preferences.setFilterMode(previous) }
+    }
+
     private suspend fun singleCountAfterSourceLeavesViewport(child: Boolean) {
         val prior = preferences.filterMode.first()
         try {

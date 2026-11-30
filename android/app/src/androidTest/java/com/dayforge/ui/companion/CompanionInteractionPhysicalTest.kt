@@ -106,6 +106,7 @@ class CompanionInteractionPhysicalTest {
         compose.runOnIdle { seen = request(); seen.check(check(added, 10)) }
         compose.waitUntil(5_000) { seen.receiptPlace == CompanionReceiptPlace.CARD }
         compose.runOnIdle { card = false }
+        compose.waitUntil(5_000) { visit.current == null }
         header.assertDoesNotExist()
         compose.runOnIdle { request().check(check(added, 10)) }
         header.assertDoesNotExist()

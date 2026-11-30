@@ -49,11 +49,13 @@ internal fun CompanionReceiptTopBar(actions: @Composable () -> Unit) {
         val uuid = attempt.selection.uuid
         val sourceVisible = places.hasVisibleCard(uuid)
         LaunchedEffect(attempt, sourceVisible) {
-            if (!sourceVisible && attempt.receiptPlace == null) {
+            if (!sourceVisible && attempt.receiptPlace != CompanionReceiptPlace.HEADER) {
                 // Let the current layout/draw finish before deciding between the original card and this header.
                 withFrameNanos { }
-                if (visit.current === attempt && visit.mayDraw() && !places.hasVisibleCard(uuid))
-                    attempt.markReceiptDrawn(CompanionReceiptPlace.HEADER)
+                if (visit.current === attempt && visit.mayDraw() && !places.hasVisibleCard(uuid)) {
+                    if (attempt.receiptPlace == CompanionReceiptPlace.CARD) visit.dismiss(attempt)
+                    else attempt.markReceiptDrawn(CompanionReceiptPlace.HEADER)
+                }
             }
         }
         if (attempt.receiptPlace == CompanionReceiptPlace.HEADER && visit.mayDraw()) {
