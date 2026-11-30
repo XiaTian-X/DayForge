@@ -2,6 +2,8 @@ package com.dayforge.data.repository
 
 import androidx.room.withTransaction
 import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.api.dto.RecoveryPackVersion
+import com.dayforge.data.api.dto.ReplicaRecoveryPreviewResponse
 import com.dayforge.data.appearance.AccountIconNamespace
 import com.dayforge.data.appearance.AccountPackChange
 import com.dayforge.data.appearance.AccountIconHttp
@@ -112,11 +114,13 @@ internal class NextReplicaRecoveryWorkflow(private val coordinator: BusinessSync
         if (expected.phase == ReplicaSwitchPhase.COMMITTING) require(commits.fate(expected) == ReplicaCommitFate.OLD) {
             "SYNC_REPLICA_ALREADY_COMMITTED"
         }
-        val fresh = candidate(expected.original, expected.newEpoch, expected.installationId)
-        requireCandidate(expected, fresh)
-        expected.target?.let { require(it == target(fresh, it.schemaHash)) { "SYNC_RECOVERY_PREVIEW_CHANGED" } }
         val evidence = verifiedInput(expected) { input, _ ->
-            val material = materialPreflight(fresh, input).also { it.requireAvailable() }
+            // The material preview includes the full business snapshot from the same server transaction.
+            val response = readMaterialPreview(expected.original, expected.newEpoch, expected.installationId, input)
+            val fresh = candidates.validate(expected.original, expected.installationId, response)
+            requireCandidate(expected, fresh)
+            expected.target?.let { require(it == target(fresh, it.schemaHash)) { "SYNC_RECOVERY_PREVIEW_CHANGED" } }
+            val material = ReplicaMaterialPreflight.checked(response, input.icons.metadata).also { it.requireAvailable() }
             val preview = differences.capture(fresh)
             ReplicaRecoveryConfirmationEvidence(expected, fresh, preview, material, input.pendingAccountDefault)
         }
@@ -467,10 +471,15 @@ internal class NextReplicaRecoveryWorkflow(private val coordinator: BusinessSync
     private suspend fun candidate(original: LocalSyncAccess, epoch: String, installation: String): ValidatedReplicaCandidate =
         candidates.validate(original, installation, http.recoveryPreview(original, epoch, installation))
 
-    private suspend fun materialPreflight(candidate: ValidatedReplicaCandidate, input: ReplicaArchiveInput): ReplicaMaterialPreflight {
+    private suspend fun readMaterialPreview(original: LocalSyncAccess, epoch: String, installation: String,
+        input: ReplicaArchiveInput): ReplicaRecoveryPreviewResponse {
         val selected = input.icons.metadata.selection.pack
-        val response = http.recoveryPreview(candidate.original, candidate.newEpoch, candidate.deviceProof.installationId,
-            includeMaterials = true, requestedPack = selected?.let { com.dayforge.data.api.dto.RecoveryPackVersion(it.packId, it.revision) })
+        return http.recoveryPreview(original, epoch, installation, includeMaterials = true,
+            requestedPack = selected?.let { RecoveryPackVersion(it.packId, it.revision) })
+    }
+
+    private suspend fun materialPreflight(candidate: ValidatedReplicaCandidate, input: ReplicaArchiveInput): ReplicaMaterialPreflight {
+        val response = readMaterialPreview(candidate.original, candidate.newEpoch, candidate.deviceProof.installationId, input)
         val fresh = candidates.validate(candidate.original, candidate.deviceProof.installationId, response)
         require(fresh.contentHash == candidate.contentHash && fresh.projection.hash == candidate.projection.hash) {
             "SYNC_RECOVERY_PREVIEW_CHANGED"

@@ -10,6 +10,7 @@ import com.dayforge.data.appearance.AccountIconContext
 import com.dayforge.data.appearance.AccountPackDefault
 import com.dayforge.data.appearance.AccountPackPreference
 import com.dayforge.data.appearance.AccountPackPreferenceRow
+import com.dayforge.data.appearance.IconPackVersion
 import com.dayforge.data.appearance.binding
 import com.dayforge.data.local.ReplicaSwitchPhase
 import com.dayforge.data.local.ReplicaSwitchGuard
@@ -44,6 +45,45 @@ class ReplicaRecoveryCompositionTest : NextReplicaDestinationFixture() {
             NextReplicaCandidateValidator(context, tokens, sessions, preferences), controller, connection)
     }
     private fun emptyCatalog() { materialReply = { materialResponse(it, emptyList()) } }
+
+    @Test fun displayAndConfirmEachReadOneCombinedPreviewAndRejectChangedBusinessWithTheSamePack() = recoveryRunBlocking<Unit> {
+        initialize()
+        val context = icons.capture()
+        val version = IconPackVersion(pack.packId, pack.revision)
+        icons.reservePack(context, pack)
+        store.install(context, asset.assetId, hash, svg)
+        val selection = store.select(context, 0, version)
+        val recovery = repository()
+        val stage = recovery.prepare(recovery.preview())
+        val archived = archive(stage).readBytes()
+
+        fun assertOneCombinedPreviewSince(offset: Int) {
+            val previews = peer.requests.drop(offset).filter { it.path == "/api/v2/sync/rounds/recovery-preview" }
+            assertEquals(1, previews.size)
+            val request = previews.single()
+            assertEquals("GET", request.method)
+            val url = requireNotNull(peer.origin.resolve(request.target))
+            assertEquals(listOf("1"), url.queryParameterValues("include_materials"))
+            assertEquals(listOf(version.packId), url.queryParameterValues("pack_id"))
+            assertEquals(listOf(version.revision.toString()), url.queryParameterValues("pack_revision"))
+        }
+
+        val beforeDisplay = peer.requests.size
+        val evidence = recovery.confirmation(stage)
+        assertOneCombinedPreviewSince(beforeDisplay)
+        assertEquals(selection, evidence.materials.selection)
+
+        // Keep the cursor, icon references and exact material metadata; only the business record changes.
+        changedDestination("Changed after confirmation was displayed", stage.candidateCursor)
+        val beforeConfirm = peer.requests.size
+        assertEquals("SYNC_RECOVERY_PREVIEW_CHANGED", rejected { recovery.confirm(evidence) }.message)
+        assertOneCombinedPreviewSince(beforeConfirm)
+        assertEquals(stage, recovery.pending())
+        assertEquals(stage.fence, db.nextReplicaFenceDao().state())
+        assertEquals(stage.oldEpoch, tokens.syncEpoch.first())
+        assertArrayEquals(archived, archive(stage).readBytes())
+        recovery.cancel(stage)
+    }
 
     @Test fun explicitPreviewArchiveConfirmationAndCompletionUseOnlyCanonicalProductionParticipants() = runBlocking<Unit> {
         initialize(); emptyCatalog(); val repository = repository()
