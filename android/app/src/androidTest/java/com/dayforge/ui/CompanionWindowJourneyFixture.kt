@@ -4,14 +4,19 @@ import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.Window
 import androidx.annotation.RequiresApi
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.getOrNull
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -64,7 +69,6 @@ abstract class CompanionWindowJourneyFixture {
     @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
     @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = native }
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
-    @get:Rule(order = 3) val compose = createEmptyComposeRule()
     @Inject lateinit var preferences: PreferencesManager
     @Inject lateinit var themes: DeviceThemeController
     @Inject internal lateinit var library: CompanionLibrary
@@ -147,25 +151,74 @@ abstract class CompanionWindowJourneyFixture {
             bounds, requireNotNull(view.display).rotation)
     }
 
+    /** Read the original controls without installing a Compose test clock in this physical Activity. */
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun protectedChrome(owner: MainActivity, state: WindowState): List<Rect>? {
+        val filterName = owner.getString(R.string.dashboard_filter_content_desc)
+        val add = mutableListOf<Rect>()
+        val filter = mutableListOf<Rect>()
+        val tabs = mutableListOf<Rect>()
+        fun visit(view: View) {
+            if (view is ViewRootForTest) {
+                val screen = IntArray(2).also(view.view::getLocationOnScreen)
+                val local = IntArray(2).also(view.view::getLocationInWindow)
+                val offset = Offset((screen[0] - local[0]).toFloat(), (screen[1] - local[1]).toFloat())
+                fun collect(node: SemanticsNode): Set<String> {
+                    val names = node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().toMutableSet()
+                    node.children.forEach { names += collect(it) }
+                    val rect = node.boundsInWindow.translate(offset)
+                    if (!rect.isEmpty && !node.config.contains(SemanticsProperties.InvisibleToUser)) {
+                        if (node.config.getOrNull(SemanticsProperties.Role) == Role.Tab) tabs += rect
+                        if (node.config.contains(SemanticsActions.OnClick)) {
+                            if ("Add" in names) add += rect
+                            if (filterName in names) filter += rect
+                        }
+                    }
+                    return names
+                }
+                collect(view.semanticsOwner.unmergedRootSemanticsNode)
+            }
+            if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
+        }
+        visit(owner.window.decorView)
+        val addControl = add.minByOrNull { it.width * it.height } ?: return null
+        val filterControl = filter.minByOrNull { it.width * it.height } ?: return null
+        val tabTop = tabs.minOfOrNull { it.top } ?: return null
+        return listOf(addControl, filterControl) + tabs + Rect(state.safe.left, tabTop, state.safe.right, state.safe.bottom)
+    }
+
     internal suspend fun windowFrame(label: String, predicate: (WindowState) -> Boolean = { true }): WindowFrame =
         windowFrame(label, predicate) { true }
 
     internal suspend fun windowFrame(label: String, predicate: (WindowState) -> Boolean, placement: (Rect) -> Boolean): WindowFrame {
-        val frame = try { withTimeout(15_000) {
+        var observedNodes = 0
+        var sawOriginalCard = false
+        var sawPartner = false
+        var sawButton = false
+        var sawChrome = false
+        val result = try { withTimeout(15_000) {
             var found: WindowFrame? = null
             while (found == null) {
                 found = withContext(Dispatchers.Main.immediate) {
                     val owner = currentActivity() ?: return@withContext null
                     val s = state(owner)?.takeIf(predicate) ?: return@withContext null
                     val tree = windows.focusedSnapshot()?.takeIf { it.window == s.windowId } ?: return@withContext null
-                    val actor = tree.nodes.singleOrNull { it.tag == "companion-character" && it.fullyVisible && placement(it.bounds) } ?: return@withContext null
-                    val button = tree.button(owner.getString(R.string.action_check_in), checkName)?.takeIf { it.fullyVisible && it.enabled } ?: return@withContext null
+                    observedNodes = tree.nodes.size
+                    sawOriginalCard = tree.nodes.any { checkName in it.text }
+                    val actor = tree.nodes.singleOrNull { it.tag == "companion-character" && it.fullyVisible && placement(it.bounds) }
+                    val button = tree.button(owner.getString(R.string.action_check_in), checkName)?.takeIf { it.fullyVisible && it.enabled }
+                    sawPartner = actor != null
+                    sawButton = button != null
+                    if (actor == null || button == null) return@withContext null
                     val title = tree.nodes.filter { checkName in it.text }.minByOrNull { it.bounds.width * it.bounds.height } ?: return@withContext null
                     val source = tree.nodes.singleOrNull { it.tag == "dashboard-habit-$checkUuid" } ?:
                         tree.nodes.filter { button.id in it.descendants && title.id in it.descendants }
                             .minByOrNull { it.bounds.width * it.bounds.height } ?: return@withContext null
                     val headers = tree.nodes.filter { owner.getString(R.string.dashboard_tab_habits) in it.text }.map { it.bounds }
-                    WindowFrame(s, actor, button, source, listOf(title.bounds, button.bounds) + headers)
+                    val chrome = protectedChrome(owner, s)
+                    sawChrome = chrome != null
+                    if (chrome == null) return@withContext null
+                    WindowFrame(s, actor, button, source, listOf(title.bounds, button.bounds) + headers + chrome)
                 }
                 if (found == null) delay(24)
             }
@@ -175,23 +228,12 @@ abstract class CompanionWindowJourneyFixture {
             records += buildJsonObject {
                 put("stage", label); put("ready", false); put("actual_orientation", actual?.orientation?.let(::JsonPrimitive) ?: JsonNull)
                 put("actual_metrics", actual?.metrics?.flattenToString()?.let(::JsonPrimitive) ?: JsonNull)
+                put("source_nodes", observedNodes); put("saw_named_card", sawOriginalCard); put("saw_eligible_partner", sawPartner)
+                put("saw_enabled_button", sawButton); put("saw_complete_chrome", sawChrome)
             }
             if (actual != null) try { screenshot("failed_$label") } catch (capture: Exception) { timeout.addSuppressed(capture) }
             throw timeout
         }
-        // These are merged controls from the real screen. Include the whole touch target.
-        val controls = listOf(hasContentDescription("Add") and hasClickAction(),
-            hasContentDescription(app.getString(R.string.dashboard_filter_content_desc)) and hasClickAction(),
-            SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
-        val protected = controls.flatMap { matcher ->
-            val nodes = compose.onAllNodes(matcher).fetchSemanticsNodes()
-            check(nodes.isNotEmpty()) { "$label missing original control: ${matcher.description}" }
-            nodes.map { it.boundsInWindow.translate(frame.state.decor.topLeft) }.filterNot { it.isEmpty }
-        }
-        val tabs = compose.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).fetchSemanticsNodes()
-        val tabTop = tabs.minOf { it.boundsInWindow.top + frame.state.decor.top }
-        val bottomBar = Rect(frame.state.safe.left, tabTop, frame.state.safe.right, frame.state.safe.bottom)
-        val result = frame.copy(guarded = frame.guarded + protected + bottomBar)
         val actor = result.character.bounds
         assertTrue("$label actor escapes real window insets", result.state.safe.contains(actor.topLeft) &&
             actor.right <= result.state.safe.right && actor.bottom <= result.state.safe.bottom)
