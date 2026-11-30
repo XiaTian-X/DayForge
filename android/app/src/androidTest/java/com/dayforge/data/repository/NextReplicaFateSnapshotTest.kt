@@ -8,6 +8,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.NextReplicaFenceEntity
 import com.dayforge.data.local.entity.NextSyncStateEntity
+import com.dayforge.data.local.entity.TimerMetricStopEntity
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -75,10 +76,20 @@ class NextReplicaFateSnapshotTest : NextCoreRequestFixture() {
             })
         }.toString())
 
+    private lateinit var generatedStopSchema: Map<String, ReplicaSqlSchema.SchemaObject>
+
     /** The existing complete source fixture creates a real KSP18 file and copies every
      * original18 native row/rowid. It never leaves20 command objects under a fake18 version.
-     * Observe the real old schema, then use the original controlled18->19->20 builder. */
+     * Observe the real old schema, then use the original controlled18->19->20->21 builder. */
     private suspend fun legacyHash(): String {
+        // Independent expected metadata for all six new objects, including actual index_xinfo.
+        // The template has its own connection. The historical target still comes from the original v18 file.
+        val template = ReplicaBusinessReferenceSchema.read(app)
+        assertEquals(21, template.version)
+        assertEquals(currentHabitIdentity(), template.roomIdentity)
+        generatedStopSchema = template.objects.filterValues { it.owner == TimerMetricStopMigration.TABLE }
+        assertEquals(TimerMetricStopV21Schema.names.map { it.lowercase(Locale.ROOT) }.toSet(),
+            generatedStopSchema.values.map { it.name }.toSet())
         val original = ReplicaV18SourceFixture.withDatabase(app, storage) { sql ->
             assertEquals(18, sql.version)
             observedSchemaHash(ReplicaSqlSchema.read(sql), sql.version)
@@ -133,24 +144,29 @@ class NextReplicaFateSnapshotTest : NextCoreRequestFixture() {
         if (observedSchemaHash(ReplicaSqlSchema.read(sql), sql.version) == expected) return true
         val actual = NextReplicaStorageProof(db).readInTransaction()
         val version = actual.contents.getValue("user_version").jsonPrimitive.int
-        // Preserve the original independent complete native proof. Extend its strict
-        // migration-only validation through the reviewed20->19 edge before the old19->18
-        // edge; never use the new snapshot/memo or reset-schema comparison under test.
-        val previous19 = when (version) {
-            20 -> NextReplicaV19StorageView.project(actual) ?: return false
-            19 -> actual
+        // Reconstruct the migration-only raw images first. In particular a v21 STOP row must
+        // never disappear just because this test compares to an old schema with no such table.
+        val previous = if (version == 21) NextReplicaV20StorageView.project(actual) ?: return false else actual
+        val previous19 = when (previous.contents.getValue("user_version").jsonPrimitive.int) {
+            20 -> NextReplicaV19StorageView.project(previous) ?: return false
+            19 -> previous
             else -> return false
         }
         if (NextReplicaV18StorageView.projectContents(previous19) == null) return false
         val additions = CountTrustSchema.ownedDefinitions() + NextReplicaFenceSql.localTrustDefinitions().mapValues { "trigger" to it.value }
         val removed = additions.map { (name, value) -> "${value.first}.${name.lowercase(Locale.ROOT)}" }.toSet() +
             setOf("index.sqlite_autoindex_count_trust_nodes_1", "index.sqlite_autoindex_count_trust_routes_1", "index.sqlite_autoindex_count_command_results_1") +
-            if (version == 20) CountCommandV20Schema.definitions.map { (name, value) -> "${value.type}.${name.lowercase(Locale.ROOT)}" }.toSet()
+            if (version == 20 || version == 21) CountCommandV20Schema.definitions.map { (name, value) -> "${value.type}.${name.lowercase(Locale.ROOT)}" }.toSet()
             else emptySet()
         // A second actual parsed schema/index-PRAGMA read remains independent, exactly as
         // in the old full-read oracle. The target is18, so control/table/guard are removed,
         // not normalized or re-signed. All original full-image/fate/read-count asserts stay.
-        return observedSchemaHash(ReplicaSqlSchema.read(sql).filterKeys { it !in removed }, 18) == expected
+        val fresh = ReplicaSqlSchema.read(sql)
+        val oldObjects = if (version == 21) {
+            if (fresh.filterValues { it.owner == TimerMetricStopMigration.TABLE } != generatedStopSchema) return false
+            fresh - generatedStopSchema.keys
+        } else fresh
+        return observedSchemaHash(oldObjects.filterKeys { it !in removed }, 18) == expected
     }
     private suspend fun oldMatches(stage: ReplicaSwitchStage, snapshot: ReplicaStageSnapshot): Boolean {
         val state = db.nextSyncStateDao().rows().singleOrNull() ?: return false
@@ -216,6 +232,31 @@ class NextReplicaFateSnapshotTest : NextCoreRequestFixture() {
         db.withTransaction { CountTrustRuntime.maintenance(db) { requireNotNull(CountTrustRuntime.forDatabase(db)).retireFastPathForRecovery() } }
         assertEquals(original, observed { store().fate(value) }.first)
         assertTrue(requireNotNull(CountTrustRuntime.forDatabase(db)).isRetired)
+    }
+
+    @Test fun nonemptyStopReceiptPreventsComparingCurrentStorageAsV18() = runBlocking<Unit> {
+        val expected = legacyHash()
+        assertTrue(db.withTransaction { oldSchema(expected) })
+        assertTrue(NextReplicaCompatibilityViews.matchesSchema(db, expected))
+        // Change only the new local table. The read-only comparison must reject even an opaque
+        // retained row, without treating it as a valid timer result or trying to repair its owner.
+        val session = local()
+        val receipt = TimerMetricStopEntity(id(960), 2, id(961), millis, timerHabit.uuid,
+            session.authentication.userId, session.authentication.generation, session.serverInstanceId, session.syncEpoch,
+            null, null, null, null, "SCREEN", "none", null, "inactive", null)
+        val before = raw().contents
+        db.timerMetricStopDao().insert(receipt)
+        val retained = raw().contents
+        val oldTables = before.getValue("tables").jsonObject
+        val newTables = retained.getValue("tables").jsonObject
+        val table = TimerMetricStopMigration.TABLE
+        assertTrue(oldTables.getValue(table).jsonArray.isEmpty())
+        assertEquals(1, newTables.getValue(table).jsonArray.size)
+        assertEquals(JsonObject(before + ("tables" to JsonObject(oldTables + (table to newTables.getValue(table))))), retained)
+        assertFalse(db.withTransaction { oldSchema(expected) })
+        assertFalse(NextReplicaCompatibilityViews.matchesSchema(db, expected))
+        assertEquals(receipt, db.timerMetricStopDao().get(receipt.sessionUuid))
+        assertEquals(retained, raw().contents)
     }
 
     @Test fun migratedReleaseRechecksAfterTheRealFenceUpdateInTheSameTransaction() = runBlocking<Unit> {

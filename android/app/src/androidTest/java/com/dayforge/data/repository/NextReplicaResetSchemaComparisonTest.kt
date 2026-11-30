@@ -150,9 +150,11 @@ class NextReplicaResetSchemaComparisonTest : NextReplicaDestinationFixture() {
     }
 
     @Test(timeout = 150_000) fun changedNativeRemovedIndexCannotHideBehindFilteringAndActualSchemaStillRejects() = runBlocking<Unit> {
-        val old = reset()
         val nativeFault = RemovedIndexFault()
+        // previous() now reopens its real frozen v19 file through the same diagnostic builder
+        // whose later cold connection supplies the index fault. The fault stays disarmed until explicitly invoked.
         storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, nativeFault) }
+        val old = reset()
         storage.reopen()
         val before = raw()
         val initial = db.withTransaction { ReplicaSqlSchema.read(db.openHelper.writableDatabase) }
