@@ -189,6 +189,8 @@ R3 在 `e516bf06` 执行 15 个完整类，77 项中 62 通过、15 失败，零
 
 第 15 项 `CountDisplayFormalBatchTest` 要求一次读取 SQLite schema，候选观察到两次。将未修改的 `main@fe2e5819` v20 双 APK 装回同一 Mi 6，完整类在 35.81 秒内重现相同行号、同一断言及实测次数（期望 1、实测 2）。诊断 run `70fb4d72b9774fa0aaea3e30052bcdb2` 的 `baseline-native.log` SHA-256 为 `09058af9080f66f110432553f964f7d030eb6128c979357e72bbb9d485d2e15f`；保留原扫描上限和该项失败。
 
+R4 在 `aa5c7c33` 执行 12 个完整类。真机发现 85 项，83 通过、2 失败，零错误、零跳过。run `1bcdb4c7b88a4026b1b078d2ce2380aa` 的 XML 用时 987.545 秒，SHA-256 为 `5ebeca7eed78eed219774d559bb2eea9f54d588b2e7026859f7532adbfc9367a`。容量用例给 SQLite 的 schema 行增加隐藏字段，v21 在按原合同返回 `SYNC_REPLICA_V19_VIEW_INVALID` 之前抛出了通用异常。`cacb47f5` 对旧行及六个新增对象共用既有五列形状校验，在原例中分别测试旧触发器和新计时表，保持容量上限和签名校验。另一个失败为 `G0RecoveredPendingScreenTest`，旧输入方式在冷重开屏“打开编辑”的首次 DOWN 返回失败，后续直接同步与账本断言未执行。
+
 ## 真实触摸的异常收尾
 
 `e516bf06` 的 run `321eb9fbcdd84852997305c10aa3dfbd` 运行四档对照及贯穿旅程，5 项中 2 通过。完整档的合成拖动 DOWN 获准后，Android 拒绝后续 MOVE。关闭档和贯穿旅程随后在原触点被系统以“同一虚拟指针已按下”拒绝。重新安装隔离包后，单独贯穿的 run `7b380f34364d455985867cbf493075b1` 在业务操作前重现这项拒绝。两份原始 XML 的 SHA-256 分别为 `59e427c9fc5b4f64734f56864e7bc1c23e80c35dba169156d8fa621cbada8df6` 和 `fe0adef36bc0b49d4ee14aee5f7ded3c4ea4e8f0e9730acd7cee26105b884924`。测试修订 `6849c157` 对自己已获准且未结束的输入尝试同一手势取消，保留最初的错误。此次失败没有产生新的跨页终态证据。
