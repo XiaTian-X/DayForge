@@ -76,6 +76,12 @@
 
 2026-12-01 的复验 `4497f3b0-0614-4e98-90e3-44b5a841a3ee` 完成。Mi 6 从 `fe2e5819` 的真实 v20 文件覆盖到 `f84f3577`；旧 PID 24238，新 PID 24457。升级前与 v21 投影的原生存储摘要均为 `1a5702dfeeb05cc720ddc74455c7d08efb4e5d3af548812bec1f47cf7a67e48f`，第二次恢复保留原命令、原事实、原 outbox 和处于待交付阶段的原结果。专用宿主返回 `PASSED_BOUND_V20_UPGRADE`。新应用、测试 APK SHA-256 分别为 `ee30a4ba80dafe5e22761f02029b8033fce8229ffa1c4654196224c14cad469b`、`b264e58644a54a9aa88f596df784922688a37594e03aa82a0b422dda5d6487f2`。原件在 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/bound-count-v20-v21-f84f3577-20261201-0027/`。逐 Stop 指标的跨 PID 续办使用另一条专用验收。
 
+## v20 只有习惯级待填标记的计时提醒
+
+Mi 6 运行 `bea22ed27996481bb8ef2872411b1995` 在候选 `70e451ea` 通过 4 个完整类、29/29 项，零失败、错误和跳过。XML 253.822 秒，SHA-256 `e891736f14e87fa34de0e6215a32421d07733c0a0fbd438378d8c3c65735fe5b`。其中 `LegacyTimerHintUpgradeTest` 从 v20 Room 文件及原 DataStore 键格式经正式 Provider 升级。隔日的旧标记可按习惯名核对，界面仅显示相关历史；用户明确清除后，原业务行和 outbox 保持不变。切到另一账户再切回，旧入口和旧确认均失效。升级后同一习惯的两次新 Stop 可分别处理，即使数值相同也保留各自的来源与记录。
+
+本批用的是实际旧持久格式夹具与真实核对菜单。上文的两版 APK 覆盖安装验的是旧 COUNT，跨进程运行验的是新版逐 Stop 的已填／未填状态。原件在 `df-160-companion-mi6/android/app/build/reports/dayforge-device/bea22ed27996481bb8ef2872411b1995/`。
+
 ## 2026-12-01 · 账户设置、打卡与页面操作
 
 冻结源码 `8ed51af8`，运行 `203d87556109448b95007070a4d40e99`。Mi 6 执行 12 个完整类共 79 项，74 项通过，5 项失败，无跳过或错误。构建 9 分 25 秒，connected 21 分 3 秒，原 XML 1227.666 秒。原 XML 的 SHA-256 为 `b9bbeee1b9e24bb4593a5fb9edda3abe57faf0124b514cf590707bb3bb345e5a`。完整结果、五份失败 logcat、四档各自的原始观察与两张截图已复制到同一运行目录的 `failed-results/` 与 `additional/`。逐件摘要在 `ordinary-artifact-index.json`，最终两项隔离包查询均为空。
