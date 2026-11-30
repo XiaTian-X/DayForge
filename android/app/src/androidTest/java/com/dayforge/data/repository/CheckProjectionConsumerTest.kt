@@ -7,10 +7,12 @@ import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.local.entity.HabitMetricLinkEntity
+import com.dayforge.data.model.CheckFactChange
 import com.dayforge.data.model.CheckInResult
 import com.dayforge.data.model.FailMode
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
+import com.dayforge.domain.model.ChallengeRoundHead
 import com.dayforge.domain.model.IconReference
 import com.dayforge.domain.model.ObjectAppearance
 import com.dayforge.domain.service.*
@@ -143,24 +145,52 @@ class CheckProjectionConsumerTest : NextObjectEditorFixture() {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[Job]))
         configure()
         val today = DateTimeUtils.today()
-        for (ago in 1L..6L) historical(today.minusDays(ago), 1)
+        val originalId = habit.id
+        val originalUuid = habit.uuid
+        suspend fun displayed() = checks().readProjection(current().also { row ->
+            assertEquals(originalId, row.id)
+            assertEquals(originalUuid, row.uuid)
+        })
+        for (ago in 1L..5L) historical(today.minusDays(ago), 1)
+        historical(today.plusDays(1), 1)
+        assertFalse(displayed().sixDaysBeforeToday)
+        historical(today.minusDays(6), 1)
+        val ready = displayed()
+        assertTrue(ready.sixDaysBeforeToday)
+        assertFalse(ready.completedToday)
         val check = service()
-        suspend fun toggle(): CheckInResult.Success = check.toggleCheckIn(app, habit.id, habit.uuid,
-            identity = requireNotNull(checks().readProjection(habit).actionIdentity), captureChange = true) as CheckInResult.Success
+        val identity = requireNotNull(ready.actionIdentity)
+        val otherRound = ChallengeRoundHead(originalUuid, UUID.randomUUID().toString(), 1)
+        val before = db.completionDao().getByHabitOnce(originalId)
+        val queued = db.syncOutboxDao().getAll()
+        assertEquals("CHECK_ACTION_EXPIRED", rejection {
+            check.toggleCheckIn(app, originalId, originalUuid, identity = identity.copy(roundHead = otherRound), captureChange = true)
+        }.message)
+        assertEquals(before, db.completionDao().getByHabitOnce(originalId))
+        assertEquals(queued, db.syncOutboxDao().getAll())
+        // Each new tap observes the currently rendered row. Previous writes updated its activity fields.
+        suspend fun toggle(): CheckInResult.Success = check.toggleCheckIn(app, originalId, originalUuid,
+            identity = requireNotNull(displayed().actionIdentity), captureChange = true) as CheckInResult.Success
         val saved = toggle()
         val change = requireNotNull(saved.checkChange)
         assertTrue(change.reachedFirstWeek)
-        assertEquals(com.dayforge.data.model.CheckFactChange.Kind.ADDED, change.kind)
+        assertEquals(CheckFactChange.Kind.ADDED, change.kind)
         val fact = requireNotNull(db.completionDao().getCompletionById(requireNotNull(change.factId)))
-        assertEquals(fact.uuid, requireNotNull(saved.followUp).claim.completionUuid)
+        val claim = requireNotNull(saved.followUp).claim
+        assertEquals(fact.uuid, claim.completionUuid)
+        assertEquals(identity.roundHead, claim.roundHead)
         assertEquals(today.toString(), fact.recordedLocalDate)
-        repository().logCompletion(app, habit.id, 1)
+        assertEquals(fact.recordedLocalDate, claim.date)
+        assertEquals(fact.recordedTimezone, claim.timezone)
+        val second = repository().logCompletion(app, originalId, 1)
         val sameDay = toggle()
         assertTrue(sameDay.completed)
         assertFalse(requireNotNull(sameDay.checkChange).reachedFirstWeek)
+        assertEquals(CheckFactChange(CheckFactChange.Kind.REMOVED, second), sameDay.checkChange)
         val undone = toggle()
         assertFalse(undone.completed)
         assertFalse(requireNotNull(undone.checkChange).reachedFirstWeek)
+        assertEquals(CheckFactChange(CheckFactChange.Kind.REMOVED, fact.id), undone.checkChange)
         historical(today.minusDays(7), 1)
         val eighthDay = toggle()
         assertTrue(eighthDay.completed)
