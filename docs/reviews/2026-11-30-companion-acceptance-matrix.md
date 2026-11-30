@@ -44,6 +44,20 @@ trace_processor query -f docs/testing/companion-drag-frames.sql "$RUN_DIR/compar
 
 `RUN_DIR` 取上一步实际打印的证据目录。测试内重建、合成反馈、语义或截图均不能证明人工 TalkBack 朗读、写字姿势首次呈现、真人是否误判或隔日愿用。贯穿三种习惯与设置的真实操作、横屏／分屏、大字体／键盘、减少动态、中英文、深色及读屏用原设备分别记录；API 26–28、真实平板、非本机设备和 NAS 项按实际可用范围单列未验或豁免。[完整用户旅程](../designs/2026-11-30-companion-delivery-plan.md#六验收矩阵与完成条件)
 
+## 已取得样本后的修复复验
+
+第一次升级与计时批实际执行 78 项，方法合计 1581.226 秒。修复后在 `f84f3577` 保留原 12 类，并增加完整 `CountDisplayHandoffTest`。其 5 个旧方法最近同机用时 24.694 秒（`df8c29a3`），为新签名交接、延长的原计时旅程及旧账户表单预留 105 秒。按 50% 余量加 3 分钟约 46 分钟，启动前仍给定 60 分钟设备上限；实际从同一 APK 发现 84 项。该对 APK 已通过上文特殊的已绑定 v20→v21 覆盖升级。
+
+第一次 UI 批在 `8ed51af8` 执行 79 项，XML 用时 1227.666 秒，结果见[交付记录](2026-11-30-companion-delivery.md)。修复后的 UI 批保留原先 10 类，并包含 `CompanionArtTest`、`CompanionLibraryTest`。另需验证以下完整类，按实际候选 APK 的方法身份登记结果。
+
+| 完整类 | 增补的验收与估时依据 |
+|---|---|
+| `com.dayforge.ui.CompanionNavigationJourneyTest` | 一个真实 Activity 从试搭到首页计时、倒计数、目标子项及指标录入，经前后台和跨页后停止原计时。单方法首次按 145 秒预算，沿用 150 秒上限。 |
+| `com.dayforge.ui.companion.CompanionLargeTextWindowTest`、`com.dayforge.ui.components.HabitCardProgressTest` | 局部 2 倍字号、中英文与明暗，实际触点及原卡事实。前者 3 项首次各按 30 秒；后者 13 项的同机样本合计 25.014 秒（`1ad9d64c`）。 |
+| `com.dayforge.ui.metrics.LegacyTimerHintUpgradeTest`、`com.dayforge.data.repository.HabitPreferenceRepositoryTest` | 以真实 v20 文件与旧 DataStore 格式验证按名核对、明确清除、另一账户及两笔新 Stop。升级测试 3 项首次每项保守按 150 秒预算，另核对原偏好凭据。与真实旧 APK 产生的 COUNT 及跨 PID 计时各自登记。 |
+
+新增的伙伴设置按钮全流程首次预留 60 秒。原 UI 批加字号与贯穿两项约需 `(1228+145+90+25+60)×1.5+180` 秒，即约 42 分钟，启动前设定 55 分钟设备上限。旧提醒和原偏好归入单独升级批，防止近发布和真实文件迁移彼此占用预算。四档实屏使用同一候选的生产安全区及底部导航，完成普通配置后再测近发布。
+
 ## 剩余受影响矩阵
 
 按 `fe2e5819..fc8280fd` 的 88 个 AndroidTest Kotlin 文件核对，66 个文件直接声明 JUnit 用例，其余为夹具、测量工具和仪器驱动。补入已改原生观察器及迁移夹具的完整使用类，以及[一期规划](../designs/2026-11-30-companion-delivery-plan.md#六验收矩阵与完成条件)点名的相邻类。两个优先批次的 22 个类及单列的伙伴包库不再重复编排。余下 94 个不同完整类中，六个普通批次覆盖 88 类、源码可识别的 544 个方法，另有 1 个正式可见旅程和 5 个 GC 专项。方法数用于预算，执行范围依当次安装包真实发现。可在正式整片预算决策前顺序运行。
