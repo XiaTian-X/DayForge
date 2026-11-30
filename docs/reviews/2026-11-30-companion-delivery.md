@@ -164,3 +164,9 @@ Mi 6 普通候选 `852fddc8` 在 `92fb02ff54db46d39fceea8996f3f80d` 执行 9 个
 完整档两张原卡的本机保存反馈分别比同一次输入的最终结果早 4.11 秒、3.31 秒。该文案仅使用原写入返回且已通过事务结束核验的结果，展示后仍按原规则读取进度和交付。四档各有两笔新事实及两条原 outbox。物理手势期间 54 帧中 1 帧耗时 39.82 毫秒、期限 20.67 毫秒；窗口回调丢失 0。Perfetto 的目标 surface 有 54 个 Late Present，其中 53 个为 Buffer Stuffing，1 个为 App Deadline Missed。这里的改进是用户能尽早收到可信的本机反馈；500 毫秒提交和 700 毫秒最终结果参考线仍未达到。
 
 原件在 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/5db2a2f502f745c7b41dc39aa77ca52f/`。XML SHA-256 为 `59d18e8ac9c8c491d4c6eddf9c91a48016b9b012e83834d86ebf7fcbe50cd346`，轨迹为 `7e2f1884dc89efdbb40c375f373920c32abecf110731dc808d0afe21857221f1`。
+
+## 日历消费者的既有超时
+
+Mi 6 上原始 `main@fe2e5819` 的已签名 v20 应用和测试 APK 也重现 `CalendarConsumerRefreshTest` 的四个 5 秒超时。该对照重新安装隔离包，先发现 4 项，再在同一 instrumentation 中实际执行全类，4 项均以状态码 -2 结束。诊断运行 62.42 秒，原输出在 `df-160-companion-mi6/android/app/build/reports/dayforge-device/3bf22241dc0841fdbc7ae8e2791174c3/`。该目录保存源版本、双 APK 摘要、安装与卸载证明及原生输出。
+
+候选 `06c24b60` 的正式定向 run `76971cdb4eba4f30a3babd552ee72589` 同样 0/4 通过。XML 53.931 秒，SHA-256 `e78b8c977f695fcf1b3c26759ea00b5a2e77136941a37efa3438932bebac37ef`。到原有 5 秒期限时，详情页已读到测试数量 6，首页、目标层级和个人页尚未发布首份数据。两版的结果都保留为失败，仍需用独立证据区分共享读取延迟与未发布状态，不据此把截止时间放宽。
