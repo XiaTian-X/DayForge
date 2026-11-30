@@ -18,6 +18,7 @@ import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitWithStats
 import com.dayforge.domain.model.ActiveTimerState
 import com.dayforge.domain.model.CardColorStyle
+import com.dayforge.ui.companion.companionBounds
 import com.dayforge.ui.components.HabitCard
 import com.dayforge.ui.components.LinkedMetricInfo
 
@@ -64,7 +65,7 @@ fun KanbanColumn(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(16.dp)  // KANBAN-10: 16dp internal padding
+                modifier = Modifier.padding(16.dp).companionBounds()
             )
 
             if (habits.isEmpty()) {
@@ -155,7 +156,7 @@ fun KanbanEmptyState(
             .padding(32.dp),  // UI-SPEC.md: xl spacing
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(modifier = Modifier.companionBounds(), horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
                 imageVector = Icons.Rounded.Inbox,
                 contentDescription = null,
