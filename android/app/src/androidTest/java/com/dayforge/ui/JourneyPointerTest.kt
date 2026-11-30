@@ -10,6 +10,20 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class JourneyPointerTest {
+    @Test fun inputMustMatchTheOriginalWindowAndTheActualTouchscreenFinger() {
+        val down = journeyFinger(SystemClock.uptimeMillis(), MotionEvent.ACTION_DOWN, 10f, 20f)
+        fun changed(change: (MotionEvent) -> Unit): MotionEvent = MotionEvent.obtain(down).also(change)
+        try {
+            val attempt = JourneyPointerAttempt(7, "tap", down)
+            assertTrue(attempt.matches(7, down))
+            assertFalse(attempt.matches(8, down))
+            val mismatches = listOf(changed { it.source = InputDevice.SOURCE_MOUSE },
+                changed { it.action = MotionEvent.ACTION_UP }, journeyFinger(down.downTime, MotionEvent.ACTION_DOWN, 12f, 20f),
+                MotionEvent.obtain(down.downTime, down.eventTime, down.action, down.x, down.y, 0))
+            for (other in mismatches) try { assertFalse(attempt.matches(7, other)) } finally { other.recycle() }
+        } finally { down.recycle() }
+    }
+
     @Test fun onlyAnAcceptedUnfinishedGestureRequestsOneMatchingFlaggedCancellation() {
         val time = SystemClock.uptimeMillis()
         val down = MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, 10f, 20f, 0)

@@ -1,15 +1,52 @@
 package com.dayforge.ui
 
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
+import android.view.InputDevice
 import android.view.MotionEvent
-import androidx.test.platform.app.InstrumentationRegistry
 
-/** Own exactly the one synthetic pointer whose DOWN this call successfully injected. */
-internal fun <T> withJourneyPointer(down: MotionEvent, label: String, body: ((MotionEvent) -> Unit) -> T): T {
-    val instrumentation = InstrumentationRegistry.getInstrumentation()
-    val automation = instrumentation.uiAutomation
-    return dispatchJourneyPointer(down, label, { automation.injectInputEvent(it, true) }, instrumentation::sendPointerSync, body)
+/** Model the same virtual finger for every sample, including its terminal event. */
+internal fun journeyFinger(downTime: Long, action: Int, x: Float, y: Float): MotionEvent {
+    val finger = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
+    val point = MotionEvent.PointerCoords().apply { this.x = x; this.y = y; pressure = 1f; size = 1f }
+    val at = SystemClock.uptimeMillis()
+    return if (Build.VERSION.SDK_INT >= 34) requireNotNull(MotionEvent.obtain(downTime, at, action, 1,
+        arrayOf(finger), arrayOf(point), 0, 0, 1f, 1f, -1, 0, InputDevice.SOURCE_TOUCHSCREEN,
+        Display.DEFAULT_DISPLAY, 0, MotionEvent.CLASSIFICATION_NONE))
+    else MotionEvent.obtain(downTime, at, action, 1, arrayOf(finger), arrayOf(point), 0, 0,
+        1f, 1f, -1, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+}
+
+/** A synchronous injection has no boolean result. Only an exact original-window sample proves delivery. */
+internal class JourneyPointerAttempt(val window: Int, val label: String, event: MotionEvent) {
+    val action = event.actionMasked
+    val downTime = event.downTime
+    val sampleTime = event.eventTime
+    val x = event.x
+    val y = event.y
+    val requestedAt = SystemClock.elapsedRealtimeNanos()
+    var injectionReturnedAt: Long? = null
+    data class Receipt(val entered: Long, val returned: Long, val handled: Boolean, val window: Int,
+        val action: Int, val eventTime: Long, val rawX: Float, val rawY: Float, val source: Int,
+        val deviceId: Int, val tool: Int, val pointerId: Int)
+    @Volatile var receipt: Receipt? = null
+    @Volatile var matchingReceipts = 0
+
+    fun matches(windowId: Int, actual: MotionEvent): Boolean {
+        if (windowId != window || actual.actionMasked != action || actual.downTime != downTime ||
+            actual.source != InputDevice.SOURCE_TOUCHSCREEN || actual.deviceId != -1 || actual.pointerCount != 1 ||
+            actual.getPointerId(0) != 0 || actual.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) return false
+        fun at(px: Float, py: Float) = kotlin.math.abs(px - x) < 0.51f && kotlin.math.abs(py - y) < 0.51f
+        if (actual.eventTime == sampleTime && at(actual.rawX, actual.rawY)) return true
+        // A resampled MOVE can contain this physical sample in its Android history.
+        return action == MotionEvent.ACTION_MOVE && (0 until actual.historySize).any { i ->
+            actual.getHistoricalEventTime(i) == sampleTime && at(
+                actual.getHistoricalX(i) + (actual.rawX - actual.x),
+                actual.getHistoricalY(i) + (actual.rawY - actual.y))
+        }
+    }
 }
 
 internal fun <T> dispatchJourneyPointer(down: MotionEvent, label: String, dispatch: (MotionEvent) -> Boolean,
@@ -28,7 +65,7 @@ internal fun <T> dispatchJourneyPointer(down: MotionEvent, label: String, dispat
             error.addSuppressed(IllegalStateException(description(event)))
             throw error
         }
-        check(accepted) { "InputDispatcher rejected ${description(event)}" }
+        check(accepted) { "Missing or duplicate original-window receipt for ${description(event)}" }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> pending = true
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pending = false
@@ -44,7 +81,7 @@ internal fun <T> dispatchJourneyPointer(down: MotionEvent, label: String, dispat
     } finally {
         if (pending) {
             try {
-                // Both clients use the default-display obtain() overload throughout the same gesture.
+                // Continue only the virtual finger admitted at the original window.
                 val pointer = MotionEvent.PointerProperties().also { down.getPointerProperties(0, it) }
                 val point = MotionEvent.PointerCoords().also {
                     down.getPointerCoords(0, it)

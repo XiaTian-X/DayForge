@@ -5,7 +5,6 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.os.Trace
 import android.view.FrameMetrics
-import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.Window
 import androidx.annotation.RequiresApi
@@ -15,7 +14,7 @@ import kotlinx.serialization.json.*
 /** The window deadline is a budget, in ns. Vsync timestamps and System.nanoTime use
  * CLOCK_MONOTONIC. Input event provenance separately retains its uptime-millis unit. */
 @RequiresApi(31)
-internal class CompanionDragFrames(private val window: Window) {
+internal class CompanionDragFrames(private val window: Window, private val observer: CountJourneyWindows) {
     private data class Frame(val intended: Long, val total: Long, val deadline: Long, val dropped: Int)
     private val thread = HandlerThread("companion-window-frames").apply { start() }
     private val frames = mutableListOf<Frame>()
@@ -31,20 +30,21 @@ internal class CompanionDragFrames(private val window: Window) {
 
     init { window.addOnFrameMetricsAvailableListener(listener, Handler(thread.looper)) }
 
-    fun drag(from: Offset, to: Offset): CountJourneyWindows.Input {
+    suspend fun drag(from: Offset, to: Offset): CountJourneyWindows.Input {
+        val originalWindow = System.identityHashCode(window.decorView)
+        observer.preparePointerWindow(originalWindow)
         val downTime = SystemClock.uptimeMillis()
         downTimeMs = downTime
         fun event(action: Int, fraction: Float): MotionEvent {
             val point = from + (to - from) * fraction
-            return MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, point.x, point.y, 0)
-                .apply { source = InputDevice.SOURCE_TOUCHSCREEN }
+            return journeyFinger(downTime, action, point.x, point.y)
         }
         val down = event(MotionEvent.ACTION_DOWN, 0f)
         val began = SystemClock.elapsedRealtimeNanos()
         start = System.nanoTime()
         Trace.beginSection("DF.companion.full.drag")
         try {
-            return withJourneyPointer(down, "drag") { inject ->
+            return observer.withPointer(originalWindow, down, "drag") { inject ->
                 fun send(action: Int, fraction: Float) {
                     val sample = event(action, fraction)
                     try { inject(sample) } finally { sample.recycle() }

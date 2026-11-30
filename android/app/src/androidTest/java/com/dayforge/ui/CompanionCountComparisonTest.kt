@@ -338,7 +338,7 @@ class CompanionCountComparisonTest {
             val character = ready.nodes.single { it.tag == "companion-character" }
             val button = requireNotNull(ready.action(habits.first()))
             assertFalse(character.bounds.overlaps(button.bounds))
-            requireNotNull(activity).onActivity { dragFrames = CompanionDragFrames(it.window) }
+            requireNotNull(activity).onActivity { dragFrames = CompanionDragFrames(it.window, seen) }
             val drag = requireNotNull(dragFrames).drag(character.bounds.center, button.bounds.center)
             val dispatched = seen.dispatches(drag)
             assertEquals(MotionEvent.ACTION_DOWN, dispatched.first().action)
