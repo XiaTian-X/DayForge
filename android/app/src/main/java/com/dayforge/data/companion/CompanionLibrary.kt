@@ -9,6 +9,7 @@ import com.dayforge.data.appearance.AccountIconNamespace
 import com.dayforge.data.appearance.AppearanceDocuments
 import com.dayforge.data.local.LocalDataSession
 import com.dayforge.data.local.TokenManager
+import com.dayforge.domain.model.isContractUuid
 import com.dayforge.domain.service.AccountSessionCoordinator
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -23,6 +24,18 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+
+internal enum class CompanionBinding { DEVICE_ONLY, ACCOUNT }
+
+/** Classify an already authenticated ordinary session. Opaque v4 labels never name private files. */
+internal fun LocalDataSession.companionBinding(): CompanionBinding? {
+    val account = authentication.userId
+    if (account.isBlank() || authentication.generation.isBlank()) return null
+    if (serverInstanceId == null && syncEpoch == null) return CompanionBinding.DEVICE_ONLY
+    if (serverInstanceId.isNullOrBlank() || syncEpoch.isNullOrBlank()) return null
+    return if (listOf(account, serverInstanceId, syncEpoch).all(::isContractUuid))
+        CompanionBinding.ACCOUNT else CompanionBinding.DEVICE_ONLY
+}
 
 /** Bound to the original login lifetime and caller's display/request lifetime. */
 internal class CompanionLibraryAccess(
@@ -53,8 +66,9 @@ internal class CompanionLibrary(
     suspend fun capture(expected: LocalDataSession, live: () -> Boolean): CompanionLibraryAccess = sessions.exclusive {
         tokens.requireOrdinaryReplicaAccess()
         val stamp = checkNotNull(tokens.capturePersonalDisplayStamp()) { "COMPANION_ACCESS_CHANGED" }
-        val authenticated = checkNotNull(tokens.localFactAccess()?.session) { "COMPANION_AUTH_REQUIRED" }
+        val authenticated = checkNotNull(tokens.currentOrdinaryDisplaySession()) { "COMPANION_AUTH_REQUIRED" }
         check(authenticated == expected) { "COMPANION_ACCOUNT_CHANGED" }
+        check(authenticated.companionBinding() == CompanionBinding.ACCOUNT) { "COMPANION_BINDING_REQUIRED" }
         CompanionLibraryAccess(authenticated) { tokens.isCurrentPersonalDisplayStamp(stamp) && live() }.also { it.checkLive() }
     }
 

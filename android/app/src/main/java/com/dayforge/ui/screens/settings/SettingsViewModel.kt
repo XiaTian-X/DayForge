@@ -1,6 +1,8 @@
 package com.dayforge.ui.screens.settings
 
 import android.content.Context
+import com.dayforge.data.companion.CompanionBinding
+import com.dayforge.data.companion.companionBinding
 import com.dayforge.data.api.NetworkMonitor
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -233,15 +235,17 @@ class SettingsViewModel private constructor(
     val themeActionError = appearanceWorkflow.themeActionError
 
     internal val countCompanionEnabled = preferencesManager.countCompanionEnabled
-    internal val legacyCompanionSession = tokenManager.factAccessChanges.map { facts ->
-        facts?.session?.takeIf { it.serverInstanceId == null && it.syncEpoch == null }
+    internal val legacyCompanionSession = tokenManager.ordinaryDisplaySessions.map { session ->
+        session?.takeIf { it.companionBinding() == CompanionBinding.DEVICE_ONLY }
     }.catch { emit(null) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(0), null)
 
     internal fun setLegacyCompanion(expected: com.dayforge.data.local.LocalDataSession, enabled: Boolean) {
         viewModelScope.launch {
             accountSessionCoordinator.exclusive {
-                if (expected.serverInstanceId == null && expected.syncEpoch == null &&
-                    tokenManager.localFactAccess()?.session == expected) appearanceWorkflow.setCountCompanionEnabled(enabled)
+                appearanceWorkflow.setCountCompanionEnabled(enabled) {
+                    expected.companionBinding() == CompanionBinding.DEVICE_ONLY &&
+                        tokenManager.currentOrdinaryDisplaySession() == expected
+                }
             }
         }
     }

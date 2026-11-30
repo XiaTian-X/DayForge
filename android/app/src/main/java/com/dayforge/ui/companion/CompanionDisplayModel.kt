@@ -34,7 +34,7 @@ internal class CompanionDisplayModel @Inject constructor(private val tokens: Tok
     init {
         tokens.registerPersonalDisplay(invalidator)
         viewModelScope.launch {
-            combine(tokens.factAccessChanges.map { it?.session }.distinctUntilChanged(), library.selectionChanges, revision) {
+            combine(tokens.ordinaryDisplaySessions.catch { emit(null) }, library.selectionChanges, revision) {
                 session, _, _ -> session
             }.collectLatest { session ->
                 mutable.value = null
@@ -42,8 +42,9 @@ internal class CompanionDisplayModel @Inject constructor(private val tokens: Tok
                 val stamp = tokens.capturePersonalDisplayStamp() ?: return@collectLatest
                 val live = { tokens.isCurrentPersonalDisplayStamp(stamp) }
                 try {
-                    val state = if (session.serverInstanceId == null && session.syncEpoch == null) {
-                        if (tokens.localFactAccess()?.session != session) return@collectLatest
+                    val binding = session.companionBinding() ?: return@collectLatest
+                    val state = if (binding == CompanionBinding.DEVICE_ONLY) {
+                        if (tokens.currentOrdinaryDisplaySession() != session) return@collectLatest
                         CompanionDisplay(true, live)
                     } else {
                         val access = library.capture(session, live)

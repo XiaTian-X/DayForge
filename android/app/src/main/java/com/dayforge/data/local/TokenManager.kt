@@ -488,6 +488,16 @@ class TokenManager @Inject constructor(
     internal val factAccessChanges: Flow<LocalFactAccess?> = dataStore.data.map(::factAccess)
         .distinctUntilChanged().flowOn(Dispatchers.IO)
 
+    /** A current ordinary display session conveys no business write permission. */
+    private fun ordinaryDisplaySession(values: Preferences): LocalDataSession? =
+        if (ReplicaSwitchGuard.blocked(values)) null else factAccess(values)?.session
+
+    internal val ordinaryDisplaySessions: Flow<LocalDataSession?> = dataStore.data.map(::ordinaryDisplaySession)
+        .distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    internal suspend fun currentOrdinaryDisplaySession(): LocalDataSession? =
+        withContext(Dispatchers.IO) { ordinaryDisplaySession(dataStore.data.first()) }
+
     private fun factAccess(preferences: Preferences): LocalFactAccess? {
         val authentication = verifiedLocalSession(preferences) ?: return null
         if (preferences[SYNC_ACCOUNT_ID_KEY] != authentication.userId) return null

@@ -4,11 +4,11 @@
 
 ## 已有结果和四个优先批次
 
-`7705fff3` 的首次构建 `439bc39c76694a9089e8c57bdda3f914` 在 1200 秒截止前未进入设备。第二次 `63deb37694d94dac977a8b7f7983d7d1` 的原始 XML 为 14/14，计数按钮 8 项合计 162.515 秒、旧设置 6 项 34.988 秒，connected 4 分 13 秒。候选增加了三个计数按钮方法。`8c2c4fed` 的 `ef3bd701ab7946d5ac0a7622ace1f6d5` 选择 `CompanionLibraryTest` 10 项、`TimerMetricStopTrustMigrationTest` 5 项，编制本表时只有构建预算和构建日志。它也未包含工作树新增的两个直接升级反例。
+`7705fff3` 的首次构建 `439bc39c76694a9089e8c57bdda3f914` 在 1200 秒截止前未进入设备。第二次 `63deb37694d94dac977a8b7f7983d7d1` 的原始 XML 为 14/14，计数按钮 8 项合计 162.515 秒、旧设置 6 项 34.988 秒，connected 4 分 13 秒。候选增加了三个计数按钮方法。`8c2c4fed` 的 `ef3bd701ab7946d5ac0a7622ace1f6d5` 选择 `CompanionLibraryTest` 10 项、`TimerMetricStopTrustMigrationTest` 5 项，首次构建因三项 lint 问题停止。修订快照 `0122420f` 后续在同一 Mi 6 完成 15/15（run `332f245057a24027a4c57f433d38430c`）。这两个快照均未包含新增的 19→21 直接升级反例。
 
 从仓库根目录依序运行，预先设好 JDK 17、SDK 和已授权 Mi 6 的 `ANDROID_SERIAL`。普通批次执行整个类。每次冷构建单列 3600 秒，普通方法仍为 150 秒，代码中原有的特批方法沿用原值。以下设备预算含 50% 余量及至少 3 分钟的准备、清理，时间均为估计。若短批报错，保留失败原件，先定位并复验受影响的完整类。
 
-**1. 先验升级回滚和 Stop 的持久身份。** 旧 Room/COUNT、GC、副本和计时完整类有 1429.939 秒的同机样本。两个直接升级和五个 v21 反例、四个旧目标审查、两个新续办方法各预留 30 秒，原服务类中无匹配的两个方法各 60 秒。估计 52 分钟，本批启动前单独设 60 分钟。正在执行的 15 项完成后可更新估算。若修订涉及升级保护，仍须在修订源码上重验两个 v21 类。
+**1. 先验升级回滚和 Stop 的持久身份。** 旧 Room/COUNT、GC、副本和计时完整类有 1429.939 秒的同机样本。两个直接升级和五个 v21 反例、四个旧目标审查、两个新续办方法各预留 30 秒，原服务类中无匹配的两个方法各 60 秒。估计 52 分钟，本批启动前单独设 60 分钟。后续 15 项快照中，五个 v21 方法实测合计 37.223 秒；以此替换原 150 秒估值约为 49 分钟，已启动批次仍保留原预算。若修订涉及升级保护，仍须在修订源码上重验两个 v21 类。
 
 ```sh
 DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 DAYFORGE_TARGETED_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
@@ -22,7 +22,7 @@ DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 DAYFORGE_TARGETED_TIMEOUT_SECONDS=3600 ./too
 
 上列历史方法秒数按命令中出现的顺序为迁移 37.106、失败 28.122、初始化 38.750、桥接 56.484、旧信任迁移 46.193、GC 42.590、副本 682.218、续办 85.528（9/11 有样本）、服务 412.948（12/14）。对应 run 前缀依次为 `3f8a0270`、`af840e0c`、`eba3b1a0`、`6648f32a`、`3d7b8c09`、`ab103901`、`116ddec3`、`7ab436c6`、`bad2eaa0`。其余旧版迁移、锚点、归档及拒绝类由普通完整矩阵覆盖。
 
-**2. 原按钮、目标与指标、设置、四档实屏功能。** 同机在首批已有两个完整旧类 197.503 秒；目标轮次 2 项 8.612 秒、双目标弹窗 2 项 28.764 秒（均 `b9bcc578`）、关联指标 11 项 18.112 秒（`064cd6dc`）。三个新按钮、四个新目标弹窗和九个独立指标方法分别按 40 秒预留，八个展示用例按 20 秒，三个设置用例、新 CHECK 和新目标轮次各按 30 秒。比较类四项估 371.1 秒，取最新同配置家庭旅程两项 185.550 秒（`ae62fb44`）的两倍。预计约 43 分钟，整批 45 分钟。实际发现若使预算超限，先将整个比较类拆出单跑，预计 13 分钟。
+**2. 原按钮、目标与指标、设置、四档实屏功能。** 同机在首批已有两个完整旧类 197.503 秒；目标轮次 2 项 8.612 秒、双目标弹窗 2 项 28.764 秒（均 `b9bcc578`）、关联指标 11 项 18.112 秒（`064cd6dc`）。三个新按钮、四个新目标弹窗和九个独立指标方法分别按 40 秒预留，九个展示用例按 20 秒，三个设置用例、新 CHECK 和新目标轮次各按 30 秒。比较类四项估 371.1 秒，取最新同配置家庭旅程两项 185.550 秒（`ae62fb44`）的两倍。预计约 43 分钟，整批 45 分钟。实际发现若使预算超限，先将整个比较类拆出单跑，预计 13 分钟。
 
 ```sh
 DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
@@ -43,6 +43,92 @@ trace_processor query -f docs/testing/companion-drag-frames.sql "$RUN_DIR/compar
 ```
 
 `RUN_DIR` 取上一步实际打印的证据目录。测试内重建、合成反馈、语义或截图均不能证明人工 TalkBack 朗读、写字姿势首次呈现、真人是否误判或隔日愿用。贯穿三种习惯与设置的真实操作、横屏／分屏、大字体／键盘、减少动态、中英文、深色及读屏用原设备分别记录；API 26–28、真实平板、非本机设备和 NAS 项按实际可用范围单列未验或豁免。[完整用户旅程](../designs/2026-11-30-companion-delivery-plan.md#六验收矩阵与完成条件)
+
+## 剩余受影响矩阵
+
+按 `fe2e5819..fc8280fd` 的 88 个 AndroidTest Kotlin 文件核对，66 个文件直接声明 JUnit 用例，其余为夹具、测量工具和仪器驱动。补入已改原生观察器及迁移夹具的完整使用类，以及[一期规划](../designs/2026-11-30-companion-delivery-plan.md#六验收矩阵与完成条件)点名的相邻类。两个优先批次的 22 个类及单列的伙伴包库不再重复编排。余下 94 个不同完整类中，六个普通批次覆盖 88 类、源码可识别的 544 个方法，另有 1 个正式可见旅程和 5 个 GC 专项。方法数用于预算，执行范围依当次安装包真实发现。可在正式整片预算决策前顺序运行。
+
+**旧快照的覆盖差额。** 新候选的包库已有 11 项，`0122420f` 的包库 10 项实测 21.800 秒、v21 信任迁移 5 项 37.223 秒（`332f2450`）。七日里程碑的持久认领、切号及冷重开属于新增包库方法，必须在最终候选重验整个 `com.dayforge.data.companion.CompanionLibraryTest`；若未排入单列包库批，直接用 `./tools/verify android-targeted com.dayforge.data.companion.CompanionLibraryTest`，按原 10 项加新项 30 秒，预计 5 分钟。首次 14 项原件保留，最终计数按钮 11 项、原设备设置 6 项、伙伴设置 3 项、伙伴交互 9 项由优先批 2 验证。首次 15 项也不覆盖已绑定旧 APK 的留数据升级。
+
+| 顺序与主要风险 | 完整类 / 方法 | 有历史身份的方法及合计秒数 | 缺样本预留秒数 | 设备预算 |
+| --- | ---: | ---: | ---: | ---: |
+| R1 历代迁移、锚点、UTF-16、原生行与 DDL | 27 / 124 | 108 / 528.105 | 480 | 29 分 |
+| R2 旧会话的本地义务、ACK、指标复合交付及分区拒绝 | 9 / 39 | 39 / 942.571 | 0 | 27 分 |
+| R3 原生 GC、并发维护、可达图、展示及指标目录 | 15 / 76 | 60 / 741.714 | 615 | 37 分 |
+| R4 可信内核、恢复预览、G0 已声明表与原生 SQL 拒绝 | 12 / 75 | 61 / 796.598 | 480 | 35 分 |
+| R5 副本恢复、CHECK 投影、原计时权限、页面及相邻外观 | 18 / 203 | 187 / 954.371 | 480 | 39 分 |
+| R6 双习惯真实点击、IME、录入来源、已存后的重开与交付 | 7 / 27 | 21 / 1251.355 | 285 | 42 分 |
+
+取样仍按下节的 Mi 6 普通 XML 和完整类最新时间戳。预算为 `(历史秒数 + 缺样本预留) × 1.5 + 180 秒` 后向上取整。无同名样本的方法通常预留 30 秒；实屏指标目录与创建来源各按 45 秒，恢复预览旅程、已存指标交付新增方法各按 60 秒。可复核样本包括 R1 的 `a4f22831`、`eec09c40`，R2 的 `7ec90562`、`d3e87195`，R3 的 `cd270903`、`6d4a6405`，R4 的 `f49e6cf2`、`51d9cded`，R5 的 `116ddec3`、`146bb333`，R6 的 `7fbd9f18`、`ae62fb44`。R6 需 Mi 6 已解锁并保持原应用窗口可交互，归档实际点击、数据库和队列终态。
+
+下列 zsh 或 bash 命令的花括号展开为完整类名。每条独立运行，先确定当前源码、设备和 APK，再执行下一条。冷构建上限 3600 秒、普通定向每批 2700 秒。发现新方法或上一批显示耗时明显增加时，按完整类重新分批。
+
+```sh
+# R1
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
+  com.dayforge.data.local.{CompletionFollowUpMigrationTest,CountCommandAnchorMigrationTest,CountCommandAnchorSchemaFateTest} \
+  com.dayforge.data.local.{CountCommandEarlyMigrationSchemaTest,CountCommandUtf16MigrationTest,CountDayMigrationTest} \
+  com.dayforge.data.local.{FactTimeMigrationTest,HabitDatabaseBaselineTest,NextAbandonmentMigrationTest} \
+  com.dayforge.data.local.{NextAcceptanceMigrationTest,NextChallengeMigrationTest,NextConfigImportMigrationTest} \
+  com.dayforge.data.local.{NextRecoveryMigrationTest,NextReplicaFenceMigrationTest,NextRequestMigrationTest} \
+  com.dayforge.data.local.{NextRestartMigrationTest,NextStructuralCausalMigrationTest,NextSyncStateMigrationTest} \
+  com.dayforge.data.local.{ObjectAppearanceMigrationTest,OneTimePreparationMigrationTest,OneTimeTransmissionMigrationTest} \
+  com.dayforge.data.local.{PlanMetadataMigrationTest,ReplicaReferenceSourceBoundaryTest} \
+  com.dayforge.data.repository.{CountCommandGenerationWitnessTest,CountCommandParentReplayTest,CountCommandRecoveryIssuerTest} \
+  com.dayforge.data.repository.CountCommandStorageCompatibilityTest
+
+# R2
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
+  com.dayforge.data.local.{RetainedLocalObligationConsumerTest,RetainedReplicaObligationTest,RetainedSessionAckJourneyTest} \
+  com.dayforge.data.local.RetainedSessionCountJourneyTest \
+  com.dayforge.data.repository.{CountCommandMetricDeliveryCompositeRejectionTest,CountCommandMetricDeliveryCompositeTest,CountCommandRetainedEnrollmentTest} \
+  com.dayforge.data.repository.{CountCommandRetainedPartitionTest,CountCommandRetainedRawBoundaryTest}
+
+# R3
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
+  com.dayforge.data.local.CountDualNodeMaintenanceHostTest \
+  com.dayforge.data.repository.{CountCommandNodeGcCommitTest,CountCommandNodeGcLifecycleTest,CountCommandNodeGcSafetyTest} \
+  com.dayforge.data.repository.{CountDisplayBatchTest,CountDisplayFormalBatchTest,CountDisplayHandoffTest} \
+  com.dayforge.data.repository.{CountDualNodeMaintenanceTest,CountNodeGcCommitTest,CountNodeGcLifecycleTest} \
+  com.dayforge.data.repository.{CountNodeGcMaintenanceTest,CountNodeGcRecoveryTest,CountNodeGcSafetyTest} \
+  com.dayforge.data.repository.{CountNodeGcValueTest,MetricDirectoryPhysicalTest}
+
+# R4
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
+  com.dayforge.data.repository.{CountTrustKernelSafetyTest,CountTrustObserverSqlBoundaryTest,CountTrustRecoveryCapacityTest} \
+  com.dayforge.data.repository.{CountTrustRecoveryPreviewBoundaryTest,CountTrustRecoveryPreviewJourneyTest,CountTrustRetirementReasonTest} \
+  com.dayforge.data.repository.{G0ColdBootstrapTest,G0DomainProofIndexTest,G0DomainSqlBoundaryTest} \
+  com.dayforge.data.repository.{G0ProductionWitnessTest,G0RecoveredPendingScreenTest,G0RecurringEvidenceTest}
+
+# R5
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
+  com.dayforge.data.appearance.{AccountIconImportTest,IconPackArchiveTest,ThemeCatalogRepositoryTest} \
+  com.dayforge.data.repository.{CheckProjectionConsumerTest,LegacyWidgetTimerClaimTest,NextReplicaFateSnapshotTest} \
+  com.dayforge.data.repository.{NextReplicaFenceInstallTest,NextReplicaResetSchemaComparisonTest,NextReplicaSchemaValidatorTest} \
+  com.dayforge.data.repository.{NextRequestWatermarkCompatibilityTest,ReplicaReferenceSchemaTest} \
+  com.dayforge.domain.service.{CheckInServiceRefreshTest,CountActionGateTest,HabitLifecycleCoordinatorTest} \
+  com.dayforge.ui.components.PostCheckInDialogTest \
+  com.dayforge.ui.navigation.{EntryNavigationTest,ReplicaPresentationGateTest} \
+  com.dayforge.ui.theme.DayForgeWindowTest
+
+# R6
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
+  com.dayforge.data.repository.{MetricSubmissionPhasePhysicalTest,SavedMetricDeliveryConsumerTest,SavedMetricDeliveryReopenTest} \
+  com.dayforge.ui.{CheckHouseholdJourneyTest,CountAutoSyncBacklogTest,CountJourneyImePhysicalTest} \
+  com.dayforge.ui.navigation.CreationSourcePhysicalTest
+```
+
+**正式可见旅程。** 完整 `com.dayforge.ui.CountFormalVisibleJourneyTest` 两项各 150 秒。普通配置可另行跑该类，主目录无成功普通完整类计时，按两项各 110 秒估 9 分钟。近发布使用同源 `releaseCalibration`、真实 Worker；开启原计时诊断时记录该配置。实际窗口原触点、同请求 ACK 和前台交付的重叠、截图、started/terminal JSON、业务事实及指标出箱分别核实。此前近发布 `9dd7c2a854b44ba8a07690b761f093e5` 为 0/2，同请求竞争条件未成立；不能用普通批或伙伴四档结果冲销。[历史实屏证据](refactor-verification.md#关联指标保存后何时能进行下一次操作)
+
+**原生 GC 容量与成本。** R3 原生安全检查后，按其实际小切片耗时分别运行完整 `com.dayforge.data.repository.CountNodeGcCohortCapacityTest`（17000 行）与 `com.dayforge.data.repository.CountNodeGcValueCapacityTest`（16 MiB 上界）。两者各 1 项、已有单项上限 600 秒，缺同配置通过样本，按每类保守预留 600 秒再加余量约 18 分钟。另按顺序单独执行下列三类，每类只有一个方法。每档通过后用实测重算下一档，核对真实 seed、凭据、终态、成本输出和清理。年度档若需要足额施测，单方法容量已是 60 分钟，应在开跑前记录更大的定向整批上限；举例按 3600 秒加规范余量约 93 分钟，可在该次命令前设 `DAYFORGE_TARGETED_TIMEOUT_SECONDS=5700`，不修改原方法期限。
+
+| 单独的 GC 成本类（包均为 `com.dayforge.data.repository`） | 历史规模 | 原设备方法时限 | 开跑依据 |
+| --- | ---: | ---: | --- |
+| `CountNodeGcSmallCostTest` | 8 | 1200 秒 | 同机普通 `2efe19e3` 实测 79.764 秒，设备预计 5 分钟 |
+| `CountNodeGcMediumCostTest` | 80 | 1800 秒 | 先取得本候选 8 档完整数据；无匹配成功 XML |
+| `CountNodeGcAnnualCostTest` | 730 | 3600 秒 | 先取得本候选 80 档完整数据；无匹配成功 XML |
+
+**夹具与验收配置。** R3 的三个 Display 类实际使用修改过的 `CountDisplayNativeSpy`。8/80/730 档 Display 成本使用另一套夹具。G0 修改的表声明在 journal 安装与 SQL 认证处生效，R4 覆盖其原生断言和直接调用这些入口的完整测试；其它 G0 共同依赖方和年度诊断仍在完整发现中分别核算。原生进程夹具进入 `CountCommandProcessDriver`，具备各自正式准入后验证其 count/metric/retained 组。旧 v20 ACCOUNT_BOUND 的专门升级另用 `python3 -m tools.run_bound_count_upgrade`，提供两组实装 APK，宿主总容量 600 秒。相关命令、PID、留数据安装、原主根和命令重放证据均按[跨进程合同](../PROCESS_RECOVERY_TESTING.md#已绑定-v20-count-命令升级至-v21)归档。R1–R6 以及这些专用组均独立于正式三个固定分片。
 
 ## 正式三片的实际容量与专用配置
 

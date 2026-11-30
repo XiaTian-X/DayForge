@@ -75,6 +75,8 @@ class SettingsThemeIntegrationTest {
     private val context: Context get() = app.targetContext
     private val models = ViewModelStore()
     private val authScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    private val sessions = AccountSessionCoordinator()
+    private lateinit var authPreferences: DataStore<Preferences>
     private lateinit var authDir: File
     private lateinit var tokens: TokenManager
     private lateinit var model: SettingsViewModel
@@ -123,8 +125,9 @@ class SettingsThemeIntegrationTest {
         val network = mockk<NetworkMonitor>()
         every { network.state } returns MutableStateFlow(NetworkMonitor.Snapshot())
         authDir = java.nio.file.Files.createTempDirectory(context.filesDir.toPath(), "theme-auth-").toFile()
-        tokens = TokenManager(androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(scope = authScope,
-            produceFile = { File(authDir, "session.preferences_pb") }))
+        authPreferences = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(scope = authScope,
+            produceFile = { File(authDir, "session.preferences_pb") })
+        tokens = TokenManager(authPreferences)
         val db = storage.database
         val config = SettingsConfigWorkflow(context, db.habitDao(), db.metricDao(), db.timeLogDao(),
             db.completionDao(), db.metricLogDao(), ConfigExportService(db.habitDao(), db.metricDao(), db.habitMetricLinkDao()),
@@ -132,7 +135,7 @@ class SettingsThemeIntegrationTest {
         withContext(Dispatchers.Main) {
             model = SettingsViewModel(context, sync, tokens, PreferencesManager(preferences),
                 network, HabitRepository(db.habitDao(), db.completionDao(), db.timeLogDao(), db),
-                db.habitDao(), db.timeLogDao(), config, appearance, AccountSessionCoordinator())
+                db.habitDao(), db.timeLogDao(), config, appearance, sessions)
             models.put("settings", model)
         }
         compose.setContent {
@@ -185,6 +188,76 @@ class SettingsThemeIntegrationTest {
         } finally {
             preferences.edit { if (old == null) it.remove(key) else it[key] = old }
         }
+    }
+
+    private suspend fun displayForDeviceTest(): com.dayforge.ui.companion.CompanionDisplayModel {
+        val library = com.dayforge.data.companion.CompanionLibrary(authDir, tokens, sessions) { _, _ ->
+            error("Device-only session must not open a companion document")
+        }
+        return withContext(Dispatchers.Main) {
+            com.dayforge.ui.companion.CompanionDisplayModel(tokens, library).also { models.put("companion", it) }
+        }
+    }
+
+    @Test fun authenticatedOpaqueBindingsKeepTheOriginalHomeCountOptionAndNeverOpenAnAccountLibrary() = runBlocking<Unit> {
+        val key = androidx.datastore.preferences.core.booleanPreferencesKey("count_companion_enabled")
+        val old = preferences.data.first()[key]
+        try {
+            preferences.edit { it[key] = true }
+            val display = displayForDeviceTest()
+            val reader = PreferencesManager(preferences)
+            for ((user, server, epoch) in listOf(
+                Triple("account-a", UUID.randomUUID().toString(), UUID.randomUUID().toString()),
+                Triple(UUID.randomUUID().toString(), "server-a", "epoch-a"))) {
+                tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", user, false)
+                tokens.saveServerIdentity(server, epoch)
+                tokens.saveDeviceRegistration("old-device", setOf("sync.read"), false, 1)
+                val expected = requireNotNull(tokens.currentOrdinaryDisplaySession())
+                assertFalse(requireNotNull(tokens.localFactAccess()).canAppend)
+                compose.waitUntil(5_000) { model.legacyCompanionSession.value == expected && display.display.value?.live?.invoke() == true }
+                assertTrue(requireNotNull(display.display.value).legacyAllowed)
+                assertNull(requireNotNull(display.display.value).access)
+                assertNull(requireNotNull(display.display.value).mode)
+                compose.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("settings-count-companion"))
+                val toggle = compose.onNodeWithTag("settings-count-companion")
+                toggle.assertIsOn().performClick()
+                withTimeout(5_000) { reader.countCompanionEnabled.first { !it } }
+                toggle.assertIsOff().performClick()
+                withTimeout(5_000) { reader.countCompanionEnabled.first { it } }
+                val denied = try { display.library.capture(expected) { true }; false }
+                    catch (error: IllegalStateException) { error.message == "COMPANION_BINDING_REQUIRED" }
+                assertTrue(denied)
+            }
+            assertFalse(File(authDir, "companion-library-v1").exists())
+        } finally { preferences.edit { if (old == null) it.remove(key) else it[key] = old } }
+    }
+
+    @Test fun partialBlankAndSignedOutBindingsDoNotEnableTheOldSwitchOrAcceptItsStaleTap() = runBlocking<Unit> {
+        val key = androidx.datastore.preferences.core.booleanPreferencesKey("count_companion_enabled")
+        val old = preferences.data.first()[key]
+        try {
+            preferences.edit { it[key] = true }
+            tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", "account-a", false)
+            tokens.saveServerIdentity("server-a", "epoch-a")
+            val expected = requireNotNull(tokens.currentOrdinaryDisplaySession())
+            val display = displayForDeviceTest()
+            compose.waitUntil(5_000) { model.legacyCompanionSession.value == expected && display.display.value?.legacyAllowed == true }
+            val epoch = androidx.datastore.preferences.core.stringPreferencesKey("sync_epoch")
+            authPreferences.edit { it.remove(epoch) }
+            suspend fun denied() {
+                compose.waitUntil(5_000) { model.legacyCompanionSession.value == null && display.display.value == null }
+                withContext(Dispatchers.Main.immediate) { model.setLegacyCompanion(expected, false) }
+                sessions.exclusive { assertTrue(PreferencesManager(preferences).countCompanionEnabled.first()) }
+            }
+            denied()
+            tokens.saveServerIdentity("server-a", "")
+            denied()
+            tokens.saveServerIdentity(" ", "epoch-a")
+            denied()
+            tokens.clearAuthenticationTokens()
+            denied()
+            assertFalse(File(authDir, "companion-library-v1").exists())
+        } finally { preferences.edit { if (old == null) it.remove(key) else it[key] = old } }
     }
 
     @Test fun settingsTouchesPersistCompleteChoicesAndShareTheHiltWidgetSource() {
