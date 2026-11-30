@@ -170,3 +170,11 @@ Mi 6 普通候选 `852fddc8` 在 `92fb02ff54db46d39fceea8996f3f80d` 执行 9 个
 Mi 6 上原始 `main@fe2e5819` 的已签名 v20 应用和测试 APK 也重现 `CalendarConsumerRefreshTest` 的四个 5 秒超时。该对照重新安装隔离包，先发现 4 项，再在同一 instrumentation 中实际执行全类，4 项均以状态码 -2 结束。诊断运行 62.42 秒，原输出在 `df-160-companion-mi6/android/app/build/reports/dayforge-device/3bf22241dc0841fdbc7ae8e2791174c3/`。该目录保存源版本、双 APK 摘要、安装与卸载证明及原生输出。
 
 候选 `06c24b60` 的正式定向 run `76971cdb4eba4f30a3babd552ee72589` 同样 0/4 通过。XML 53.931 秒，SHA-256 `e78b8c977f695fcf1b3c26759ea00b5a2e77136941a37efa3438932bebac37ef`。到原有 5 秒期限时，详情页已读到测试数量 6，首页、目标层级和个人页尚未发布首份数据。两版的结果都保留为失败，仍需用独立证据区分共享读取延迟与未发布状态，不据此把截止时间放宽。
+
+## 双习惯后续与真实 Worker
+
+`06c24b60` 的普通 run `a389925dce4c410a93a1e9d1ffe5f508` 在 Mi 6 执行 6 个完整类 54 项，53 通过、1 失败。XML 474.078 秒，SHA-256 `c67a3b28372a41c741ab3cdc8a9a72549357d90a624e469ec9d5c301e635cfa0`。逐命令新增、撤销、触底与历史重放的真实仓库类已全部通过。首页原列表退出后选择继续，原习惯的原指标表单仍可填；层级原列表退出后选择结束，原对象归档，显式邀请仍可打开，输入 7.5 后 Room 只有一条该项记录。双习惯两种达标顺序和原按钮的轮次校验也在该批通过。
+
+贯穿用例已实际恢复原 Activity 的草稿 12、进入子项详情和指标页、取消新搭配并回到原计时，在同一计时会话达到一分钟后停止，Room 返回真实终态。最终首页截图当时只显示目标、水杯及阅读，阅读卡上有“已完成”，计时卡因排序移出视口。用例因未观察到指定计时卡的可见终态而失败，后续的完整终态断言没有执行。截图与 journey.json 位于该运行目录的 `additional/`。修订 `e516bf06` 用原习惯 UUID 定位手机列表中的同一张卡。
+
+C25 单列以 `debug-real`、关覆盖率、真实 Widget Worker 执行原完整 `RealWidgetRefreshLifecycleTest`。在 Mi 6 的同一 instrumentation PID 9959 按 a→b→c 完成 3/3 项，XML 15.901 秒，SHA-256 `a4c3ba2240f0ea9a9496eca77a1baa0259c1402a28ceb88bfaf5b64522e140a8`。该专项的 APK、发现、真实 PID、逐例日志和清理在 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/6accc1d68b104a4cb5149a72006202fb/`。它独立于普通固定分片的完整发现和覆盖率校准。
