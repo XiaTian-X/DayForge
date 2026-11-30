@@ -12,9 +12,52 @@
 |---|---|
 | `7705fff3`，首页计数回执时机、页面离开与旧开关，完整 `CountButtonCommandPhysicalTest` 和 `SettingsThemeIntegrationTest` | 首次冷构建运行 `439bc39c76694a9089e8c57bdda3f914` 触及构建 1200 秒上限。该次未进入真机用例。复跑前明确设定构建预算 3600 秒，真机批次 2700 秒、普通单项 150 秒。新运行 `63deb37694d94dac977a8b7f7983d7d1` 在同一源码完成 14/14 项（0 失败、0 错误、0 跳过，XML 200.057 秒，SHA-256 `07ee80ed6a9086bb129f8a4581164c2ea4968ce53ac697e2ee174724446d7787`），构建 10 分 22 秒，connected 4 分 13 秒；新增两种故障均从原恢复面板核实原命令、事实和 outbox。 |
 | `8c2c4fed`，签名迁移与双包库 | 首次 `ef3bd701ab7946d5ac0a7622ace1f6d5` 在 lint 停止，未执行设备用例。修复离线双语打包、英语复数与未引用资源，保持原 lint 基线。验证快照 `0122420f` 的运行 `332f245057a24027a4c57f433d38430c` 在 Mi 6 通过两个完整类 15/15（XML 61.243 秒、0 失败／错误／跳过，SHA-256 `7bc7c71c72843658cae35cceaa9a237fb58496958a9ecae26f0eb95cd2226027`）。不包含新增的 19→21 直接回滚、旧 APK 已绑定主根跨版本重放或七日里程碑。 |
+| `fc8280fd`，升级、旧副本与计时，12 个完整类 | Mi 6 定向门禁失败。78 项中 72 通过、6 失败，0 错误、0 跳过。详见下节。 |
 | 三类业务、两个达标决定与指标、包设置与账号隔离、Room 迁移和进程恢复 | 分别核对实际 APK、设备、完整类、SQL 事实及同步义务、恢复时的原命令。各批次完成后记录结果。 |
 | 视觉及用户体验 | 区分真实触点和实际屏幕、Compose 语义、测试内合成反馈、独立真人体验。首次绘制、人工读屏与隔日偏好均需各自证据。 |
 
 内置激励资源实查为中英文各 12 条、六个连胜阶段。第七天的两句仅在原事实和同轮读结果证明本次跨过节点时使用。
 
 各完整类的设备、预算和专用配置见[Mi 6 验收顺序与容量](2026-11-30-companion-acceptance-matrix.md)。
+
+## 2026-11-30 · 升级、旧副本和计时定向门禁
+
+冻结源码 `fc8280fdd0635c845be73f18e617edebb3fc833c`，运行 `905d92f5131a4c8e84051cf4f09c2472`。设备报告为 `MI 6 - 15`。本次按完整类发现并执行 78 项，9 类全部通过、3 类有失败。XML 套件耗时 1585.204 秒，各方法耗时相加为 1581.226 秒。构建阶段的 lint、debug、deviceTest 与 androidTest APK 任务成功，用时 7 分 58 秒。connected 阶段用时 26 分 59 秒，以 6 项失败退出。构建与定向门禁各自预设 3600 秒上限，普通单项 150 秒；具体用例内原有的等待条件仍按原值判定。
+
+| 完整测试类 | 通过 | 失败 | 方法耗时合计（秒） |
+|---|---:|---:|---:|
+| `CountCommandInitialRootTest` | 6 | 0 | 36.242 |
+| `CountCommandMigrationFailureTest` | 3 | 0 | 22.259 |
+| `CountCommandMigrationTest` | 6 | 0 | 28.680 |
+| `CountCommandSchemaBridgeTest` | 7 | 0 | 48.518 |
+| `CountTrustMigrationTest` | 7 | 0 | 40.712 |
+| `TimerMetricStopDirectUpgradeTest` | 2 | 0 | 11.359 |
+| `TimerMetricStopTrustMigrationTest` | 5 | 0 | 26.062 |
+| `CountCommandGcTest` | 3 | 0 | 38.911 |
+| `LegacyTimerGoalReviewTest` | 2 | 2 | 15.696 |
+| `NextReplicaV18RecoveryCompatibilityTest` | 8 | 1 | 693.546 |
+| `TimerCompletionFollowUpTest` | 12 | 0 | 152.446 |
+| `TimerServicePersistenceTest` | 11 | 3 | 466.795 |
+| 合计 | 72 | 6 | 1581.226 |
+
+### 六项原始失败
+
+以下行号对应本次冻结源码。两个等待超时均发生在各自用例的等待条件内；门禁执行到了第 78 项。
+
+| 测试类及方法 | 耗时（秒） | XML 与逐例日志所见 |
+|---|---:|---|
+| `LegacyTimerGoalReviewTest.aMetricOnlyStopDoesNotAcquireAGoalAfterThePlanChanges` | 3.162 | 读取旧 Stop 的指标偏好时，`PreferencesManager.kt:358` 调用 `StableHabitBinding.capture`，非 UUID 账户在 `StableHabitBinding.kt:19` 触发 `IllegalArgumentException`。 |
+| `LegacyTimerGoalReviewTest.aRecoveredGoalRequiresAnExplicitCurrentEditorAndOpensOnlyItsOwnMetric` | 4.626 | 同一稳定身份校验失败，调用链也经过 `PreferencesManager.kt:358`。该结果没有验证达标后的指标表单。 |
+| `NextReplicaV18RecoveryCompatibilityTest.missingAlteredExtraOwnedSchemaWrongIdentityAndOtherVersionsNeverQualify` | 7.620 | `NextReplicaV18RecoveryCompatibilityTest.kt:579` 期望可投影版本集合为 `{18,19}`，实际为 `{20,19,18}`。 |
+| `TimerServicePersistenceTest.typedCountupKeepsBirthPolicyAfterConfigEditPauseServiceRecoveryAndOldNotification` | 87.324 | 指标保存先报 `OBJECT_WRITE_CHANGED_RELOAD_REQUIRED`。错误处理在无 Looper 的线程显示 Toast，最终在 `LinkedMetricCoordinator.kt:1027` 抛出 `NullPointerException`。 |
+| `TimerServicePersistenceTest.recoveredTypedCountdownPublishesOriginalGoalBeforeExplicitMetricsAndRejectsItsLateIntent` | 17.320 | 点目标确认后，在 `TimerServicePersistenceTest.kt:907` 等待指标表单标题，5000 ms 内未观察到。日志记录到目标与指标 Activity 的生命周期。 |
+| `TimerServicePersistenceTest.runningRecoveryAndStaleCommandsCannotCreateASecondSession` | 19.772 | XML 报 `TimeoutCancellationException`，15000 ms 等待未满足。此前错误习惯 ID 的 PAUSE 在 `NextTimerWriter.kt:416` 被拒绝。异常栈未给出具体等待调用行。 |
+
+### 原件与清理
+
+本机冻结工作树为 `/Users/xbase/workspace/DayForge-next-agent-work/df-160-companion-mi6`。各路径均相对于该目录。
+
+- 预算、构建、设备发现、安装、connected 及包清理日志位于 `android/app/build/reports/dayforge-device/905d92f5131a4c8e84051cf4f09c2472/`。`build.log` 的 SHA-256 为 `d21d1471f72b8e4731182896d4f2f1315462d3a807febfb32b6ab69f37da2122`，`targeted.log` 为 `f75421c229a553367916591cfdcb48a61c19c5b28d58d228b950c39c8e555f32`。
+- 原 XML 为 `android/app/build/outputs/androidTest-results/connected/deviceTest/TEST-MI 6 - 15-_app-.xml`，SHA-256 为 `0348cc855eeb488e3788bb260dfb229d8d1ae8c920d21cc2bb3d9c7385ff12a5`。原始输出的相邻 `MI 6 - 15/` 目录按类名和方法名保存逐例 logcat。运行目录的 `failed-results/` 已另存同哈希 XML 和六份失败用例的完整 logcat，可在重新构建后核对。
+- 冻结树中本次 `app-deviceTest.apk` SHA-256 为 `325f1bf6b024f84efa5dbef99afc621eb92449bb0e73d7931c3f73328cc12bc1`，`app-deviceTest-androidTest.apk` 为 `8c8bb2c3b84c464f7101b6ae06faf5bd4a2288586922d7cd07ea8f9b96623741`。
+- 起始两项包查询均为空，两次安装和发现后的两次卸载均记录 `Success`。收尾执行强制停止，`final-packages-testbed.log` 与 `final-packages-tests.log` 均为空，对应隔离包 `com.dayforge.testbed`、`com.dayforge.testbed.test` 已不在设备上。本次结果不包含修订代码的复验。
