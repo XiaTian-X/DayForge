@@ -21,6 +21,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.Lifecycle
@@ -224,16 +225,30 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                     R.string.companion_time_saved else R.string.companion_check_saved)
                 else -> null
             }
+            val named = "${attempt.name} · $fact"
             val bubbleWidth = 180.dp
-            val bubbleHeight = (8f + (if (aside == null) 32f else 48f) * density.fontScale).dp
-            val bubbleSize = with(density) { Size(bubbleWidth.toPx(), bubbleHeight.toPx()) }
-            val spot = places.fit(viewport, bubbleSize, Offset((resting?.x ?: viewport.center.x) - bubbleSize.width,
-                resting?.y ?: viewport.top), resting?.takeIf { full }?.let { Rect(it, avatarSize) })
-            if (spot != null) {
-                val local = spot - viewport.topLeft
-                CompanionBubble("${attempt.name} · $fact", aside, announce = summary > 1,
-                    modifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
-                        .widthIn(max = bubbleWidth).heightIn(max = bubbleHeight))
+            val measurer = rememberTextMeasurer()
+            val maxWidth = with(density) { bubbleWidth.roundToPx() - 2 * 8.dp.roundToPx() }
+            val textBounds = Constraints(maxWidth = maxWidth.coerceAtLeast(1))
+            val factLayout = measurer.measure(named, style = MaterialTheme.typography.labelMedium,
+                maxLines = 2, overflow = TextOverflow.Ellipsis, constraints = textBounds)
+            if (!factLayout.hasVisualOverflow) {
+                val asideLayout = aside?.let { measurer.measure(it, style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, constraints = textBounds) }?.takeUnless { it.hasVisualOverflow }
+                val padding = with(density) { 2 * 4.dp.roundToPx() }
+                fun place(extraHeight: Int): Offset? {
+                    val size = Size(with(density) { bubbleWidth.toPx() }, (padding + factLayout.size.height + extraHeight).toFloat())
+                    return places.fit(viewport, size, Offset((resting?.x ?: viewport.center.x) - size.width,
+                        resting?.y ?: viewport.top), resting?.takeIf { full }?.let { Rect(it, avatarSize) })
+                }
+                val withAside = asideLayout?.let { place(it.size.height) }
+                val spot = withAside ?: place(0)
+                if (spot != null) {
+                    val local = spot - viewport.topLeft
+                    CompanionBubble(named, aside.takeIf { withAside != null }, announce = summary > 1,
+                        modifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
+                            .widthIn(max = bubbleWidth))
+                }
             }
         }
     }
@@ -279,7 +294,7 @@ internal fun factText(attempt: CompanionAttempt): String {
 }
 
 @Composable
-internal fun CompanionCardStatus(uuid: String) {
+internal fun CompanionCardStatus(uuid: String, titleClipped: Boolean = false) {
     val visit = currentCompanionVisit() ?: return
     val current = visit.current?.takeIf { it.selection.uuid == uuid && visit.accepts(it) } ?: return
     // COUNT's original button already supplies one accessible saved/undo/no-effect state.
@@ -292,8 +307,13 @@ internal fun CompanionCardStatus(uuid: String) {
         progress != null -> " · " + androidx.compose.ui.res.pluralStringResource(R.plurals.companion_goal_days, progress, progress)
         else -> ""
     }
-    Text(if (current.activity == CompanionActivity.COUNT && remaining != null) progressText.removePrefix(" · ") else factText(current) + progressText, Modifier.companionBounds().semantics { liveRegion = LiveRegionMode.Polite },
-        style = MaterialTheme.typography.labelMedium)
+    val fact = if (current.activity == CompanionActivity.COUNT && remaining != null) progressText.removePrefix(" · ")
+        else factText(current) + progressText
+    val named = "${current.name} · $fact"
+    Text(if (titleClipped) named else fact, Modifier.companionBounds().semantics {
+        contentDescription = named
+        liveRegion = LiveRegionMode.Polite
+    }, style = MaterialTheme.typography.labelMedium)
 }
 
 @Composable

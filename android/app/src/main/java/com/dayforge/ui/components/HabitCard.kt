@@ -80,6 +80,7 @@ fun HabitCard(
     require(countHistory == null || countSummary == countHistory.summary) { "COUNT_DISPLAY_INPUT_CHANGED" }
     require(countDisplay == null || countSummary == null) { "COUNT_DISPLAY_INPUT_CHANGED" }
     val countPolicy = if (countDisplay != null) countDisplay.todayPolicy else countSummary?.todayPolicy
+    var titleClipped by remember(habit.name) { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
@@ -128,6 +129,7 @@ fun HabitCard(
                                 color = resolvedColors.textColor,
                                 modifier = Modifier.weight(1f, fill = false),
                                 maxLines = 1,
+                                onTextLayout = { titleClipped = it.hasVisualOverflow },
                                 overflow = TextOverflow.Ellipsis
                             )
                             // 失败标记（错误色）- 优先级最高，白底确保可见性
@@ -316,6 +318,7 @@ fun HabitCard(
                             CompletionButton(
                                 busy = habit.id in com.dayforge.ui.LocalInFlightHabitIds.current,
                     countCommandModel = com.dayforge.ui.LocalCountButtonModels.current[habit.uuid],
+                    clippedCountName = if (titleClipped && com.dayforge.ui.companion.currentCompanionVisit() != null) habit.name else null,
                                 completed = completed,
                                 actionsEnabled = actionsEnabled,
                                 undoAvailable = undoAvailable,
@@ -371,7 +374,7 @@ fun HabitCard(
                     }
                 }
 
-                com.dayforge.ui.companion.CompanionCardStatus(habit.uuid)
+                com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
 
                 // Keep exact long-term counts accessible; the bottom edge is only a visual summary.
                 habit.targetCycles?.takeIf { it > 0 }?.let { target ->

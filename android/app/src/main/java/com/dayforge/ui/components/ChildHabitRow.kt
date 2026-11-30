@@ -101,6 +101,7 @@ fun ChildHabitRow(
     )
 
     // Menu state
+    var titleClipped by remember(habit.name) { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
@@ -147,6 +148,7 @@ fun ChildHabitRow(
                     style = MaterialTheme.typography.bodyMedium,
                     color = resolvedColors.textColor,
                     maxLines = 1,
+                    onTextLayout = { titleClipped = it.hasVisualOverflow },
                     overflow = TextOverflow.Ellipsis,
                     fontSize = 14.sp
                 )
@@ -262,7 +264,7 @@ fun ChildHabitRow(
 
         // Row 3: Check-in button (left aligned, compact)
         // GOAL 类型不需要打卡按钮
-        com.dayforge.ui.companion.CompanionCardStatus(habit.uuid)
+        com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
         if (habit.habitType != HabitType.GOAL) {
             Row(
                 modifier = Modifier
@@ -274,6 +276,7 @@ fun ChildHabitRow(
                 CompletionButton(
                     busy = habit.id in com.dayforge.ui.LocalInFlightHabitIds.current,
                     countCommandModel = com.dayforge.ui.LocalCountButtonModels.current[habit.uuid],
+                    clippedCountName = if (titleClipped && com.dayforge.ui.companion.currentCompanionVisit() != null) habit.name else null,
                     completed = childHabit.completedForDisplay,
                     actionsEnabled = childHabit.oneTimeStatus?.canChange ?: true,
                     undoAvailable = childHabit.completedForDisplay && childHabit.lastCompletionId != null,

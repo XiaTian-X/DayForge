@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -135,7 +136,8 @@ fun CompletionButton(
     actionsEnabled: Boolean = true,
     countRuleKnown: Boolean = true,
     busy: Boolean = false,
-    countCommandModel: com.dayforge.ui.CountButtonModel? = null
+    countCommandModel: com.dayforge.ui.CountButtonModel? = null,
+    clippedCountName: String? = null
 ) {
     // Resolve text color: use provided color or fallback to theme default
     val resolvedTextColor = if (textColor != Color.Unspecified) {
@@ -191,7 +193,9 @@ fun CompletionButton(
             fadeIn(animationSpec = tween(150)) togetherWith
             fadeOut(animationSpec = tween(150))
         },
-        modifier = modifier.animateContentSize().semantics { actionState?.let { stateDescription = it } }
+        modifier = modifier.animateContentSize().semantics {
+            actionState?.let { stateDescription = if (countState != null && clippedCountName != null) "$clippedCountName · $it" else it }
+        }
     ) { state ->
         val content: @Composable () -> Unit = {
             when (state) {
@@ -616,7 +620,7 @@ fun CompletionButton(
                     Button(
                         onClick = { if (actionsEnabled && !busy) onCheckIn(1) },
                         enabled = actionsEnabled && !busy,
-                        modifier = Modifier.height(36.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text(
                             text = stringResource(R.string.action_check_in),
