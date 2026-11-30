@@ -67,3 +67,11 @@
 2026-11-30 用同一 Mi 6 安装 `fe2e5819` 的 v20 应用及测试包，运行真实计数，在事务已提交、结果尚未返回时终止隔离包原进程。随后覆盖安装 `f107fd84` 的 v21 两包，保留原数据库、偏好及 Keystore。运行 `d79a97a8-b64b-4548-8346-f28347cd7ebc` 的旧版原摘要与新版投影摘要均为 `9f0397ed5876fa3e750aa7255ebd996913342b3c97d9e4a049bfcc89162eb016`。原命令恢复后，首次读取汇总在 `COUNT_SUMMARY_ENTERED` 返回 `COUNT_DISPLAY_HANDOFF_CHANGED`，本次升级验收未通过。完整输入、原进程中断证明及新版输出在构建工作树 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/bound-count-v20-v21-f107fd84-20261130155333/`。
 
 第一次汇总发现了两个先后发生的操作：准备阶段成功重签旧版摘要，展示交接随后检查准备期间是否有写入。修订 `b15b474a` 在发生重签时重新从只读阶段认证。原先用于识别意外写入、取消和 DDL 的校验仍然执行。APK 替换也可能先启动接收器进程，修订后的专用宿主在启动恢复前终止隔离包进程并核实退出，以便比对真实恢复 PID。
+
+2026-12-01 的复验 `4497f3b0-0614-4e98-90e3-44b5a841a3ee` 完成。Mi 6 从 `fe2e5819` 的真实 v20 文件覆盖到 `f84f3577`；旧 PID 24238，新 PID 24457。升级前与 v21 投影的原生存储摘要均为 `1a5702dfeeb05cc720ddc74455c7d08efb4e5d3af548812bec1f47cf7a67e48f`，第二次恢复保留原命令、原事实、原 outbox 和处于待交付阶段的原结果。专用宿主返回 `PASSED_BOUND_V20_UPGRADE`。新应用、测试 APK SHA-256 分别为 `ee30a4ba80dafe5e22761f02029b8033fce8229ffa1c4654196224c14cad469b`、`b264e58644a54a9aa88f596df784922688a37594e03aa82a0b422dda5d6487f2`。原件在 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/bound-count-v20-v21-f84f3577-20261201-0027/`。逐 Stop 指标的跨 PID 续办使用另一条专用验收。
+
+## 2026-12-01 · 账户设置、打卡与页面操作
+
+冻结源码 `8ed51af8`，运行 `203d87556109448b95007070a4d40e99`。Mi 6 执行 12 个完整类共 79 项，74 项通过，5 项失败，无跳过或错误。构建 9 分 25 秒，connected 21 分 3 秒，原 XML 1227.666 秒。原 XML 的 SHA-256 为 `b9bbeee1b9e24bb4593a5fb9edda3abe57faf0124b514cf590707bb3bb345e5a`。完整结果、五份失败 logcat、四档各自的原始观察与两张截图已复制到同一运行目录的 `failed-results/` 与 `additional/`。逐件摘要在 `ordinary-artifact-index.json`，最终两项隔离包查询均为空。
+
+本次失败涉及折叠父项后等待子卡退出、独立指标已存后的页面交付、原主题编辑保存、同名主题两修订的选择，以及伙伴试演后的账户关闭与重开。四档两卡操作、双目标协调及包库各自的结果按原 XML 复核；受修订影响的完整类在新候选另行复验。
