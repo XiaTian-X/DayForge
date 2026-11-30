@@ -1,6 +1,8 @@
 <resources>
     <string name="companion_recording">Saving…</string>
     <string name="companion_confirmed">Saved on this device</string>
+    <string name="companion_count_saved_reading">Saved on this device. Reading progress…</string>
+    <string name="companion_count_undone_reading">Undone on this device. Reading progress…</string>
     <string name="companion_removed">Undone</string>
     <string name="companion_no_change">No new entry</string>
     <string name="companion_verify">Save status needs checking</string>

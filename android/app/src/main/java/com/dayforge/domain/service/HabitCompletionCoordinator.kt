@@ -95,10 +95,13 @@ class HabitCompletionCoordinator private constructor(
         habitId: Long,
         identity: com.dayforge.domain.model.CountActionIdentity? = null,
         displayedHabit: () -> HabitEntity?
-    ): HabitCompletionOutcome {
+    ): HabitCompletionOutcome = incrementCount(habitId, identity, null, displayedHabit)
+
+    internal suspend fun incrementCount(habitId: Long, identity: com.dayforge.domain.model.CountActionIdentity?,
+        onLocal: ((CountLocalFact) -> Unit)?, displayedHabit: () -> HabitEntity?): HabitCompletionOutcome {
         // The visible projection can expire while the accepted write is in flight.
         val habit = displayedHabit()
-        val result = checkInService.incrementCount(context, habitId, identity)
+        val result = checkInService.incrementCount(context, habitId, identity, onLocal)
         // Rejected actions must not open metric forms or announce reached goals.
         // Exceptions/cancellation still propagate to the caller without retrying the write.
         val success = result as? CheckInResult.Success ?: return HabitCompletionOutcome.NONE
@@ -116,8 +119,9 @@ class HabitCompletionCoordinator private constructor(
         )
     }
 
-    suspend fun decrementCount(habitId: Long, identity: com.dayforge.domain.model.CountActionIdentity? = null): HabitCompletionOutcome {
-        val result = checkInService.decrementCount(context, habitId, identity)
+    suspend fun decrementCount(habitId: Long, identity: com.dayforge.domain.model.CountActionIdentity? = null,
+        onLocal: ((CountLocalFact) -> Unit)? = null): HabitCompletionOutcome {
+        val result = checkInService.decrementCount(context, habitId, identity, onLocal)
         val goalProgress = (result as? CheckInResult.Success)
             ?.takeIf(CheckInResult.Success::goalReached)
             ?.progress

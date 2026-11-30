@@ -1,6 +1,8 @@
 <resources>
     <string name="companion_recording">正在保存</string>
     <string name="companion_confirmed">已保存在本机</string>
+    <string name="companion_count_saved_reading">已保存在本机，正在读取进度</string>
+    <string name="companion_count_undone_reading">已撤销，正在读取进度</string>
     <string name="companion_removed">已撤销</string>
     <string name="companion_no_change">本次未新增</string>
     <string name="companion_verify">保存情况待核实</string>

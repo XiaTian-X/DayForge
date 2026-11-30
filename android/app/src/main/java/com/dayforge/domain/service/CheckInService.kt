@@ -5,11 +5,45 @@ import com.dayforge.data.local.dao.CompletionDao
 import com.dayforge.data.local.dao.TimeLogDao
 import com.dayforge.data.model.CheckInResult
 import com.dayforge.data.repository.HabitRepository
+import com.dayforge.data.repository.CountCommandOutcome
+import com.dayforge.data.repository.CountCommandReceipt
+import com.dayforge.data.repository.CountCommandRecords
+import com.dayforge.data.repository.CountCommandStore
 import com.dayforge.data.repository.CompletionActionSnapshot
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+/** Transient evidence from the original T1 writer, before the ordinary progress read. */
+class CountLocalFact private constructor(internal val commandId: String, internal val habitUuid: String,
+    internal val undone: Boolean) {
+    internal companion object {
+        fun observe(observer: ((CountLocalFact) -> Unit)?, receipt: CountCommandReceipt?, habitUuid: String,
+            action: CountCommandRecords.Action) {
+            if (observer == null) return
+            val end = receipt?.committed as? CountCommandStore.Committed ?: return
+            val outcome = end.outcome
+            if (outcome.kind != CountCommandOutcome.Kind.APPLIED || outcome.action != action ||
+                outcome.commandId != end.reference.commandId || outcome.inputHash != end.reference.inputHash ||
+                outcome.namespaceHash != end.reference.namespaceHash) return
+            val effect = outcome.effects.singleOrNull() ?: return
+            if (effect.objectUuid != habitUuid || effect.factUuid != outcome.primaryFactUuid) return
+            val undone = when (action) {
+                CountCommandRecords.Action.COUNT_ADD -> if (effect.factKind == CountCommandOutcome.FactKind.COUNT_ADD) false else return
+                CountCommandRecords.Action.COUNT_UNDO -> if (effect.factKind == CountCommandOutcome.FactKind.COUNT_REVERT ||
+                    effect.factKind == CountCommandOutcome.FactKind.LOCAL_COUNT_DELETE) true else return
+                else -> return
+            }
+            try {
+                observer(CountLocalFact(outcome.commandId, habitUuid, undone))
+            } catch (error: Exception) {
+                // An optional display listener must not interrupt the original read or delivery.
+                android.util.Log.w("CountLocalFact", "Transient count feedback unavailable (${error.javaClass.simpleName})")
+            }
+        }
+    }
+}
 
 /** Current result retains original Widget math. Historical source is a separate product
  * used only when this command actually created a completion; it never replaces current day.
@@ -267,11 +301,11 @@ class CheckInService @Inject constructor(
      * @return CheckInResult.Success with completed (today count status), progress, goalReached
      */
     suspend fun incrementCount(context: Context, habitId: Long,
-        identity: com.dayforge.domain.model.CountActionIdentity? = null): CheckInResult =
-        withHabitAction(habitId) { incrementCountLocked(context, habitId, it, identity) }
+        identity: com.dayforge.domain.model.CountActionIdentity? = null, onLocal: ((CountLocalFact) -> Unit)? = null): CheckInResult =
+        withHabitAction(habitId) { incrementCountLocked(context, habitId, it, identity, onLocal) }
 
     private suspend fun incrementCountLocked(context: Context, habitId: Long, captured: CompletionActionSnapshot,
-        identity: com.dayforge.domain.model.CountActionIdentity?): CheckInResult {
+        identity: com.dayforge.domain.model.CountActionIdentity?, onLocal: ((CountLocalFact) -> Unit)?): CheckInResult {
         val habit = currentHabit(requireNotNull(captured.edit.value))
 
         val mutation = CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
@@ -280,6 +314,7 @@ class CheckInService @Inject constructor(
         val id = mutation.value
         if (id == 0L) return countResult(captured, allowGoal = false, identity).copy(recorded = false, command = mutation.command)
         CompletionActionTiming.mark(CompletionActionTiming.Stage.COMMIT_OBSERVED)
+        if (id > 0) CountLocalFact.observe(onLocal, mutation.command, habit.uuid, CountCommandRecords.Action.COUNT_ADD)
         return afterCommittedAction { countResult(captured, allowGoal = true, identity, allowActivation = true,
             recordedCompletionId = id).copy(command = mutation.command) }
     }
@@ -293,11 +328,11 @@ class CheckInService @Inject constructor(
      * @return CheckInResult.Success with completed (today count status), progress, goalReached=false
      */
     suspend fun decrementCount(context: Context, habitId: Long,
-        identity: com.dayforge.domain.model.CountActionIdentity? = null): CheckInResult =
-        withHabitAction(habitId, includeHistory = true) { decrementCountLocked(context, habitId, it, identity) }
+        identity: com.dayforge.domain.model.CountActionIdentity? = null, onLocal: ((CountLocalFact) -> Unit)? = null): CheckInResult =
+        withHabitAction(habitId, includeHistory = true) { decrementCountLocked(context, habitId, it, identity, onLocal) }
 
     private suspend fun decrementCountLocked(context: Context, habitId: Long, captured: CompletionActionSnapshot,
-        identity: com.dayforge.domain.model.CountActionIdentity?): CheckInResult {
+        identity: com.dayforge.domain.model.CountActionIdentity?, onLocal: ((CountLocalFact) -> Unit)?): CheckInResult {
         val habit = captured.evidence?.habit ?: currentHabit(requireNotNull(captured.edit.value))
 
         val before = if (habit.appearance != null) captured.evidence?.countSummary
@@ -319,6 +354,7 @@ class CheckInService @Inject constructor(
                 CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
                     command = habitRepository.undoCompletionWithReceipt(context, completionId, authority = captured.edit.authority, countIdentity = identity).command
                 }
+                CountLocalFact.observe(onLocal, command, habit.uuid, CountCommandRecords.Action.COUNT_UNDO)
                 committed = true
             }
         }

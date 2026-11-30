@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -11,6 +12,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.domain.service.CommittedActionRefreshFailed
+import com.dayforge.domain.service.CountActionGate
+import com.dayforge.domain.service.CountLocalFact
+import com.dayforge.domain.model.CountActionIdentity
 import com.dayforge.ui.CountButtonModel
 
 internal enum class CompanionActivity(val savedLine: String) {
@@ -20,7 +24,10 @@ internal enum class CompanionActivity(val savedLine: String) {
 internal enum class CompanionPhase(val pose: String) {
     WRITING("writing"), SAVED("celebrate"), COUNT_SAVED("count_mark"), UNDONE("idle"),
     NO_CHANGE("idle"), NOT_RECORDED("concerned"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"),
-    FOCUS("timer_focus"), PAUSED("timer_pause"), ABANDONED("idle")
+    FOCUS("timer_focus"), PAUSED("timer_pause"), ABANDONED("idle"),
+    COUNT_ADD_READING("writing"), COUNT_UNDO_READING("idle");
+
+    val readingCount get() = this == COUNT_ADD_READING || this == COUNT_UNDO_READING
 }
 
 internal val LocalCompanionPresentation = compositionLocalOf<CompanionVisit?> { null }
@@ -55,6 +62,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         private set
     val problems = mutableStateListOf<CompanionAttempt>()
     private val seen = mutableSetOf<String>()
+    private val pendingCounts = mutableStateMapOf<String, CompanionAttempt>()
     var timerPose by mutableStateOf<String?>(null)
         internal set
     private var generation = 0L
@@ -74,6 +82,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
     fun admitted(attempt: CompanionAttempt) {
         if (!accepts(attempt)) return
         if (attempt.activity == CompanionActivity.COUNT) {
+            pendingCounts[attempt.selection.uuid] = attempt
             val group = countGroup?.takeIf { it.uuid == attempt.selection.uuid && it.round == attempt.round &&
                 !it.announced && (it.pending > 0 || it.remainingQuietMillis() > 0) }
                 ?: CompanionCountGroup(attempt.selection.uuid, attempt.round, clock)
@@ -89,6 +98,18 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         enabled && belongsHere() && attempt in problems && attempt.selection.publication.isCurrentInMemory()
 
     fun firstResult(key: String): Boolean = seen.add(key)
+
+    fun cardStatus(habitUuid: String): CompanionAttempt? =
+        pendingCounts[habitUuid]?.takeIf { (it.phase == CompanionPhase.WRITING || it.phase.readingCount) && it.visible() }
+            ?: current?.takeIf { it.selection.uuid == habitUuid && it.visible() }
+
+    fun canShowLocalCount(attempt: CompanionAttempt, commandId: String): Boolean =
+        pendingCounts[attempt.selection.uuid] === attempt && "count/$commandId" !in seen &&
+            pendingCounts.values.none { it.localCommandId == commandId }
+
+    fun finishCount(attempt: CompanionAttempt) {
+        if (pendingCounts[attempt.selection.uuid] === attempt) pendingCounts.remove(attempt.selection.uuid)
+    }
 
     fun endGroup(attempt: CompanionAttempt) {
         if (countGroup === attempt.group) countGroup = null
@@ -116,6 +137,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         generation++
         current = null
         seen.clear()
+        pendingCounts.clear()
         countGroup = null
     }
 
@@ -179,10 +201,50 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         visit.admitted(this)
     }
 
+    internal var localCommandId: String? = null
+        private set
+    private var localSourceCurrent: (() -> Boolean)? = null
+
+    internal fun visible(): Boolean = visit.accepts(this) && (!phase.readingCount || localSourceCurrent?.invoke() == true)
+
+    /** The screen's original Main coroutine resumes here after the repository call. No frame wait or queued callback. */
+    @androidx.annotation.MainThread
+    internal fun countObserver(identity: CountActionIdentity?, gate: CountActionGate?,
+        displayed: () -> CountActionIdentity?): ((CountLocalFact) -> Unit)? {
+        if (!admitted || finished || identity == null || gate == null || activity != CompanionActivity.COUNT ||
+            identity.habitUuid != selection.uuid || identity.habitId != selection.id || identity.roundHead?.roundUuid != round) return null
+        val current = {
+            val row = displayed()
+            gate.isCurrent(identity) && row != null && row.habitUuid == identity.habitUuid && row.habitId == identity.habitId &&
+                row.session == identity.session && row.deviceId == identity.deviceId && row.roundHead == identity.roundHead
+        }
+        return { fact ->
+            if (!finished && phase == CompanionPhase.WRITING && fact.habitUuid == selection.uuid &&
+                visit.accepts(this) && current()) {
+                selection.publication.publish {
+                    if (visit.canShowLocalCount(this, fact.commandId)) {
+                        localCommandId = fact.commandId
+                        localSourceCurrent = current
+                        phase = if (fact.undone) CompanionPhase.COUNT_UNDO_READING else CompanionPhase.COUNT_ADD_READING
+                    }
+                }
+            }
+        }
+    }
+
     internal fun count(result: CountButtonModel) {
         if (!admitted || !visit.accepts(this)) return
+        if (localCommandId != null && localCommandId != result.commandId) {
+            visit.finishCount(this)
+            visit.endGroup(this)
+            visit.dismiss(this)
+            return
+        }
         if (!visit.firstResult("count/${result.commandId}")) {
-            if (phase == CompanionPhase.WRITING) visit.dismiss(this)
+            if (phase == CompanionPhase.WRITING || phase.readingCount) {
+                visit.finishCount(this)
+                visit.dismiss(this)
+            }
             return
         }
         if (result.kind == CountButtonModel.Kind.SAVED_ADD) group?.let { it.additions++ }
@@ -249,7 +311,10 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         if (finished) return
         finished = true
         group?.let { it.pending-- }
-        if (phase == CompanionPhase.WRITING) visit.dismiss(this)
+        if (activity == CompanionActivity.COUNT) visit.finishCount(this)
+        localSourceCurrent = null
+        localCommandId = null
+        if (phase == CompanionPhase.WRITING || phase.readingCount) visit.dismiss(this)
     }
 
     internal val canRefresh get() = phase in setOf(CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED) && refreshSource != null

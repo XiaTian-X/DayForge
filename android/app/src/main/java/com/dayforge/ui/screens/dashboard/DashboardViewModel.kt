@@ -966,6 +966,11 @@ class DashboardViewModel internal constructor(
     val countButtonFrame = countButtonModels.frames
     val fixedCountButtonModels = countButtonModels.fixedState
 
+    private fun countObserver(habitId: Long, identity: com.dayforge.domain.model.CountActionIdentity?, feedback: CompanionAttempt?) =
+        feedback?.countObserver(identity, countActions) {
+            habitsWithStats.value.firstOrNull { it.habit.id == habitId }?.countActionIdentity
+        }
+
     private suspend fun acceptCountButtonResult(habitUuid: String,
         receipt: com.dayforge.data.repository.CountCommandReceipt?,
         original: com.dayforge.data.local.DatabaseEpochPublication?, companion: com.dayforge.ui.CountCompanionAttempt? = null, feedback: CompanionAttempt? = null): Boolean {
@@ -1044,9 +1049,10 @@ class DashboardViewModel internal constructor(
         val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricInvitations)
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
             timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection, companion = companion, feedback = feedback) {
-            val outcome = completionCoordinator.incrementCount(habitId, displayed.countActionIdentity) {
-                displayed.habit
-            }
+            val identity = displayed.countActionIdentity
+            val onLocal = countObserver(habitId, identity, feedback)
+            val outcome = if (onLocal == null) completionCoordinator.incrementCount(habitId, identity) { displayed.habit }
+                else completionCoordinator.incrementCount(habitId, identity, onLocal) { displayed.habit }
             if (countActions != null && displayed.countActionIdentity?.let(countActions::isCurrent) != true) return@launchCompletion
             if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication, companion, feedback)) return@launchCompletion
             feedback?.progress(outcome.followUp)
@@ -1071,7 +1077,9 @@ class DashboardViewModel internal constructor(
         val displayed = habitsWithStats.value.find { it.habit.id == habitId } ?: return
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
             timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_DECREMENT, selection = selection, feedback = feedback) {
-            val outcome = completionCoordinator.decrementCount(habitId, displayed.countActionIdentity)
+            val identity = displayed.countActionIdentity
+            val onLocal = countObserver(habitId, identity, feedback)
+            val outcome = completionCoordinator.decrementCount(habitId, identity, onLocal)
             if (countActions != null && displayed.countActionIdentity?.let(countActions::isCurrent) != true) return@launchCompletion
             if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication, feedback = feedback)) return@launchCompletion
             outcome.goalProgress?.let { progress -> onGoalReached(displayed.habit, progress) }
