@@ -27,6 +27,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import com.dayforge.R
@@ -431,12 +432,12 @@ fun DashboardScreen(
                     contentPadding = padding
                 ) {
                     // Habits section - existing HabitCard rendering
-                    items(renderedHabits.size) { index ->
-                        val habitWithStats = renderedHabits[index]
+                    items(renderedHabits, key = { it.habit.uuid }) { habitWithStats ->
                         val habit = habitWithStats.habit
 
                         HabitCard(
                             habit = habit,
+                            modifier = Modifier.testTag("dashboard-habit-${habit.uuid}"),
                             cardColorStyle = cardColorStyle,
                             onClick = { navigateHabit(habit.id) },
                             onDelete = { viewModel.deleteHabit(habit, selection = habitSelection(habit.id)) },

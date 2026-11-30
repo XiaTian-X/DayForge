@@ -96,6 +96,7 @@ class CompanionNavigationJourneyTest {
     private lateinit var uiResources: Resources
     private var windows: CountJourneyWindows? = null
     private var timerId = 0L
+    private lateinit var timerHabitUuid: String
     private var countId = 0L
     private var checkId = 0L
     private var metricId = 0L
@@ -145,6 +146,10 @@ class CompanionNavigationJourneyTest {
                 graph.habitRepository.createHabit(name, "", kind, 0, "#476476", HabitSchedule.Daily, targetValue = target,
                     isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = create)
             timerId = habit(timerName, HabitType.TIMER, 1, false)
+            val timerHabit = requireNotNull(graph.habitDao.getHabitById(timerId))
+            assertEquals(1, timerHabit.targetValue)
+            assertNull(timerHabit.targetCycles)
+            timerHabitUuid = timerHabit.uuid
             countId = habit(countName, HabitType.COUNTING, 3, true)
             assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
             assertEquals(0, graph.metricLogDao.countAll())
@@ -180,12 +185,16 @@ class CompanionNavigationJourneyTest {
     }
 
     private fun waitFor(matcher: SemanticsMatcher, timeoutMs: Long = 12_000): SemanticsNodeInteraction {
+        waitForScreen(matcher.description, timeoutMs) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+        return compose.onNode(matcher)
+    }
+    private fun waitForScreen(description: String, timeoutMs: Long, visible: () -> Boolean) {
         try {
-            compose.waitUntil(timeoutMs) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+            compose.waitUntil(timeoutMs, visible)
         } catch (failure: ComposeTimeoutException) {
-            android.util.Log.e("CompanionJourney", "Timed out waiting for ${matcher.description}")
+            android.util.Log.e("CompanionJourney", "Timed out waiting for $description")
             try {
-                File(output, "failed_screen.txt").writeText(matcher.description + "\n" +
+                File(output, "failed_screen.txt").writeText(description + "\n" +
                     compose.onAllNodes(isRoot()).printToString(maxDepth = 12))
                 screenshot("failed_screen")
             } catch (diagnostic: Exception) {
@@ -193,7 +202,6 @@ class CompanionNavigationJourneyTest {
             }
             throw failure
         }
-        return compose.onNode(matcher)
     }
     private fun text(id: Int) = hasText(label(id))
     private fun click(matcher: SemanticsMatcher) = waitFor(matcher and hasClickAction()).performClick()
@@ -209,6 +217,30 @@ class CompanionNavigationJourneyTest {
     }
     private fun row(name: String) {
         waitFor(hasScrollToIndexAction()).performScrollToNode(hasText(name))
+    }
+    private fun assertCompletedTimerCard() {
+        val list = compose.onNode(hasScrollToIndexAction())
+        val card = hasTestTag("dashboard-habit-$timerHabitUuid")
+        val within = hasAnyAncestor(card)
+        val title = hasText(timerName) and within
+        val done = text(R.string.habit_card_status_completed) and within
+        val controls = (hasContentDescription(label(R.string.action_start_timer)) or
+            hasContentDescription(label(R.string.action_pause)) or hasContentDescription(label(R.string.action_stop)) or
+            hasContentDescription(label(R.string.action_resume))) and within
+        val startedAt = SystemClock.elapsedRealtime()
+        list.performScrollToKey(timerHabitUuid)
+        waitForScreen("Visible completed timer card $timerHabitUuid", 12_000) {
+            val nodes = compose.onAllNodes(card or done or controls, useUnmergedTree = true).fetchSemanticsNodes()
+            if (nodes.none(card::matches)) {
+                // ALL moves finished habits below unfinished ones as the real projection is published.
+                list.performScrollToKey(timerHabitUuid)
+                false
+            } else nodes.count(done::matches) == 1 && nodes.none(controls::matches)
+        }
+        compose.onNode(done, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        compose.onNode(title, useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodes(controls, useUnmergedTree = true).assertCountEquals(0)
+        assertTrue("The stopped timer was not visibly complete within 12 s", SystemClock.elapsedRealtime() - startedAt <= 12_000)
     }
     private val withinChild get() = hasAnyAncestor(hasTestTag("nested-child-$checkUuid"))
     private suspend fun expandGoal(): Int {
@@ -448,9 +480,7 @@ class CompanionNavigationJourneyTest {
         val done = awaitResult { epochs.current { it.timeLogDao.getTimeLogByUuid(started.uuid)?.takeIf { row -> row.endTime != null } } }
         observed("timer_stop", "completed_session_read")
         assertTrue(done.durationSeconds >= 60)
-        row(timerName)
-        val completedTimerCard = hasText(timerName) and hasText(label(R.string.habit_card_status_completed))
-        waitFor(completedTimerCard).assertIsDisplayed()
+        assertCompletedTimerCard()
         observed("timer_stop", "completed_card")
         epochs.current { graph -> graph.database.withTransaction {
             val facts = graph.completionDao.getAllCompletionsOnce()
