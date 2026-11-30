@@ -61,7 +61,7 @@
 
 ### 原件与清理
 
-本机冻结工作树为 `/Users/xbase/workspace/DayForge-next-agent-work/df-160-companion-mi6`。各路径均相对于该目录。
+以下证据路径均相对于冻结工作树 `df-160-companion-mi6/`。
 
 - 预算、构建、设备发现、安装、connected 及包清理日志位于 `android/app/build/reports/dayforge-device/905d92f5131a4c8e84051cf4f09c2472/`。`build.log` 的 SHA-256 为 `d21d1471f72b8e4731182896d4f2f1315462d3a807febfb32b6ab69f37da2122`，`targeted.log` 为 `f75421c229a553367916591cfdcb48a61c19c5b28d58d228b950c39c8e555f32`。
 - 原 XML 为 `android/app/build/outputs/androidTest-results/connected/deviceTest/TEST-MI 6 - 15-_app-.xml`，SHA-256 为 `0348cc855eeb488e3788bb260dfb229d8d1ae8c920d21cc2bb3d9c7385ff12a5`。原始输出的相邻 `MI 6 - 15/` 目录按类名和方法名保存逐例 logcat。运行目录的 `failed-results/` 已另存同哈希 XML 和六份失败用例的完整 logcat，可在重新构建后核对。
