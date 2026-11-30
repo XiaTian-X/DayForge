@@ -74,6 +74,10 @@ trace_processor query -f docs/testing/companion-drag-frames.sql "$RUN_DIR/compar
 
 ### 存储、恢复与相邻入口
 
+R3、R4 已取得的原 XML 可以缩小修复后的立即复验范围。第一批取五个受影响的 GC 完整类（`CountCommandNodeGcCommitTest`、`CountCommandNodeGcLifecycleTest`、`CountCommandNodeGcSafetyTest`、`CountDualNodeMaintenanceTest`、`CountNodeGcRecoveryTest`），再加 `CountTrustRecoveryCapacityTest` 与普通、直接两条 v21 迁移类，共 8 类 32 项。近期同机 GC 取保守值合计 400.032 秒，后三类 303.196、26.312、11.675 秒，新增容量反例另计 30 秒，按规范共约 23 分钟。第二批跑 `G0InteractionScreenTest`、`G0RecoveredPendingScreenTest`、`G0InteractionContentionScreenTest` 三个直接使用原 Activity 窗口的完整类共 4 项。前两类同机 77.672、5.536 秒，竞争类按原单项 900 秒例外和原 100 毫秒产品门槛，整批预算 28 分钟。其派生场景与独立成本诊断各保留自己的归属。
+
+最终普通 APK 的 runner 实际发现 R5 为 18 类 204 项，R6 为 7 类 27 项。R5 的已匹配部分合计 954.371 秒，17 个缺样本方法按每项 30 秒预留，整批预算 40 分钟；R6 的已匹配部分合计 1251.355 秒，6 个缺样本方法预留 285 秒，预算 42 分钟。均在普通定向 45 分钟默认上限内。
+
 按 `fe2e5819..fc8280fd` 的 88 个 AndroidTest Kotlin 文件核对，66 个文件直接声明 JUnit 用例，其余为夹具、测量工具和仪器驱动。补入已改原生观察器及迁移夹具的完整使用类，以及[一期规划](../designs/2026-11-30-companion-delivery-plan.md#六验收矩阵与完成条件)点名的相邻类。两个优先批次的 22 个类及单列的伙伴包库不再重复编排。余下 94 个不同完整类中，六个普通批次覆盖 88 类、源码可识别的 544 个方法，另有 1 个正式可见旅程和 5 个 GC 专项。方法数用于预算，执行范围依当次安装包真实发现。可在正式整片预算决策前顺序运行。
 
 **旧快照的覆盖差额。** 新候选的包库已有 11 项，`0122420f` 的包库 10 项实测 21.800 秒、v21 信任迁移 5 项 37.223 秒（`332f2450`）。七日里程碑的持久认领、切号及冷重开属于新增包库方法，必须在最终候选重验整个 `com.dayforge.data.companion.CompanionLibraryTest`；若未排入单列包库批，直接用 `./tools/verify android-targeted com.dayforge.data.companion.CompanionLibraryTest`，按原 10 项加新项 30 秒，预计 5 分钟。首次 14 项原件保留，最终计数按钮 11 项、原设备设置 6 项、伙伴设置 3 项、伙伴交互 9 项由优先批 2 验证。首次 15 项也不覆盖已绑定旧 APK 的留数据升级。
