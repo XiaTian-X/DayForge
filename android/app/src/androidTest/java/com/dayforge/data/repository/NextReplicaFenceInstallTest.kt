@@ -9,6 +9,7 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.data.local.*
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -80,20 +81,57 @@ class NextReplicaFenceInstallTest {
 
     @Test fun actualControlledColdOpenSkipsExistingDdlAndPreservesEveryNativeValue() = runBlocking<Unit> {
         val before = image()
-        val expected = before.contents.getValue("schema").jsonArray.count {
+        val guards = before.contents.getValue("schema").jsonArray.filter {
             schemaName(it).startsWith("replica_fence_") && it.jsonObject.getValue("type").jsonObject.getValue("value").jsonPrimitive.content == "trigger"
         }
         com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
-        assertEquals(135, expected)
+        // Derive the old owners from the separately exported v20 schema, not the proposed installer or the live catalog.
+        val tables20 = InstrumentationRegistry.getInstrumentation().context.assets.open("com.dayforge.data.local.HabitDatabase/20.json")
+            .bufferedReader().use { Json.parseToJsonElement(it.readText()) }.jsonObject.getValue("database").jsonObject
+            .getValue("entities").jsonArray.map { it.jsonObject.getValue("tableName").jsonPrimitive.content }
+        val actions = listOf("insert", "update", "delete")
+        val owners20 = buildMap {
+            for (table in tables20) for (action in actions) {
+                val prefix = if (table == "next_replica_fence") "control" else table
+                put("replica_fence_${prefix}_$action", table)
+            }
+        }
+        assertEquals(135, owners20.size)
+        val stopOwners = actions.associate { "replica_fence_timer_metric_stops_$it" to "timer_metric_stops" }
+        val expected = owners20 + stopOwners
+        assertEquals(expected, guards.associate { schemaName(it) to it.jsonObject.getValue("tbl_name").jsonObject.getValue("value").jsonPrimitive.content })
+        for (action in actions) {
+            val name = "replica_fence_timer_metric_stops_$action"
+            val ddl = guards.single { schemaName(it) == name }.jsonObject.getValue("sql").jsonObject.getValue("value").jsonPrimitive.content
+            assertEquals("CREATE TRIGGER $name\nBEFORE ${action.uppercase(java.util.Locale.ROOT)} ON `timer_metric_stops` " +
+                "WHEN EXISTS(SELECT 1 FROM next_replica_fence WHERE id IS NOT 1 OR mode IS NOT 'closed')\n" +
+                "BEGIN SELECT RAISE(ABORT,'SYNC_REPLICA_SWITCH_FENCED'); END", ddl)
+        }
         // onCreate installs once; the immediate onOpen may not issue them a second time.
-        assertEquals(expected, creates.get())
+        assertEquals(expected.size, guards.size)
+        assertEquals(expected.size, creates.get())
         creates.set(0)
         storage.reopen()
         val after = image()
         assertEquals(0, creates.get())
         assertEquals(before.hash, after.hash)
         assertEquals(before.contents, after.contents)
-        android.util.Log.i("FenceInstall", "fresh_guards=$expected cold_existing_creates=${creates.get()}")
+        val sql = db.openHelper.writableDatabase
+        val insert = "INSERT INTO timer_metric_stops(sessionUuid,stopSequence,stopCommandId,stoppedAt,habitUuid,accountId," +
+            "authenticationGeneration,origin,goalStage,metricStage) VALUES "
+        // Keep a pre-fence row so UPDATE and DELETE must actually reach their triggers.
+        val session = UUID.randomUUID().toString()
+        fun values(id: String) = "('$id',1,'stop-command',1,'habit','account','generation','manual','none','pending')"
+        sql.beginTransaction()
+        try {
+            sql.execSQL(insert + values(session))
+            activate(sql)
+            refused(sql, insert + values(UUID.randomUUID().toString()))
+            refused(sql, "UPDATE timer_metric_stops SET metricStage='saved' WHERE sessionUuid='$session'")
+            refused(sql, "DELETE FROM timer_metric_stops WHERE sessionUuid='$session'")
+        } finally { sql.endTransaction() } // Roll back the test's stop and fence together.
+        assertEquals(before.contents, image().contents)
+        android.util.Log.i("FenceInstall", "fresh_guards=${expected.size} cold_existing_creates=${creates.get()}")
     }
 
     @Test fun actual20ColdOpenRefusesUnknownSchemaBeforeInstallingAnyGuardOrResigningRoot() = runBlocking<Unit> {
