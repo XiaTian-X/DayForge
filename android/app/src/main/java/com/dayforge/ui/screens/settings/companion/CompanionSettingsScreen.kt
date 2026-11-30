@@ -64,7 +64,10 @@ internal fun CompanionSettingsPanel(model: CompanionSettingsViewModel, permit: R
             val form = (state as? CompanionSettingsState.Editing)?.form
             when {
                 form != null && form.access.isLive() -> key(form.access) {
-                    Box(Modifier.drawWithContent { if (form.access.isLive()) drawContent() }) { Form(form, model) }
+                    Column(Modifier.fillMaxWidth().drawWithContent { if (form.access.isLive()) drawContent() },
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Form(form, model)
+                    }
                 }
                 state is CompanionSettingsState.Loading -> CircularProgressIndicator()
                 else -> {

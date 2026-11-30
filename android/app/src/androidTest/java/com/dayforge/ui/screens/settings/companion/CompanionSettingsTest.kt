@@ -1,14 +1,28 @@
 package com.dayforge.ui.screens.settings.companion
 
 import android.content.res.AssetFileDescriptor
+import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.core.app.ActivityOptionsCompat
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.ViewModelStore
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
@@ -98,6 +112,43 @@ class CompanionSettingsTest {
         return Uri.parse("content://companion.test/$name")
     }
 
+    private fun showSettings(picker: ActivityResultRegistryOwner = compose.activity) {
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides picker) {
+                    val nav = rememberNavController()
+                    NavHost(nav, startDestination = "settings") {
+                        composable("settings") {
+                            Button({ nav.navigate("companion") }) { Text(stringResource(R.string.companion_title)) }
+                        }
+                        composable("companion") { entry ->
+                            CompanionSettingsScreen(nav, entry, permit, onBack = { nav.popBackStack() }, model = model)
+                        }
+                    }
+                }
+            }
+        }
+        enterSettings()
+    }
+
+    private fun enterSettings() {
+        val open = hasText(compose.activity.getString(R.string.companion_title)) and hasClickAction()
+        compose.onNode(open).assertIsDisplayed().performTouchInput { click(center) }
+        compose.waitUntil(12_000) {
+            compose.onAllNodesWithTag("trial-scene-FOCUS").fetchSemanticsNodes().size == 1
+        }
+    }
+
+    private fun leaveSettings() {
+        val back = compose.activity.getString(R.string.action_back)
+        compose.onNodeWithContentDescription(back).assertIsDisplayed().performTouchInput { click(center) }
+        compose.waitUntil(12_000) { compose.onAllNodesWithContentDescription(back).fetchSemanticsNodes().isEmpty() }
+    }
+
+    private fun touch(control: SemanticsMatcher) {
+        compose.onNode(control).performScrollTo().assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
+    }
+
     @Test fun independentFrozenSlotsSurviveCancelledAndWrongReplacementsAndOnlyApplyChangesSelection() = runBlocking<Unit> {
         val image = source("cat-clerk-r2.zip")
         val speech = source("playful-r2.json")
@@ -154,20 +205,83 @@ class CompanionSettingsTest {
     @Test fun sampleStepsMakeNoChoiceAndAccountOffSurvivesReentryWithoutTouchingDevicePreference() = runBlocking<Unit> {
         val setup = form()
         val context = compose.activity
-        compose.setContent { MaterialTheme { CompanionSettingsPanel(model, permit) {} } }
-        compose.onNodeWithTag("trial-scene-FOCUS").performScrollTo().performClick()
-        compose.onNodeWithTag("companion-trial-next").performScrollTo().performClick()
+        showSettings()
+        touch(hasTestTag("trial-scene-FOCUS"))
+        compose.onNodeWithTag("trial-scene-FOCUS").assertIsSelected()
+        compose.onNodeWithTag("companion-trial-fact").assertTextEquals(context.getString(R.string.trial_ready))
+        touch(hasTestTag("companion-trial-next"))
         compose.onNodeWithTag("companion-trial-fact").assertTextEquals(context.getString(R.string.trial_timer_run))
-        compose.onNodeWithTag("companion-trial-next").performClick()
+        touch(hasTestTag("companion-trial-next"))
         compose.onNodeWithTag("companion-trial-fact").assertTextEquals(context.getString(R.string.trial_timer_pause))
         assertNull(library.catalog(setup.access).selection)
-        compose.onNodeWithTag("companion-disable").performScrollTo().performClick()
+        touch(hasTestTag("companion-disable"))
         val disabled = form { it.catalog.selection?.mode == CompanionMode.OFF }
         val generation = disabled.generation
         assertEquals(1L, generation)
-        withContext(Dispatchers.Main) { model.leave(); model.enter(permit) }
-        assertEquals(CompanionMode.OFF, form().catalog.selection?.mode)
+        leaveSettings()
+        assertFalse(setup.access.isLive())
+        enterSettings()
+        val reopened = form()
+        assertNotSame(setup.access, reopened.access)
+        assertEquals(CompanionMode.OFF, reopened.catalog.selection?.mode)
+        assertEquals(disabled.catalog.selection, library.catalog(reopened.access).selection)
+        compose.onNodeWithTag("companion-disable").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
         assertTrue(prefs.countCompanionEnabled.first())
         assertEquals(0, opens.get())
+    }
+
+    @Test fun touchBothImportSlotsApplyTheExactPairAndReopenItsDisabledSelection() = runBlocking<Unit> {
+        val image = source("cat-clerk-r2.zip")
+        val voice = source("playful-r2.json")
+        val picker = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry = object : ActivityResultRegistry() {
+                override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
+                    input: I, options: ActivityOptionsCompat?) {
+                    check(contract is ActivityResultContracts.OpenDocument)
+                    val types = (input as Array<*>).toList()
+                    val file = when {
+                        "application/zip" in types -> image
+                        "application/json" in types -> voice
+                        else -> error("Unexpected document picker types: $types")
+                    }
+                    dispatchResult(requestCode, android.app.Activity.RESULT_OK, Intent().setData(file))
+                }
+            }
+        }
+        showSettings(picker)
+        val context = compose.activity
+        val install = hasText(context.getString(R.string.companion_install)) and hasClickAction()
+        touch(hasTestTag("companion-pick-appearance"))
+        form { it.appearance.frozen != null }
+        compose.onNodeWithTag("companion-apply").assertIsNotEnabled()
+        touch(install)
+        val installedImage = requireNotNull(form { it.appearance.entry != null }.appearance.entry)
+        touch(hasTestTag("companion-pick-personality"))
+        form { it.personality.frozen != null }
+        compose.onNodeWithTag("companion-apply").assertIsNotEnabled()
+        touch(install)
+        val ready = form { it.appearance.entry == installedImage && it.personality.entry != null }
+        assertNull(library.catalog(ready.access).selection)
+        val installedVoice = requireNotNull(ready.personality.entry)
+        touch(hasTestTag("companion-apply"))
+        val applied = requireNotNull(form { it.catalog.selection?.mode == CompanionMode.FULL }.catalog.selection)
+        assertEquals(installedImage, applied.appearance)
+        assertEquals(installedVoice, applied.personality)
+        assertEquals(1L, applied.generation)
+        touch(hasTestTag("companion-disable"))
+        val disabled = requireNotNull(form { it.catalog.selection?.mode == CompanionMode.OFF }.catalog.selection)
+        assertEquals(applied.copy(generation = 2, mode = CompanionMode.OFF), disabled)
+
+        leaveSettings()
+        enterSettings()
+        val reopened = form()
+        assertEquals(disabled, library.catalog(reopened.access).selection)
+        val summary = context.getString(R.string.companion_selection,
+            "${installedImage.name} · r${installedImage.revision}", "${installedVoice.name} · r${installedVoice.revision}",
+            context.getString(R.string.companion_off))
+        compose.onNodeWithText(summary).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("companion-disable").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        assertTrue(prefs.countCompanionEnabled.first())
+        assertEquals(2, opens.get())
     }
 }
