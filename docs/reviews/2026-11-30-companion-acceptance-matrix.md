@@ -175,3 +175,15 @@ DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
 若另行确认仅对本候选增加整片预算，先从同一冻结 APK 获取整套和三个分片的实际 log-only 发现，按本表逐片重算，加入本分支新增、改名和配置不适用项的单独估值。以旧发现暂估可排每片 14 小时（50400 秒），如新估算超过则先调整安排。当前工具还没有可配置的正式片预算；经确认后须让 Python 宿主和 Gradle `full` 任务采用同一个事先记录的有效值，同时调整适用的外层作业截止。命令结束即恢复默认，保留 APK、分片身份、预算、失败和实际退出。单项 150 秒及既有例外、性能门槛、固定三片、覆盖校准和 testbed 清理沿用原合同。
 
 还有独立的配置问题。旧普通发现把 `RealWidgetRefreshLifecycleTest` 的 b、a、c 分别分到 0、1、2；该类需要 `RealWorkerCalibrationRunner` 安装真实 WorkerFactory，且 a→b→c 同一进程检查上例真实 Host/Room 已关闭。普通 `HiltTestRunner` 没有此安装。即使增加整片时间，仍须显式处理此配置冲突。专用 C25 以 `debug-real`、`coverage-off`、`dayforge.widgetRefresh=real` 完整三项同 PID 单列；普通失败原样保留。离线核算器可审计多配置的身份与结果，不能签发正式 `complete.json`。[专用配置核算](../testing/android-profile-ledger.md) · [真实 Worker 原断言](../../android/app/src/androidTest/java/com/dayforge/widget/RealWidgetRefreshLifecycleTest.kt)
+
+### 候选 APK 的实际发现与估时
+
+`b17bde29` 在 Mi 6 通过普通 7 项后，固定其应用与测试 APK 各自的 SHA-256，调用同一个 runner 分别发现整套、片 0、1、2。run `b54c6850d47d420488e4a7e7a1b6454d` 的结果为 866 个完整类、6035 个唯一方法，三片不重叠且并集与整套完全相同。三个 C25 方法在这台设备上仍被拆到不同片。此次只发现测试身份，实际执行数为零。归档中可核对四份原始 runner 输出、已安装的 APK 身份、`identities.json`、清理证明及 `shard-planning.json`。
+
+| 片 | 实际发现 | 有同机样本 | 对应已知耗时 | 合并近期定向样本后的计划预算 |
+|---|---:|---:|---:|---:|
+| 0 | 2034 | 1597 | 18024.375 秒 | 810 分钟 |
+| 1 | 1955 | 1522 | 18250.841 秒 | 880 分钟 |
+| 2 | 2046 | 1579 | 18086.687 秒 | 811 分钟 |
+
+三片合计预计预留 41 小时 41 分。高成本长例缺少同条件样本，按保守假设计算的敏感性分析分别为 1816、1771、1890 分钟。每片有样本的部分已超过默认三小时。正式全量的整片预算与 C25 所需运行配置仍须单独决定，上表不会修改门禁或产生全量结果。预算原件 SHA-256 为 `19bfbdee2d9c64ab473c25b8a7a945624c028269111a30efadf3543678f91ea6`。
