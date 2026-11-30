@@ -33,6 +33,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.sync.Mutex
@@ -105,6 +106,7 @@ class TimerService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val widgetTicker by lazy { com.dayforge.widget.timer.TimerWidgetTicker(this, serviceScope) }
     private val commandMutex = Mutex()
+    @Volatile private var handlingStartId = 0
     private var tickerJob: Job? = null  // Periodic check for target notification
 
     // Timer state (persisted to TimeLogEntity for process recovery)
@@ -238,56 +240,61 @@ class TimerService : Service() {
         val hasActionAuthority = TimerActionAuthority.isPresent(intent)
         val unclaimedSystemRecovery = action == null && !hasLegacyWidgetClaim && !hasActionAuthority
         val expectedHabitId = intent?.getLongExtra(EXTRA_HABIT_ID, 0L)?.takeIf { it > 0 }
-        serviceScope.launch {
+        // Enter the mutex in Android delivery order. Execute the command on IO afterward;
+        // two commands delivered together must not race each other to the mutex on Dispatchers.IO.
+        serviceScope.launch(Dispatchers.Main.immediate) {
             commandMutex.withLock {
-                if (unclaimedSystemRecovery) pendingPreparationRecovery = true
-                // Only the original null-action persisted-state recovery is CONTROL.
-                // Explicit user/OS commands, threshold stops and heartbeat are ordinary work.
-                withTimerGraph(if (action == null) com.dayforge.data.local.DatabaseRuntimeHost.Work.CONTROL
-                    else com.dayforge.data.local.DatabaseRuntimeHost.Work.COMMAND) {
-                runCatching {
-                    val knownAction = action in setOf(ACTION_START, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP, ACTION_DISCARD)
-                    // A malformed or misrouted explicit claim is never a system recovery entry.
-                    require(!hasLegacyWidgetClaim || knownAction) { "LEGACY_WIDGET_TIMER_ACTION_REQUIRED" }
-                    require(action != null || !hasActionAuthority) { "TIMER_ACTION_REQUIRED" }
-                    actionAuthority = TimerActionAuthority.read(intent)
-                    actionLegacyWidget = LegacyWidgetTimerClaim.read(intent)
-                    require(!hasLegacyWidgetClaim || actionLegacyWidget != null) { "LEGACY_WIDGET_TIMER_CLAIM_REQUIRED" }
-                    require(actionAuthority == null || actionLegacyWidget == null)
-                    if (knownAction) {
-                        // Old unbound notification formats are rejected, never converted to
-                        // a new current-owner command. The explicit null-action system recovery
-                        // below is a separate read/republication entry.
-                        require(actionAuthority != null || actionLegacyWidget != null) { "TIMER_ACTION_SOURCE_REQUIRED" }
-                        timerWriter.requireAction(requireNotNull(expectedHabitId), actionAuthority, actionLegacyWidget)
+                handlingStartId = startId
+                withContext(Dispatchers.IO) {
+                    if (unclaimedSystemRecovery) pendingPreparationRecovery = true
+                    // Only the original null-action persisted-state recovery is CONTROL.
+                    // Explicit user/OS commands, threshold stops and heartbeat are ordinary work.
+                    withTimerGraph(if (action == null) com.dayforge.data.local.DatabaseRuntimeHost.Work.CONTROL
+                        else com.dayforge.data.local.DatabaseRuntimeHost.Work.COMMAND) {
+                    runCatching {
+                        val knownAction = action in setOf(ACTION_START, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP, ACTION_DISCARD)
+                        // A malformed or misrouted explicit claim is never a system recovery entry.
+                        require(!hasLegacyWidgetClaim || knownAction) { "LEGACY_WIDGET_TIMER_ACTION_REQUIRED" }
+                        require(action != null || !hasActionAuthority) { "TIMER_ACTION_REQUIRED" }
+                        actionAuthority = TimerActionAuthority.read(intent)
+                        actionLegacyWidget = LegacyWidgetTimerClaim.read(intent)
+                        require(!hasLegacyWidgetClaim || actionLegacyWidget != null) { "LEGACY_WIDGET_TIMER_CLAIM_REQUIRED" }
+                        require(actionAuthority == null || actionLegacyWidget == null)
+                        if (knownAction) {
+                            // Old unbound notification formats are rejected, never converted to
+                            // a new current-owner command. The explicit null-action system recovery
+                            // below is a separate read/republication entry.
+                            require(actionAuthority != null || actionLegacyWidget != null) { "TIMER_ACTION_SOURCE_REQUIRED" }
+                            timerWriter.requireAction(requireNotNull(expectedHabitId), actionAuthority, actionLegacyWidget)
+                        }
+                        when (action) {
+                            ACTION_START -> handleStart(intent)
+                            ACTION_PAUSE -> handlePause(expectedHabitId)
+                            ACTION_RESUME -> handleResume(expectedHabitId)
+                            ACTION_STOP -> handleStop(expectedHabitId, com.dayforge.domain.model.TimerStopOrigin.read(intent))
+                            ACTION_DISCARD -> handleDiscard(expectedHabitId)
+                            null -> { pendingPreparationRecovery = false; recoverPersistedTimer() }
+                            else -> stopIfNoPersistedTimer()
+                        }
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        Log.e(TAG, "Timer command failed: $action", error)
+                        // A rejected widget command does not become the owner of a different persisted timer.
+                        actionAuthority = null
+                        actionLegacyWidget = null
+                        if (graphOutcomeIsUnknown()) {
+                            // Do not queue a new SQLite writer behind an uncertain original END.
+                            // The Host's actual native drain and original persistent recovery own it.
+                            clearState(); stopServiceAndClearNotification()
+                        } else if (action != null) {
+                            preserveRunningTimerAfterRejectedWidgetCommand()
+                        } else {
+                            // Failed current-owner recovery must not fall through to an unbound recovery.
+                            clearState()
+                            stopServiceAndClearNotification()
+                        }
                     }
-                    when (action) {
-                        ACTION_START -> handleStart(intent)
-                        ACTION_PAUSE -> handlePause(expectedHabitId)
-                        ACTION_RESUME -> handleResume(expectedHabitId)
-                        ACTION_STOP -> handleStop(expectedHabitId, com.dayforge.domain.model.TimerStopOrigin.read(intent))
-                        ACTION_DISCARD -> handleDiscard(expectedHabitId)
-                        null -> { pendingPreparationRecovery = false; recoverPersistedTimer() }
-                        else -> stopIfNoPersistedTimer()
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                    Log.e(TAG, "Timer command failed: $action", error)
-                    // A rejected widget command does not become the owner of a different persisted timer.
-                    actionAuthority = null
-                    actionLegacyWidget = null
-                    if (graphOutcomeIsUnknown()) {
-                        // Do not queue a new SQLite writer behind an uncertain original END.
-                        // The Host's actual native drain and original persistent recovery own it.
-                        clearState(); stopServiceAndClearNotification()
-                    } else if (action != null) {
-                        preserveRunningTimerAfterRejectedWidgetCommand()
-                    } else {
-                        // Failed current-owner recovery must not fall through to an unbound recovery.
-                        clearState()
-                        stopServiceAndClearNotification()
-                    }
-                }
                 }
             }
         }
@@ -1063,11 +1070,17 @@ class TimerService : Service() {
     }
 
     private fun stopServiceAndClearNotification() {
+        val completedStart = handlingStartId
         tickerJob?.cancel()
         tickerJob = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        notificationManager.cancel(NOTIFICATION_ID)
-        stopSelf()
+        serviceScope.launch(Dispatchers.Main.immediate) {
+            // A rejected cold command owns only its own start ID. Android may already
+            // have delivered another validated control whose coroutine is waiting on the mutex.
+            if (completedStart != 0 && stopSelfResult(completedStart)) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                notificationManager.cancel(NOTIFICATION_ID)
+            }
+        }
     }
 
     private fun clearState() {

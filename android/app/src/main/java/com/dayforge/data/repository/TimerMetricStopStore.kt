@@ -130,7 +130,8 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
         }
     }
 
-    suspend fun requireCurrent(row: TimerMetricStopEntity, permission: Boolean): TimerMetricStop {
+    suspend fun requireCurrent(row: TimerMetricStopEntity, permission: Boolean,
+        goalDecision: TimerCompletionFollowUpClaim? = null): TimerMetricStop {
         check(db.inTransaction() && replica.isOpenWhileAccountLocked()) { "TIMER_REPLICA_CHANGED" }
         val access = requireNotNull(owner())
         check(owns(row, access, LocalReplicaIdentity.readInTransaction(db))) { "TIMER_FOLLOW_UP_STALE_ACCOUNT" }
@@ -142,7 +143,20 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
         val log = requireNotNull(db.timeLogDao().getTimeLogByUuid(row.sessionUuid))
         check(habit.habitType == HabitType.TIMER && log.habitId == habit.id && log.endTime == row.stoppedAt &&
             !log.isPaused && log.timerNextCommandSequence == row.stopSequence + 1)
-        stop.source?.let { history.completedInTransaction(habit, it) }
+        if (goalDecision != null) check(stop.source != null && stop.goalPending) { "TIMER_GOAL_CHANGED" }
+        stop.source?.let { source ->
+            check(source.session() == access.session && source.deviceId == access.device && source.storageId == row.storageId) {
+                "TIMER_FOLLOW_UP_STALE_ACCOUNT"
+            }
+            val completed = history.completedInTransaction(habit, source)
+            if (goalDecision != null) {
+                // The exact same verified history already proved the terminal stop above.
+                // Evaluate its goal in this transaction before resolving the row or editing the plan.
+                val view = TimerCompletionSnapshot(habit, completed.qualifiedDates.size, TimerCompletionFollowUpClaim.displayed(habit, source))
+                check(habit.appearance != null && habit.completionPolicy == "recurring" &&
+                    view.claim == goalDecision && view.goalReached) { "TIMER_GOAL_CHANGED" }
+            }
+        }
         check(owner() == access)
         return stop
     }

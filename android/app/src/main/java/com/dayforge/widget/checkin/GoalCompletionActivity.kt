@@ -10,6 +10,8 @@ import androidx.activity.compose.setContent
 import com.dayforge.widget.base.WidgetActivityTheme
 import androidx.compose.runtime.*
 import com.dayforge.domain.model.TimerStopOrigin
+import com.dayforge.data.companion.CompanionBinding
+import com.dayforge.data.companion.companionBinding
 import com.dayforge.data.companion.CompanionLibrary
 import com.dayforge.data.companion.CompanionMode
 import com.dayforge.R
@@ -214,7 +216,7 @@ class GoalCompletionActivity : ComponentActivity() {
             if (value.stopSessionUuid != null) {
                 if (value.timerOrigin != TimerStopOrigin.EXTERNAL) {
                     val session = timer?.source?.session() ?: requireNotNull(legacy).session()
-                    val mode = try {
+                    val mode = if (session.companionBinding() != CompanionBinding.ACCOUNT) null else try {
                         val access = companionLibrary.capture(session) { value.publication.isCurrentInMemory() }
                         companionLibrary.catalog(access).selection?.mode
                     } catch (error: Exception) {

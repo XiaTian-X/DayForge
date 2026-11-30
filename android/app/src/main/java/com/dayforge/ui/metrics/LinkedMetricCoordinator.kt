@@ -694,7 +694,7 @@ class LinkedMetricCoordinator private constructor(
                 restoredInputs = restored?.inputs(requireNotNull(habitProof).metrics.map { requireNotNull(it.value) }).orEmpty()
             )
             fun publish() { deliver(state) }
-            if (sessionOnly != null) requireNotNull(timerWriter).publishStop(requireNotNull(stop)) { publish() }
+            if (stop != null) requireNotNull(timerWriter).publishStop(stop) { publish() }
             else if (timerAuthority != null) requireNotNull(timerWriter).publishPrompt(habitId, timerAuthority) { publish() }
             else if (preference != null) requireNotNull(habitPreferences).publish(preference.claim) { publish() }
             else publish()
@@ -743,6 +743,14 @@ class LinkedMetricCoordinator private constructor(
             habitRepository.getHabitById(habitId)?.let { showTimerReview(it) }
             return
         }
+        showVerifiedTimerStop(current)
+    }
+
+    /** The standalone Activity already verified the exact stop and matched its incoming ticket.
+     * Preparing metadata and publishing still use the original source validation below. */
+    internal suspend fun showVerifiedTimerStop(current: TimerMetricStop) {
+        val writer = requireNotNull(timerWriter)
+        val habitId = current.habitId
         if (current.goalPending || current.metricStage in setOf("skipped", "delivered")) return
         val generation = beginPrompt()
         if (current.metricStage == "saved") {

@@ -349,12 +349,12 @@ class HabitRepository @Inject constructor(
         val captured = writer.authorizeGoal(claim)
         val expected = requireNotNull(captured.value)
         mutate(expected, requireNotNull(captured.authority)) { habit ->
-            val view = writer.completionInTransaction(habit.id, claim.source, claim.displayedPlan)
-            check(view.goalReached) { "TIMER_GOAL_CHANGED" }
             val access = writer.requireCompletionAccessInTransaction(claim.source, "structure.write")
-            stopSessionUuid?.let {
-                check(it == claim.source.sessionUuid) { "TIMER_GOAL_CHANGED" }
-                writer.resolveStopGoalInTransaction(it, habit.uuid)
+            if (stopSessionUuid == null) {
+                check(writer.completionInTransaction(habit.id, claim.source, claim.displayedPlan).goalReached) { "TIMER_GOAL_CHANGED" }
+            } else {
+                check(stopSessionUuid == claim.source.sessionUuid) { "TIMER_GOAL_CHANGED" }
+                writer.resolveStopGoalInTransaction(stopSessionUuid, habit.uuid, claim)
             }
             if (complete) habitDao.updateIsActive(habit.id, false)
             else if (habit.failMode == FailMode.STRICT) habitDao.updateFailMode(habit.id, FailMode.LOOSE)

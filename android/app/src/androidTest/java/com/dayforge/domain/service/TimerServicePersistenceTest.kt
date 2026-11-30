@@ -493,9 +493,14 @@ class TimerServicePersistenceTest {
         awaitCommands(1)
         val original = database.timeLogDao().getActiveTimeLog()!!
         stopService()
-        send(TimerService.ACTION_PAUSE, habitId + 100, legacy = legacyClaim())
-        send(TimerService.ACTION_START, legacy = originalStart)
-        send(TimerService.ACTION_PAUSE, legacy = legacyClaim())
+        val running = legacyClaim()
+        // Queue the stale and valid controls while the first account check is waiting.
+        // Rejection must not stop the Android service or cancel the later valid PAUSE.
+        sessions.exclusive {
+            send(TimerService.ACTION_PAUSE, habitId + 100, legacy = running)
+            send(TimerService.ACTION_START, legacy = originalStart)
+            send(TimerService.ACTION_PAUSE, legacy = running)
+        }
         awaitCommands(2)
         assertEquals(original.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
         assertEquals(listOf("start", "pause"), database.timeLogDao().getPendingTimerCommands().map { it.commandType })
@@ -928,6 +933,14 @@ class TimerServicePersistenceTest {
                 compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
                     .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
             }
+            instrumentation.runOnMainSync {
+                val metricWindow = monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+                    .filterIsInstance<com.dayforge.widget.checkin.MetricPromptActivity>().single()
+                assertEquals(originalStop, TimerActionAuthority.read(metricWindow.intent))
+            }
+            val obligation = requireNotNull(timerWriter.metricStop(habitId, session))
+            assertFalse(obligation.goalPending)
+            assertEquals("pending", obligation.metricStage)
             assertFalse(requireNotNull(habits.getHabitById(habitId)).isActive)
             assertEquals(completed, database.timeLogDao().getTimeLogByUuid(session))
             compose.onNodeWithText(context.getString(R.string.post_checkin_skip)).performClick()
@@ -935,6 +948,7 @@ class TimerServicePersistenceTest {
                 compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
                     .fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
             }
+            assertEquals("skipped", requireNotNull(timerWriter.metricStop(habitId, session)).metricStage)
             val queues = database.syncOutboxDao().getAll()
             val late = com.dayforge.widget.checkin.GoalCompletionActivity.createIntent(context, habitId, "ignored", 1, 1,
                 timerCompletion = requireNotNull(displayed))

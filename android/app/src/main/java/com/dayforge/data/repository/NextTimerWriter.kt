@@ -79,9 +79,10 @@ class NextTimerWriter @Inject constructor(
     }
     internal suspend fun requireStopInTransaction(stop: TimerMetricStop, append: Boolean = false) =
         stopStore.requireCurrent(stop.row, append)
-    internal suspend fun resolveStopGoalInTransaction(sessionUuid: String, habitUuid: String) {
+    internal suspend fun resolveStopGoalInTransaction(sessionUuid: String, habitUuid: String,
+        goalDecision: TimerCompletionFollowUpClaim? = null) {
         val row = requireNotNull(database.timerMetricStopDao().get(sessionUuid))
-        val current = stopStore.requireCurrent(row, false)
+        val current = stopStore.requireCurrent(row, false, goalDecision)
         check(row.habitUuid == habitUuid && current.goalPending)
         val hasLinks = database.habitMetricLinkDao().getLinkedMetricSnapshots(current.habitId).any { it.promptOnComplete }
         check(database.timerMetricStopDao().resolveGoal(sessionUuid, hasLinks) == 1)

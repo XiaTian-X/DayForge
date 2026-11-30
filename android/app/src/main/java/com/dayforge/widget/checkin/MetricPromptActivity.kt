@@ -63,6 +63,45 @@ class MetricPromptActivity : ComponentActivity() {
 
         val frames = producerEpochFrameState(lifecycleScope, host, SharingStarted.Eagerly,
             metricCoordinator.postCheckInFrames, metricCoordinator::publishPromptFrame)
+        // The Activity owns the original intent read. Starting it before composition avoids
+        // waiting for a frame, while every display still passes the source and theme gates.
+        lifecycleScope.launch {
+            try {
+                host.withGraph { graph ->
+                if (countFollowUp != null && !graph.countCommandPendingRepository.isPending(countFollowUp.command)) {
+                    finish(); return@withGraph
+                }
+                val count = countFollowUp?.let { original -> graph.habitRepository.historicalCountResult(original.command,
+                    requireNotNull(factClaim?.habitUuid ?: legacy?.habitUuid)).also {
+                    check(it.recorded && it.requiresMetricFollowUp && it.sourceHabitUuid == (factClaim?.habitUuid ?: legacy?.habitUuid)) {
+                        "COMMAND_FOLLOWUP_SOURCE_CHANGED"
+                    }
+                } }
+                if (stopSessionUuid != null) {
+                    val selected = graph.nextTimerWriter.metricStop(habitId, stopSessionUuid)?.takeIf {
+                        it.source == timerAuthority && it.legacy == legacy && !it.goalPending &&
+                            it.metricStage in setOf("pending", "inactive", "saved")
+                    }
+                    if (selected == null) { finish(); return@withGraph }
+                    metricCoordinator.showVerifiedTimerStop(selected)
+                } else if (factClaim != null) {
+                    check(factClaim.habitId == habitId)
+                    metricCoordinator.showWidgetFactPrompt(factClaim, count, restorePending = restoreCount)
+                } else if (timerAuthority?.sessionUuid != null) {
+                    if (afterTimerGoal) metricCoordinator.showPromptAfterTimerGoal(habitId, timerAuthority)
+                    else metricCoordinator.showPromptAfterTimerStop(habitId, timerAuthority)
+                }
+                else if (timerAuthority != null) metricCoordinator.showPendingTimerWidgetPrompt(habitId, timerAuthority)
+                else metricCoordinator.showLegacyWidgetPrompt(requireNotNull(legacy), count, restorePending = restoreCount)
+                if (metricCoordinator.postCheckInState.value == null) finish()
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                report(error)
+                finish()
+            }
+        }
+
         setContent {
             val frame by frames.collectAsState()
             val state = frame?.value
@@ -87,43 +126,6 @@ class MetricPromptActivity : ComponentActivity() {
                     hadPrompt = true
                     if (ownedFrame == null) finish()
                 } else if (hadPrompt) finish()
-            }
-
-            LaunchedEffect(habitId) {
-                try {
-                    host.withGraph { graph ->
-                    if (countFollowUp != null && !graph.countCommandPendingRepository.isPending(countFollowUp.command)) {
-                        finish(); return@withGraph
-                    }
-                    val count = countFollowUp?.let { original -> graph.habitRepository.historicalCountResult(original.command,
-                        requireNotNull(factClaim?.habitUuid ?: legacy?.habitUuid)).also {
-                        check(it.recorded && it.requiresMetricFollowUp && it.sourceHabitUuid == (factClaim?.habitUuid ?: legacy?.habitUuid)) {
-                            "COMMAND_FOLLOWUP_SOURCE_CHANGED"
-                        }
-                    } }
-                    if (stopSessionUuid != null) {
-                        val selected = graph.nextTimerWriter.metricStop(habitId, stopSessionUuid)?.takeIf {
-                            it.source == timerAuthority && it.legacy == legacy && !it.goalPending &&
-                                it.metricStage in setOf("pending", "inactive", "saved")
-                        }
-                        if (selected == null) { finish(); return@withGraph }
-                        metricCoordinator.showTimerStopEntry(habitId, stopSessionUuid)
-                    } else if (factClaim != null) {
-                        check(factClaim.habitId == habitId)
-                        metricCoordinator.showWidgetFactPrompt(factClaim, count, restorePending = restoreCount)
-                    } else if (timerAuthority?.sessionUuid != null) {
-                        if (afterTimerGoal) metricCoordinator.showPromptAfterTimerGoal(habitId, timerAuthority)
-                        else metricCoordinator.showPromptAfterTimerStop(habitId, timerAuthority)
-                    }
-                    else if (timerAuthority != null) metricCoordinator.showPendingTimerWidgetPrompt(habitId, timerAuthority)
-                    else metricCoordinator.showLegacyWidgetPrompt(requireNotNull(legacy), count, restorePending = restoreCount)
-                    if (metricCoordinator.postCheckInState.value == null) finish()
-                    }
-                } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    report(error)
-                    finish()
-                }
             }
 
             // Effects stay outside the palette gate: retrying a theme cannot reopen/reset a prompt.
