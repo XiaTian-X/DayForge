@@ -69,7 +69,8 @@ data class ChildHabitWithStats(
     val countHistory: com.dayforge.domain.model.CountHistory? = null,
     val countActionIdentity: com.dayforge.domain.model.CountActionIdentity? = countHistory?.actionIdentity,
     val checkActionIdentity: com.dayforge.domain.model.CheckActionIdentity? = null,
-    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
+    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null,
+    val progressReadGeneration: Long = 0L
 ) {
     val actualTodayCount: Long get() = countHistory?.todayQuantity ?: todayCount.toLong()
     val displayTargetValue: Int get() = countHistory?.todayPolicy?.targetValue ?: habit.targetValue
@@ -167,20 +168,33 @@ class NestedViewModel internal constructor(
     private val readMonitor = com.dayforge.ui.DataReadMonitor(TAG)
     val readError = readMonitor.error
     fun retryRead() = readMonitor.retry()
+    internal fun retryProgress(source: com.dayforge.ui.ProgressReadSource?) = readMonitor.retryProgress(databaseHost, source)
     val topLevelHabitsWithChildren: StateFlow<List<ParentHabitWithChildren>> = databaseHost?.let { host ->
         com.dayforge.ui.epochPublishedState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,
-            emptyList(), host.observe { graph -> readMonitor.recover(emptyList()) { combine(
-                graph.overviewReadRepository.topLevelHabits(),
-                combine(graph.habitRepository.getAllCompletions(), graph.habitRepository.oneTimeChanges,
-                    graph.habitRepository.countChanges) { rows, _, _ -> rows },
-                graph.overviewReadRepository.activeTimerChanges(), preferencesManager.dateChangeTrigger
-            ) { habits, completions, _, _ -> habits to completions }.mapLatest { (habits, completions) ->
-                readMonitor.read(emptyList()) { graph.nestedHabitTreeBuilder.build(habits, completions) }.let { rows ->
-                    val source = host.currentPublication()
-                    rows.map { it.copy(sourceEpoch = source,
-                        children = it.children.map { child -> child.copy(sourceEpoch = source) }) }
+            emptyList(), host.observe { graph -> readMonitor.recoverForGeneration(emptyList()) { generation ->
+                var requestedRead = readMonitor.takeProgressRead(generation)
+                combine(
+                    graph.overviewReadRepository.topLevelHabits(),
+                    combine(graph.habitRepository.getAllCompletions(), graph.habitRepository.oneTimeChanges,
+                        graph.habitRepository.countChanges) { rows, _, _ -> rows },
+                    graph.overviewReadRepository.activeTimerChanges(), preferencesManager.dateChangeTrigger
+                ) { habits, completions, _, _ -> habits to completions }.mapLatest { (habits, completions) ->
+                    val request = requestedRead?.takeIf { it.outstanding }
+                    val rows = readMonitor.read(emptyList()) {
+                        val parents = graph.nestedHabitTreeBuilder.build(habits, completions)
+                        val source = host.currentPublication()
+                        parents.map { parent -> parent.copy(sourceEpoch = source, children = parent.children.map { child ->
+                            val refreshed = request?.takeIf { it.matches(child.habit, child.countActionIdentity, child.checkActionIdentity) }
+                            child.copy(sourceEpoch = source, progressReadGeneration = refreshed?.generation ?: 0L)
+                        }) }
+                    }
+                    // StateFlow can conflate consecutive successful frames before the page sees its receipt.
+                    requestedRead = request?.takeIf { original ->
+                        rows.any { parent -> parent.children.any { it.progressReadGeneration == original.generation } }
+                    }
+                    rows
                 }
-            } } }, initialized = { _isInitialized.value = it })
+            } }, initialized = { _isInitialized.value = it })
     } ?: readMonitor.recover(emptyList()) { combine(
         this@NestedViewModel.overviewReads.topLevelHabits(),
         combine(allCompletions, this@NestedViewModel.habitRepository.oneTimeChanges, this@NestedViewModel.habitRepository.countChanges) { rows, _, _ -> rows },

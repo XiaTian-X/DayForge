@@ -158,6 +158,7 @@ class DashboardViewModel internal constructor(
     private val readMonitor = com.dayforge.ui.DataReadMonitor(TAG)
     val readError = readMonitor.error
     fun retryRead() = readMonitor.retry()
+    internal fun retryProgress(source: com.dayforge.ui.ProgressReadSource?) = readMonitor.retryProgress(databaseHost, source)
     private val baseCombineFlow by lazy { combine(
         this@DashboardViewModel.habitRepository.allHabits,
         allCompletions,
@@ -185,14 +186,22 @@ class DashboardViewModel internal constructor(
                 val holder = DashboardListPresentation(this, context, graph.dashboardReadRepository,
                     graph.dashboardHabitListBuilder, preferencesManager, pendingMetricHabits, readMonitor,
                     onRead = { source.publish { _isInitialized.value = true } })
-                holder.habits.collect { rows -> emit(rows.map { it.copy(sourceEpoch = source) }) }
+                holder.frames.collect { frame -> emit(DashboardReadFrame(
+                    frame.rows.map { it.copy(sourceEpoch = source) }, frame.refreshed?.copy(sourceEpoch = source))) }
             }
         } }.shareIn(viewModelScope, com.dayforge.ui.VisibleScreenSharing, replay = 1)
     }
 
+    internal val refreshedProgress: StateFlow<HabitWithStats?> by lazy {
+        databaseHost?.let { host ->
+            com.dayforge.ui.epochPublishedState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing, null,
+                requireNotNull(epochHabits).map { DatabaseEpochValue(it.value.refreshed, it.publication) })
+        } ?: MutableStateFlow(null)
+    }
+
     val habitsWithStats: StateFlow<List<HabitWithStats>> = databaseHost?.let { host ->
         com.dayforge.ui.epochPublishedState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,
-            emptyList(), requireNotNull(epochHabits), initialized = { if (!it) _isInitialized.value = false })
+            emptyList(), requireNotNull(epochHabits).map { DatabaseEpochValue(it.value.rows, it.publication) }, initialized = { if (!it) _isInitialized.value = false })
     } ?: presentation?.habits ?: readMonitor.recover(emptyList()) { combine(
         combine(baseCombineFlow, this@DashboardViewModel.habitRepository.oneTimeChanges, this@DashboardViewModel.habitRepository.countChanges) { data, _, _ -> data },
         timeWindowTickFlow,
@@ -226,7 +235,7 @@ class DashboardViewModel internal constructor(
     val todayProgress: StateFlow<Pair<Int, Int>> = databaseHost?.let { host ->
         com.dayforge.ui.epochPublishedState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,
             0 to 0, requireNotNull(epochHabits).map { emission ->
-                val eligible = emission.value.filter { it.shouldCountToday }
+                val eligible = emission.value.rows.filter { it.shouldCountToday }
                 com.dayforge.data.local.DatabaseEpochValue(eligible.count { it.completedToday } to eligible.size, emission.publication)
             })
     } ?: presentation?.todayProgress ?: habitsWithStats.map { habits ->

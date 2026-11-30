@@ -119,11 +119,12 @@ class CountButtonCommandPhysicalTest {
         }
     }
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
-    private suspend fun open(child: Boolean, scrollable: Boolean = false) {
+    private suspend fun open(child: Boolean, scrollable: Boolean = false, singleCountdown: Boolean = false) {
         val goal = HabitEntity(id = 801, name = "Count command parent", habitType = HabitType.GOAL,
             iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily, uuid = UUID.randomUUID().toString())
         habit = HabitEntity(id = 802, name = "Count command button", habitType = HabitType.COUNTING,
-            iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily, targetValue = 10,
+            iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily,
+            targetValue = if (singleCountdown) 1 else 10, isCountdown = singleCountdown,
             uuid = UUID.randomUUID().toString(), parentHabitId = goal.uuid.takeIf { child })
         epochs.current { graph -> graph.database.withTransaction {
             val sql = graph.database.openHelper.writableDatabase
@@ -387,7 +388,7 @@ class CountButtonCommandPhysicalTest {
         assertEquals(original, originalBusinessRows())
     }
 
-    private suspend fun openCompanion(child: Boolean, scrollable: Boolean = false) {
+    private suspend fun openCompanion(child: Boolean, scrollable: Boolean = false, singleCountdown: Boolean = false) {
         epochs.sessions.exclusive { epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()) }
         val directory = java.nio.file.Files.createTempDirectory(context.noBackupFilesDir.toPath(), "companion-touch-").toFile()
         trialFiles = directory
@@ -397,7 +398,7 @@ class CountButtonCommandPhysicalTest {
         }
         withTimeout(15_000) { requireNotNull(display).display.first { it?.legacyAllowed == true } }
         activePage.value = if (child) "goals" else "habits"
-        open(child, scrollable)
+        open(child, scrollable, singleCountdown)
     }
 
     private suspend fun choose(mode: CompanionMode) {
@@ -679,6 +680,67 @@ class CountButtonCommandPhysicalTest {
         val fresh = accepted(CountButtonModel.Kind.SAVED_ADD)
         assertNative(1, 1); assertEquals(CountCommandRecords.Delivery.CLOSED, status(requireNotNull(fresh.commandId)).delivery)
     }
+
+    private suspend fun refreshSavedProgressOnOriginalPage(child: Boolean) {
+        openCompanion(child, singleCountdown = !child)
+        choose(CompanionMode.FULL)
+        waitForTag("companion-character")
+        readFault.arm(CountCompanionReadFault.At.PROGRESS)
+        compose.onNodeWithText(context.getString(R.string.action_check_in)).assertIsEnabled().performTouchInput { click(center) }
+        val command = withTimeout(45_000) { readFault.failedCommand.await() }
+        withTimeout(45_000) { counts.busyHabitIds.first { habit.id !in it } }
+        val originalRows = originalBusinessRows()
+        val originalStatus = status(command)
+        assertEquals(CountCommandRecords.Execution.APPLIED, originalStatus.execution)
+        assertEquals(CountCommandRecords.Delivery.FOLLOW_UP_PENDING, originalStatus.delivery)
+
+        val problem = context.getString(R.string.companion_problems, 1)
+        compose.waitUntil(15_000) { compose.onAllNodesWithText(problem).fetchSemanticsNodes().size == 1 }
+        if (child) {
+            compose.onNodeWithContentDescription(context.getString(R.string.content_description_collapse)).performClick()
+            withTimeout(15_000) { requireNotNull(nested).expandedParentUuids.first { habit.parentHabitId !in it } }
+        } else {
+            compose.onNodeWithContentDescription(context.getString(R.string.dashboard_filter_content_desc)).performClick()
+            compose.onNodeWithText(context.getString(R.string.filter_mode_checkable)).performClick()
+            withTimeout(15_000) {
+                requireNotNull(dashboard).filterMode.first { it == "checkable" }
+                requireNotNull(dashboard).habitsWithStats.first { rows -> rows.none { it.habit.uuid == habit.uuid } }
+            }
+        }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText(habit.name).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText(problem).assertIsDisplayed().performTouchInput { click(center) }
+        coroutineScope {
+            val fresh = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(15_000) {
+                    if (child) requireNotNull(nested).topLevelHabitsWithChildren.first { parents ->
+                        parents.flatMap { it.children }.any { it.habit.uuid == habit.uuid && it.progressReadGeneration > 0 && it.actualTodayCount == 1L }
+                    } else requireNotNull(dashboard).refreshedProgress.first {
+                        it != null && it.habit.uuid == habit.uuid && it.progressReadGeneration > 0 && it.actualTodayCount == 1L
+                    }
+                }
+            }
+            compose.onNodeWithText(context.getString(R.string.companion_refresh_progress, habit.name))
+                .assertIsDisplayed().performTouchInput { click(center) }
+            fresh.await()
+        }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText(problem).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText(habit.name).assertDoesNotExist()
+        compose.onNodeWithText(problem).assertDoesNotExist()
+        assertNull(inspected)
+        assertEquals(originalStatus, status(command))
+        assertEquals(originalRows, originalBusinessRows())
+        assertNative(1, 1)
+    }
+
+    @Test(timeout = 150_000) fun dashboardNamedRefreshClosesOnlyAfterTheSavedCountIsReadWithoutAnyWrite() =
+        runBlocking {
+            val filter = preferences.filterMode.first()
+            try { preferences.setFilterMode("all"); refreshSavedProgressOnOriginalPage(false) }
+            finally { preferences.setFilterMode(filter) }
+        }
+
+    @Test(timeout = 150_000) fun goalsNamedRefreshClosesOnlyAfterTheSavedChildCountIsReadWithoutAnyWrite() =
+        runBlocking { refreshSavedProgressOnOriginalPage(true) }
 
     @Test(timeout = 150_000) fun dashboardRealButtonAndOriginalUndoConsumeTheirOwnCommittedModels() = runBlocking<Unit> { visibleAddThenOriginalUndo(false) }
     @Test(timeout = 150_000) fun nestedRealButtonAndOriginalUndoConsumeTheirOwnCommittedModels() = runBlocking<Unit> { visibleAddThenOriginalUndo(true) }

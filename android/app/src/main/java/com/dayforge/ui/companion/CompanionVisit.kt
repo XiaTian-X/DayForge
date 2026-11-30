@@ -16,6 +16,7 @@ import com.dayforge.domain.service.CountActionGate
 import com.dayforge.domain.service.CountLocalFact
 import com.dayforge.domain.model.CountActionIdentity
 import com.dayforge.ui.CountButtonModel
+import com.dayforge.ui.ProgressReadRequest
 
 internal enum class CompanionActivity(val savedLine: String) {
     CHECK("check_saved"), COUNT("count_saved"), TIMER("timer_saved"), METRIC("saved")
@@ -67,9 +68,10 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         internal set
     private var generation = 0L
     private var countGroup: CompanionCountGroup? = null
+    private var progressRead: Pair<CompanionAttempt, ProgressReadRequest>? = null
 
     fun request(selection: DatabaseObjectSelection?, name: String, activity: CompanionActivity,
-        round: String? = null, refresh: (() -> Unit)? = null, inspect: () -> Unit): CompanionAttempt? {
+        round: String? = null, refresh: (() -> ProgressReadRequest?)? = null, inspect: () -> Unit): CompanionAttempt? {
         if (!enabled || !live() || selection?.publication?.isCurrentInMemory() != true) return null
         return CompanionAttempt(this, generation, selection, name, activity, inspect, round, refresh)
     }
@@ -133,7 +135,25 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         if (current === attempt) current = null
     }
 
+    fun refresh(attempt: CompanionAttempt, retry: () -> ProgressReadRequest?) {
+        if (!canInspect(attempt)) return
+        progressRead?.second?.close()
+        progressRead = retry()?.let { attempt to it }
+    }
+
+    fun progressObserved(generation: Long, row: DatabaseObjectSelection?) {
+        val (attempt, request) = progressRead ?: return
+        if (row == null || !mayDraw() || !canInspect(attempt)) return
+        request.publish(generation, row) {
+            problems.remove(attempt)
+            dismiss(attempt)
+            progressRead = null
+        }
+    }
+
     fun obscure() {
+        progressRead?.second?.close()
+        progressRead = null
         generation++
         current = null
         seen.clear()
@@ -151,7 +171,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
 class CompanionAttempt internal constructor(private val visit: CompanionVisit, internal val generation: Long,
     internal val selection: DatabaseObjectSelection, internal val name: String,
     internal val activity: CompanionActivity, private val inspectSource: () -> Unit, internal val round: String?,
-    private val refreshSource: (() -> Unit)? = null) {
+    private val refreshSource: (() -> ProgressReadRequest?)? = null) {
     internal var phase by mutableStateOf(CompanionPhase.WRITING)
         private set
     internal var receiptPlace by mutableStateOf<CompanionReceiptPlace?>(null)
@@ -342,6 +362,6 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
     }
 
     internal val canRefresh get() = phase in setOf(CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED) && refreshSource != null
-    internal fun refresh() { if (canRefresh && visit.canInspect(this)) refreshSource?.invoke() }
+    internal fun refresh() { if (canRefresh && refreshSource != null) visit.refresh(this, refreshSource) }
     internal fun inspect() { if (visit.canInspect(this)) inspectSource() }
 }

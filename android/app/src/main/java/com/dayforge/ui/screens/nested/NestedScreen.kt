@@ -42,6 +42,7 @@ import com.dayforge.ui.components.PostCheckInDialog
 import com.dayforge.domain.service.isLegacyTemporaryTask
 import com.dayforge.ui.companion.CompanionActivity
 import com.dayforge.ui.TimerLaunchInput
+import com.dayforge.ui.progressReadSource
 import com.dayforge.ui.renderedSelection
 import com.dayforge.data.local.DatabaseObjectSelection
 import kotlinx.coroutines.launch
@@ -143,6 +144,11 @@ fun NestedScreen(
         renderedTree.firstOrNull { it.habit.id == id }?.renderedSelection()
             ?: renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.id == id }?.renderedSelection()
     val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    com.dayforge.ui.companion.ObserveCompanionProgressRead(visit, renderedTree) { rows, observed ->
+        rows.asSequence().flatMap { it.children.asSequence() }.filter { it.progressReadGeneration != 0L }.forEach {
+            observed(it.progressReadGeneration, it.renderedSelection())
+        }
+    }
     val timerSelection = activeTimer?.habitId?.let(::habitSelection)
     com.dayforge.ui.companion.ObserveTimerCompanion(visit, activeTimer, timerSelection,
         activeTimer?.habitId?.let { id -> renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.id == id }?.habit?.name }, viewModel.timerTerminals) {
@@ -158,7 +164,8 @@ fun NestedScreen(
         val rendered = renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
         val row = rendered.habit
         if (row.completionPolicy == "one_and_done" || row.isLegacyTemporaryTask() || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
-        return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid, refresh = viewModel::retryRead) {
+        return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid,
+            refresh = { viewModel.retryProgress(rendered.progressReadSource()) }) {
             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
                 selection, onHabitClick, onHabitSelection)
         }
