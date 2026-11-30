@@ -11,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -122,7 +123,7 @@ fun ChildHabitRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp).companionBounds(cardUuid = habit.uuid)
+            .padding(horizontal = 12.dp, vertical = 8.dp).testTag("nested-child-${habit.uuid}").companionBounds(cardUuid = habit.uuid)
             .graphicsLayer { alpha = if (childHabit.habit.isActive && isCheckInAllowed) 1f else 0.5f }
     ) {
         // Row 1: Icon + Name + Type labels + Menu button (menu fixed right)

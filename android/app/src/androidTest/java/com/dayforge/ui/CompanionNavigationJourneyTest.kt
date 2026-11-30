@@ -77,6 +77,8 @@ class CompanionNavigationJourneyTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext
     private val account = UUID.randomUUID().toString()
+    private val goalUuid = UUID.randomUUID().toString()
+    private val checkUuid = UUID.randomUUID().toString()
     private lateinit var access: CompanionLibraryAccess
     private lateinit var image: CompanionEntry
     private lateinit var speech: CompanionEntry
@@ -130,11 +132,13 @@ class CompanionNavigationJourneyTest {
             fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#476476", "object")
             metricId = graph.metricRepository.createMetric(MetricEntity(name = metricName, unit = "pages",
                 iconResId = 0, colorHex = "#476476", appearance = art("metric.custom")), creationAuthority = create)
-            val child = HabitDraft(name = checkName, habitType = HabitType.CHECK_IN, appearance = art("habit.custom"),
+            val child = HabitDraft(id = checkUuid, name = checkName, habitType = HabitType.CHECK_IN, appearance = art("habit.custom"),
                 completionPolicy = "recurring", selectedMetricIds = setOf(metricId))
-            graph.habitRepository.createGoal(HabitDraft(name = goalName, habitType = HabitType.GOAL,
+            graph.habitRepository.createGoal(HabitDraft(id = goalUuid, name = goalName, habitType = HabitType.GOAL,
                 appearance = art("goal.custom")), listOf(child), creationAuthority = create)
-            checkId = requireNotNull(graph.habitDao.getHabitByUuid(child.id)).id
+            val storedChild = graph.habitDao.getChildrenByParentUuidOnce(goalUuid).single()
+            assertEquals(checkUuid, storedChild.uuid)
+            checkId = storedChild.id
             suspend fun habit(name: String, kind: HabitType, target: Int, countdown: Boolean) =
                 graph.habitRepository.createHabit(name, "", kind, 0, "#476476", HabitSchedule.Daily, targetValue = target,
                     isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = create)
@@ -170,9 +174,9 @@ class CompanionNavigationJourneyTest {
         native.arm()
     }
 
-    private fun waitFor(matcher: SemanticsMatcher): SemanticsNodeInteraction {
+    private fun waitFor(matcher: SemanticsMatcher, timeoutMs: Long = 12_000): SemanticsNodeInteraction {
         try {
-            compose.waitUntil(12_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+            compose.waitUntil(timeoutMs) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
         } catch (failure: ComposeTimeoutException) {
             android.util.Log.e("CompanionJourney", "Timed out waiting for ${matcher.description}")
             try {
@@ -188,10 +192,35 @@ class CompanionNavigationJourneyTest {
     }
     private fun text(id: Int) = hasText(label(id))
     private fun click(matcher: SemanticsMatcher) = waitFor(matcher and hasClickAction()).performClick()
-    private fun tab(id: Int) = click(text(id) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
+    private fun tab(id: Int) {
+        val tab = text(id) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        click(tab)
+        waitFor(tab and isSelected()).assertIsDisplayed()
+    }
     private fun back() = requireNotNull(activity).onActivity { it.onBackPressedDispatcher.onBackPressed() }
     private fun row(name: String) {
         waitFor(hasScrollToIndexAction()).performScrollToNode(hasText(name))
+    }
+    private val withinChild get() = hasAnyAncestor(hasTestTag("nested-child-$checkUuid"))
+    private suspend fun expandGoal(): Int {
+        val parent = hasAnyAncestor(hasText(goalName) and hasClickAction())
+        fun arrow(id: Int) = hasContentDescription(label(id)) and hasClickAction() and parent
+        waitFor(hasScrollToIndexAction()).performScrollToKey(goalUuid)
+        waitFor(hasText(goalName)).assertIsDisplayed()
+        compose.onNodeWithTag("companion-bubble").assertDoesNotExist()
+        assertFalse(goalUuid in preferences.expandedParentUuids.first())
+        waitFor(arrow(R.string.content_description_expand)).performScrollTo().assertIsDisplayed()
+            .performTouchInput { click(center) }
+        val deadline = SystemClock.elapsedRealtime() + 12_000
+        fun remaining() = (deadline - SystemClock.elapsedRealtime()).also { check(it > 0) { "Goal expansion exceeded 12 s" } }
+        withTimeout(remaining()) { preferences.expandedParentUuids.first { goalUuid in it } }
+        waitFor(arrow(R.string.content_description_collapse), remaining()).assertExists()
+        val title = hasText(checkName) and hasClickAction() and withinChild
+        waitFor(title, remaining()).performScrollTo().assertIsDisplayed()
+        val checkButton = text(R.string.action_check_in) and hasClickAction() and withinChild
+        val id = waitFor(checkButton, remaining()).performScrollTo().assertIsDisplayed().assertIsEnabled().fetchSemanticsNode().id
+        remaining()
+        return id
     }
     private fun settings() {
         tab(R.string.tab_profile)
@@ -202,12 +231,12 @@ class CompanionNavigationJourneyTest {
         click(hasTestTag("settings-companion-library"))
     }
     private fun choose(matcher: SemanticsMatcher) {
-        waitFor(matcher and hasClickAction()).performScrollTo().performClick()
+        waitFor(matcher and hasClickAction() and isEnabled()).performScrollTo().assertIsDisplayed().performClick()
     }
-    private suspend fun hitBusinessButton(stage: String, habit: String, icon: Int? = null) {
+    private suspend fun hitBusinessButton(stage: String, habit: String, icon: Int? = null, renderedId: Int? = null) {
         lastStep = stage
         val observer = requireNotNull(windows)
-        val controlId = icon?.let { waitFor(hasContentDescription(label(it)) and hasClickAction()).fetchSemanticsNode().id }
+        val controlId = renderedId ?: icon?.let { waitFor(hasContentDescription(label(it)) and hasClickAction()).fetchSemanticsNode().id }
         val button = awaitResult {
             withContext(Dispatchers.Main.immediate) {
                 val snapshot = observer.focusedSnapshot() ?: return@withContext null
@@ -307,16 +336,8 @@ class CompanionNavigationJourneyTest {
         val counted = awaitResult { epochs.current { it.completionDao.getByHabitOnce(countId).singleOrNull() } }
         assertEquals(1, counted.value)
         observed("home_count_control", "fact_read_after_navigation")
-        row(goalName)
-        waitFor(hasText(goalName)).assertIsDisplayed()
-        compose.onNodeWithTag("companion-bubble").assertDoesNotExist()
-        if (compose.onAllNodes(hasText(checkName)).fetchSemanticsNodes().isEmpty()) {
-            val expand = hasContentDescription(label(R.string.content_description_expand)) and
-                hasAnyAncestor(hasText(goalName))
-            click(expand)
-        }
-        row(checkName)
-        hitBusinessButton("nested_check_control", checkName)
+        val childButton = expandGoal()
+        hitBusinessButton("nested_check_control", checkName, renderedId = childButton)
         val checked = awaitResult { epochs.current { it.completionDao.getByHabitOnce(checkId).singleOrNull() } }
         assertEquals(1, checked.value); assertNotEquals(counted.uuid, checked.uuid)
         val invitation = hasText(label(R.string.followup_fill_metric, checkName)) and hasClickAction()
@@ -340,19 +361,25 @@ class CompanionNavigationJourneyTest {
         assertEquals(12.0, observation.value, 0.0)
         compose.waitUntil(12_000) { compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty() }
 
-        row(checkName)
-        click(hasText(checkName))
+        waitFor(hasScrollToIndexAction()).performScrollToKey(goalUuid)
+        waitFor(hasText(checkName) and hasClickAction() and withinChild)
+            .performScrollTo().assertIsDisplayed().performTouchInput { click(center) }
         waitFor(hasTestTag("companion-quiet")).assertExists()
         compose.onNodeWithTag("companion-bubble").assertDoesNotExist()
         waitFor(hasText(checkName)).assertIsDisplayed()
         screenshot("reading_detail")
         back(); tab(R.string.dashboard_tab_metrics)
         waitFor(hasText(metricName)).assertIsDisplayed()
+        waitFor(hasText("12 pages")).assertIsDisplayed()
         waitFor(hasTestTag("companion-quiet")).assertExists()
         compose.onNodeWithTag("companion-bubble").assertDoesNotExist()
         settings()
         choose(text(R.string.companion_compact))
-        choose(hasTestTag("companion-trial-next"))
+        val nextMoment = hasTestTag("companion-trial-next")
+        val trialButtons = SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange) and hasAnyDescendant(nextMoment)
+        waitFor(trialButtons).performScrollTo()
+        choose(nextMoment)
+        waitFor(hasTestTag("companion-trial-fact") and text(R.string.trial_accepted)).performScrollTo().assertIsDisplayed()
         assertEquals(applied, library.catalog(access).selection)
         screenshot("unapplied_settings_trial")
         back(); waitFor(hasTestTag("settings-list")); back(); tab(R.string.dashboard_tab_habits)
@@ -443,6 +470,8 @@ class CompanionNavigationJourneyTest {
             } while (active)
         }
         originalPreferences?.let { (flag, filter) ->
+            val expanded = preferences.expandedParentUuids.first()
+            if (goalUuid in expanded) preferences.setExpandedParentUuids(expanded - goalUuid)
             preferences.setCountCompanionEnabled(flag); preferences.setFilterMode(filter)
             DataStoreProvider.get(app).edit {
                 val key = booleanPreferencesKey("battery_guidance_shown")
