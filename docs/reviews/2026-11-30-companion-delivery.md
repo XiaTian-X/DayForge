@@ -62,6 +62,12 @@
 - 冻结树中本次 `app-deviceTest.apk` SHA-256 为 `325f1bf6b024f84efa5dbef99afc621eb92449bb0e73d7931c3f73328cc12bc1`，`app-deviceTest-androidTest.apk` 为 `8c8bb2c3b84c464f7101b6ae06faf5bd4a2288586922d7cd07ea8f9b96623741`。
 - 起始两项包查询均为空，两次安装和发现后的两次卸载均记录 `Success`。收尾执行强制停止，`final-packages-testbed.log` 与 `final-packages-tests.log` 均为空，对应隔离包 `com.dayforge.testbed`、`com.dayforge.testbed.test` 已不在设备上。本次结果不包含修订代码的复验。
 
+### 修复后的原类复验及跨进程续办
+
+2026-12-01，冻结源码 `f84f3577` 在同一 Mi 6 重跑上述 12 个完整类，并加入完整 `CountDisplayHandoffTest`。运行 `420ba8d701bc4cfe85025ddd91b3de71` 通过 84/84 项，无错误、失败或跳过，XML 1652.442 秒，SHA-256 `9d643e218b4a57521f2b821543ed03fb656ad89bd743e095e93f1b8b3794c614`。此前六个失败方法均已在该候选通过。普通单项及用例内先前的 5 秒、15 秒条件沿用原限值。运行目录的 `verified-apks/` 保存了与报告摘要一致的两包。
+
+随后用这对 APK 重新安装到隔离包。专用运行 `c38107b1-1d9c-41e8-a5aa-831a05016d74` 先在 PID 26509 完成同一习惯的两次真实 Stop。一次带着原指标写入和 outbox 留下待清理状态，另一次仍待填写。PID 26571 重新打开同一数据库与密钥，恢复前者时沿用原记录，后者可以独立填写相同的值。两阶段分别返回 `PREPARED`、`RECOVERED` 与 `INSTRUMENTATION_CODE: -1`，宿主在 52.73 秒内完成两包清理并核实卸载。两套原件在 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/` 下的 `420ba8d701bc4cfe85025ddd91b3de71/` 和 `c38107b11d9c41e8a5aa831a05016d74/`。
+
 ## 已绑定旧设备的覆盖安装
 
 2026-11-30 用同一 Mi 6 安装 `fe2e5819` 的 v20 应用及测试包，运行真实计数，在事务已提交、结果尚未返回时终止隔离包原进程。随后覆盖安装 `f107fd84` 的 v21 两包，保留原数据库、偏好及 Keystore。运行 `d79a97a8-b64b-4548-8346-f28347cd7ebc` 的旧版原摘要与新版投影摘要均为 `9f0397ed5876fa3e750aa7255ebd996913342b3c97d9e4a049bfcc89162eb016`。原命令恢复后，首次读取汇总在 `COUNT_SUMMARY_ENTERED` 返回 `COUNT_DISPLAY_HANDOFF_CHANGED`，本次升级验收未通过。完整输入、原进程中断证明及新版输出在构建工作树 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/bound-count-v20-v21-f107fd84-20261130155333/`。
