@@ -244,7 +244,7 @@ class DualSixRequestWitnesses(unittest.TestCase):
             for index, witness in enumerate(self.witnesses, 1):
                 device = 101 if witness["device_id"] == self.shared["device_a"] else 102
                 db.execute("INSERT INTO sync_operations VALUES(?,?,?,?,?,'applied',?,1)", (witness["operation_id"], device, witness["entity_type"], witness["entity_uuid"], "upsert", format(index, "x") * 64))
-            db.execute("INSERT INTO activity_events VALUES(?,'count_delta',1,1)", (self.shared["count_fact"],))
+            db.execute("INSERT INTO activity_events VALUES(?,'count_snapshot',1,1)", (self.shared["count_fact"],))
             db.execute("INSERT INTO metric_observations VALUES(?,23.625,1)", (self.shared["metric_fact"],))
             db.executemany("INSERT INTO tracked_metrics VALUES(?,?,1)", [(301, self.shared["metric"]), (302, self.shared["new_metric"])])
             db.execute("INSERT INTO plan_nodes VALUES(201,?)", (self.shared["habit"],))
@@ -257,6 +257,21 @@ class DualSixRequestWitnesses(unittest.TestCase):
         result = self.validate()
         self.assertEqual(6, len(result["request_witnesses"]))
         self.assertTrue(all(row["wire_sha256"] != row["server_request_sha256"] for row in result["request_witnesses"]))
+
+    def test_count_delta_is_rejected_for_the_counting_habit(self):
+        with D.sqlite3.connect(self.database) as db:
+            db.execute("UPDATE activity_events SET event_type='count_delta'")
+        with self.assertRaises(D.P.Failed): self.validate()
+
+    def test_wrong_count_snapshot_value_is_rejected(self):
+        with D.sqlite3.connect(self.database) as db:
+            db.execute("UPDATE activity_events SET value=2")
+        with self.assertRaises(D.P.Failed): self.validate()
+
+    def test_second_count_snapshot_is_rejected(self):
+        with D.sqlite3.connect(self.database) as db:
+            db.execute("INSERT INTO activity_events VALUES(?,'count_snapshot',1,1)", (identity(999),))
+        with self.assertRaises(D.P.Failed): self.validate()
 
     def test_definition_operation_substitution_fails_even_when_six_count_and_facts_match(self):
         definition = next(w for w in self.witnesses if w["entity_type"] == "plan_node")

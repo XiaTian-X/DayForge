@@ -628,7 +628,9 @@ def terminal_database(path, shared, witnesses):
                 "verification": "actual_frozen_wire_replay_already_applied"})
         events = db.execute("SELECT public_id,event_type,value FROM activity_events WHERE owner_user_id=?", (user[0],)).fetchall()
         values = db.execute("SELECT public_id,value FROM metric_observations WHERE owner_user_id=?", (user[0],)).fetchall()
-        require(events == [(shared["count_fact"], "count_delta", 1)] and values == [(shared["metric_fact"], 23.625)], "Terminal facts not exact once")
+        # A1 creates a COUNTING habit. B2's first +1 records its new total as a snapshot.
+        require(events == [(shared["count_fact"], "count_snapshot", 1)], "Expected exactly one count snapshot with the original ID and value 1")
+        require(values == [(shared["metric_fact"], 23.625)], "Expected exactly one metric observation with the original ID and value 23.625")
         metrics = db.execute("SELECT public_id FROM tracked_metrics WHERE owner_user_id=?", (user[0],)).fetchall()
         require({r[0] for r in metrics} == {shared["metric"], shared["new_metric"]}, "Primary metric definitions differ")
         links = db.execute("SELECT l.public_id,n.public_id,m.public_id,l.prompt_on_complete,l.is_active FROM activity_metric_links_v2 l "
