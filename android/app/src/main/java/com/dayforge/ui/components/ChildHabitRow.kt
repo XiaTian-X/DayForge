@@ -1,5 +1,6 @@
 package com.dayforge.ui.components
 
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -120,14 +121,14 @@ fun ChildHabitRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp).companionBounds(edge = true)
             .graphicsLayer { alpha = if (childHabit.habit.isActive && isCheckInAllowed) 1f else 0.5f }
     ) {
         // Row 1: Icon + Name + Type labels + Menu button (menu fixed right)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onClick() },
+                .clickable { onClick() }.companionBounds(),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Icon + Name + Type labels (takes remaining space)
@@ -261,6 +262,7 @@ fun ChildHabitRow(
 
         // Row 3: Check-in button (left aligned, compact)
         // GOAL 类型不需要打卡按钮
+        com.dayforge.ui.companion.CompanionCardStatus(habit.uuid)
         if (habit.habitType != HabitType.GOAL) {
             Row(
                 modifier = Modifier
@@ -298,7 +300,7 @@ fun ChildHabitRow(
                     isGoalCompleted = isGoalCompleted,
                     onReactivation = onReactivation,
                     textColor = resolvedColors.textColor,
-                    modifier = Modifier
+                    modifier = Modifier.companionBounds()
                 )
             }
         }

@@ -87,7 +87,7 @@ internal class DatabaseEpochGraph internal constructor(val database: HabitDataba
     val habitRestartEntry: HabitRestartEntry = HabitRestartEntry(nextChallengeRestartRepository)
     val legacyWidgetIdentityVerifier: LegacyWidgetIdentityVerifier = LegacyWidgetIdentityVerifier(database, services.tokenManager, replicaPresentationRepository)
     val nextConfigImportRepository: NextConfigImportRepository = NextConfigImportRepository(database, services.tokenManager, services.accountSessionCoordinator, services.accountIconController, nextObjectCreator, services.context)
-    val nextTimerWriter: NextTimerWriter = NextTimerWriter(database, services.tokenManager, services.accountSessionCoordinator, timerHistoryReader)
+    val nextTimerWriter: NextTimerWriter = NextTimerWriter(database, services.tokenManager, services.accountSessionCoordinator, timerHistoryReader, services.preferencesManager)
     val recurringHabitReader: RecurringHabitReader = RecurringHabitReader(database, services.tokenManager, services.accountSessionCoordinator, nextObjectEditor, countHistoryReader, checkHistoryReader, timerHistoryReader)
     val syncV2Merger: SyncV2Merger = SyncV2Merger(database, habitDao, completionDao, timeLogDao, metricDao, metricLogDao, habitMetricLinkDao, syncOutboxDao, syncConflictDao)
     val timerSyncRepository: TimerSyncRepository = TimerSyncRepository(services.syncV2Api, timeLogDao)

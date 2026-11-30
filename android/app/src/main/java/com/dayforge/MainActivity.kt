@@ -23,6 +23,7 @@ import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -239,6 +240,19 @@ internal fun MainScreen(
             val owner = com.dayforge.ui.navigation.businessGraphOwner(navController, requireNotNull(navBackStackEntry))
             com.dayforge.ui.recovery.CountCommandRecoveryPanel(androidx.hilt.navigation.compose.hiltViewModel(owner))
         }
+        val page = when (currentRoute) {
+            in mainTabRoutes -> listOf("habits", "goals", "metrics", "profile")[selectedTab]
+            Screen.HabitDetail.route -> "habit_detail"
+            Screen.MetricDetail.route -> "metric_detail"
+            Screen.Settings.route -> "settings"
+            Screen.IconLibrary.route -> "icons"
+            Screen.CreateHabit.route, Screen.CreateTempTask.route, Screen.CreateMetric.route,
+            Screen.CreateGoal.route, Screen.CreateGoalChild.route -> "create"
+            Screen.EditHabit.route, Screen.EditGoal.route, Screen.EditMetric.route -> "edit"
+            else -> null
+        }
+        val entry = navBackStackEntry
+        val navContent: @Composable (androidx.compose.ui.Modifier) -> Unit = { navModifier ->
         HabitNavGraph(
             activity = activity,
             loginStore = loginStore,
@@ -248,10 +262,20 @@ internal fun MainScreen(
             selectedTab = selectedTab,
             onTabSelected = { selectedTab = it },
             windowSizeClass = windowSizeClass,
-            modifier = androidx.compose.ui.Modifier.weight(1f),
+            modifier = navModifier,
             reminderRequest = reminderRequest,
             onReminderConsumed = onReminderConsumed
         )
+        }
+        val area = androidx.compose.ui.Modifier.weight(1f)
+        val model: com.dayforge.ui.companion.CompanionDisplayModel? = if (page != null && entry != null) {
+            val owner = com.dayforge.ui.navigation.businessGraphOwner(navController, entry)
+            androidx.hilt.navigation.compose.hiltViewModel(owner)
+        } else null
+        val tab = selectedTab
+        com.dayforge.ui.companion.CompanionHost(model, page.orEmpty(), entry ?: navController, {
+            permit.canRender() && navController.currentBackStackEntry === entry && selectedTab == tab
+        }, area) { navContent(androidx.compose.ui.Modifier.fillMaxSize()) }
         }
     }
 }

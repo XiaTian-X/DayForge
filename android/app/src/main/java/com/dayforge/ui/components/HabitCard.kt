@@ -1,6 +1,7 @@
 package com.dayforge.ui.components
 
 import android.graphics.Color.parseColor
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -96,6 +97,7 @@ fun HabitCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
+            .companionBounds(edge = true)
             .graphicsLayer { alpha = if (habit.isActive && isCheckInAllowed) 1f else 0.5f },
         onClick = onClick,
         colors = CardDefaults.cardColors(
@@ -113,9 +115,9 @@ fun HabitCard(
                         .fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ObjectIcon(habit, resolvedColors.iconColor, 40.dp, resolvedColors.backgroundColor)
+                    Box(Modifier.companionBounds()) { ObjectIcon(habit, resolvedColors.iconColor, 40.dp, resolvedColors.backgroundColor) }
                     Spacer(modifier = Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).companionBounds()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -241,7 +243,7 @@ fun HabitCard(
                         )
                     }
                     Box {
-                        IconButton(onClick = { showMenu = true }) {
+                        IconButton(onClick = { showMenu = true }, modifier = Modifier.companionBounds()) {
                             Icon(
                                 Icons.Default.MoreVert,
                                 contentDescription = stringResource(R.string.content_description_options),
@@ -303,7 +305,7 @@ fun HabitCard(
                     ) {
                         // Button
                         Box(
-                            modifier = Modifier.wrapContentWidth(),
+                            modifier = Modifier.wrapContentWidth().companionBounds(),
                             contentAlignment = Alignment.CenterStart
                         ) {
                             val displayCount = if (activeTimer?.habitId == habit.id) {
@@ -358,7 +360,7 @@ fun HabitCard(
                                 StreakIndicator(
                                     activityRate = activityRate,
                                     textColor = resolvedColors.textColor,
-                                    modifier = Modifier
+                                    modifier = Modifier.companionBounds()
                                 )
                             }
                         } else if (companion != null) {
@@ -369,6 +371,8 @@ fun HabitCard(
                     }
                 }
 
+                com.dayforge.ui.companion.CompanionCardStatus(habit.uuid)
+
                 // Keep exact long-term counts accessible; the bottom edge is only a visual summary.
                 habit.targetCycles?.takeIf { it > 0 }?.let { target ->
                     val progressFraction = (targetProgress.toFloat() / target).coerceIn(0f, 1f)
@@ -377,7 +381,7 @@ fun HabitCard(
                         text = stringResource(R.string.habit_target_progress_format, targetProgress, target),
                         style = MaterialTheme.typography.labelSmall,
                         color = resolvedColors.textColor,
-                        modifier = Modifier.fillMaxWidth().progressSemantics(progressFraction)
+                        modifier = Modifier.fillMaxWidth().companionBounds().progressSemantics(progressFraction)
                     )
                 }
 

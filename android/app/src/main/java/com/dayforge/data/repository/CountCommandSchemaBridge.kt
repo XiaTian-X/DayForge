@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.TimerMetricStopV21Schema
+
 import android.database.Cursor
 import com.dayforge.data.history.CountTrustIndex
 import com.dayforge.data.local.CountCommandPrimarySchema
@@ -136,7 +138,7 @@ internal object CountCommandSchemaBridge {
         val caller = currentCoroutineContext()
         return owner.maintenance(database) {
             val sql = database.openHelper.writableDatabase
-            require(sql.version == CountCommandV20Schema.VERSION)
+            require(sql.version in 20..21)
             val token = owner.capturePrimaryReadToken(database)
             val lifetime = { owner.requirePrimaryReadToken(database, token); caller.ensureActive() }
             CountCommandPrimarySchema.requireStatisticsPreflight(sql)
@@ -148,7 +150,8 @@ internal object CountCommandSchemaBridge {
             val schema = owner.schemaSnapshot()
             caller.ensureActive()
             val current = schemaHash(schema)
-            val previousRows = CountCommandV20Schema.previousSchema(schema)
+            val v20 = TimerMetricStopV21Schema.commandSchema(sql.version, schema)
+            val previousRows = CountCommandV20Schema.previousSchema(v20)
             val previous = schemaHash(previousRows)
             val old = CountTrustSeal.read(sql) ?: return@maintenance Inspection()
             if (old.schemaHash == current) return@maintenance Inspection(warm = cookie?.let {
@@ -156,10 +159,13 @@ internal object CountCommandSchemaBridge {
             }) // No legacy traversal/MAC on ordinary warm open.
             val state = control(database)
             val primary = CountCommandSeal().authenticate(CountCommandNativeRows(sql, lifetime).root(), state.storage,
-                CountCommandPrimarySchema.hash(schema)) { CountCommandRootAnchor.read(sql).hash }.header
-            val exactMigration = old.schemaHash == previous && primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 &&
+                CountCommandPrimarySchema.hash(v20)) { CountCommandRootAnchor.read(sql).hash }.header
+            val fromV20 = sql.version == 21 && old.schemaHash == schemaHash(v20)
+            val fromV19 = old.schemaHash == previous && primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 &&
                 primary.mode in setOf(CountCommandRootCodec.Mode.EMPTY, CountCommandRootCodec.Mode.LEGACY_UNENROLLED) && primary.revision == 1L
+            val exactMigration = fromV20 || fromV19
             val statisticsChanged = state.dirty == 1L && (old.schemaHash in CountCommandPrimarySchema.completeSchemaVariants(schema) ||
+                sql.version == 21 && old.schemaHash in CountCommandPrimarySchema.completeSchemaVariants(v20) ||
                 primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 && old.schemaHash != previous &&
                 old.schemaHash in CountCommandPrimarySchema.completeSchemaVariants(previousRows))
             require(exactMigration || statisticsChanged) { "COMMAND_SCHEMA_NOT_EXACT_MIGRATION" }

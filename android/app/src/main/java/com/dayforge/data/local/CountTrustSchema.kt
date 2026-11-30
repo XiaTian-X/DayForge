@@ -93,8 +93,8 @@ internal object CountTrustSchema {
 
     /** Exact owned DDL and a strict, bounded control-row check; never reads all business data. */
     fun validate(db: SupportSQLiteDatabase, version: Int = db.version) {
-        require(version <= CountCommandV20Schema.VERSION) { "COMMAND_UNKNOWN_DATABASE_VERSION" }
-        val expected = if (version == CountCommandV20Schema.VERSION) expectedSql +
+        require(version <= TimerMetricStopV21Schema.VERSION) { "COMMAND_UNKNOWN_DATABASE_VERSION" }
+        val expected = if (version in 20..21) expectedSql +
             ("count_trust_control" to CountCommandControlSchema.declaredTable) else expectedSql
         val placeholders = expected.keys.joinToString(",") { "?" }
         val args: Array<Any> = (expected.keys.toList() + listOf(DIRTY_PREFIX.length, DIRTY_PREFIX)).toTypedArray()
@@ -112,7 +112,7 @@ internal object CountTrustSchema {
                     else -> "trigger"
                 }
                 check(seen.add(name) && name in expected && cursor.getString(0) == type &&
-                    (if (name == "count_trust_control" && version == CountCommandV20Schema.VERSION)
+                    (if (name == "count_trust_control" && version in 20..21)
                         CountCommandControlSchema.matchesTable(cursor.getString(2)) else matchesFixedDefinition(name, cursor.getString(2)))) { "COUNT_TRUST_SCHEMA_INVALID" }
             }
             check(seen == expected.keys) { "COUNT_TRUST_SCHEMA_INVALID" }
@@ -140,7 +140,7 @@ internal object CountTrustSchema {
     }
 
     internal fun matchesControlDefinition(actualSql: String, version: Int = VERSION): Boolean =
-        if (version == CountCommandV20Schema.VERSION) CountCommandControlSchema.matchesTable(actualSql)
+        if (version in 20..21) CountCommandControlSchema.matchesTable(actualSql)
         else matchesFixedDefinition("count_trust_control", actualSql)
 
     private fun matchesFixedDefinition(name: String, actualSql: String): Boolean =

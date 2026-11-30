@@ -264,7 +264,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
             tokens.persistReplicaStage(stage, frozen)
             Legacy(frozen, observed(sql), schemaHash(sql))
         }.also { legacy ->
-            assertEquals(20, db.openHelper.writableDatabase.version)
+            com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
             assertEquals(legacy.storage.contents, projected18(storageProof())!!.contents)
             assertEquals(legacy.stage, tokens.activeReplicaStage())
             assertNull(tokens.localCoreWriteAccess())
@@ -410,7 +410,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
             assertEquals(stage, tokens.activeReplicaStage())
             observed(sql)
         }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
         assertEquals(old.contents, requireNotNull(projected18(storageProof())).contents)
         assertEquals(projection, ReplicaProjection.capture(db).hash)
         assertEquals(fence, db.nextReplicaFenceDao().state())
@@ -618,7 +618,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
             } finally { sql.execSQL("DROP INDEX replica_compat_unowned_index") }
             assertEquals(before.contents, observed(sql).contents)
         }) { assertEquals(18, it.version) }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
         db.openHelper.writableDatabase.execSQL("CREATE INDEX replica_compat_unowned_index ON habits(name)")
         db.openHelper.writableDatabase.query("SELECT sql FROM main.sqlite_master WHERE type='index' AND name='replica_compat_unowned_index'").use {
             assertTrue(it.moveToFirst()); assertTrue(it.getString(0).contains("habits(name)")); assertFalse(it.moveToNext())

@@ -212,7 +212,7 @@ class LinkedMetricCoordinatorTest {
 
     @Test
     fun ordinary_prompt_uses_one_metadata_lookup() = runTest {
-        val habit = mockk<HabitEntity> { every { completionPolicy } returns "recurring" }
+        val habit = mockk<HabitEntity> { every { completionPolicy } returns "recurring"; every { habitType } returns com.dayforge.data.model.HabitType.CHECK_IN }
         coEvery { habitRepository.getHabitById(7L) } returns habit
         coEvery { metricRepository.getLinkedMetricSnapshots(7L) } returns emptyList()
         coordinator.showPromptIfNeeded(7L, "Check")
@@ -223,7 +223,7 @@ class LinkedMetricCoordinatorTest {
 
     @Test
     fun reused_metadata_never_bypasses_fresh_preference_identity_validation() = runTest {
-        val habit = mockk<HabitEntity> { every { completionPolicy } returns "recurring" }
+        val habit = mockk<HabitEntity> { every { completionPolicy } returns "recurring"; every { habitType } returns com.dayforge.data.model.HabitType.CHECK_IN }
         val preferences = mockk<com.dayforge.data.repository.HabitPreferenceRepository>()
         every { preferences.pendingHabitIds } returns flowOf(emptySet())
         coEvery { habitRepository.getHabitById(7L) } returns habit
@@ -240,18 +240,22 @@ class LinkedMetricCoordinatorTest {
 
     @Test
     fun timer_stop_prompt_reloads_habit_after_service_persistence_delay() = runTest {
-        val habit = mockk<HabitEntity> {
-            every { name } returns "Timer"
-            every { completionPolicy } returns null
-            every { targetCycles } returns null
-        }
-        coEvery { habitRepository.getHabitById(7L) } returns habit
-        coEvery { metricRepository.getLinkedMetricSnapshots(7L) } returns emptyList()
-
-        coordinator.showPromptAfterTimerStop(7L)
-
-        coVerify(exactly = 2) { habitRepository.getHabitById(7L) }
-        coVerify(exactly = 1) { metricRepository.getLinkedMetricSnapshots(7L) }
+        val snapshot = completionSnapshot()
+        val habit = snapshot.habit.copy(habitType = com.dayforge.data.model.HabitType.TIMER, targetCycles = null)
+        val claim = com.dayforge.data.repository.HabitPreferenceClaim(snapshot.claim.session(), habit.id, habit.uuid)
+        val preferences = mockk<com.dayforge.data.repository.HabitPreferenceRepository>()
+        val writer = mockk<NextTimerWriter>()
+        coEvery { habitRepository.getHabitById(habit.id) } returns habit
+        coEvery { preferences.read(habit, null, null) } returns com.dayforge.data.repository.HabitPreferenceSnapshot(claim, true, false)
+        coEvery { writer.pendingMetricStops(habit.id) } returns emptyList()
+        every { preferencesManager.pendingMetricHabitUuids(claim.session, setOf(habit.uuid)) } returns flowOf(emptySet())
+        coordinator = LinkedMetricCoordinator(mockk<Context>(relaxed = true), preferencesManager, metricRepository,
+            habitRepository, timerWriter = writer, habitPreferences = preferences)
+        coordinator.showPromptAfterTimerStop(habit.id)
+        coVerify(exactly = 1) { habitRepository.getHabitById(habit.id) }
+        coVerify(exactly = 1) { writer.pendingMetricStops(habit.id) }
+        coVerify(exactly = 0) { metricRepository.recordValues(any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+        assertNull(coordinator.postCheckInState.value)
     }
 
     @Test

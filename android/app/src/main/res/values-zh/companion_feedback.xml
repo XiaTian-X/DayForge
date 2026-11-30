@@ -1,0 +1,23 @@
+<resources>
+    <string name="companion_recording">正在保存</string>
+    <string name="companion_confirmed">已保存在本机</string>
+    <string name="companion_removed">已撤销</string>
+    <string name="companion_no_change">本次未新增</string>
+    <string name="companion_verify">保存情况待核实</string>
+    <string name="companion_refresh">已保存，进度暂未刷新</string>
+    <string name="companion_focusing">正在计时</string>
+    <string name="companion_resting">计时已暂停</string>
+    <string name="companion_abandoned">本段计时已放弃</string>
+    <string name="companion_move">移动伙伴</string>
+    <string name="companion_place">点空白处摆放</string>
+    <string name="companion_left">停靠在左侧</string>
+    <string name="companion_right">停靠在右侧</string>
+    <string name="companion_inspect">查看记录</string>
+    <string name="companion_problems">待处理（%1$d）</string>
+    <string name="companion_check_saved">记好啦！</string>
+    <string name="companion_count_saved">本子上又添了一笔。</string>
+    <string name="companion_time_saved">这段专注记好啦。</string>
+    <string name="companion_working">收到！</string>
+    <string name="companion_minutes_saved">已保存 %1$d 分钟</string>
+    <string name="companion_goal_days">本轮已达标 %1$d 天</string>
+</resources>

@@ -83,7 +83,7 @@ class NextReplicaFateSnapshotTest : NextCoreRequestFixture() {
             assertEquals(18, sql.version)
             observedSchemaHash(ReplicaSqlSchema.read(sql), sql.version)
         }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
         db.withTransaction {
             val root = CountCommandStorageInitialization.verifyRootAnchor(db.openHelper.writableDatabase)
             assertEquals(CountCommandRootCodec.Mode.EMPTY, root.header.mode)

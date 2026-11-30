@@ -42,11 +42,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,6 +108,33 @@ fun MetricDetailScreen(
     val observedUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val uiState = observedUiState // Every callback retains this exact rendered frame.
 
+    val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    var confirmedMetric by remember(visit, metricId) { mutableStateOf<Pair<com.dayforge.data.local.DatabaseObjectSelection, String>?>(null) }
+    val foreground = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val ownerState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val selection = uiState.sourceSelection
+    val sourceMetric = uiState.metric
+    val confirmForVisit: ((String) -> Unit)? = if (visit != null && selection != null && sourceMetric?.uuid == selection.uuid)
+        { fact -> confirmedMetric = selection to fact } else null
+    LaunchedEffect(visit, confirmedMetric, foreground, ownerState, uiState.showValueInput) {
+        val (source, fact) = confirmedMetric ?: return@LaunchedEffect
+        if (foreground && ownerState == androidx.lifecycle.Lifecycle.State.RESUMED && !uiState.showValueInput) {
+            confirmedMetric = null
+            if (sourceMetric != null && source.uuid == sourceMetric.uuid && !uiState.sourceExpired)
+                visit?.request(source, sourceMetric.name, com.dayforge.ui.companion.CompanionActivity.METRIC) { }?.metricSaved(fact)
+        }
+    }
+    val savedHere = visit?.current?.takeIf { it.activity == com.dayforge.ui.companion.CompanionActivity.METRIC &&
+        it.phase == com.dayforge.ui.companion.CompanionPhase.SAVED && it.selection.uuid == sourceMetric?.uuid && visit.accepts(it) }
+
+    val accessibility = androidx.compose.ui.platform.LocalAccessibilityManager.current
+    LaunchedEffect(savedHere) {
+        if (visit != null && savedHere != null) {
+            kotlinx.coroutines.delay(accessibility?.calculateRecommendedTimeoutMillis(1800L, containsText = true) ?: 1800L)
+            visit.dismiss(savedHere)
+        }
+    }
+
     // Navigate back after delete
     LaunchedEffect(uiState.isDeleted) {
         if (uiState.isDeleted && viewModel.isTerminalCurrent(uiState)) {
@@ -129,6 +160,7 @@ fun MetricDetailScreen(
                     }
                 },
                 actions = {
+                    com.dayforge.ui.companion.QuietCompanion(savedHere?.phase?.pose ?: "idle")
                     if (uiState.isMutating) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     IconButton(enabled = !uiState.isMutating && !uiState.isRecording, onClick = { com.dayforge.ui.navigateRenderedDatabaseInput(context, !viewModel.usesSourceEpoch,
                         metricId, uiState.sourceSelection.takeIf { uiState.metric != null && !uiState.sourceExpired },
@@ -284,7 +316,7 @@ fun MetricDetailScreen(
 
                     if (uiState.metricSaved) {
                         Text(stringResource(if (uiState.metricSavePendingDelivery) R.string.independent_metric_pending_delivery
-                            else R.string.independent_metric_saved))
+                            else if (savedHere != null) R.string.companion_metric_recorded else R.string.independent_metric_saved))
                         Text(stringResource(R.string.independent_metric_saved_value,
                             requireNotNull(uiState.metricSavedValue).toString(), uiState.metricSavedUnit.orEmpty()),
                             modifier = Modifier.onGloballyPositioned { viewModel.deliveredIndependentResult(uiState) })
@@ -299,7 +331,7 @@ fun MetricDetailScreen(
                         }
                     }
                     if ((uiState.metricSaveUnknown && uiState.metricSaveReference != null) || uiState.metricSavePendingDelivery) {
-                        TextButton(enabled = !uiState.isRecording, onClick = { viewModel.continueIndependentValue(uiState) }) {
+                        TextButton(enabled = !uiState.isRecording, onClick = { viewModel.continueIndependentValue(uiState, confirmForVisit) }) {
                             Text(stringResource(R.string.action_continue))
                         }
                     }
@@ -508,7 +540,7 @@ fun MetricDetailScreen(
                     targetDirection = metric.targetDirection,
                     targetValueUpper = metric.targetValueUpper,
                     onConfirm = { value, note ->
-                        viewModel.recordValue(value, note, uiState)
+                        viewModel.recordValue(value, note, uiState, confirmForVisit)
                     },
                     onDismiss = { viewModel.toggleValueInput(uiState) }
                 )

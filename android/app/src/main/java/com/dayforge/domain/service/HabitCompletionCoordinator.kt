@@ -33,6 +33,7 @@ class HabitCompletionCoordinator private constructor(
         finalizeTemporaryTasks: Boolean,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
         checkIdentity: com.dayforge.domain.model.CheckActionIdentity? = null,
+        captureChange: Boolean = false,
         displayedHabit: () -> HabitEntity?
     ): HabitCompletionOutcome {
         val displayed = displayedHabit() ?: return HabitCompletionOutcome.NONE
@@ -41,9 +42,9 @@ class HabitCompletionCoordinator private constructor(
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, oneTimeAuthority)
         else if (displayed.appearance != null && displayed.completionPolicy == "recurring") {
             requireNotNull(checkIdentity) { "CHECK_ACTION_REQUIRED" }
-            checkInService.toggleCheckIn(context, habitId, displayed.uuid, identity = checkIdentity)
+            checkInService.toggleCheckIn(context, habitId, displayed.uuid, identity = checkIdentity, captureChange = captureChange)
         }
-        else checkInService.toggleCheckIn(context, habitId)
+        else checkInService.toggleCheckIn(context, habitId, captureChange = captureChange)
         val success = result as? CheckInResult.Success ?: return HabitCompletionOutcome.NONE
         return afterCommittedAction {
         val habit = success.followUp?.habit ?: displayed
@@ -70,7 +71,7 @@ class HabitCompletionCoordinator private constructor(
             goalProgress = goalProgress,
             metricPromptHabit = promptHabit,
             shouldDeleteTemporaryTask = shouldDeleteTemporaryTask,
-            followUp = success.followUp, command = success.command
+            followUp = success.followUp, command = success.command, checkChange = success.checkChange
         )
         }
     }
@@ -141,7 +142,8 @@ data class HabitCompletionOutcome(
     val metricPromptHabit: HabitEntity? = null,
     val shouldDeleteTemporaryTask: Boolean = false,
     val followUp: com.dayforge.data.repository.WidgetFactSnapshot? = null,
-    val command: com.dayforge.data.repository.CountCommandReceipt? = null
+    val command: com.dayforge.data.repository.CountCommandReceipt? = null,
+    val checkChange: com.dayforge.data.model.CheckFactChange? = null
 ) {
     companion object {
         val NONE = HabitCompletionOutcome()

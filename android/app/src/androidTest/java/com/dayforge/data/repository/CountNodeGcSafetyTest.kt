@@ -117,7 +117,7 @@ class CountNodeGcSafetyTest : CountNodeGcFixture() {
     @Test fun unknownOtherRootProviderAndFutureLayoutDeferInsteadOfAssumingWholePoolEmpty() = runBlocking<Unit> {
         register(); val digest = orphan(10)
         val originalVersion = sql.version
-        assertEquals(com.dayforge.data.local.CountCommandV20Schema.VERSION, originalVersion)
+        assertEquals(21, originalVersion)
         val originalOwner = owner; val originalGeneration = owner.generation
         // Fixed external layout corruption in the already-open native connection. Normal
         // controlled DDL retires this owner, while cold20 must reject its old primary MAC

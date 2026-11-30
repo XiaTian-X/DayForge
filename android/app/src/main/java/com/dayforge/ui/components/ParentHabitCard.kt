@@ -1,6 +1,7 @@
 package com.dayforge.ui.components
 
 import android.graphics.Color.parseColor
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandIn
 import androidx.compose.animation.fadeIn
@@ -131,7 +132,7 @@ fun ParentHabitCard(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .graphicsLayer { alpha = if (parentHabit.isActive && isCheckInAllowed) 1f else 0.5f },
+                .companionBounds().graphicsLayer { alpha = if (parentHabit.isActive && isCheckInAllowed) 1f else 0.5f },
             onClick = onClick,
             colors = CardDefaults.cardColors(
                 containerColor = resolvedColors.backgroundColor

@@ -14,8 +14,11 @@ import kotlinx.serialization.json.Json
 import com.dayforge.domain.service.AccountSessionCoordinator
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import com.dayforge.domain.model.TimerStopOrigin
+import com.dayforge.data.local.entity.TimerCommandEntity
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** One account/Room read snapshot; an active typed timer never borrows the edited plan's policy. */
@@ -52,12 +55,60 @@ class NextTimerWriter @Inject constructor(
     private val database: HabitDatabase,
     private val tokens: TokenManager,
     private val sessions: AccountSessionCoordinator,
-    private val timerHistoryReader: TimerHistoryReader = TimerHistoryReader(database, tokens, sessions)
+    private val timerHistoryReader: TimerHistoryReader = TimerHistoryReader(database, tokens, sessions),
+    private val preferences: com.dayforge.data.local.PreferencesManager? = null
 ) {
     private val producer = NextCoreLocalIntentStore(database, tokens, sessions)
     private val replica = ReplicaPresentationRepository(database, tokens, sessions)
     private val legacyWidgets = LegacyWidgetIdentityVerifier(database, tokens, replica)
     internal val accessChanges = tokens.coreAccessChanges
+    private val stopStore = TimerMetricStopStore(database, tokens, sessions, timerHistoryReader, replica, preferences)
+    internal val pendingStopChanges get() = combine(database.timerMetricStopDao().observeOutstandingHabits(),
+        tokens.factAccessChanges, preferences?.habitPreferenceChanges ?: kotlinx.coroutines.flow.flowOf(Unit)) { _, _, _ -> Unit }
+    internal suspend fun pendingMetricStops(habitId: Long? = null) = stopStore.outstanding(habitId)
+    internal suspend fun pendingMetricStopsWhileAccountLocked(habitId: Long) = stopStore.outstandingWhileAccountLocked(habitId)
+    internal suspend fun metricStop(habitId: Long, uuid: String) = stopStore.get(habitId, uuid)
+    internal suspend fun reviewLegacyStopGoal(stop: TimerMetricStop) = stopStore.reviewLegacyGoal(stop)
+    internal suspend fun applyReviewedLegacyStopGoal(stop: TimerMetricStop, complete: Boolean) =
+        stopStore.applyReviewedLegacyGoal(stop, complete)
+    internal suspend fun stopForSourceInTransaction(source: TimerActionAuthority): TimerMetricStop {
+        val row = requireNotNull(database.timerMetricStopDao().get(requireNotNull(source.sessionUuid))) { "TIMER_STOP_RECEIPT_MISSING" }
+        return stopStore.requireCurrent(row, true).also { check(it.source == source) { "TIMER_STOP_SOURCE_CHANGED" } }
+    }
+    internal suspend fun requireStopInTransaction(stop: TimerMetricStop, append: Boolean = false) =
+        stopStore.requireCurrent(stop.row, append)
+    internal suspend fun resolveStopGoalInTransaction(sessionUuid: String, habitUuid: String) {
+        val row = requireNotNull(database.timerMetricStopDao().get(sessionUuid))
+        val current = stopStore.requireCurrent(row, false)
+        check(row.habitUuid == habitUuid && current.goalPending)
+        val hasLinks = database.habitMetricLinkDao().getLinkedMetricSnapshots(current.habitId).any { it.promptOnComplete }
+        check(database.timerMetricStopDao().resolveGoal(sessionUuid, hasLinks) == 1)
+    }
+    internal suspend fun deliverMetricStop(stop: TimerMetricStop, cleanup: suspend (Boolean) -> Unit) = sessions.exclusive {
+        val saved = database.withTransaction {
+            val current = requireStopInTransaction(stop)
+            if (current.metricStage == "delivered") return@withTransaction null
+            check(current.metricStage == "saved") { "TIMER_METRICS_NOT_SAVED" }
+            Json.decodeFromString<StopMetricSubmission>(requireNotNull(current.row.submission))
+        }
+        if (saved == null) return@exclusive
+        cleanup(saved.neverAskAgain)
+        database.withTransaction {
+            val current = requireStopInTransaction(stop)
+            if (current.metricStage != "delivered") check(database.timerMetricStopDao().deliver(stop.sessionUuid) == 1)
+        }
+    }
+    internal suspend fun publishStop(stop: TimerMetricStop, publish: () -> Unit) = sessions.exclusive {
+        database.withTransaction { check(requireStopInTransaction(stop).row == stop.row) }
+        publish()
+    }
+    internal suspend fun skipMetricStop(stop: TimerMetricStop) = sessions.exclusive {
+        database.withTransaction {
+            val current = requireStopInTransaction(stop)
+            check(!current.goalPending && (current.metricStage == "skipped" || database.timerMetricStopDao().skip(stop.sessionUuid) == 1))
+        }
+    }
+
 
     private fun storageIdInTransaction() = com.dayforge.data.local.LocalReplicaIdentity.readInTransaction(database)
     private fun requireStorageInTransaction(expected: String?) =
@@ -388,7 +439,7 @@ class NextTimerWriter @Inject constructor(
     }
 
     suspend fun <T> write(habitId: Long, ticket: TimerActionAuthority?, legacyWidget: LegacyWidgetTimerClaim? = null,
-        legacySwitchTarget: LegacyWidgetTimerClaim? = null,
+        legacySwitchTarget: LegacyWidgetTimerClaim? = null, stopOrigin: TimerStopOrigin = TimerStopOrigin.EXTERNAL,
         block: suspend () -> T): T {
         require(legacySwitchTarget == null || legacyWidget != null)
         if (legacyWidget != null) return sessions.exclusive { database.withTransaction {
@@ -413,16 +464,27 @@ class NextTimerWriter @Inject constructor(
             } else check(command.commandType != "start" && command.sessionUuid == legacyWidget.sessionUuid &&
                 command.sequence == legacyWidget.nextSequence) { "TIMER_TRANSITION_STALE_SESSION" }
             legacyWidgets.requireIdentity(legacyWidget.identity, requirePlan = false, permission = "timer.control")
+            if (command.commandType == "stop") stopStore.capture(habitId, command, null, legacyWidget, stopOrigin)
             result
         } }
         if (ticket == null) return sessions.exclusive {
-            database.withTransaction { validate(habitId, null); block() }
+            database.withTransaction {
+                validate(habitId, null)
+                val sql = database.openHelper.writableDatabase
+                val before = NextRequestSql.watermark(sql, "timer_command_outbox")
+                val value = block()
+                val stop = sql.query("SELECT id FROM timer_command_outbox WHERE id>? AND commandType='stop' ORDER BY id LIMIT 2",
+                    arrayOf(before)).use { c -> if (!c.moveToFirst()) null else c.getLong(0).also { check(!c.moveToNext()) } }
+                if (stop != null) stopStore.capture(habitId, requireNotNull(database.timeLogDao().getTimerCommand(stop)), null, null, stopOrigin)
+                value
+            }
         }
         val bound = requireNotNull(ticket) { "TIMER_ACTION_TICKET_REQUIRED" }
         val rounds = sessions.exclusive { database.withTransaction {
             validate(habitId, bound)
             producer.captureDisplayedRoundsInTransaction()
         } }
+        var completed: TimerCommandEntity? = null
         val commit: suspend () -> T = {
             validate(habitId, bound)
             if (bound.sessionUuid == null) check(database.timeLogDao().getActiveTimeLog() == null) {
@@ -443,9 +505,61 @@ class NextTimerWriter @Inject constructor(
                 check(command.commandType != "start" && command.sessionUuid == bound.sessionUuid &&
                     command.sequence == bound.nextSequence) { "TIMER_TRANSITION_STALE_SESSION" }
             }
+            if (command.commandType == "stop") completed = command
             result
         }
-        return rounds?.let { producer.writeRounds(it, commit) } ?: producer.write(bound.session(), commit)
+        return producer.writeTimer(bound.session(), rounds, {
+            completed?.let { stopStore.capture(habitId, it, bound, null, stopOrigin) }
+        }, commit)
+    }
+
+    private val _terminalResults = kotlinx.coroutines.flow.MutableSharedFlow<TimerTerminalFeedback>(
+        extraBufferCapacity = 8, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
+    internal val terminalResults = _terminalResults.asSharedFlow()
+
+    /** Only TimerService's top-level terminal entry publishes. A joined transaction or failed
+     * outer commit has no observable terminal result. Presentation has no acknowledgement role. */
+    internal suspend fun writeServiceTerminal(habitId: Long, source: TimerActionAuthority?,
+        legacy: LegacyWidgetTimerClaim?, switchTarget: LegacyWidgetTimerClaim? = null,
+        stopOrigin: TimerStopOrigin = TimerStopOrigin.EXTERNAL, transition: TimerTransition): Long {
+        val observed = !database.inTransaction() && _terminalResults.subscriptionCount.value > 0 && (source != null || legacy != null)
+        val cmd = transition.command
+        var outcome: TimerTerminalFeedback.Outcome = TimerTerminalFeedback.Unknown
+        val id = try {
+            write(habitId, source, legacy, switchTarget, stopOrigin) {
+                val result = applyTransition(transition)
+                if (observed) {
+                    try { outcome = readTerminalOutcome(habitId, transition, result) }
+                    catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                    catch (failure: Exception) { android.util.Log.w("TimerFeedback", "Could not verify the timer display", failure) }
+                }
+                result
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (error: Exception) {
+            if (observed) _terminalResults.tryEmit(TimerTerminalFeedback(source, legacy, cmd.sessionUuid, cmd.sequence,
+                TimerTerminalFeedback.Unknown))
+            throw error
+        }
+        if (observed) _terminalResults.tryEmit(TimerTerminalFeedback(source, legacy, cmd.sessionUuid, cmd.sequence, outcome))
+        return id
+    }
+
+    private suspend fun readTerminalOutcome(habitId: Long, transition: TimerTransition, id: Long): TimerTerminalFeedback.Outcome {
+        val cmd = transition.command
+        val dao = database.timeLogDao()
+        val stored = dao.terminalCommand(cmd.commandId) ?: return TimerTerminalFeedback.Unknown
+        val row = dao.getTimeLogByUuid(cmd.sessionUuid)
+        if (stored.copy(id = cmd.id) != cmd) return TimerTerminalFeedback.Unknown
+        return when (transition) {
+            is TimerTransition.Stop -> row?.takeIf { it.habitId == habitId && it.id == id &&
+                it.endTime == cmd.occurredAt && it.timerNextCommandSequence == cmd.sequence + 1 &&
+                it.durationSeconds == transition.durationSeconds && it.timerActiveElapsedMillis == cmd.activeElapsedMillis
+            }?.let { TimerTerminalFeedback.Saved(it.durationSeconds) }
+            is TimerTransition.Cancel -> TimerTerminalFeedback.Abandoned.takeIf { row == null &&
+                transition.log.id == id && transition.log.habitId == habitId && transition.log.uuid == cmd.sessionUuid }
+            else -> null
+        } ?: TimerTerminalFeedback.Unknown
     }
 
     internal suspend fun applyTransition(transition: TimerTransition): Long {

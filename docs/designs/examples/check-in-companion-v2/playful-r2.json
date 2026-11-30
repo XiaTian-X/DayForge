@@ -1,0 +1,38 @@
+{
+  "format": "dayforge.companion-personality",
+  "format_version": 2,
+  "pack_id": "b79a195e-cf62-483f-9295-94d93bbce790",
+  "revision": 2,
+  "name": "小小感叹号",
+  "voices": {
+    "received": "brisk",
+    "writing": "focused",
+    "rolled_back": "gentle",
+    "unknown": "neutral",
+    "refresh_failed": "neutral"
+  },
+  "lines": {
+    "zh": {
+      "saved": ["嘿，我喜欢这个节奏。", "嘿嘿，真不错。"],
+      "milestone": ["这个感叹号归你！", "连句号都想欢呼啦！"]
+    },
+    "en": {
+      "saved": ["Hey, I like this rhythm.", "Ooh, that's lovely."],
+      "milestone": ["That exclamation mark is yours!", "Even the full stop wants to cheer!"]
+    }
+  },
+  "activity_lines": {
+    "check_saved": {
+      "zh": ["嘿，今天这页写起来真顺手。"],
+      "en": ["Hey, my pen glides on today's page."]
+    },
+    "count_saved": {
+      "zh": ["嗒，笔尖也跟着打拍子！"],
+      "en": ["Tap! Even my pen is keeping time."]
+    },
+    "timer_saved": {
+      "zh": ["呼，笔尖也能歇会儿了。"],
+      "en": ["Phew. My pen can take a breather."]
+    }
+  }
+}

@@ -13,6 +13,25 @@
 - 等待优先使用进程事件。按预计剩余时间调整检查间隔，接近截止或进入明确故障时再缩短。记录进程启动、阶段变化、失败、超时风险和实际退出；持续保留日志，避免重复全量扫描。中断后先查进程与正式终态。无可用终态的批次登记为未完成。
 - 完整核对发现/执行身份、去重归属、源与 APK、结果 XML、覆盖率及实际清理。不同设备、配置和源码的结果分开记账；原失败保留。普通测试、真实进程终止、两机九阶段、Launcher/真实 Worker、近发布交互、CI 及 NAS 均有独立完成条件。[普通与专用配置核算](testing/android-profile-ledger.md) · [进程恢复与双机准入](PROCESS_RECOVERY_TESTING.md)
 
+## 打卡伙伴双包与 Room v21 的定向验证
+
+伙伴包库和设置使用真实 v1/v2 样包。覆盖撤销文件访问后的双槽安装、跨版本混选、规范摘要、删除重装实例、A→B→A、选择器晚到、损坏关停、断点恢复与容量边界。设置测试分别核对显式账户选择和原设备级计数开关。使用已授权真机，按本节前述规则确定批次预算。
+
+```sh
+./tools/verify android-targeted \
+  com.dayforge.data.companion.CompanionLibraryTest \
+  com.dayforge.ui.screens.settings.companion.CompanionSettingsTest \
+  com.dayforge.ui.screens.settings.SettingsThemeIntegrationTest
+```
+
+v20→21 在已有 COUNT 主根上迁移，须核对迁移前后 Room identity、全部旧表原生行与旧 DDL；从 v21 对照旧根时只剥离 `timer_metric_stops` 表、两个索引和三条冻结触发器。主根认证及其锚点使用这份精确的 v20 视图。派生 COUNT 封套另验原账户绑定、原 MAC、完整可达节点和控制代次，才可用原密钥更新封套。已有 v19→20、空库初始化、正常重开、清理、GC 和副本恢复拒绝矩阵继续按影响运行。新增的完整迁移类可单独执行。
+
+```sh
+./tools/verify android-targeted com.dayforge.data.local.TimerMetricStopTrustMigrationTest
+```
+
+当次候选、实际运行范围、结果和待验项目见[伙伴一期验收记录](reviews/2026-11-30-companion-delivery.md)。
+
 ## Android 测试执行约定（2026-09-20 用户决策）
 
 后续所有 Android 测试统一使用已连接并授权的真机。不得下载、创建或运行模拟器、AVD 或系统镜像；

@@ -83,7 +83,7 @@ class NextReplicaFenceInstallTest {
         val expected = before.contents.getValue("schema").jsonArray.count {
             schemaName(it).startsWith("replica_fence_") && it.jsonObject.getValue("type").jsonObject.getValue("value").jsonPrimitive.content == "trigger"
         }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
         assertEquals(135, expected)
         // onCreate installs once; the immediate onOpen may not issue them a second time.
         assertEquals(expected, creates.get())

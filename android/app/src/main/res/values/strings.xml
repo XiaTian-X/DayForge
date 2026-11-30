@@ -1386,6 +1386,13 @@
         <item quantity="one">%1$d older result is preserved. Its outcome cannot be determined here; it cannot be continued or ended from this list.</item>
         <item quantity="other">%1$d older results are preserved. Their outcome cannot be determined here; they cannot be continued or ended from this list.</item>
     </plurals>
-    <string name="settings_count_companion_title">Count companion</string>
+    <string name="settings_count_companion_title">Count red panda (this device, home counts only)</string>
     <string name="settings_count_companion_summary">Show a red panda beside the count while recording and after it is saved.</string>
+    <string name="followup_other_goals">Other goals (%1$d)</string>
+    <string name="followup_fill_metric">%1$s · Enter metrics</string>
+    <string name="followup_metric_count">Pending (%1$d)</string>
+    <string name="followup_timer_goal">%1$s · Decide goal</string>
+    <string name="followup_timer_deliver">%1$s · Finish delivery</string>
+    <string name="companion_timer_duration">Time saved · %1$s</string>
+    <string name="companion_metric_recorded">This measurement was recorded</string>
 </resources>

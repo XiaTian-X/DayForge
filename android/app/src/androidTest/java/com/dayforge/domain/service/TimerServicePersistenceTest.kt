@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
@@ -40,6 +41,9 @@ import com.dayforge.domain.model.IconReference
 import com.dayforge.domain.model.ObjectAppearance
 import com.dayforge.domain.model.TimerActionAuthority
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.flow.first
+import com.dayforge.data.repository.TimerTerminalFeedback
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -253,6 +257,9 @@ class TimerServicePersistenceTest {
         }
         assertEquals(first.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
         assertEquals(2, database.timeLogDao().getPendingTimerCommands().size)
+        val switched = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == first.uuid } }
+        }
         ActivityScenario.launch<com.dayforge.widget.timer.TimerConfirmationActivity>(switchIntent(legacyClaim(second))).use { scenario ->
             ready(R.string.action_confirm)
             compose.onNodeWithText(context.getString(R.string.action_confirm)).performClick()
@@ -262,6 +269,9 @@ class TimerServicePersistenceTest {
         val current = requireNotNull(database.timeLogDao().getActiveTimeLog())
         assertEquals(second, current.habitId)
         assertNull(database.timeLogDao().getById(first.id))
+        val switchReceipt = switched.await()
+        assertEquals(3, switchReceipt.sequence)
+        assertSame(TimerTerminalFeedback.Abandoned, switchReceipt.outcome)
         val unknown = com.dayforge.widget.timer.CountdownDiscardActivity.createIntent(context, second, 1, 59)
         ActivityScenario.launch<com.dayforge.widget.timer.CountdownDiscardActivity>(unknown).use { scenario ->
             awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
@@ -269,8 +279,14 @@ class TimerServicePersistenceTest {
         assertEquals(current, database.timeLogDao().getActiveTimeLog())
         assertNull(epochs.host.withGraph { timerManager.stopTimer(second, 1, legacyClaim = legacyClaim(second)) }) // The legitimate App path captures a new dialog identity once.
         ready(R.string.action_discard)
+        val discarded = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == current.uuid } }
+        }
         compose.onNodeWithText(context.getString(R.string.action_discard)).performClick()
         awaitCommands(5); awaitServiceStopped()
+        val discardReceipt = discarded.await()
+        assertEquals(2, discardReceipt.sequence)
+        assertSame(TimerTerminalFeedback.Abandoned, discardReceipt.outcome)
         assertNull(database.timeLogDao().getActiveTimeLog())
         assertEquals(listOf("start", "pause", "cancel", "start", "cancel"),
             database.timeLogDao().getPendingTimerCommands().map { it.commandType })
@@ -336,6 +352,9 @@ class TimerServicePersistenceTest {
         awaitState { widgetRefresh.requestCount == 4 }
         delay(1_100)
         val stopInput = legacyClaim()
+        val stopped = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == started.uuid } }
+        }
         val stopBefore = SystemClock.elapsedRealtime()
         send(TimerService.ACTION_STOP, legacy = stopInput)
         awaitCommands(4)
@@ -345,6 +364,11 @@ class TimerServicePersistenceTest {
         val completed = database.timeLogDao().getById(started.id)!!
         assertNotNull(completed.endTime)
         assertTrue(completed.durationSeconds >= 60)
+        val receipt = stopped.await()
+        assertEquals(stopInput.nextSequence, receipt.sequence)
+        assertEquals(TimerTerminalFeedback.Saved(completed.durationSeconds), receipt.outcome)
+        assertTrue(receipt.matches(com.dayforge.domain.model.ActiveTimerState(habitId, 0, false, 1, legacyClaim = stopInput)))
+        assertFalse(receipt.matches(com.dayforge.domain.model.ActiveTimerState(habitId, 0, false, 1, legacyClaim = startInput)))
         // Independent monotonic observations bound each active interval. Do not derive the
         // only duration oracle from the service's own stored duration, segments or commands.
         val minimumActiveMillis = pauseBefore - startAfter + stopBefore - resumeAfter
@@ -401,6 +425,9 @@ class TimerServicePersistenceTest {
         assertEquals(started, database.timeLogDao().getActiveTimeLog())
         assertEquals(1, database.timeLogDao().getTimerSegments(started.uuid).size)
         // Observe the real one-minute automatic completion; never fabricate a stop/fact.
+        val automatic = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(75_000) { timerWriter.terminalResults.first { it.sessionUuid == started.uuid } }
+        }
         withTimeout(75_000) {
             while (database.timeLogDao().getPendingTimerCommands().size < 2) delay(100)
         }
@@ -409,6 +436,9 @@ class TimerServicePersistenceTest {
         val completed = requireNotNull(database.timeLogDao().getById(started.id))
         assertEquals(60, completed.durationSeconds)
         assertEquals(60_000L, completed.timerActiveElapsedMillis)
+        val terminal = automatic.await()
+        assertEquals(2, terminal.sequence)
+        assertEquals(TimerTerminalFeedback.Saved(60), terminal.outcome)
         // Start and completed stop invalidate once each, never each of the real minute's ticks.
         assertEquals(2, widgetRefresh.requestCount)
         assertNotNull(completed.endTime)
@@ -427,6 +457,34 @@ class TimerServicePersistenceTest {
         assertEquals(commands, database.timeLogDao().getPendingTimerCommands())
         assertEquals(segments, database.timeLogDao().getTimerSegments(started.uuid))
         assertEquals(allocations, database.timeLogDao().getDayAllocations(started.uuid))
+    }
+
+    @Test fun visibleTimerCompanionUsesOnlyItsCapturedSessionAndConfirmedCancel() = runBlocking<Unit> {
+        send(TimerService.ACTION_START, legacy = legacyClaim())
+        awaitCommands(1)
+        val claim = legacyClaim()
+        val selection = epochs.habitSelection(habitId)
+        val visit = com.dayforge.ui.companion.CompanionVisit { true }
+        val subscribed = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val results = epochs.host.observe { graph -> graph.nextTimerWriter.terminalResults.onSubscription { subscribed.complete(Unit) } }
+        val active = com.dayforge.domain.model.ActiveTimerState(habitId, 0, false, 1, legacyClaim = claim)
+        activity.onActivity { screen -> screen.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(com.dayforge.ui.companion.LocalCompanionPresentation provides visit) {
+                com.dayforge.ui.companion.rememberTimerCompanion(visit, active, selection, "Focus", results) { }
+                com.dayforge.ui.companion.CompanionCardStatus(selection.uuid)
+            }
+        } }
+        withTimeout(5_000) { subscribed.await() }
+        compose.runOnIdle { assertNull(visit.current) }
+        send(TimerService.ACTION_DISCARD, legacy = claim)
+        awaitCommands(2)
+        compose.waitUntil(5_000) { visit.current?.phase == com.dayforge.ui.companion.CompanionPhase.ABANDONED }
+        compose.onNodeWithText(context.getString(R.string.companion_abandoned)).assertExists()
+        compose.runOnIdle {
+            assertNull(visit.current?.durationSeconds)
+            assertEquals(selection.uuid, visit.current?.selection?.uuid)
+        }
+        awaitServiceStopped()
     }
 
     @Test fun runningRecoveryAndStaleCommandsCannotCreateASecondSession() = runBlocking {

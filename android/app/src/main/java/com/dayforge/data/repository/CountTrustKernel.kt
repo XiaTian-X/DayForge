@@ -515,7 +515,7 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
     private suspend fun qualify(access: LocalCoreWriteAccess, prepareTimers: Boolean, prepareOnce: Boolean = false, prepareMetrics: Boolean = false): Context? {
         val owner = runtime ?: return null
         if (owner.isRetired) { CountCommandSchemaBridge.pending(database, access); return null }
-        if (sql.version == com.dayforge.data.local.CountCommandV20Schema.VERSION) {
+        if (sql.version in 20..21) {
             if (!ReplicaPresentationRepository(database, tokens, sessions).isOpenWhileAccountLocked()) {
                 CountCommandSchemaBridge.pending(database, access) // Validate only; frozen bytes are not rewritten.
                 return null

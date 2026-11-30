@@ -121,7 +121,7 @@ class CountCommandGenerationWitnessTest : NextCoreRequestFixture() {
     }
 
     private suspend fun image(): Map<String, List<List<JsonElement>>> = db.withTransaction {
-        (CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables + "sqlite_sequence").sorted().associateWith { table ->
+        (CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables + "timer_metric_stops" + "sqlite_sequence").sorted().associateWith { table ->
             rows("SELECT * FROM main.`$table` ORDER BY rowid")
         }
     }

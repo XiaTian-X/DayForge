@@ -14,6 +14,7 @@ import kotlinx.serialization.json.*
  */
 internal object NextReplicaCompatibilityViews {
     fun projected(proof: ReplicaStorageProof): List<ReplicaStorageProof> = when (proof.contents.getValue("user_version")) {
+        JsonPrimitive(21) -> NextReplicaV20StorageView.project(proof)?.let { listOf(it) + projected(it) }.orEmpty()
         JsonPrimitive(19) -> listOfNotNull(NextReplicaV18StorageView.project(proof))
         JsonPrimitive(20) -> NextReplicaV19StorageView.project(proof)?.let { previous ->
             listOfNotNull(previous, NextReplicaV18StorageView.project(previous))
@@ -65,6 +66,12 @@ internal object NextReplicaCompatibilityViews {
     private fun matchesProjected(raw: ReplicaStorageProof, previous: List<ReplicaStorageProof>,
         fresh: Map<String, ReplicaSqlSchema.SchemaObject>, expectedHash: String): Boolean {
         if (previous.isEmpty()) return false
+        if (raw.contents.getValue("user_version") == JsonPrimitive(21)) {
+            val old20 = previous.single { it.contents.getValue("user_version") == JsonPrimitive(20) }
+            val oldParsed = NextReplicaV20StorageView.parsedPrevious(raw, fresh) ?: return false
+            return ReplicaProjection.schemaHash(20, oldParsed) == expectedHash ||
+                matchesProjected(old20, previous.filter { it !== old20 }, oldParsed, expectedHash)
+        }
         val comparable = if (raw.contents.getValue("user_version") == JsonPrimitive(20)) {
             val old19 = previous.single { it.contents.getValue("user_version") == JsonPrimitive(19) }
             NextReplicaV19StorageView.parsedPrevious(raw, old19, fresh) ?: return false

@@ -12,7 +12,10 @@ import com.dayforge.domain.model.*
 import com.dayforge.domain.service.DurationDayAllocator
 import com.dayforge.ui.components.MetricValueInput
 import com.dayforge.ui.metrics.LinkedMetricCoordinator
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -39,21 +42,21 @@ class TimerCompletionFollowUpTest : NextObjectEditorFixture() {
         goalHabits().updateHabit(requireNotNull(edit.value).copy(targetCycles = 1, failMode = FailMode.STRICT), editAuthority = edit.authority)
         timerHabit = requireNotNull(db.habitDao().getHabitById(timerHabit.id))
     }
-    private suspend fun complete(): TimerActionAuthority {
+    private suspend fun complete(first: Int = 20, at: Long = millis): TimerActionAuthority {
         writer().write(timerHabit.id, writer().capture(timerHabit.id)) {
-            db.timeLogDao().insertSyncedTimer(TimeLogEntity(habitId = timerHabit.id, uuid = id(20), startTime = millis,
-                endTime = null, durationSeconds = 0, date = millis, timerNextCommandSequence = 2,
-                timerControlGeneration = 1, timerLastCommandAt = millis, timerTimezone = "Asia/Shanghai"),
-                TimerCommandEntity(commandId = id(21), sessionUuid = id(20), sequence = 1, commandType = "start",
-                    occurredAt = millis, expectedControlGeneration = 0, activityUuid = timerHabit.uuid, timezone = "Asia/Shanghai"),
-                TimerSegmentEntity(sessionUuid = id(20), sequence = 1, startedAt = millis))
+            db.timeLogDao().insertSyncedTimer(TimeLogEntity(habitId = timerHabit.id, uuid = id(first), startTime = at,
+                endTime = null, durationSeconds = 0, date = at, timerNextCommandSequence = 2,
+                timerControlGeneration = 1, timerLastCommandAt = at, timerTimezone = "Asia/Shanghai"),
+                TimerCommandEntity(commandId = id(first + 1), sessionUuid = id(first), sequence = 1, commandType = "start",
+                    occurredAt = at, expectedControlGeneration = 0, activityUuid = timerHabit.uuid, timezone = "Asia/Shanghai"),
+                TimerSegmentEntity(sessionUuid = id(first), sequence = 1, startedAt = at))
         }
         val source = requireNotNull(writer().capture(timerHabit.id))
         val log = requireNotNull(db.timeLogDao().getActiveTimeLog())
         writer().write(timerHabit.id, source) {
-            db.timeLogDao().finishTimerAndQueue(log.id, millis + 60_000, 60, 0, 3, 60_000,
-                TimerCommandEntity(commandId = id(22), sessionUuid = log.uuid, sequence = 2, commandType = "stop",
-                    occurredAt = millis + 60_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), false)
+            db.timeLogDao().finishTimerAndQueue(log.id, at + 60_000, 60, 0, 3, 60_000,
+                TimerCommandEntity(commandId = id(first + 2), sessionUuid = log.uuid, sequence = 2, commandType = "stop",
+                    occurredAt = at + 60_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), false)
             db.timeLogDao().replaceDayAllocations(log.uuid,
                 DurationDayAllocator.allocate(log.uuid, timerHabit.id, "Asia/Shanghai", db.timeLogDao().getTimerSegments(log.uuid), 60_000))
         }
@@ -91,7 +94,7 @@ class TimerCompletionFollowUpTest : NextObjectEditorFixture() {
         goalHabits().applyTimerGoal(app, view(source).claim, false)
         assertEquals(FailMode.LOOSE, db.habitDao().getHabitById(timerHabit.id)!!.failMode)
         assertTrue(db.habitDao().getHabitById(timerHabit.id)!!.isActive)
-        goalHabits().applyTimerGoal(app, view(source).claim, true)
+        goalHabits().applyTimerGoal(app, view(source).claim, true, source.sessionUuid)
         assertFalse(db.habitDao().getHabitById(timerHabit.id)!!.isActive)
         assertTrue(view(source).goalReached) // No isActive/STRICT escape for a late automatic prompt.
         assertEquals(logs, db.timeLogDao().getAllTimeLogsForHabit(timerHabit.id))
@@ -109,7 +112,7 @@ class TimerCompletionFollowUpTest : NextObjectEditorFixture() {
         val coordinator = LinkedMetricCoordinator(app, preferences, promptMetrics(), goalHabits(), timerWriter = writer())
         coordinator.showPromptAfterTimerStop(timerHabit.id, source)
         assertNull(coordinator.postCheckInState.value)
-        goalHabits().applyTimerGoal(app, view(source).claim, true)
+        goalHabits().applyTimerGoal(app, view(source).claim, true, source.sessionUuid)
         coordinator.showPromptAfterTimerStop(timerHabit.id, source)
         assertNull(coordinator.postCheckInState.value)
         coordinator.showPromptAfterTimerGoal(timerHabit.id, source)
@@ -131,31 +134,90 @@ class TimerCompletionFollowUpTest : NextObjectEditorFixture() {
     }
 
     @Test fun timerPromptCleanupRetryCannotDuplicateCommittedMetrics() = runBlocking<Unit> {
-        goal(); val source = complete()
-        producer().write(local()) {
-            db.habitMetricLinkDao().insert(HabitMetricLinkEntity(habitId = timerHabit.id, habitUuid = timerHabit.uuid,
-                metricId = metric.id, metricUuid = metric.uuid, coefficient = 1.0, showInHabitDetail = true, promptOnComplete = true))
-        }
+        goal()
+        linkMetric()
+        val source = complete()
+        goalHabits().applyTimerGoal(app, view(source).claim, false, source.sessionUuid)
         val prefs = io.mockk.spyk(preferences)
-        io.mockk.coEvery { prefs.removePendingMetricHabit(any(), any()) } throws IllegalStateException("PREFERENCE_UNAVAILABLE")
+        io.mockk.coEvery { prefs.setNeverAskAgain(any(), any(), true) } throws IllegalStateException("PREFERENCE_UNAVAILABLE")
         val coordinator = LinkedMetricCoordinator(app, prefs, promptMetrics(), goalHabits(), timerWriter = writer())
         coordinator.showPromptAfterTimerGoal(timerHabit.id, source)
         val prompt = requireNotNull(coordinator.postCheckInState.value?.timerPrompt)
         val values = listOf(MetricValueInput(metric.id, 4.0))
         withContext(Dispatchers.Main) {
-            assertFalse(coordinator.recordMetricValues(timerHabit.id, values, expectedTimerPrompt = prompt))
+            assertFalse(coordinator.recordMetricValues(timerHabit.id, values, expectedTimerPrompt = prompt, neverAskAgain = true))
         }
         assertEquals(1, db.metricLogDao().countAll())
         assertEquals(values, prompt.submitted)
         val queued = db.syncOutboxDao().getAll()
-        io.mockk.coEvery { prefs.removePendingMetricHabit(any(), any()) } coAnswers {
-            preferences.removePendingMetricHabit(firstArg(), secondArg())
-        }
-        withContext(Dispatchers.Main) {
-            assertTrue(coordinator.recordMetricValues(timerHabit.id, values, expectedTimerPrompt = prompt))
-        }
+        val saved = requireNotNull(db.timerMetricStopDao().get(requireNotNull(source.sessionUuid)))
+        assertEquals("saved", saved.metricStage)
+        storage.reopen()
+        editor = NextObjectEditor(db, tokens, sessions, icons)
+        val reopened = LinkedMetricCoordinator(app, preferences, promptMetrics(), goalHabits(), timerWriter = writer())
+        reopened.showTimerStopEntry(timerHabit.id, saved.sessionUuid)
+        val review = requireNotNull(reopened.postCheckInState.value)
+        assertNotNull(review.timerReview)
+        assertNull(review.timerPrompt)
+        assertTrue(review.linkedMetrics.isEmpty())
+        reopened.finishSavedTimer(review, null)
+        assertEquals("delivered", db.timerMetricStopDao().get(saved.sessionUuid)?.metricStage)
         assertEquals(1, db.metricLogDao().countAll())
         assertEquals(queued, db.syncOutboxDao().getAll())
+        assertTrue(preferences.getNeverAskAgain(source.session(), timerHabit.uuid).first())
+    }
+
+    private suspend fun linkMetric() {
+        producer().write(local()) {
+            db.habitMetricLinkDao().insert(HabitMetricLinkEntity(habitId = timerHabit.id, habitUuid = timerHabit.uuid,
+                metricId = metric.id, metricUuid = metric.uuid, coefficient = 1.0, showInHabitDetail = true, promptOnComplete = true))
+        }
+    }
+
+    @Test fun twoUnfilledStopsSurviveColdReopenAndIndependentObservationIsNeverAdopted() = runBlocking<Unit> {
+        linkMetric()
+        val first = requireNotNull(complete().sessionUuid)
+        val second = requireNotNull(complete(80, millis + 90_000).sessionUuid)
+        val independent = promptMetrics().getMetricForEditing(metric.id)
+        promptMetrics().recordValue(metric.id, 4.0, "", authority = independent.authority)
+        storage.reopen()
+        editor = NextObjectEditor(db, tokens, sessions, icons)
+        val writer = writer()
+        assertEquals(listOf(first, second), writer.pendingMetricStops(timerHabit.id).map { it.sessionUuid })
+        val coordinator = LinkedMetricCoordinator(app, preferences, promptMetrics(), goalHabits(), timerWriter = writer)
+        coordinator.showTimerStopEntry(timerHabit.id, second)
+        val prompt = requireNotNull(coordinator.postCheckInState.value?.timerPrompt)
+        val queued = db.syncOutboxDao().getAll().filter { it.recordType == "metric_log" }.size
+        assertTrue(coordinator.recordMetricValues(timerHabit.id, listOf(MetricValueInput(metric.id, 4.0)), expectedTimerPrompt = prompt))
+        assertEquals(2, db.metricLogDao().countAll())
+        assertEquals(queued + 1, db.syncOutboxDao().getAll().count { it.recordType == "metric_log" })
+        assertEquals(listOf(first), writer.pendingMetricStops().map { it.sessionUuid })
+        writer.skipMetricStop(requireNotNull(writer.metricStop(timerHabit.id, first)))
+        assertTrue(writer.pendingMetricStops().isEmpty())
+        assertEquals("skipped", db.timerMetricStopDao().get(first)?.metricStage)
+        assertEquals("delivered", db.timerMetricStopDao().get(second)?.metricStage)
+    }
+
+    @Test fun competingConfirmedInputsCanSaveOnlyOneBatchForTheirOriginalStop() = runBlocking<Unit> {
+        linkMetric()
+        val source = complete()
+        val ticket = promptMetrics().getMetricForEditing(metric.id)
+        val coordinatorInputs = (1..2).map { value -> async(Dispatchers.IO) {
+            runCatching {
+                promptMetrics().recordValues(listOf(MetricValueDraft(metric.id, value.toDouble(), "")),
+                    authority = ticket.authority, expectedMetrics = listOf(requireNotNull(ticket.value)),
+                    promptHabit = timerHabit, promptTimer = source)
+            }
+        } }.awaitAll()
+        assertEquals(1, coordinatorInputs.count { it.isSuccess })
+        assertEquals("TIMER_METRICS_ALREADY_HANDLED", coordinatorInputs.single { it.isFailure }.exceptionOrNull()?.message)
+        val saved = requireNotNull(db.timerMetricStopDao().get(requireNotNull(source.sessionUuid)))
+        assertEquals("saved", saved.metricStage)
+        val receipt = Json.decodeFromString<StopMetricSubmission>(requireNotNull(saved.submission)).entries.single()
+        val fact = requireNotNull(db.metricLogDao().getLogByUuid(receipt.observationUuid))
+        assertEquals(receipt.value, fact.value, 0.0)
+        assertEquals(listOf(fact.uuid), db.syncOutboxDao().getAll().filter { it.recordType == "metric_log" }.map { it.entityUuid })
+        assertEquals(1, db.metricLogDao().countAll())
     }
 
     @Test fun tokenInvalidationAfterMetricInsertRollsBackRowsAndOutboxUnderOriginalCompletion() = runBlocking<Unit> {
@@ -164,6 +226,7 @@ class TimerCompletionFollowUpTest : NextObjectEditorFixture() {
             db.habitMetricLinkDao().insert(HabitMetricLinkEntity(habitId = timerHabit.id, habitUuid = timerHabit.uuid,
                 metricId = metric.id, metricUuid = metric.uuid, coefficient = 1.0, showInHabitDetail = true, promptOnComplete = true))
         }
+        goalHabits().applyTimerGoal(app, view(source).claim, false, source.sessionUuid)
         val metricSnapshot = promptMetrics().getMetricForEditing(metric.id)
         val originalAuthentication = requireNotNull(tokens.authenticationSnapshot())
         var inserted = false

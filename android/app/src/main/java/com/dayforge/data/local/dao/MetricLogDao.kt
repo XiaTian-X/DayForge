@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.Flow
  */
 @Dao
 interface MetricLogDao {
+    @Query("SELECT * FROM metric_logs WHERE metricId=:metricId ORDER BY date DESC,id DESC LIMIT 10")
+    suspend fun recentForReview(metricId: Long): List<MetricLogEntity>
+
     /**
      * Get all logs for a metric as a Flow, ordered by date descending.
      * Used for reactive UI updates.

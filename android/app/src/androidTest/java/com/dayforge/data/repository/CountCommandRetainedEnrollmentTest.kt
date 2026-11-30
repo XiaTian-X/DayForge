@@ -68,7 +68,7 @@ class CountCommandRetainedEnrollmentTest : CountCommandRetainedFixture() {
         val total = database.withTransaction { CountCommandRecoveryInventory(database, tokens).pendingInTransaction(access) }
         assertEquals(2L, total)
         val raw = database.withTransaction { NextReplicaStorageProof(database).readInTransaction() }
-        assertNull(NextReplicaV19StorageView.project(raw))
+        assertNull(projectCountFixtureToV19(raw))
         repo.acknowledgeIndependentValue(saved) { true }
         assertEquals(1L, database.withTransaction { CountCommandRecoveryInventory(database, tokens).pendingInTransaction(access) })
         assertLegacy(database)

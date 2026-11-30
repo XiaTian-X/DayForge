@@ -208,7 +208,7 @@ class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
             val file = app.getDatabasePath(name)
             require(file.isFile && file.length() in 1..67_108_864L)
             storage.restoreClosedDatabase(file.readBytes()) // Only the owned testbed DB; production migrates 1→19.
-            assertEquals(20, db.openHelper.writableDatabase.version)
+            com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
             val point = hash(); val original = access()
             unchanged { assertEquals(point, verify(point, original).storageHash) }
         } finally { assertTrue(app.deleteDatabase(name)) }

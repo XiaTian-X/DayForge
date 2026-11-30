@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -43,6 +44,7 @@ import com.dayforge.ui.components.PostCheckInDialog
 import com.dayforge.ui.components.SpeedDialFAB
 import com.dayforge.ui.components.SpeedDialItem
 import com.dayforge.ui.screens.dashboard.KanbanLayout
+import com.dayforge.ui.companion.CompanionActivity
 import com.dayforge.ui.TimerLaunchInput
 import com.dayforge.ui.renderedSelection
 import com.dayforge.data.local.DatabaseObjectSelection
@@ -90,6 +92,15 @@ fun DashboardScreen(
     // Goal completion dialog states (TARGET-08)
     val goalDialogFrameValue by viewModel.goalDialogFrame.collectAsStateWithLifecycle()
     val renderedGoalDialogFrame = goalDialogFrameValue
+    val fixedGoalState by viewModel.fixedGoalState.collectAsStateWithLifecycle()
+    val goalState = if (viewModel.fixedGraphConstruction) fixedGoalState else renderedGoalDialogFrame?.value
+    val fixedInvitations by viewModel.fixedInvitations.collectAsStateWithLifecycle()
+    val invitationFrame by viewModel.invitationFrames.collectAsStateWithLifecycle()
+    val timerFollowUps by viewModel.timerFollowUps.collectAsStateWithLifecycle()
+    val metricInvitations = if (viewModel.fixedGraphConstruction) fixedInvitations else invitationFrame?.value.orEmpty()
+    val useInvitations = com.dayforge.ui.companion.currentCompanionVisit()?.enabled == true
+    SideEffect { viewModel.companionMetricInvitations = useInvitations }
+
     val reactivationDialogFrameValue by viewModel.reactivationDialogFrame.collectAsStateWithLifecycle()
     val renderedReactivationDialogFrame = reactivationDialogFrameValue
     val deletionDialogFrameValue by viewModel.deletionDialogFrame.collectAsStateWithLifecycle()
@@ -120,15 +131,37 @@ fun DashboardScreen(
     // Capture actual rendered values now; callbacks must not consult a newer StateFlow by ID.
     val renderedHabits = habitsWithStats
     fun habitSelection(id: Long): DatabaseObjectSelection? = renderedHabits.find { it.habit.id == id }?.renderedSelection()
+    val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    val timerSelection = activeTimer?.habitId?.let(::habitSelection)
+    val markTimerAction = com.dayforge.ui.companion.rememberTimerCompanion(visit, activeTimer, timerSelection,
+        activeTimer?.habitId?.let { id -> renderedHabits.firstOrNull { it.habit.id == id }?.habit?.name }, viewModel.timerTerminals) {
+        if (timerSelection != null) com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
+            timerSelection.id, timerSelection, onHabitClick, onHabitSelection)
+    }
+    val timerSource = activeTimer?.authority?.sessionUuid ?: activeTimer?.legacyClaim?.sessionUuid
+    val timerPose = if (timerSource == null || renderedActiveTimerFrame?.publication?.isCurrentInMemory() != true) null
+        else if (activeTimer?.isPaused == true) "timer_pause" else "timer_focus"
+    androidx.compose.runtime.LaunchedEffect(visit, timerSource, timerPose) { visit?.timerPose = timerPose }
+    fun feedback(id: Long, kind: com.dayforge.ui.companion.CompanionActivity): com.dayforge.ui.companion.CompanionAttempt? {
+        val selection = habitSelection(id) ?: return null
+        val rendered = renderedHabits.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
+        val row = rendered.habit
+        if (row.completionPolicy == "one_and_done" || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
+        return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid) {
+            com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
+                selection, onHabitClick, onHabitSelection)
+        }
+    }
     val companionEnabled by viewModel.countCompanionEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val companionPage = remember(viewModel, companionEnabled) { if (companionEnabled) com.dayforge.ui.CountCompanionPage() else null }
+    val allowLegacy = com.dayforge.ui.companion.LocalLegacyCountCompanion.current && com.dayforge.ui.companion.isCompanionEntry()
+    val companionPage = remember(viewModel, companionEnabled, allowLegacy) { if (companionEnabled && allowLegacy) com.dayforge.ui.CountCompanionPage() else null }
     androidx.lifecycle.compose.LifecycleResumeEffect(companionPage) {
         companionPage?.enter()
         onPauseOrDispose { companionPage?.leave() }
     }
     fun incrementVisibleCount(id: Long) {
         val selection = habitSelection(id)
-        viewModel.incrementCount(id, selection, selection?.let { companionPage?.request(it) })
+        viewModel.incrementCount(id, selection, selection?.let { companionPage?.request(it) }, feedback(id, CompanionActivity.COUNT))
     }
     fun navigateHabit(id: Long, edit: Boolean = false) = com.dayforge.ui.navigateRenderedDatabaseInput(
         context, viewModel.fixedGraphConstruction, id, habitSelection(id),
@@ -197,6 +230,7 @@ fun DashboardScreen(
         } else viewModel.startTimer(original.habitId, original.targetMinutes, original.selection)
     }
     fun continuePendingTimer() {
+        markTimerAction()
         val original = acceptPendingTimer() ?: return
         checkNotificationPermissionAndStartTimer(original)
     }
@@ -213,10 +247,14 @@ fun DashboardScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.dashboard_tab_habits)) },
+                title = { Text(stringResource(R.string.dashboard_tab_habits), Modifier.companionBounds()) },
                 actions = {
+                    com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps) {
+                        scope.launch { viewModel.openTimerFollowUp(it) }
+                    }
+                    com.dayforge.ui.companion.CompanionProblems()
                     // Filter menu
-                    Box {
+                    Box(Modifier.companionBounds()) {
                         IconButton(
                             onClick = { showFilterMenu = true }
                         ) {
@@ -331,7 +369,7 @@ fun DashboardScreen(
                     onEdit = { habitId -> navigateHabit(habitId, edit = true) },
                     onCheckIn = { habitId ->
                         scope.launch {
-                            viewModel.checkIn(habitId, selection = habitSelection(habitId))
+                            viewModel.checkIn(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.CHECK))
                         }
                     },
                     onUndo = { habitId, completionId ->
@@ -348,7 +386,7 @@ fun DashboardScreen(
                         if (stats?.displayIsCountdown == true) {
                             incrementVisibleCount(habitId)  // Countdown: - button = increment (reduce remaining)
                         } else {
-                            viewModel.decrementCount(habitId, selection = habitSelection(habitId))  // Countup: - button = decrement
+                            viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))  // Countup: - button = decrement
                         }
                     },
                     onTimerStart = { habitId, targetMinutes ->
@@ -373,7 +411,7 @@ fun DashboardScreen(
                     },
                     onTimerPause = { viewModel.pauseTimer(renderedActiveTimerFrame) },
                     onTimerResume = { viewModel.resumeTimer(renderedActiveTimerFrame) },
-                    onTimerStop = { viewModel.stopTimer(renderedActiveTimerFrame) },
+                    onTimerStop = { markTimerAction(); viewModel.stopTimer(renderedActiveTimerFrame) },
                     onRecordMetrics = { habitId ->
                         scope.launch {
                             val habit = renderedHabits.find { it.habit.id == habitId }?.habit
@@ -414,7 +452,7 @@ fun DashboardScreen(
                             onCheckIn = { value ->
                                 scope.launch {
                                     // Per TARGET-15: Use checkIn method for goal detection
-                                    viewModel.checkIn(habit.id, selection = habitSelection(habit.id))
+                                    viewModel.checkIn(habit.id, selection = habitSelection(habit.id), feedback = feedback(habit.id, CompanionActivity.CHECK))
                                 }
                             },
                             onUndo = {
@@ -431,7 +469,7 @@ fun DashboardScreen(
                                 if (habitWithStats.displayIsCountdown) {
                                     incrementVisibleCount(habit.id)
                                 } else {
-                                    viewModel.decrementCount(habit.id, selection = habitSelection(habit.id))
+                                    viewModel.decrementCount(habit.id, selection = habitSelection(habit.id), feedback = feedback(habit.id, CompanionActivity.COUNT))
                                 }
                             },
                             // Timer state and callbacks
@@ -459,7 +497,7 @@ fun DashboardScreen(
                             },
                             onTimerPause = { viewModel.pauseTimer(renderedActiveTimerFrame) },
                             onTimerResume = { viewModel.resumeTimer(renderedActiveTimerFrame) },
-                            onTimerStop = { viewModel.stopTimer(renderedActiveTimerFrame) },
+                            onTimerStop = { markTimerAction(); viewModel.stopTimer(renderedActiveTimerFrame) },
                             // Metric prompt for completed timer habits
                             showMetricPrompt = pendingMetricHabits.contains(habit.id),
                             onRecordMetrics = {
@@ -589,10 +627,16 @@ fun DashboardScreen(
 
     // Post-check-in dialog for recording linked metrics
     postCheckInState?.let { state ->
-        if (state.show && state.linkedMetrics.isNotEmpty()) {
+        if (state.show && state.timerReview != null) {
+            com.dayforge.ui.metrics.TimerFollowUpDialog(state,
+                onChoose = { uuid -> scope.launch { viewModel.chooseTimerStop(state, renderedPostCheckInFrame, uuid) } },
+                onFinishSaved = { scope.launch { viewModel.finishSavedTimer(state, renderedPostCheckInFrame) } },
+                onResolveLegacy = { scope.launch { viewModel.resolveLegacyTimer(state, renderedPostCheckInFrame) } },
+                onDismiss = { scope.launch { viewModel.dismissPostCheckInDialog(state, renderedPostCheckInFrame) } })
+        } else if (state.show && state.linkedMetrics.isNotEmpty()) {
             suspend fun finishSubmittedMetrics(neverAskAgain: Boolean) {
                 com.dayforge.domain.service.afterCommittedAction {
-                    if (neverAskAgain) viewModel.setNeverAskAgain(state.habitId, true, state.oneTimePrompt?.eventUuid,
+                    if (neverAskAgain && state.timerStop == null) viewModel.setNeverAskAgain(state.habitId, true, state.oneTimePrompt?.eventUuid,
                         state.timerPrompt, state.preferenceClaim, state.factPrompt, frame = renderedPostCheckInFrame)
                     viewModel.dismissPostCheckInDialog(state, renderedPostCheckInFrame)
                     if (state.isTempTask) viewModel.deleteTempTask(state.habitId, renderedPostCheckInFrame)
@@ -649,7 +693,7 @@ fun DashboardScreen(
                 },
                 onDismiss = {
                     try {
-                        viewModel.dismissPostCheckInDialog(state, renderedPostCheckInFrame)
+                        viewModel.deferMetricForm(state, renderedPostCheckInFrame)
                         // 临时任务在对话框关闭后删除
                         if (state.isTempTask) viewModel.deleteTempTask(state.habitId, renderedPostCheckInFrame)
                     } catch (error: Exception) {
@@ -662,18 +706,17 @@ fun DashboardScreen(
     }
 
     // Goal completion dialog (TARGET-08)
-    if (showGoalDialog && goalHabitId != null) {
-        val goalHabit = renderedHabits.find { it.habit.id == goalHabitId && (viewModel.fixedGraphConstruction || it.habit.uuid == renderedGoalDialogFrame?.value?.habitUuid) }
-        if (goalHabit != null) {
-            GoalCompletionDialog(
-                busy = goalHabitId in busyHabitIds,
-                habitName = goalHabit.habit.name,
-                progress = goalProgress,
-                target = goalTarget,
-                onConfirm = { viewModel.confirmGoalCompletion(renderedGoalDialogFrame) },
-                onDismiss = { viewModel.dismissGoalDialog(renderedGoalDialogFrame) }
-            )
-        }
+    if (showGoalDialog && goalState?.habitName != null && postCheckInState == null) {
+        GoalCompletionDialog(
+            busy = goalHabitId in busyHabitIds,
+            habitName = goalState.habitName,
+            progress = goalProgress,
+            target = goalTarget,
+            otherGoals = goalState.otherGoals,
+            onSelectGoal = viewModel::selectGoal,
+            onConfirm = { viewModel.confirmGoalCompletion(renderedGoalDialogFrame) },
+            onDismiss = { viewModel.dismissGoalDialog(renderedGoalDialogFrame) }
+        )
     }
 
     // Reactivation dialog for failed habits

@@ -1,0 +1,284 @@
+package com.dayforge.ui.companion
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
+import com.dayforge.R
+import com.dayforge.data.companion.*
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+internal val LocalQuietCompanion = compositionLocalOf<CompanionDisplay?> { null }
+
+@Composable
+internal fun QuietCompanion(pose: String = "idle") {
+    val state = LocalQuietCompanion.current
+    if (isCompanionEntry() && state?.mode == CompanionMode.FULL && state.live())
+        CompanionArt(pose, state.appearance, 44.dp, Modifier.testTag("companion-quiet"))
+}
+
+@Composable
+internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId: Any,
+    isCurrent: () -> Boolean, modifier: Modifier, content: @Composable () -> Unit) {
+    val state = model?.display?.collectAsStateWithLifecycle()?.value
+    val focused = LocalWindowInfo.current.isWindowFocused
+    val owner = LocalLifecycleOwner.current
+    val lifecycle by owner.lifecycle.currentStateAsState()
+    val view = LocalView.current
+    val foreground = focused && lifecycle == Lifecycle.State.RESUMED
+    val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val explicit = state?.mode in setOf(CompanionMode.FULL, CompanionMode.COMPACT)
+    val visit = remember(model, page, visitId, state) {
+        if (state == null || !explicit) null else CompanionVisit(belongsHere = { isCurrent() && state.live() }) {
+            state.live() && isCurrent() && owner.lifecycle.currentState == Lifecycle.State.RESUMED && view.hasWindowFocus()
+        }
+    }
+    DisposableEffect(visit) { onDispose { visit?.leave() } }
+    LaunchedEffect(visit, foreground) { if (!foreground) visit?.obscure() }
+    val interactive = page == "habits" || page == "goals"
+    val show = state != null && state.live() && isCurrent() && foreground && !ime
+    val places = remember(visit) { CompanionPlaces() }
+    CompositionLocalProvider(LocalCompanionEntry provides (visitId as? androidx.navigation.NavBackStackEntry),
+        LocalLegacyCountCompanion provides (state?.legacyAllowed == true && show && page == "habits"),
+        LocalCompanionPresentation provides visit,
+        LocalQuietCompanion provides state.takeIf { show && !interactive },
+        LocalCompanionPlaces provides places.takeIf { show && interactive && state?.mode == CompanionMode.FULL }) {
+        Box(modifier) {
+            content()
+            if (show && interactive && state != null && visit != null && model != null)
+                CompanionOverlay(model, state, page, visit, places)
+        }
+    }
+}
+
+@Composable
+private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDisplay, page: String,
+    visit: CompanionVisit, places: CompanionPlaces) {
+    val access = state.access ?: return
+    val scope = rememberCoroutineScope()
+    var position by remember(access, page) { mutableStateOf(CompanionPosition(.5f, 0f)) }
+    var placed by remember(access, page) { mutableStateOf(false) }
+    LaunchedEffect(access, page) {
+        try {
+            val saved = model.library.position(access, page)
+            if (!placed && saved != null) position = saved
+        } catch (error: Exception) { if (error is CancellationException) throw error }
+    }
+    var moving by remember(visit) { mutableStateOf(false) }
+    val full = state.mode == CompanionMode.FULL
+    var viewport by remember { mutableStateOf(Rect.Zero) }
+    val density = LocalDensity.current
+    val side = with(density) { 64.dp.toPx() }
+    val snap = with(density) { 12.dp.toPx() }
+    val width = (viewport.width - side).coerceAtLeast(0f)
+    val height = (viewport.height - side).coerceAtLeast(0f)
+    val desired = viewport.topLeft + Offset(position.x * width, position.y * height)
+    val resting = places.fit(viewport, Size(side, side), desired, snap)
+    fun change(point: Offset, finish: Boolean) {
+        val safe = places.fit(viewport, Size(side, side), point, if (finish) snap else 0f) ?: return
+        val next = CompanionPosition(if (width > 0) ((safe.x - viewport.left) / width).coerceIn(0f,1f) else 0f,
+            if (height > 0) ((safe.y - viewport.top) / height).coerceIn(0f,1f) else 0f)
+        placed = true
+        position = next
+        if (finish) {
+            moving = false
+            scope.launch {
+                try { model.library.savePosition(access, page, next) }
+                catch (error: Exception) { if (error is CancellationException) throw error }
+            }
+        }
+    }
+    val tryPlace by rememberUpdatedState<(Offset, Boolean) -> Unit> { point, finish -> change(point, finish) }
+    val currentRest by rememberUpdatedState(resting)
+    val attempt = visit.current?.takeIf { visit.accepts(it) }
+    val phase = attempt?.phase
+    val accessibility = LocalAccessibilityManager.current
+    val group = attempt?.group
+    LaunchedEffect(attempt, phase, group?.lastAdmission, group?.pending, group?.additions) {
+        if (attempt != null && phase == CompanionPhase.COUNT_SAVED && group != null &&
+            group.pending == 0 && !group.announced) {
+            delay(group.remainingQuietMillis())
+            visit.announceCount(attempt)
+        }
+    }
+    var longWrite by remember(attempt) { mutableStateOf(false) }
+    LaunchedEffect(attempt, phase) {
+        if (attempt != null && phase == CompanionPhase.WRITING) { delay(150); longWrite = true }
+    }
+    val summary = attempt?.summary ?: 0
+    LaunchedEffect(attempt, phase, summary) {
+        if (attempt != null && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED)) {
+            if (phase == CompanionPhase.COUNT_SAVED && summary == 0) return@LaunchedEffect
+            val readingTime = if (attempt.targetProgress != null || summary > 1) 5000L else 4000L
+            val duration = accessibility?.calculateRecommendedTimeoutMillis(readingTime, containsText = true) ?: readingTime
+            delay(duration)
+            visit.dismiss(attempt)
+        }
+    }
+    BackHandler(enabled = moving) { moving = false }
+    Box(Modifier.fillMaxSize().onGloballyPositioned { viewport = it.boundsInRoot() }) {
+        if (viewport.isEmpty || !state.live()) return@Box
+        val moveLabel = stringResource(R.string.companion_move)
+        val leftLabel = stringResource(R.string.companion_left)
+        val rightLabel = stringResource(R.string.companion_right)
+        if (moving) {
+            Box(Modifier.matchParentSize().pointerInput(visit, viewport) {
+                detectTapGestures { tryPlace(viewport.topLeft + it - Offset(side / 2, side / 2), true) }
+            })
+            Surface(Modifier.align(Alignment.BottomCenter), tonalElevation = 4.dp, shape = RoundedCornerShape(12.dp)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(stringResource(R.string.companion_place))
+                    Row {
+                        TextButton({ change(Offset(viewport.left, desired.y), true) }) { Text(leftLabel) }
+                        TextButton({ change(Offset(viewport.right - side, desired.y), true) }) { Text(rightLabel) }
+                        TextButton({ moving = false }) { Text(stringResource(R.string.action_cancel)) }
+                    }
+                }
+            }
+        }
+        if (full && resting != null) {
+            val local = resting - viewport.topLeft
+            val artModifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
+                .size(64.dp).testTag("companion-character")
+                .pointerInput(visit) {
+                    var finger = Offset.Zero
+                    var start = position
+                    detectDragGestures(onDragStart = { finger = currentRest ?: Offset.Zero; start = position },
+                        onDragEnd = { tryPlace(finger, true) }, onDragCancel = { position = start }) { pointer, delta ->
+                        pointer.consume()
+                        finger += delta
+                        tryPlace(finger, false)
+                    }
+                }.clickable(onClickLabel = moveLabel) { moving = !moving }
+                .semantics { contentDescription = moveLabel; customActions = listOf(
+                    CustomAccessibilityAction(leftLabel) { change(Offset(viewport.left, desired.y), true); true },
+                    CustomAccessibilityAction(rightLabel) { change(Offset(viewport.right - side, desired.y), true); true }) }
+            CompanionArt(phase?.pose ?: visit.timerPose ?: "idle", state.appearance, 64.dp, artModifier)
+        }
+        if (!moving && attempt != null && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
+            (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED)) {
+            val language = LocalConfiguration.current.locales[0].language
+            val phrase = if (phase == CompanionPhase.SAVED || phase == CompanionPhase.COUNT_SAVED)
+                remember(attempt, phase, state.personality, language) {
+                    state.personality?.line(attempt.activity.savedLine, language, attempt.targetProgress != null)
+                } else null
+            val fact = factText(attempt)
+            val stage = when (phase) {
+                CompanionPhase.WRITING -> if (longWrite) "writing" else "received"
+                CompanionPhase.UNKNOWN -> "unknown"
+                CompanionPhase.REFRESH_FAILED -> "refresh_failed"
+                else -> null
+            }
+            // Prior to a saved result, the pack selects only an app-translated tone.
+            val tone = when (stage?.let { state.personality?.voice(it) }) {
+                "brisk" -> stringResource(R.string.trial_brisk)
+                "focused" -> stringResource(R.string.trial_focused)
+                "gentle" -> stringResource(R.string.trial_gentle)
+                else -> null
+            }
+            val text = if (!full || attempt.durationSeconds != null || summary > 1) fact
+            else if (tone != null) "$fact · $tone" else phrase ?: when (phase) {
+                CompanionPhase.WRITING -> stringResource(R.string.companion_working)
+                CompanionPhase.COUNT_SAVED -> stringResource(R.string.companion_count_saved)
+                CompanionPhase.SAVED -> stringResource(if (attempt.activity == CompanionActivity.TIMER)
+                    R.string.companion_time_saved else R.string.companion_check_saved)
+                else -> fact
+            }
+            val bubbleSize = with(density) { Size(166.dp.toPx(), 48.dp.toPx()) }
+            val spot = places.fit(viewport, bubbleSize, Offset((resting?.x ?: viewport.center.x) - bubbleSize.width,
+                resting?.y ?: viewport.top), 0f)
+            if (spot != null && (resting == null || !full || !Rect(spot, bubbleSize).overlaps(Rect(resting, Size(side,side))))) {
+                val local = spot - viewport.topLeft
+                Surface(Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }.widthIn(max = 166.dp)
+                    .heightIn(max = 48.dp).testTag("companion-bubble")
+                    .clearAndSetSemantics { if (summary > 1) { contentDescription = "${attempt.name} · $fact"; liveRegion = LiveRegionMode.Polite } },
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text("${attempt.name} · $text", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun factText(attempt: CompanionAttempt): String {
+    if (attempt.phase == CompanionPhase.COUNT_SAVED && attempt.summary > 1)
+        return androidx.compose.ui.res.pluralStringResource(R.plurals.companion_count_entries, attempt.summary, attempt.summary)
+    val seconds = attempt.durationSeconds
+    if (attempt.phase == CompanionPhase.SAVED && seconds != null)
+        return stringResource(R.string.companion_timer_duration, android.text.format.DateUtils.formatElapsedTime(seconds.toLong()))
+    if (attempt.phase == CompanionPhase.SAVED && attempt.activity == CompanionActivity.METRIC)
+        return stringResource(R.string.companion_metric_recorded)
+    return stringResource(when (attempt.phase) {
+    CompanionPhase.WRITING -> R.string.companion_recording
+    CompanionPhase.SAVED, CompanionPhase.COUNT_SAVED -> R.string.companion_confirmed
+    CompanionPhase.UNDONE -> R.string.companion_removed
+    CompanionPhase.NO_CHANGE -> R.string.companion_no_change
+    CompanionPhase.UNKNOWN -> R.string.companion_verify
+    CompanionPhase.REFRESH_FAILED -> R.string.companion_refresh
+    CompanionPhase.FOCUS -> R.string.companion_focusing
+    CompanionPhase.PAUSED -> R.string.companion_resting
+    CompanionPhase.ABANDONED -> R.string.companion_abandoned
+    })
+}
+
+@Composable
+internal fun CompanionCardStatus(uuid: String) {
+    val visit = currentCompanionVisit() ?: return
+    val current = visit.current?.takeIf { it.selection.uuid == uuid && visit.accepts(it) } ?: return
+    // COUNT's original button already supplies one accessible saved/undo/no-effect state.
+    if (current.activity == CompanionActivity.COUNT && current.phase in setOf(
+            CompanionPhase.COUNT_SAVED, CompanionPhase.UNDONE, CompanionPhase.NO_CHANGE) && current.remainingDays == null) return
+    val progress = current.targetProgress
+    val remaining = current.remainingDays
+    val progressText = when {
+        remaining != null -> " · " + androidx.compose.ui.res.pluralStringResource(R.plurals.companion_remaining_days, remaining, remaining)
+        progress != null -> " · " + stringResource(R.string.companion_goal_days, progress)
+        else -> ""
+    }
+    Text(if (current.activity == CompanionActivity.COUNT && remaining != null) progressText.removePrefix(" · ") else factText(current) + progressText, Modifier.companionBounds().semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.labelMedium)
+}
+
+@Composable
+internal fun CompanionProblems() {
+    val visit = currentCompanionVisit() ?: return
+    val problems = visit.problems.filter { visit.canInspect(it) }
+    if (problems.isEmpty()) return
+    var open by remember(visit) { mutableStateOf(false) }
+    Box(Modifier.companionBounds()) {
+        TextButton(onClick = { open = true }) { Text(stringResource(R.string.companion_problems, problems.size)) }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for (entry in problems) DropdownMenuItem(
+                text = { Text("${entry.name} · ${factText(entry)} · ${stringResource(R.string.companion_inspect)}") },
+                onClick = { open = false; entry.inspect() })
+        }
+    }
+}

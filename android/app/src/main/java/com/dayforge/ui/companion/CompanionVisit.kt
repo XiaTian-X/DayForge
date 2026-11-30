@@ -1,0 +1,231 @@
+package com.dayforge.ui.companion
+
+import android.os.SystemClock
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.dayforge.data.local.DatabaseObjectSelection
+import com.dayforge.domain.service.CommittedActionRefreshFailed
+import com.dayforge.ui.CountButtonModel
+
+internal enum class CompanionActivity(val savedLine: String) {
+    CHECK("check_saved"), COUNT("count_saved"), TIMER("timer_saved"), METRIC("saved")
+}
+
+internal enum class CompanionPhase(val pose: String) {
+    WRITING("writing"), SAVED("celebrate"), COUNT_SAVED("count_mark"), UNDONE("idle"),
+    NO_CHANGE("idle"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"),
+    FOCUS("timer_focus"), PAUSED("timer_pause"), ABANDONED("idle")
+}
+
+internal val LocalCompanionPresentation = compositionLocalOf<CompanionVisit?> { null }
+internal val LocalCompanionEntry = compositionLocalOf<androidx.navigation.NavBackStackEntry?> { null }
+
+@Composable
+internal fun isCompanionEntry(): Boolean {
+    val expected = LocalCompanionEntry.current ?: return true
+    return androidx.lifecycle.compose.LocalLifecycleOwner.current === expected
+}
+
+@Composable
+internal fun currentCompanionVisit(): CompanionVisit? =
+    if (isCompanionEntry()) LocalCompanionPresentation.current else null
+
+/** Only an accepted addition contributes. The 700 ms starts at admission, even if its save takes longer. */
+internal class CompanionCountGroup(val uuid: String, val round: String?, private val clock: () -> Long) {
+    var lastAdmission by mutableStateOf(0L)
+    var pending by mutableStateOf(0)
+    var additions by mutableStateOf(0)
+    var announced by mutableStateOf(false)
+
+    fun remainingQuietMillis(): Long = (700L - (clock() - lastAdmission)).coerceAtLeast(0L)
+}
+
+/** A page visit owns ephemeral feedback. It never owns a write, acknowledgement or a retry. */
+internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptimeMillis,
+    private val belongsHere: () -> Boolean = { true }, private val live: () -> Boolean) {
+    var enabled by mutableStateOf(true)
+        private set
+    var current by mutableStateOf<CompanionAttempt?>(null)
+        private set
+    val problems = mutableStateListOf<CompanionAttempt>()
+    private val seen = mutableSetOf<String>()
+    var timerPose by mutableStateOf<String?>(null)
+        internal set
+    private var generation = 0L
+    private var countGroup: CompanionCountGroup? = null
+
+    fun request(selection: DatabaseObjectSelection?, name: String, activity: CompanionActivity,
+        round: String? = null, inspect: () -> Unit): CompanionAttempt? {
+        if (!enabled || !live() || selection?.publication?.isCurrentInMemory() != true) return null
+        return CompanionAttempt(this, generation, selection, name, activity, inspect, round)
+    }
+
+    fun accepts(attempt: CompanionAttempt): Boolean =
+        enabled && attempt.generation == generation && live() && attempt.selection.publication.isCurrentInMemory()
+
+    fun admitted(attempt: CompanionAttempt) {
+        if (!accepts(attempt)) return
+        if (attempt.activity == CompanionActivity.COUNT) {
+            val group = countGroup?.takeIf { it.uuid == attempt.selection.uuid && it.round == attempt.round &&
+                !it.announced && (it.pending > 0 || it.remainingQuietMillis() > 0) }
+                ?: CompanionCountGroup(attempt.selection.uuid, attempt.round, clock)
+            group.lastAdmission = clock()
+            group.pending++
+            attempt.group = group
+            countGroup = group
+        } else countGroup = null
+        current = attempt
+    }
+
+    fun canInspect(attempt: CompanionAttempt): Boolean =
+        enabled && belongsHere() && attempt in problems && attempt.selection.publication.isCurrentInMemory()
+
+    fun firstResult(key: String): Boolean = seen.add(key)
+
+    fun endGroup(attempt: CompanionAttempt) {
+        if (countGroup === attempt.group) countGroup = null
+        attempt.group?.announced = true
+    }
+
+    fun announceCount(attempt: CompanionAttempt) {
+        val group = countGroup ?: return
+        if (accepts(attempt) && current === attempt && group === attempt.group && !group.announced &&
+            group.pending == 0 && group.remainingQuietMillis() == 0L && group.additions > 0 && attempt.phase == CompanionPhase.COUNT_SAVED) {
+            group.announced = true
+            attempt.summary = group.additions
+        }
+    }
+
+    fun problem(attempt: CompanionAttempt) {
+        if (accepts(attempt) && attempt !in problems) problems.add(attempt)
+    }
+
+    fun dismiss(attempt: CompanionAttempt) {
+        if (current === attempt) current = null
+    }
+
+    fun obscure() {
+        generation++
+        current = null
+        seen.clear()
+        countGroup = null
+    }
+
+    fun leave() {
+        enabled = false
+        problems.clear()
+        obscure()
+    }
+}
+
+class CompanionAttempt internal constructor(private val visit: CompanionVisit, internal val generation: Long,
+    internal val selection: DatabaseObjectSelection, internal val name: String,
+    internal val activity: CompanionActivity, private val inspectSource: () -> Unit, internal val round: String?) {
+    internal var phase by mutableStateOf(CompanionPhase.WRITING)
+        private set
+    internal var targetProgress by mutableStateOf<Int?>(null)
+        private set
+    internal var remainingDays by mutableStateOf<Int?>(null)
+        private set
+    internal var durationSeconds by mutableStateOf<Int?>(null)
+        private set
+    internal var group: CompanionCountGroup? = null
+    internal var summary by mutableStateOf(0)
+    private var admitted = false
+    private var finished = false
+    private var terminalKey: String? = null
+
+    internal fun terminal(evidence: com.dayforge.data.repository.TimerTerminalFeedback) {
+        if (!visit.accepts(this)) return
+        val key = "timer/${evidence.sessionUuid}/${evidence.sequence}"
+        val unknown = evidence.outcome == com.dayforge.data.repository.TimerTerminalFeedback.Unknown
+        if (!visit.firstResult(if (unknown) "$key/unknown" else key)) return
+        terminalKey = key
+        if (!unknown) visit.problems.removeAll { it.terminalKey == key }
+        admitted()
+        when (val outcome = evidence.outcome) {
+            is com.dayforge.data.repository.TimerTerminalFeedback.Saved -> {
+                durationSeconds = outcome.seconds
+                result(CompanionPhase.SAVED)
+            }
+            com.dayforge.data.repository.TimerTerminalFeedback.Abandoned -> result(CompanionPhase.ABANDONED)
+            com.dayforge.data.repository.TimerTerminalFeedback.Unknown -> { result(CompanionPhase.UNKNOWN); visit.problem(this) }
+        }
+    }
+
+    internal fun metricSaved(factUuid: String) {
+        if (!visit.accepts(this) || !visit.firstResult("metric/${selection.uuid}/$factUuid")) return
+        admitted()
+        result(CompanionPhase.SAVED)
+    }
+
+    internal fun admitted() {
+        if (!visit.accepts(this)) return
+        if (admitted) return
+        admitted = true
+        visit.admitted(this)
+    }
+
+    internal fun count(result: CountButtonModel) {
+        if (!admitted || !visit.accepts(this)) return
+        if (!visit.firstResult("count/${result.commandId}")) {
+            if (phase == CompanionPhase.WRITING) visit.dismiss(this)
+            return
+        }
+        if (result.kind == CountButtonModel.Kind.SAVED_ADD) group?.let { it.additions++ }
+        else visit.endGroup(this)
+        phase = when (result.kind) {
+            CountButtonModel.Kind.SAVED_ADD -> CompanionPhase.COUNT_SAVED
+            CountButtonModel.Kind.SAVED_UNDO -> CompanionPhase.UNDONE
+            CountButtonModel.Kind.NO_EFFECT -> CompanionPhase.NO_CHANGE
+        }
+    }
+
+    internal fun result(value: CompanionPhase, key: String? = null, progress: Int? = null) {
+        if (!admitted || !visit.accepts(this)) return
+        if (key != null && !visit.firstResult(key)) { visit.dismiss(this); return }
+        phase = value
+        targetProgress = progress
+    }
+
+    internal fun progress(snapshot: com.dayforge.data.repository.WidgetFactSnapshot?) {
+        if (!visit.accepts(this) || phase !in setOf(CompanionPhase.SAVED, CompanionPhase.COUNT_SAVED)) return
+        if (snapshot == null) return
+        if (snapshot.habit.id != selection.id || snapshot.habit.uuid != selection.uuid ||
+            snapshot.claim.habitUuid != selection.uuid || snapshot.claim.roundHead?.roundUuid != round) return
+        val target = snapshot.habit.targetCycles ?: return
+        remainingDays = (target - snapshot.targetProgress).takeIf { snapshot.targetProgress >= 0 && target > 0 && it > 0 }
+    }
+
+    internal fun check(outcome: com.dayforge.domain.service.HabitCompletionOutcome) {
+        val change = outcome.checkChange ?: return
+        val phase = when (change.kind) {
+            com.dayforge.data.model.CheckFactChange.Kind.ADDED -> CompanionPhase.SAVED
+            com.dayforge.data.model.CheckFactChange.Kind.REMOVED -> CompanionPhase.UNDONE
+            com.dayforge.data.model.CheckFactChange.Kind.NO_CHANGE -> CompanionPhase.NO_CHANGE
+        }
+        result(phase, change.factId?.let { "check/${selection.uuid}/${change.kind}/$it" }, outcome.goalProgress)
+        progress(outcome.followUp)
+    }
+
+    internal fun failed(error: Exception) {
+        if (!admitted || !visit.accepts(this)) return
+        visit.endGroup(this)
+        phase = if (error is CommittedActionRefreshFailed || phase in setOf(CompanionPhase.SAVED, CompanionPhase.COUNT_SAVED))
+            CompanionPhase.REFRESH_FAILED else CompanionPhase.UNKNOWN
+        visit.problem(this)
+    }
+
+    internal fun finish() {
+        if (finished) return
+        finished = true
+        group?.let { it.pending-- }
+        if (phase == CompanionPhase.WRITING) visit.dismiss(this)
+    }
+
+    internal fun inspect() { if (visit.canInspect(this)) inspectSource() }
+}

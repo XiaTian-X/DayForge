@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.TimerMetricStopV21Schema
+
 import com.dayforge.data.local.CountCommandV20Schema
 import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.CountTrustSchema
@@ -27,7 +29,7 @@ internal class CountCommandRecoveryInventory(private val database: HabitDatabase
                 require(it.moveToFirst()); it.getString(0).also { _ -> require(!it.moveToNext()) }
             }
             com.dayforge.data.local.CountCommandPrimarySchema.requireStatisticsPreflight(sql)
-            val schema = owner.schemaSnapshot(); CountCommandV20Schema.previousSchema(schema)
+            val schema = TimerMetricStopV21Schema.commandSchema(sql.version, owner.schemaSnapshot()); CountCommandV20Schema.previousSchema(schema)
             val hash = com.dayforge.data.local.CountCommandPrimarySchema.hash(schema)
             val envelope = CountCommandSeal().authenticate(CountCommandNativeRows(sql, live).root(), storage, hash) { CountCommandRootAnchor.read(sql).hash }
             val authenticated = envelope.header

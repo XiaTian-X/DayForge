@@ -39,6 +39,7 @@ import io.mockk.mockk
 import java.io.File
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -73,6 +74,9 @@ class SettingsThemeIntegrationTest {
     private val app = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = app.targetContext
     private val models = ViewModelStore()
+    private val authScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    private lateinit var authDir: File
+    private lateinit var tokens: TokenManager
     private lateinit var model: SettingsViewModel
     private lateinit var original: DeviceThemeSelection
     private var imported: ThemeVersionRef? = null
@@ -118,12 +122,15 @@ class SettingsThemeIntegrationTest {
         coEvery { sync.readProblems() } throws IllegalStateException("Synthetic unavailable problem scan")
         val network = mockk<NetworkMonitor>()
         every { network.state } returns MutableStateFlow(NetworkMonitor.Snapshot())
+        authDir = java.nio.file.Files.createTempDirectory(context.filesDir.toPath(), "theme-auth-").toFile()
+        tokens = TokenManager(androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(scope = authScope,
+            produceFile = { File(authDir, "session.preferences_pb") }))
         val db = storage.database
         val config = SettingsConfigWorkflow(context, db.habitDao(), db.metricDao(), db.timeLogDao(),
             db.completionDao(), db.metricLogDao(), ConfigExportService(db.habitDao(), db.metricDao(), db.habitMetricLinkDao()),
             ConfigImportService(db.habitDao(), db.metricDao(), db.habitMetricLinkDao(), db))
         withContext(Dispatchers.Main) {
-            model = SettingsViewModel(context, sync, TokenManager(preferences), PreferencesManager(preferences),
+            model = SettingsViewModel(context, sync, tokens, PreferencesManager(preferences),
                 network, HabitRepository(db.habitDao(), db.completionDao(), db.timeLogDao(), db),
                 db.habitDao(), db.timeLogDao(), config, appearance, AccountSessionCoordinator())
             models.put("settings", model)
@@ -143,6 +150,8 @@ class SettingsThemeIntegrationTest {
 
     @After fun finish() = runBlocking<Unit> {
         if (::model.isInitialized) withContext(Dispatchers.Main) { models.clear() }
+        authScope.coroutineContext[kotlinx.coroutines.Job]!!.cancelAndJoin()
+        if (::authDir.isInitialized) assertTrue(authDir.deleteRecursively())
         if (::original.isInitialized) {
             val current = controller.current().saved
             controller.select(current.revision, original)
@@ -159,7 +168,11 @@ class SettingsThemeIntegrationTest {
         val key = androidx.datastore.preferences.core.booleanPreferencesKey("count_companion_enabled")
         val old = preferences.data.first()[key]
         try {
+            tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", UUID.randomUUID().toString(), false)
+            assertNull(tokens.localFactAccess()?.session?.serverInstanceId)
+            assertNull(tokens.localFactAccess()?.session?.syncEpoch)
             preferences.edit { it.remove(key) }
+            compose.waitUntil(5_000) { model.legacyCompanionSession.value != null }
             val reader = PreferencesManager(preferences)
             assertFalse(reader.countCompanionEnabled.first())
             val switch = compose.onNodeWithTag("settings-count-companion")

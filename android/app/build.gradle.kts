@@ -129,6 +129,7 @@ android {
         }
         getByName("androidTest").assets.srcDir("$projectDir/schemas")
         getByName("androidTest").assets.srcDir(rootProject.file("../contracts"))
+        getByName("androidTest").assets.srcDir(rootProject.file("../docs/designs/examples"))
     }
 }
 

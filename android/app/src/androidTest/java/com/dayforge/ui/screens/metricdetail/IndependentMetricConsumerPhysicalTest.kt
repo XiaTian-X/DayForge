@@ -61,13 +61,17 @@ class IndependentMetricConsumerPhysicalTest {
         val id = graph.metricRepository.createMetric(row)
         requireNotNull(graph.metricDao.getMetricById(id))
     }
-    private fun show(metric: MetricEntity) {
+    private fun show(metric: MetricEntity, visit: com.dayforge.ui.companion.CompanionVisit? = null) {
         val selection = runBlocking { epochs.metricSelection(metric.id) }
         compose.runOnIdle {
             model = MetricDetailViewModel(app, null, null, null, null, null,
                 SavedStateHandle(mapOf("metricId" to metric.id)), epochs.host, delivery)
             models.put("metric", model)
-            content.value = { MetricDetailScreen(metric.id, {}, viewModel = model, sourceSelection = selection) }
+            content.value = {
+                androidx.compose.runtime.CompositionLocalProvider(com.dayforge.ui.companion.LocalCompanionPresentation provides visit) {
+                    MetricDetailScreen(metric.id, {}, viewModel = model, sourceSelection = selection)
+                }
+            }
         }
         compose.waitUntil(45_000) { !model.uiState.value.isLoading && !model.uiState.value.sourceExpired && model.uiState.value.metric?.uuid == metric.uuid }
     }
@@ -89,6 +93,31 @@ class IndependentMetricConsumerPhysicalTest {
             assertEquals(1L, frame.totalLogCount)
         }
     }
+    @Test(timeout = 150_000) fun companionReportsOnlyThisExplicitSaveAndKeepsLaterHistoricalLatest() = runBlocking<Unit> {
+        val metric = seed()
+        epochs.current { graph ->
+            graph.metricRepository.recordValue(metric.id, 24.0, "later observation", System.currentTimeMillis() + 86_400_000L,
+                expectedMetricUuid = metric.uuid)
+        }
+        val visit = com.dayforge.ui.companion.CompanionVisit { true }
+        show(metric, visit)
+        compose.onNodeWithText(app.getString(R.string.metric_record_value)).performScrollTo().performClick()
+        compose.runOnIdle { assertNull(visit.current) }
+        compose.onNodeWithText(app.getString(R.string.metric_input_enter_value)).performTextInput("12.5")
+        compose.onNode(hasText(app.getString(R.string.metric_record_value)) and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        compose.waitUntil(45_000) { model.uiState.value.metricSaved && visit.current?.phase == com.dayforge.ui.companion.CompanionPhase.SAVED }
+        compose.onNodeWithText(app.getString(R.string.companion_metric_recorded)).assertExists()
+        compose.runOnIdle {
+            assertEquals(metric.uuid, visit.current?.selection?.uuid)
+            assertEquals(12.5, requireNotNull(model.uiState.value.metricSavedValue), 0.0)
+            assertEquals(24.0, requireNotNull(model.uiState.value.latestValue), 0.0)
+            visit.dismiss(requireNotNull(visit.current))
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { assertNull(visit.current) }
+        epochs.current { assertEquals(2, it.metricLogDao.countAll()) }
+    }
+
     @Test(timeout = 150_000) fun changedDefinitionKeepsLatestRecordedUnitInOverviewDetailAndEntry() = runBlocking<Unit> {
         val metric = seed()
         val recordedAt = System.currentTimeMillis() - 40L * 24 * 60 * 60 * 1000

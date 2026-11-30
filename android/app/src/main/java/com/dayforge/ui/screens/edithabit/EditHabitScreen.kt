@@ -72,6 +72,7 @@ fun EditHabitScreen(
                     }
                 },
                 actions = {
+                    com.dayforge.ui.companion.QuietCompanion()
                     IconButton(enabled = !uiState.isSaving && !uiState.isDeleting, onClick = { viewModel.toggleDeleteDialogFrom(uiState) }) {
                         Icon(
                             Icons.Default.Delete,

@@ -10,7 +10,7 @@ import java.util.Collections
  * table declarations, capture all effects, and refuse a baseline that needs a production
  * row validator. This inventory is private to the native journal and never authorizes SQL. */
 internal object G0ProductionWitnessColumns {
-    val tableNames: Set<String> = Collections.unmodifiableSet(CountCommandV20Schema.currentLocalTables)
+    val tableNames: Set<String> = Collections.unmodifiableSet(CountCommandV20Schema.currentLocalTables + com.dayforge.data.local.TimerMetricStopMigration.TABLE)
     private val historical by lazy { CountTrustSchema.ownedDefinitions() }
 
     fun rejectChanges(changes: List<G0DomainJournal.Change>) {
@@ -20,6 +20,7 @@ internal object G0ProductionWitnessColumns {
     fun read(sql: SupportSQLiteDatabase, expected: List<List<String?>>): Map<String, List<String>> {
         val version = sql.version
         val names = when (version) {
+            21 -> CountCommandV20Schema.localTables(version) + com.dayforge.data.local.TimerMetricStopMigration.TABLE
             CountTrustSchema.VERSION, CountCommandV20Schema.VERSION -> CountCommandV20Schema.localTables(version)
             // Older synthetic journal fixtures use their own helper version and the original catalog.
             else -> emptySet()
@@ -40,6 +41,8 @@ internal object G0ProductionWitnessColumns {
     }
 
     private fun matches(name: String, actual: String, version: Int): Boolean {
+        if (name == com.dayforge.data.local.TimerMetricStopMigration.TABLE)
+            return version == 21 && ReplicaSchemaSql.tokens(actual) == ReplicaSchemaSql.tokens(com.dayforge.data.local.TimerMetricStopMigration.CREATE)
         if (name == "count_trust_control") return CountTrustSchema.matchesControlDefinition(actual, version)
         val declaration = if (name in CountTrustSchema.LOCAL_TABLES) historical.getValue(name).second
             else requireNotNull(CountCommandV20Schema.definitions.getValue(name).declaredSql)

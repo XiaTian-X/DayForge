@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
@@ -232,8 +233,17 @@ class SettingsViewModel private constructor(
     val themeActionError = appearanceWorkflow.themeActionError
 
     internal val countCompanionEnabled = preferencesManager.countCompanionEnabled
-    internal fun setCountCompanionEnabled(enabled: Boolean) {
-        viewModelScope.launch { appearanceWorkflow.setCountCompanionEnabled(enabled) }
+    internal val legacyCompanionSession = tokenManager.factAccessChanges.map { facts ->
+        facts?.session?.takeIf { it.serverInstanceId == null && it.syncEpoch == null }
+    }.catch { emit(null) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(0), null)
+
+    internal fun setLegacyCompanion(expected: com.dayforge.data.local.LocalDataSession, enabled: Boolean) {
+        viewModelScope.launch {
+            accountSessionCoordinator.exclusive {
+                if (expected.serverInstanceId == null && expected.syncEpoch == null &&
+                    tokenManager.localFactAccess()?.session == expected) appearanceWorkflow.setCountCompanionEnabled(enabled)
+            }
+        }
     }
 
     // Global notifications enabled state (NOTIFY-04)

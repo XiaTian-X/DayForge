@@ -4,6 +4,12 @@ package com.dayforge.data.model
  * Result of a check-in operation.
  * Provides completion status, progress count, and goal detection.
  */
+/** Evidence from one top-level ordinary CHECK operation. Row ids are scoped to its original database. */
+data class CheckFactChange(val kind: Kind, val factId: Long?) {
+    enum class Kind { ADDED, REMOVED, NO_CHANGE }
+    init { require(if (kind == Kind.NO_CHANGE) factId == null else factId != null && factId > 0) }
+}
+
 sealed class CheckInResult {
     /** Interaction was not admitted. No write, failure toast or success follow-up. */
     data object Ignored : CheckInResult()
@@ -22,7 +28,8 @@ sealed class CheckInResult {
         /** Same verified post-commit object, facts and scope; never a numeric-ID-only follow-up. */
         val followUp: com.dayforge.data.repository.WidgetFactSnapshot? = null,
         /** Historical actual-END receipt only; current numbers above retain their original read proof. */
-        val command: com.dayforge.data.repository.CountCommandReceipt? = null
+        val command: com.dayforge.data.repository.CountCommandReceipt? = null,
+        val checkChange: CheckFactChange? = null
     ) : CheckInResult()
 
     /**

@@ -317,9 +317,10 @@ private class CountCommandGcRoots(private val database: HabitDatabase, private v
         reference: ReplicaReferenceSchema, previous: Anchor? = null): Anchor {
         check(database.inTransaction()); owner.requireUsable()
         val sql = database.openHelper.writableDatabase
-        if (sql.version != CountCommandV20Schema.VERSION || reference.version != CountCommandV20Schema.VERSION)
+        if (sql.version !in 20..21 || reference.version != sql.version)
             throw Deferred("COMMAND_GC_UNSUPPORTED_LAYOUT")
-        val expected = CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables
+        val stop = if (sql.version == 21) setOf(com.dayforge.data.local.TimerMetricStopMigration.TABLE) else emptySet()
+        val expected = CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables + stop
         val optional = ApprovedBusinessSchema.optionalStatistics
         val names = sql.query("SELECT CASE WHEN length(CAST(name AS BLOB))<=256 THEN name END FROM main.sqlite_master " +
             "WHERE type='table' ORDER BY name LIMIT ${expected.size + 6}").use { c -> buildSet {
@@ -348,7 +349,7 @@ private class CountCommandGcRoots(private val database: HabitDatabase, private v
             previous.dataVersion == dataVersion && previous.schemaVersion == schemaVersion) previous.schemaHash else {
             val actual = ReplicaSqlSchema.read(sql)
             if (!ApprovedBusinessSchema.matches(actual, reference.objects)) throw Deferred("COMMAND_GC_UNSUPPORTED_SCHEMA")
-            val rows = owner.schemaSnapshot(); CountCommandV20Schema.previousSchema(rows)
+            val rows = TimerMetricStopV21Schema.commandSchema(sql.version, owner.schemaSnapshot()); CountCommandV20Schema.previousSchema(rows)
             CountCommandPrimarySchema.hash(rows)
         }
         val token = owner.capturePrimaryReadToken(database)

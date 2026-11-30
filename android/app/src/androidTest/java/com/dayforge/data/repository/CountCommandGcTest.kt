@@ -16,7 +16,7 @@ import org.junit.runner.RunWith
 class CountCommandGcTest : CountNodeGcFixture() {
     private suspend fun prepared(): CountCommandStore.Reference {
         ready()
-        assertEquals(CountCommandV20Schema.VERSION, sql.version)
+        assertEquals(21, sql.version)
         val commands = CountCommandStore(db, tokens, sessions)
         commands.bindEmptyNamespace()
         val access = requireNotNull(tokens.localCoreWriteAccess())

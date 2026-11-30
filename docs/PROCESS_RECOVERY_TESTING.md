@@ -85,3 +85,19 @@ python3 -B -m tools.run_command_process_gates \
 | v2，A/API35、B/API36 | 两个安装分别提供完整 Q04A，包括实际 UTP 的 serial/API、完整五项发现与结果、XML、覆盖率、两个包的准确角色、后端与清理。驱动比对旧普通源和本次双机源，仅允许受审的双机主机与其测试差异；宿主文件管理器元数据按驱动的显式规则处理。Android 及后端输入逐项核对。 |
 
 运行选择指定版本和硬件组合，拒绝额外设备、缺失原件与交换角色。实际 serial 由本地准入提供。成功后核实两个隔离包都已清除；失败时保留隔离状态和失败证据，记录每个已取得资源的真实关闭结果。USB 回环验收、家庭 NAS 部署和 API27 兼容性分别报告。
+
+
+## 计时指标待办跨进程续办
+
+隔离测试包的专用 instrumentation 分两次启动。第一进程用原计时状态机完成同一习惯的两次 Stop，保留一次待填。另一次真实写入指标后，注入交付故障并记录其观察、outbox 身份。第二进程要求 PID 已改变，从同一份受控 Room 文件、DataStore 和 Android Keystore 凭据重建协调器。它核对确切原身份，完成已保存待办，再为未填的那次录入相同数值，并校验两次结果及全部指标 outbox。这个入口检查已提交后的进程重建；未返回 SQLite END 时的强杀仍按前文的专用驱动验证。
+
+沿用同一冻结源码、安装包与已授权隔离测试设备。先运行涉及的完整类和迁移矩阵。每阶段设备上限 150 秒，宿主为两次启动和收尾预留 7 分钟。两次 instrumentation 之间保持安装、数据库、偏好和 Keystore。用 shell 中已明确选择的单台真机序列号运行以下命令。第一阶段预期返回 `timer_metric_result=PREPARED`，第二阶段返回 `timer_metric_result=RECOVERED`，两次返回同一 run、不同 PID 且均为 `INSTRUMENTATION_CODE: -1`。保留两份原始输出。
+
+```sh
+timer_run=$(uuidgen | tr '[:upper:]' '[:lower:]')
+driver=com.dayforge.testbed.test/com.dayforge.TimerMetricStopProcessDriver
+adb -s "$ANDROID_SERIAL" shell am instrument -w -r -e run "$timer_run" -e phase prepare "$driver"
+adb -s "$ANDROID_SERIAL" shell am instrument -w -r -e run "$timer_run" -e phase recover "$driver"
+```
+
+每个 run 使用独立的合成数据、库名和密钥别名。两阶段都结束并归档输出后，按原隔离测试包流程清理。失败保留现场。此驱动只验本机旧协议路径；typed 的原 Stop 来源、轮次、回滚和真实服务沿用完整 `TimerCompletionFollowUpTest` 与 `TimerServicePersistenceTest`。升级和旧偏好另行验证，普通类中的关库重开单列，不折算为跨 PID 通过。

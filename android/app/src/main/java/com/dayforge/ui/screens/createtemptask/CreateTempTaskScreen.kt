@@ -49,6 +49,7 @@ fun CreateTempTaskScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                actions = { com.dayforge.ui.companion.QuietCompanion() },
                 title = { Text(stringResource(R.string.create_temp_task_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {

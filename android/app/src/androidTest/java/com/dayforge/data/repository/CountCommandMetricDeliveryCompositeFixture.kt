@@ -100,7 +100,7 @@ abstract class CountCommandMetricDeliveryCompositeFixture : NextObjectEditorFixt
             it.getString(0).also { _ -> require(!it.moveToNext()) }
         }
         CountCommandPrimarySchema.requireStatisticsPreflight(sql)
-        val schema = runtime.schemaSnapshot(); CountCommandV20Schema.previousSchema(schema)
+        val schema = com.dayforge.data.local.TimerMetricStopV21Schema.commandSchema(sql.version, runtime.schemaSnapshot()); CountCommandV20Schema.previousSchema(schema)
         val rows = CountCommandNativeRows(sql, lifetime)
         val authenticated = CountCommandSeal().authenticate(rows.root(), storage, CountCommandPrimarySchema.hash(schema)) {
             CountCommandRootAnchor.read(sql).hash

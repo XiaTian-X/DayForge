@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -38,6 +39,7 @@ import com.dayforge.domain.model.CardColorStyle
 import com.dayforge.ui.components.GoalCompletionDialog
 import com.dayforge.ui.components.ParentHabitCard
 import com.dayforge.ui.components.PostCheckInDialog
+import com.dayforge.ui.companion.CompanionActivity
 import com.dayforge.ui.TimerLaunchInput
 import com.dayforge.ui.renderedSelection
 import com.dayforge.data.local.DatabaseObjectSelection
@@ -99,6 +101,15 @@ fun NestedScreen(
     val cardColorStyle = com.dayforge.ui.theme.LocalDeviceCardStyle.current
     val goalDialogFrameValue by viewModel.goalDialogFrame.collectAsStateWithLifecycle()
     val renderedGoalDialogFrame = goalDialogFrameValue
+    val fixedGoalState by viewModel.fixedGoalState.collectAsStateWithLifecycle()
+    val goalState = if (viewModel.fixedGraphConstruction) fixedGoalState else renderedGoalDialogFrame?.value
+    val fixedInvitations by viewModel.fixedInvitations.collectAsStateWithLifecycle()
+    val invitationFrame by viewModel.invitationFrames.collectAsStateWithLifecycle()
+    val timerFollowUps by viewModel.timerFollowUps.collectAsStateWithLifecycle()
+    val metricInvitations = if (viewModel.fixedGraphConstruction) fixedInvitations else invitationFrame?.value.orEmpty()
+    val useInvitations = com.dayforge.ui.companion.currentCompanionVisit()?.enabled == true
+    SideEffect { viewModel.companionMetricInvitations = useInvitations }
+
     val reactivationDialogFrameValue by viewModel.reactivationDialogFrame.collectAsStateWithLifecycle()
     val renderedReactivationDialogFrame = reactivationDialogFrameValue
     val deletionDialogFrameValue by viewModel.deletionDialogFrame.collectAsStateWithLifecycle()
@@ -130,6 +141,27 @@ fun NestedScreen(
     fun habitSelection(id: Long): DatabaseObjectSelection? =
         renderedTree.firstOrNull { it.habit.id == id }?.renderedSelection()
             ?: renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.id == id }?.renderedSelection()
+    val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    val timerSelection = activeTimer?.habitId?.let(::habitSelection)
+    val markTimerAction = com.dayforge.ui.companion.rememberTimerCompanion(visit, activeTimer, timerSelection,
+        activeTimer?.habitId?.let { id -> renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.id == id }?.habit?.name }, viewModel.timerTerminals) {
+        if (timerSelection != null) com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
+            timerSelection.id, timerSelection, onHabitClick, onHabitSelection)
+    }
+    val timerSource = activeTimer?.authority?.sessionUuid ?: activeTimer?.legacyClaim?.sessionUuid
+    val timerPose = if (timerSource == null || renderedActiveTimerFrame?.publication?.isCurrentInMemory() != true) null
+        else if (activeTimer?.isPaused == true) "timer_pause" else "timer_focus"
+    androidx.compose.runtime.LaunchedEffect(visit, timerSource, timerPose) { visit?.timerPose = timerPose }
+    fun feedback(id: Long, kind: com.dayforge.ui.companion.CompanionActivity): com.dayforge.ui.companion.CompanionAttempt? {
+        val selection = habitSelection(id) ?: return null
+        val rendered = renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
+        val row = rendered.habit
+        if (row.completionPolicy == "one_and_done" || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
+        return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid) {
+            com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
+                selection, onHabitClick, onHabitSelection)
+        }
+    }
     fun navigateHabit(id: Long, edit: Boolean = false, goal: Boolean = false) = com.dayforge.ui.navigateRenderedDatabaseInput(
         context, viewModel.fixedGraphConstruction, id, habitSelection(id),
         if (goal) onEditGoalClick else if (edit) onEditHabitClick else onHabitClick,
@@ -144,17 +176,6 @@ fun NestedScreen(
     }
     fun navigateMetric(id: Long) = com.dayforge.ui.navigateRenderedDatabaseInput(context,
         viewModel.fixedGraphConstruction, id, metricSelection(id), onMetricClick, onMetricSelection)
-
-    // Get goal habit name for dialog
-    val goalHabitName = remember(goalHabitId, renderedTree, renderedGoalDialogFrame) {
-        goalHabitId?.let { id ->
-            renderedTree
-                .flatMap { it.children }
-                .find { it.habit.id == id && (viewModel.fixedGraphConstruction || it.habit.uuid == renderedGoalDialogFrame?.value?.habitUuid) }
-                ?.habit
-                ?.name
-        } ?: ""
-    }
 
     // Battery guidance and confirmation dialog states
     var showBatteryGuidanceDialog by remember { mutableStateOf(false) }
@@ -201,6 +222,7 @@ fun NestedScreen(
         } else viewModel.startTimer(original.habitId, original.targetMinutes, original.selection)
     }
     fun continuePendingTimer() {
+        markTimerAction()
         val original = acceptPendingTimer() ?: return
         checkNotificationPermissionAndStartTimer(original)
     }
@@ -238,9 +260,18 @@ fun NestedScreen(
     CompositionLocalProvider(com.dayforge.ui.LocalInFlightHabitIds provides busyHabitIds,
         com.dayforge.ui.LocalCountButtonModels provides countButtons) {
     Scaffold(
+        topBar = {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                com.dayforge.ui.companion.CompanionProblems()
+                if (metricInvitations.isNotEmpty() || timerFollowUps.isNotEmpty()) com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps) {
+                        scope.launch { viewModel.openTimerFollowUp(it) }
+                    }
+            }
+        },
         floatingActionButton = {
             FloatingActionButton(
                 onClick = onCreateGoalClick,
+                modifier = Modifier.companionBounds(),
                 containerColor = MaterialTheme.colorScheme.primary
             ) {
                 Icon(Icons.Default.Add, contentDescription = stringResource(R.string.fab_create_goal_content_description))
@@ -333,7 +364,7 @@ fun NestedScreen(
                                 viewModel.toggleParentExpand(parentWithChildren.habit.uuid, parentWithChildren.renderedSelection())  // Use existing viewModel
                             },
                             onChildCheckIn = { habitId, value ->
-                                viewModel.logCompletion(habitId, value, selection = habitSelection(habitId))
+                                viewModel.logCompletion(habitId, value, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.CHECK))
                             },
                             onChildUndo = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
@@ -342,14 +373,14 @@ fun NestedScreen(
                                 }
                             },
                             onChildIncrement = { habitId ->
-                                viewModel.incrementCount(habitId, selection = habitSelection(habitId))
+                                viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
                             },
                             onChildDecrement = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.displayIsCountdown) {
-                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId))
+                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
                                 } else {
-                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId))
+                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
                                 }
                             },
                             onChildTimerStart = { habitId, targetMinutes ->
@@ -357,7 +388,7 @@ fun NestedScreen(
                             },
                             onChildTimerPause = { viewModel.pauseTimer(renderedActiveTimerFrame) },
                             onChildTimerResume = { viewModel.resumeTimer(renderedActiveTimerFrame) },
-                            onChildTimerStop = { viewModel.stopTimer(renderedActiveTimerFrame) },
+                            onChildTimerStop = { markTimerAction(); viewModel.stopTimer(renderedActiveTimerFrame) },
                             activeTimer = activeTimer,
                             pendingMetricHabits = pendingMetricHabits,
                             linkedMetricsByHabit = linkedMetricsByHabit,
@@ -413,7 +444,7 @@ fun NestedScreen(
                                 viewModel.toggleParentExpand(parentWithChildren.habit.uuid, parentWithChildren.renderedSelection())
                             },
                             onChildCheckIn = { habitId, value ->
-                                viewModel.logCompletion(habitId, value, selection = habitSelection(habitId))
+                                viewModel.logCompletion(habitId, value, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.CHECK))
                             },
                             onChildUndo = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
@@ -422,14 +453,14 @@ fun NestedScreen(
                                 }
                             },
                             onChildIncrement = { habitId ->
-                                viewModel.incrementCount(habitId, selection = habitSelection(habitId))
+                                viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
                             },
                             onChildDecrement = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.displayIsCountdown) {
-                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId))
+                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
                                 } else {
-                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId))
+                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
                                 }
                             },
                             onChildTimerStart = { habitId, targetMinutes ->
@@ -442,7 +473,7 @@ fun NestedScreen(
                                 viewModel.resumeTimer(renderedActiveTimerFrame)
                             },
                             onChildTimerStop = {
-                                viewModel.stopTimer(renderedActiveTimerFrame)
+                                markTimerAction(); viewModel.stopTimer(renderedActiveTimerFrame)
                             },
                             activeTimer = activeTimer,
                             pendingMetricHabits = pendingMetricHabits,
@@ -573,10 +604,16 @@ fun NestedScreen(
 
     // Post-check-in dialog for recording linked metrics
     postCheckInState?.let { state ->
-        if (state.show && state.linkedMetrics.isNotEmpty()) {
+        if (state.show && state.timerReview != null) {
+            com.dayforge.ui.metrics.TimerFollowUpDialog(state,
+                onChoose = { uuid -> scope.launch { viewModel.chooseTimerStop(state, renderedPostCheckInFrame, uuid) } },
+                onFinishSaved = { scope.launch { viewModel.finishSavedTimer(state, renderedPostCheckInFrame) } },
+                onResolveLegacy = { scope.launch { viewModel.resolveLegacyTimer(state, renderedPostCheckInFrame) } },
+                onDismiss = { scope.launch { viewModel.dismissPostCheckInDialog(state, renderedPostCheckInFrame) } })
+        } else if (state.show && state.linkedMetrics.isNotEmpty()) {
             suspend fun finishSubmittedMetrics(neverAskAgain: Boolean) {
                 com.dayforge.domain.service.afterCommittedAction {
-                    if (neverAskAgain) viewModel.setNeverAskAgain(state.habitId, true, state.oneTimePrompt?.eventUuid,
+                    if (neverAskAgain && state.timerStop == null) viewModel.setNeverAskAgain(state.habitId, true, state.oneTimePrompt?.eventUuid,
                         state.timerPrompt, state.preferenceClaim, state.factPrompt, frame = renderedPostCheckInFrame)
                     viewModel.dismissPostCheckInDialog(state, renderedPostCheckInFrame)
                 }
@@ -628,7 +665,7 @@ fun NestedScreen(
                     }
                 },
                 onDismiss = {
-                    try { viewModel.dismissPostCheckInDialog(state, renderedPostCheckInFrame) }
+                    try { viewModel.deferMetricForm(state, renderedPostCheckInFrame) }
                     catch (error: Exception) {
                         if (error is kotlinx.coroutines.CancellationException) throw error
                         Toast.makeText(context, com.dayforge.ui.actionFailureMessage(context, error), Toast.LENGTH_LONG).show()
@@ -639,10 +676,12 @@ fun NestedScreen(
     }
 
     // Goal completion dialog for habits that reached targetCycles
-    if (showGoalDialog) {
+    if (showGoalDialog && goalState?.habitName != null && postCheckInState == null) {
         GoalCompletionDialog(
             busy = goalHabitId in busyHabitIds,
-            habitName = goalHabitName,
+            habitName = goalState.habitName,
+            otherGoals = goalState.otherGoals,
+            onSelectGoal = viewModel::selectGoal,
             progress = goalProgress,
             target = goalTarget,
             onConfirm = { viewModel.confirmGoalCompletion(renderedGoalDialogFrame) },

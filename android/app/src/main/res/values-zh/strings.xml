@@ -1375,6 +1375,13 @@
     <plurals name="count_recovery_retained">
         <item quantity="other">已保留 %1$d 条旧结果。这里无法确认其处理结果，不能从此列表继续或结束。</item>
     </plurals>
-    <string name="settings_count_companion_title">计数陪伴</string>
+    <string name="settings_count_companion_title">计数小熊猫（本设备，仅首页计数）</string>
     <string name="settings_count_companion_summary">在首页记录计数时和保存后，在计数按钮旁显示小熊猫。</string>
+    <string name="followup_other_goals">其他达标习惯（%1$d）</string>
+    <string name="followup_fill_metric">%1$s · 填写指标</string>
+    <string name="followup_metric_count">待处理（%1$d）</string>
+    <string name="followup_timer_goal">%1$s · 处理目标</string>
+    <string name="followup_timer_deliver">%1$s · 完成指标交付</string>
+    <string name="companion_timer_duration">计时已保存 · %1$s</string>
+    <string name="companion_metric_recorded">本条指标已记录</string>
 </resources>

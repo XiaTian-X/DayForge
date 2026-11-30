@@ -6,6 +6,7 @@ import com.dayforge.data.local.entity.TimeLogEntity
 import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.data.local.entity.TimerSegmentEntity
 import com.dayforge.data.local.replicaStageFixture
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -146,6 +147,32 @@ class LegacyWidgetTimerClaimTest : NextCoreRequestFixture() {
         NextReplicaWriteFence(db).acquire(stage.fence)
         rejected { writer().write(timerHabit.id, null, original) { fail("No frozen write") } }
         assertNull(db.timeLogDao().getActiveTimeLog()); assertEquals(0, count("timer_command_outbox"))
+    }
+
+    @Test fun historicalHabitHintRequiresReviewAndNeverAdoptsAnIndependentObservation() = runBlocking<Unit> {
+        legacy()
+        val metric = requireNotNull(db.metricDao().getMetricByUuid(metric.uuid))
+        db.habitMetricLinkDao().insert(com.dayforge.data.local.entity.HabitMetricLinkEntity(habitId = timerHabit.id,
+            habitUuid = timerHabit.uuid, metricId = metric.id, metricUuid = metric.uuid, promptOnComplete = true))
+        val oldHint = requireNotNull(tokens.localFactAccess()).session
+        preferences.addPendingMetricHabit(oldHint, timerHabit.uuid)
+        val logs = metrics()
+        logs.recordValue(metric.id, 4.0, "independent")
+        val replica = ReplicaPresentationRepository(db, tokens, sessions)
+        val pref = HabitPreferenceRepository(db, tokens, sessions, preferences, replica, LegacyWidgetIdentityVerifier(db, tokens, replica))
+        val coordinator = com.dayforge.ui.metrics.LinkedMetricCoordinator(app, preferences, logs, habits(), timerWriter = writer(),
+            habitPreferences = pref)
+        coordinator.showPromptIfNeeded(timerHabit.id, timerHabit.name)
+        val review = requireNotNull(coordinator.postCheckInState.value)
+        assertTrue(requireNotNull(review.timerReview).legacy)
+        assertTrue(review.timerReview.history.single().contains("independent"))
+        assertTrue(review.linkedMetrics.isEmpty()); assertNull(review.timerStop)
+        val queued = db.syncOutboxDao().getAll()
+        coordinator.resolveLegacyTimer(review, null)
+        assertEquals(1, db.metricLogDao().countAll())
+        assertEquals(queued, db.syncOutboxDao().getAll())
+        assertEquals(0, count("timer_metric_stops"))
+        assertTrue(preferences.pendingMetricHabitUuids(oldHint, setOf(timerHabit.uuid)).first().isEmpty())
     }
 
     @Test fun completedGoalKeepsAutomaticMetricPriorityAfterArchiveAndTrackingModeChoice() = runBlocking<Unit> {

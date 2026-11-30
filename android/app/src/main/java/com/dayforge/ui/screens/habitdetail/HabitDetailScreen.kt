@@ -169,6 +169,7 @@ fun HabitDetailScreen(
                     }
                 },
                 actions = {
+                    com.dayforge.ui.companion.QuietCompanion()
                     IconButton(enabled = state.habit != null && !state.readError, onClick = {
                         if (state.habit?.habitType == HabitType.GOAL) {
                             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,

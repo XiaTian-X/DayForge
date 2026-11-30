@@ -347,7 +347,8 @@ class MetricDetailViewModel internal constructor(
      * @param value The numeric value to record
      * @param note Optional note for this record
      */
-    fun recordValue(value: Double, note: String, frame: MetricDetailUiState? = null) {
+    fun recordValue(value: Double, note: String, frame: MetricDetailUiState? = null,
+        onConfirmed: ((String) -> Unit)? = null) {
         val captured = actionFrame(frame) ?: return
         val now = _uiState.value
         if (now.isRecording || now.isMutating || !now.showValueInput || now.metricSaveUnknown) return
@@ -370,7 +371,7 @@ class MetricDetailViewModel internal constructor(
                     independentAttempt = attempt
                     reference = attempt.reference
                     publish(captured) { it.copy(metricSaveReference = reference) }
-                    acceptIndependentSave(captured, metricRepository.executeIndependentValue(attempt))
+                    acceptIndependentSave(captured, metricRepository.executeIndependentValue(attempt), onConfirmed)
                 }
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
@@ -380,7 +381,7 @@ class MetricDetailViewModel internal constructor(
                     catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                     catch (_: Exception) { null }
                     if (resolved is com.dayforge.data.repository.IndependentMetricResolution.Saved)
-                        acceptIndependentSave(captured, resolved.value)
+                        acceptIndependentSave(captured, resolved.value, onConfirmed)
                     else if (resolved is com.dayforge.data.repository.IndependentMetricResolution.Ended)
                         acceptIndependentEnd(captured, resolved.value)
                     else if (resolved is com.dayforge.data.repository.IndependentMetricResolution.Unregistered)
@@ -399,7 +400,8 @@ class MetricDetailViewModel internal constructor(
         }
     }
 
-    private fun acceptIndependentSave(frame: MetricDetailUiState, saved: com.dayforge.data.repository.IndependentMetricSaved) {
+    private fun acceptIndependentSave(frame: MetricDetailUiState, saved: com.dayforge.data.repository.IndependentMetricSaved,
+        onConfirmed: ((String) -> Unit)? = null) {
         check(saved.metricUuid == frame.metric?.uuid) { "METRIC_SAVED_IDENTITY_CHANGED" }
         independentAttempt = null; independentEnded = null
         if (publish(frame) { it.copy(showValueInput = false, valueInputRequest = null,
@@ -407,12 +409,19 @@ class MetricDetailViewModel internal constructor(
                 metricSavedValue = saved.value, metricSavedUnit = saved.unit,
                 metricSavePendingDelivery = saved.reference != null && saved.deliveryAllowed, errorMessage = null) }) {
             independentSaved = saved; deliveryAttempted = null
+            // The original receipt and delivery owner have already been published.
+            // A presentation consumer cannot change their business outcome.
+            if (onConfirmed != null) try { onConfirmed(saved.factUuid) }
+            catch (failure: RuntimeException) {
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                android.util.Log.w("MetricDetail", "Metric confirmation display was unavailable", failure)
+            }
         }
         // The current latest/window is published by the same-snapshot reader. A saved value
         // is not necessarily latest (future/late history), so never replace it with input here.
     }
 
-    fun continueIndependentValue(frame: MetricDetailUiState) {
+    fun continueIndependentValue(frame: MetricDetailUiState, onConfirmed: ((String) -> Unit)? = null) {
         val captured = actionFrame(frame) ?: return
         if (_uiState.value.isRecording || _uiState.value.isMutating) return
         if (!captured.metricSaveUnknown) {
@@ -429,7 +438,7 @@ class MetricDetailViewModel internal constructor(
                         metricRepository.resolveIndependentAttempt(it, continueIfProvenUnexecuted = true)
                     } ?: metricRepository.resolveIndependentValue(reference, continueIfProvenUnexecuted = true)
                 }) {
-                    is com.dayforge.data.repository.IndependentMetricResolution.Saved -> acceptIndependentSave(captured, result.value)
+                    is com.dayforge.data.repository.IndependentMetricResolution.Saved -> acceptIndependentSave(captured, result.value, onConfirmed)
                     is com.dayforge.data.repository.IndependentMetricResolution.Ended -> acceptIndependentEnd(captured, result.value)
                     is com.dayforge.data.repository.IndependentMetricResolution.Unregistered -> releaseUnregistered(captured)
                     is com.dayforge.data.repository.IndependentMetricResolution.Unresolved -> publish(captured) {

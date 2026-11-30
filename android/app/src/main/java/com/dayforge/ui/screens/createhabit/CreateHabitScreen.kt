@@ -63,6 +63,7 @@ fun CreateHabitScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                actions = { com.dayforge.ui.companion.QuietCompanion() },
                 title = { Text(if (parentUuid != null) stringResource(R.string.edit_habit_add_key_result) else stringResource(R.string.create_habit_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {

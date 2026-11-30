@@ -97,9 +97,10 @@ import androidx.room.withTransaction
         com.dayforge.data.local.entity.CountCommandIntentEntity::class,
         com.dayforge.data.local.entity.CountCommandStatusEntity::class,
         com.dayforge.data.local.entity.CountCommandRecoveryRootEntity::class,
-        com.dayforge.data.local.entity.CountCommandNodeEntity::class
+        com.dayforge.data.local.entity.CountCommandNodeEntity::class,
+        com.dayforge.data.local.entity.TimerMetricStopEntity::class
     ],
-    version = 20,
+    version = 21,
     exportSchema = true
 )
 @TypeConverters(HabitTypeConverter::class)
@@ -126,6 +127,8 @@ abstract class HabitDatabase : RoomDatabase() {
     abstract fun nextRequestDao(): NextRequestDao
 
     abstract fun nextStructuralCausalDao(): NextStructuralCausalDao
+
+    abstract fun timerMetricStopDao(): com.dayforge.data.local.dao.TimerMetricStopDao
 
     abstract fun timeLogDao(): TimeLogDao
 
@@ -167,6 +170,7 @@ abstract class HabitDatabase : RoomDatabase() {
                         sql.query("PRAGMA defer_foreign_keys").use { check(it.moveToFirst() && it.getInt(0) == 1) }
                         sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
                         // Keep the new untrusted control alive while every old row invalidation runs.
+                        sql.execSQL("DELETE FROM timer_metric_stops")
                         for (table in CountTrustSchema.BUSINESS_TABLES) sql.execSQL("DELETE FROM `$table`")
                         sql.execSQL("INSERT INTO sync_control(id,suppressOutbox) VALUES(1,0)")
                         sql.query("PRAGMA foreign_key_check").use { check(!it.moveToFirst()) }

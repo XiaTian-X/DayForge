@@ -3,6 +3,10 @@ package com.dayforge.ui
 import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
@@ -20,6 +24,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
+import com.dayforge.data.companion.*
+import com.dayforge.ui.companion.*
 import com.dayforge.data.local.DatabaseEpochValue
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.data.local.PhysicalDatabaseEpochFixture
@@ -81,6 +87,10 @@ class CountButtonCommandPhysicalTest {
     private var nested: NestedViewModel? = null
     private lateinit var habit: HabitEntity
     private var originalZone: TimeZone? = null
+    private var trialFiles: java.io.File? = null
+    private val activePage = mutableStateOf("habits")
+    private var display: CompanionDisplayModel? = null
+    private var inspected: DatabaseObjectSelection? = null
     private val frames: StateFlow<DatabaseEpochValue<Map<String, CountButtonModel>>?> get() =
         dashboard?.countButtonFrame ?: requireNotNull(nested).countButtonFrame
 
@@ -103,7 +113,10 @@ class CountButtonCommandPhysicalTest {
                 }
                 withTimeout(5_000) { job.join() }
             }
-        } finally { originalZone?.let(TimeZone::setDefault) }
+        } finally {
+            originalZone?.let(TimeZone::setDefault)
+            trialFiles?.let { assertTrue(it.deleteRecursively()) }
+        }
     }
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     private suspend fun open(child: Boolean) {
@@ -130,8 +143,17 @@ class CountButtonCommandPhysicalTest {
         activity = ActivityScenario.launch(ComponentActivity::class.java).also { scenario -> scenario.onActivity { screen ->
             screen.setContent { MaterialTheme {
                 val size = WindowSizeClass.calculateFromSize(DpSize(400.dp, 800.dp))
-                if (child) NestedScreen(requireNotNull(nested), size, {})
-                else DashboardScreen(requireNotNull(dashboard), size, {}, {}, {}, {})
+                val surface: @Composable () -> Unit = {
+                    if (child) NestedScreen(requireNotNull(nested), size, {}, onHabitSelection = { inspected = it })
+                    else DashboardScreen(requireNotNull(dashboard), size, {}, {}, {}, {})
+                }
+                val companion = display
+                if (companion == null) surface() else {
+                    val page = activePage.value
+                    CompanionHost(companion, page, screen, { activePage.value == page }, Modifier.fillMaxSize()) {
+                        if (page == if (child) "goals" else "habits") surface() else QuietCompanion()
+                    }
+                }
             } }
         } }
         selection()
@@ -359,6 +381,112 @@ class CountButtonCommandPhysicalTest {
         }
         assertEquals(entry.reference, requireNotNull(followUp).reference)
         assertEquals(original, originalBusinessRows())
+    }
+
+    private suspend fun openCompanion(child: Boolean) {
+        epochs.sessions.exclusive { epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()) }
+        val directory = java.nio.file.Files.createTempDirectory(context.noBackupFilesDir.toPath(), "companion-touch-").toFile()
+        trialFiles = directory
+        val library = CompanionLibrary(directory, epochs.tokens, epochs.sessions) { _, _ -> error("No provider for builtin art") }
+        display = withContext(Dispatchers.Main.immediate) {
+            CompanionDisplayModel(epochs.tokens, library).also { models.put("companion", it) }
+        }
+        withTimeout(15_000) { requireNotNull(display).display.first { it?.legacyAllowed == true } }
+        activePage.value = if (child) "goals" else "habits"
+        open(child)
+    }
+
+    private suspend fun choose(mode: CompanionMode) {
+        val model = requireNotNull(display)
+        val access = requireNotNull(model.display.value?.access)
+        model.library.apply(access, model.library.catalog(access).generation, null, null, mode)
+        withTimeout(15_000) { model.display.first { it?.mode == mode } }
+        compose.waitForIdle()
+    }
+
+    private fun waitForTag(tag: String) {
+        compose.waitUntil(15_000) { compose.onAllNodesWithTag(tag, useUnmergedTree = true)
+            .fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1 }
+    }
+
+    private suspend fun pressAndSave(previous: String? = null): CountButtonModel {
+        val button = compose.onNode(hasText(context.getString(R.string.action_check_in)) and hasClickAction())
+        button.assertIsEnabled().performTouchInput { click(center) }
+        val model = withTimeout(45_000) { frames.first {
+            val candidate = it?.value?.get(habit.uuid)
+            candidate?.kind == CountButtonModel.Kind.SAVED_ADD && candidate.commandId != previous
+        } }!!.value.getValue(habit.uuid)
+        withTimeout(45_000) { counts.busyHabitIds.first { habit.id !in it } }
+        return model
+    }
+
+    @Test(timeout = 150_000) fun accountModesOverrideTheEnabledLegacySwitchAndKeepTheSameRealCountButton() = runBlocking<Unit> {
+        val prior = preferences.countCompanionEnabled.first()
+        try {
+            preferences.setCountCompanionEnabled(true)
+            openCompanion(child = false)
+            val legacy = pressAndSave()
+            waitForTag("count-companion-saved")
+            compose.onNodeWithTag("companion-character").assertDoesNotExist()
+            choose(CompanionMode.COMPACT)
+            compose.onNodeWithTag("count-companion-saved").assertDoesNotExist()
+            compose.onNodeWithTag("companion-character").assertDoesNotExist()
+            val compact = pressAndSave(legacy.commandId)
+            choose(CompanionMode.FULL)
+            waitForTag("companion-character")
+            val full = pressAndSave(compact.commandId)
+            choose(CompanionMode.OFF)
+            compose.onNodeWithTag("companion-character").assertDoesNotExist()
+            compose.onNodeWithTag("count-companion-saved").assertDoesNotExist()
+            pressAndSave(full.commandId)
+            assertNative(4, 4)
+        } finally { preferences.setCountCompanionEnabled(prior) }
+    }
+
+    @Test(timeout = 150_000) fun dragAndSingleTapPlacementOverTheActualCountButtonCannotWriteOrNavigate() = runBlocking<Unit> {
+        openCompanion(child = false)
+        choose(CompanionMode.FULL)
+        waitForTag("companion-character")
+        val character = compose.onNodeWithTag("companion-character")
+        val button = compose.onNode(hasText(context.getString(R.string.action_check_in)) and hasClickAction())
+        val target = button.fetchSemanticsNode().boundsInRoot.center
+        val root = compose.onRoot()
+        val offset = root.fetchSemanticsNode().boundsInRoot.topLeft
+        val start = character.fetchSemanticsNode().boundsInRoot.center
+        assertFalse(character.fetchSemanticsNode().boundsInRoot.overlaps(button.fetchSemanticsNode().boundsInRoot))
+        root.performTouchInput { swipe(start - offset, target - offset, durationMillis = 480) }
+        assertNative(0, 0)
+        character.performClick()
+        compose.onNodeWithText(context.getString(R.string.companion_place)).assertIsDisplayed()
+        root.performTouchInput { click(target - offset) }
+        compose.onNodeWithText(context.getString(R.string.companion_place)).assertDoesNotExist()
+        assertNative(0, 0)
+        val original = pressAndSave()
+        compose.runOnIdle { activePage.value = "profile" }
+        waitForTag("companion-quiet")
+        compose.onNodeWithTag("companion-character").assertDoesNotExist()
+        compose.runOnIdle { activePage.value = "habits" }
+        waitForTag("companion-character")
+        compose.onNodeWithTag("companion-bubble", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(original.commandId, frames.value?.value?.get(habit.uuid)?.commandId)
+        assertNative(1, 1)
+    }
+
+    @Test(timeout = 150_000) fun collapsedGoalStillNamesTheFailedChildAndInspectsTheOriginalSelection() = runBlocking<Unit> {
+        openCompanion(child = true)
+        choose(CompanionMode.FULL)
+        waitForTag("companion-character")
+        readFault.arm(CountCompanionReadFault.At.PROGRESS)
+        compose.onNodeWithText(context.getString(R.string.action_check_in)).assertIsEnabled().performTouchInput { click(center) }
+        withTimeout(45_000) { readFault.failedCommand.await() }
+        withTimeout(45_000) { counts.busyHabitIds.first { habit.id !in it } }
+        compose.onNodeWithContentDescription(context.getString(R.string.content_description_collapse)).performClick()
+        compose.onNodeWithText(habit.name).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.companion_problems, 1)).performClick()
+        val item = "${habit.name} · ${context.getString(R.string.companion_refresh)} · ${context.getString(R.string.companion_inspect)}"
+        compose.onNodeWithText(item).assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(habit.uuid, inspected?.uuid) }
+        assertNative(1, 1)
     }
 
     @Test(timeout = 150_000) fun originalVisibleCallbackAfterCredentialReplacementCannotCreateOrDeliverACommand() = runBlocking<Unit> {

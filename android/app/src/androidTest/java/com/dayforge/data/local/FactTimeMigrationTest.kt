@@ -155,7 +155,7 @@ class FactTimeMigrationTest {
         }
         val db = open() // Production path chains every migration and validates the final schema.
         val rows = db.completionDao().getAllCompletionsOnce().associateBy { it.uuid }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        assertCurrentHabitSchema(db.openHelper.writableDatabase)
         assertEquals("Asia/Shanghai", rows.getValue(uuids[0]).recordedTimezone)
         assertEquals("2026-09-12", rows.getValue(uuids[0]).recordedLocalDate)
         assertEquals("America/New_York", rows.getValue(uuids[1]).recordedTimezone)
@@ -337,7 +337,7 @@ class FactTimeMigrationTest {
             raw.execSQL("DROP TRIGGER reject_metric_backfill")
         }
         val retried = open()
-        assertEquals(20, retried.openHelper.writableDatabase.version)
+        assertCurrentHabitSchema(retried.openHelper.writableDatabase)
         assertEquals(originalQueue, queueSnapshot(retried.openHelper.readableDatabase))
         assertEquals("Asia/Shanghai", retried.completionDao().getCompletionByUuid("completion")!!.recordedTimezone)
         assertEquals("America/Los_Angeles", retried.metricLogDao().getById(1)!!.recordedTimezone)
@@ -436,7 +436,7 @@ class FactTimeMigrationTest {
             }
         }
         TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
-        assertEquals(20, open().openHelper.writableDatabase.version)
+        assertCurrentHabitSchema(open().openHelper.writableDatabase)
         room!!.close()
         TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"))
         val db = open()

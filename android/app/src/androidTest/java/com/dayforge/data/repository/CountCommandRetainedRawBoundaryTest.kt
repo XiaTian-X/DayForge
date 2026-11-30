@@ -78,7 +78,7 @@ class CountCommandRetainedRawBoundaryTest : CountCommandRetainedFixture() {
         assertNotNull(runCatching { database.withTransaction {
             CountCommandRecoveryInventory(database, tokens).pendingInTransaction(requireNotNull(tokens.localSyncAccess()))
         } }.exceptionOrNull())
-        assertNotNull(runCatching { NextReplicaV19StorageView.project(damaged) }.exceptionOrNull())
+        assertNotNull(runCatching { projectCountFixtureToV19(damaged) }.exceptionOrNull())
         assertEquals(damaged.contents, raw(database).contents); assertEquals(damaged.hash, raw(database).hash)
     }
     @Test(timeout = 150_000) fun alteredOldPartitionStillHasRawEvidenceButCannotBecomeCurrentBusinessProof() = runBlocking<Unit> {
@@ -91,7 +91,7 @@ class CountCommandRetainedRawBoundaryTest : CountCommandRetainedFixture() {
         assertNotNull(runCatching { database.withTransaction {
             CountCommandRecoveryInventory(database, tokens).pendingInTransaction(requireNotNull(tokens.localSyncAccess()))
         } }.exceptionOrNull())
-        assertNull(NextReplicaV19StorageView.project(damaged)) // A valid B envelope never strips the bad old partition to19.
+        assertNull(projectCountFixtureToV19(damaged)) // A valid B envelope never strips the bad old partition to19.
         assertEquals(damaged.contents, raw(database).contents)
     }
     @Test(timeout = 150_000) fun missingRetainedCatalogNodeRemainsVisibleInRawAndFailsTrustedProofBoundary() = runBlocking<Unit> {

@@ -55,7 +55,7 @@ internal class NextReplicaRecoveryReader(private val database: HabitDatabase, pr
         }
         return run {
             val sql = database.openHelper.writableDatabase
-            require(sql.version == com.dayforge.data.local.CountCommandV20Schema.VERSION) { "SYNC_REPLICA_RECOVERY_SCHEMA_REVIEW_REQUIRED" }
+            require(sql.version == 21) { "SYNC_REPLICA_RECOVERY_SCHEMA_REVIEW_REQUIRED" }
             val tables = sql.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").use { c ->
                 buildSet { while (c.moveToNext()) {
                     require(c.getType(0) == Cursor.FIELD_TYPE_STRING)
@@ -97,7 +97,8 @@ internal class NextReplicaRecoveryReader(private val database: HabitDatabase, pr
                 NOT EXISTS(SELECT 1 FROM next_abandoned_requests x WHERE x.kind=r.kind AND x.requestId=r.requestId)"""))
             review(ReplicaRecoveryReview.CONFLICT, count("SELECT COUNT(*) FROM sync_conflicts WHERE status='unresolved'"))
             review(ReplicaRecoveryReview.UNFINISHED_TIMER, count("SELECT COUNT(*) FROM timelogs WHERE endTime IS NULL"))
-            review(ReplicaRecoveryReview.METRIC_DRAFT, count("SELECT COUNT(*) FROM completion_metric_prompts WHERE state='pending'"))
+            review(ReplicaRecoveryReview.METRIC_DRAFT, count("SELECT COUNT(*) FROM completion_metric_prompts WHERE state='pending'") +
+                count("SELECT COUNT(*) FROM timer_metric_stops WHERE goalStage='pending' OR metricStage IN ('pending','saved')"))
             // Finished import receipts still need full dependency review during the NEXT preview.
             // Counting them is not a claim that every receipt is an unsent operation.
             review(ReplicaRecoveryReview.CONFIGURATION_JOURNAL, rows.getValue("next_config_imports"))
@@ -117,6 +118,6 @@ internal class NextReplicaRecoveryReader(private val database: HabitDatabase, pr
     companion object {
         // Exhaustive current Room inventory. Unknown future collections require explicit review.
         internal val BUSINESS_TABLES = com.dayforge.data.local.CountTrustSchema.BUSINESS_TABLES
-        internal val TABLES = BUSINESS_TABLES + com.dayforge.data.local.CountCommandV20Schema.currentLocalTables
+        internal val TABLES = BUSINESS_TABLES + com.dayforge.data.local.CountCommandV20Schema.currentLocalTables + com.dayforge.data.local.TimerMetricStopMigration.TABLE
     }
 }

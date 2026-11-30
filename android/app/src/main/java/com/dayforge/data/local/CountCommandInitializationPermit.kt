@@ -8,6 +8,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  */
 internal sealed interface CountCommandInitializationPermit {
     enum class Source { NEW_DATABASE, MIGRATION_19_20, AUTHORIZED_CLEAR_REPLACE }
+    val targetVersion: Int
     fun begin(database: SupportSQLiteDatabase): Source
     fun previousSchema(): List<List<String?>>?
     fun previousContents(): String?

@@ -318,14 +318,14 @@ class TimerWidget : GlanceAppWidget() {
             // Check completion
             val isCompleted = accumulatedSeconds >= targetSeconds
 
-            // Check if this habit is in the pending metric set (stored in DataStore)
-            // This is more reliable than calculating from database, especially when
-            // app is in background or when multiple habits share the same metric.
-            val preferencesManager = com.dayforge.di.WidgetEntryPoint.from(appContext).preferencesManager()
+            val entry = com.dayforge.di.WidgetEntryPoint.from(appContext)
             val pendingHabits = publication.session?.let { session ->
-                preferencesManager.pendingMetricHabitUuids(session, setOf(habit.uuid)).first()
+                entry.preferencesManager().pendingMetricHabitUuids(session, setOf(habit.uuid)).first()
             }.orEmpty()
-            val showMetricPrompt = isCompleted && habit.uuid in pendingHabits
+            // The typed renderer already owns the account lock through publication.
+            val timerStops = if (snapshot != null) entry.timerWriter().pendingMetricStopsWhileAccountLocked(habit.id)
+                else entry.timerWriter().pendingMetricStops(habit.id)
+            val showMetricPrompt = timerStops.any { !it.goalPending } || (isCompleted && habit.uuid in pendingHabits)
 
             // Calculate remaining seconds for countdown mode
             val remainingSeconds = policy.remaining(activeTimer, accumulatedFromCompleted, elapsedSeconds)

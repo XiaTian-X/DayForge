@@ -1,0 +1,23 @@
+<resources>
+    <string name="companion_recording">Saving…</string>
+    <string name="companion_confirmed">Saved on this device</string>
+    <string name="companion_removed">Undone</string>
+    <string name="companion_no_change">No new entry</string>
+    <string name="companion_verify">Save status needs checking</string>
+    <string name="companion_refresh">Saved. Progress could not be refreshed.</string>
+    <string name="companion_focusing">Timer running</string>
+    <string name="companion_resting">Timer paused</string>
+    <string name="companion_abandoned">Session discarded</string>
+    <string name="companion_move">Move companion</string>
+    <string name="companion_place">Tap an open spot</string>
+    <string name="companion_left">Place on the left</string>
+    <string name="companion_right">Place on the right</string>
+    <string name="companion_inspect">View record</string>
+    <string name="companion_problems">Review (%1$d)</string>
+    <string name="companion_check_saved">All written down!</string>
+    <string name="companion_count_saved">One more in the notebook.</string>
+    <string name="companion_time_saved">That session is in the book.</string>
+    <string name="companion_working">Got it!</string>
+    <string name="companion_minutes_saved">%1$d min saved</string>
+    <string name="companion_goal_days">%1$d qualifying days</string>
+</resources>

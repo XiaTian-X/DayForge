@@ -85,7 +85,6 @@ class TimerService : Service() {
     @Inject internal lateinit var databaseHost: com.dayforge.data.local.DatabaseRuntimeHost
     private val timeLogDao get() = databaseHost.boundGraph().timeLogDao
     private val habitDao get() = databaseHost.boundGraph().habitDao
-    private val habitMetricLinkDao get() = databaseHost.boundGraph().habitMetricLinkDao
 
     @Inject
     lateinit var preferencesManager: PreferencesManager
@@ -266,7 +265,7 @@ class TimerService : Service() {
                         ACTION_START -> handleStart(intent)
                         ACTION_PAUSE -> handlePause(expectedHabitId)
                         ACTION_RESUME -> handleResume(expectedHabitId)
-                        ACTION_STOP -> handleStop(expectedHabitId)
+                        ACTION_STOP -> handleStop(expectedHabitId, com.dayforge.domain.model.TimerStopOrigin.read(intent))
                         ACTION_DISCARD -> handleDiscard(expectedHabitId)
                         null -> { pendingPreparationRecovery = false; recoverPersistedTimer() }
                         else -> stopIfNoPersistedTimer()
@@ -389,7 +388,7 @@ class TimerService : Service() {
                 actionLegacyWidget = capturedLegacy
                 runCatching {
                     timerWriter.requireAction(capturedHabitId, capturedAuthority, capturedLegacy)
-                    handleStop(capturedHabitId.takeIf { it > 0 })
+                    handleStop(capturedHabitId.takeIf { it > 0 }, com.dayforge.domain.model.TimerStopOrigin.AUTOMATIC)
                 }
                     .onFailure { if (it is CancellationException) throw it; Log.e(TAG, "Automatic timer stop failed", it); stopServiceAndClearNotification() }
                 }
@@ -701,7 +700,7 @@ class TimerService : Service() {
         } else {
             maxOf(System.currentTimeMillis(), (log.timerLastCommandAt ?: log.startTime) + 1)
         }
-        timerWriter.write(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(
+        timerWriter.writeServiceTerminal(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget, transition = com.dayforge.data.repository.TimerTransition.Stop(
             id = log.id,
             endTime = endTime,
             durationSeconds = durationSeconds,
@@ -717,7 +716,7 @@ class TimerService : Service() {
                 activeElapsedMillis = durationSeconds * 1_000L
             ),
             wasPaused = log.isPaused
-        )) }
+        ))
     }
 
     private suspend fun cancelInterruptedTimer(log: TimeLogEntity, legacySwitchTarget: LegacyWidgetTimerClaim? = null) {
@@ -725,7 +724,7 @@ class TimerService : Service() {
             System.currentTimeMillis(),
             (log.timerLastCommandAt ?: log.startTime) + 1
         )
-        timerWriter.write(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Cancel(
+        timerWriter.writeServiceTerminal(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget, transition = com.dayforge.data.repository.TimerTransition.Cancel(
             log,
             timerCommand(
                 log.uuid,
@@ -734,7 +733,7 @@ class TimerService : Service() {
                 commandAt,
                 log.timerControlGeneration
             )
-        )) }
+        ))
     }
 
     private fun nextCommandTime(): Long {
@@ -852,7 +851,7 @@ class TimerService : Service() {
         updateNotification()
     }
 
-    private suspend fun handleStop(expectedHabitId: Long?) {
+    private suspend fun handleStop(expectedHabitId: Long?, origin: com.dayforge.domain.model.TimerStopOrigin) {
         if (!ensureRestoredState(expectedHabitId)) {
             stopIfNoPersistedTimer()
             return
@@ -922,7 +921,7 @@ class TimerService : Service() {
 
             val sessionUuid = requireNotNull(timerSessionUuid)
             val sequence = nextCommandSequence
-            timerWriter.write(habitId, actionAuthority, actionLegacyWidget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(
+            timerWriter.writeServiceTerminal(habitId, actionAuthority, actionLegacyWidget, stopOrigin = origin, transition = com.dayforge.data.repository.TimerTransition.Stop(
                 id = logIdToStop,
                 endTime = endTime,
                 durationSeconds = durationSeconds,
@@ -934,30 +933,18 @@ class TimerService : Service() {
                     activeElapsedMillis = activeElapsedMillis
                 ),
                 wasPaused = isPaused
-            )) }
+            ))
             nextCommandSequence = sequence + 1
+            val stopLegacy = if (actionAuthority == null) timerWriter.metricStop(stoppedHabitId, sessionUuid)?.legacy else null
             timerWriter.publishCompletion(stoppedHabitId, actionAuthority, actionLegacyWidget) { habit, progress ->
             autoSyncCoordinator.enqueueNow()
-
-            // Check if this habit has linked metrics with promptOnComplete=true
-            // If so, add to pending metric habits set
-            if (stoppedHabitId != 0L) {
-                val links = habitMetricLinkDao.getLinksByHabitSync(stoppedHabitId)
-                if (links.any { it.promptOnComplete }) {
-                    Log.d(TAG, "Habit $stoppedHabitId has prompt metrics, adding to pending set")
-                    val currentHabit = requireNotNull(habit)
-                    val preferenceSession = actionAuthority?.session() ?: actionLegacyWidget?.identity?.session()
-                        ?: requireNotNull(tokenManager.localFactAccess()).session
-                    preferencesManager.addPendingMetricHabit(preferenceSession, currentHabit.uuid)
-                }
-            }
 
             // Check for goal reached (TARGET-08, TARGET-13)
             // TIMER habits use timelogs for progress calculation
             // Only count days where duration target was met
             if (stoppedHabitId != 0L) {
                 if (habit?.targetCycles != null && progress != null) {
-                    if (progress >= habit.targetCycles) {
+                    if (progress >= habit.targetCycles && (actionAuthority != null || stopLegacy != null)) {
                         startActivity(
                             GoalCompletionActivity.createIntent(
                                 this@TimerService,
@@ -965,7 +952,8 @@ class TimerService : Service() {
                                 habit.name,
                                 progress,
                                 habit.targetCycles,
-                                legacyIdentity = actionLegacyWidget?.identity,
+                                timerOrigin = origin, stopSessionUuid = sessionUuid,
+                                legacyIdentity = if (actionAuthority == null) stopLegacy else null,
                                 timerCompletion = actionAuthority?.let {
                                     com.dayforge.data.repository.TimerCompletionFollowUpClaim.displayed(habit, it)
                                 }
@@ -1011,7 +999,7 @@ class TimerService : Service() {
                     System.currentTimeMillis(),
                     (logToDelete.timerLastCommandAt ?: logToDelete.startTime) + 1
                 )
-                timerWriter.write(habitId, actionAuthority, actionLegacyWidget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Cancel(
+                timerWriter.writeServiceTerminal(habitId, actionAuthority, actionLegacyWidget, transition = com.dayforge.data.repository.TimerTransition.Cancel(
                     logToDelete,
                     timerCommand(
                         logToDelete.uuid,
@@ -1020,7 +1008,7 @@ class TimerService : Service() {
                         commandAt,
                         logToDelete.timerControlGeneration
                     )
-                )) }
+                ))
             }
             autoSyncCoordinator.enqueueNow()
         }

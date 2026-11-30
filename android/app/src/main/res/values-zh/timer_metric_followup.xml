@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="timer_metrics_saved_message">这次计时的指标已保存，可以完成后续处理。</string>
+    <string name="timer_metrics_historical_message">旧版提醒没有记录计时会话。请核对下列近期记录，或前往指标详情查看完整历史，再决定是否清除提醒。</string>
+    <string name="timer_metrics_no_history">当前关联指标没有近期记录。</string>
+    <string name="timer_metrics_finish_time">完成已保存指标的后续处理 · %1$s</string>
+    <string name="timer_metrics_fill_time">填写指标 · %1$s</string>
+    <string name="timer_metrics_finish">完成后续处理</string>
+    <string name="timer_metrics_review_done">已核对历史，清除旧提醒</string>
+</resources>
