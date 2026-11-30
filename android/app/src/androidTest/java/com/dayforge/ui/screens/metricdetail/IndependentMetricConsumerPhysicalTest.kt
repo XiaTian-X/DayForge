@@ -97,10 +97,13 @@ class IndependentMetricConsumerPhysicalTest {
         val metric = seed()
         val originalSave = CompletableDeferred<com.dayforge.data.repository.IndependentMetricSaved>()
         val acknowledge = CompletableDeferred<Unit>()
+        val deliveryResult = CompletableDeferred<Result<Unit>>()
         delivery = MetricValueDelivery { host, selection, saved, isCurrent ->
             check(originalSave.complete(saved))
             acknowledge.await()
-            RepositoryMetricValueDelivery.deliver(host, selection, saved, isCurrent)
+            val result = runCatching { RepositoryMetricValueDelivery.deliver(host, selection, saved, isCurrent) }
+            deliveryResult.complete(result)
+            result.getOrThrow()
         }
         epochs.current { graph ->
             graph.metricRepository.recordValue(metric.id, 24.0, "later observation", System.currentTimeMillis() + 86_400_000L,
@@ -115,6 +118,7 @@ class IndependentMetricConsumerPhysicalTest {
         val deadline = android.os.SystemClock.uptimeMillis() + 45_000L
         fun remaining() = (deadline - android.os.SystemClock.uptimeMillis()).coerceAtLeast(1L)
         val pending = app.getString(R.string.independent_metric_pending_delivery)
+        val recorded = app.getString(R.string.companion_metric_recorded)
         try {
             compose.waitUntil(remaining()) { originalSave.isCompleted && compose.onAllNodesWithText(pending).fetchSemanticsNodes().size == 1 }
             val frame = model.uiState.value
@@ -123,16 +127,24 @@ class IndependentMetricConsumerPhysicalTest {
             assertEquals(requireNotNull(saved.reference), frame.metricSaveReference)
             assertEquals(metric.uuid, saved.metricUuid)
             assertEquals(12.5, saved.value, 0.0)
+            compose.waitUntil(remaining()) { visit.current?.phase == com.dayforge.ui.companion.CompanionPhase.SAVED }
+            // The pending notice still owns this label. Its time onscreen cannot consume
+            // the following confirmation's accessibility timeout.
+            compose.mainClock.advanceTimeBy(2_000L)
+            compose.onNodeWithText(pending).assertExists()
+            compose.onNodeWithText(recorded).assertDoesNotExist()
+            compose.runOnIdle { assertEquals(metric.uuid, visit.current?.selection?.uuid) }
         } finally { acknowledge.complete(Unit) }
-        val recorded = app.getString(R.string.companion_metric_recorded)
+        compose.waitUntil(remaining()) { deliveryResult.isCompleted }
+        deliveryResult.await().getOrThrow()
         compose.waitUntil(remaining()) {
             val frame = model.uiState.value
-            frame.metricSaved && !frame.metricSavePendingDelivery && frame.metricSaveReference == null &&
-                visit.current?.phase == com.dayforge.ui.companion.CompanionPhase.SAVED &&
-                compose.onAllNodesWithText(recorded).fetchSemanticsNodes().size == 1
+            frame.metricSaved && !frame.metricSavePendingDelivery && frame.metricSaveReference == null
         }
-        compose.onNodeWithText(recorded).assertExists()
+        compose.waitUntil(remaining()) { compose.onAllNodesWithText(recorded).fetchSemanticsNodes().size == 1 }
+        compose.onNodeWithText(recorded).performScrollTo().assertIsDisplayed()
         compose.runOnIdle {
+            assertEquals(com.dayforge.ui.companion.CompanionPhase.SAVED, visit.current?.phase)
             assertEquals(metric.uuid, visit.current?.selection?.uuid)
             assertEquals(12.5, requireNotNull(model.uiState.value.metricSavedValue), 0.0)
             assertEquals(24.0, requireNotNull(model.uiState.value.latestValue), 0.0)
