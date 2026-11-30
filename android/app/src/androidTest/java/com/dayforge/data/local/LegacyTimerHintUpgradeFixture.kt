@@ -95,19 +95,19 @@ abstract class LegacyTimerHintUpgradeFixture : CountCommandMigrationFixture() {
                 (id,name,description,habitType,iconResId,colorHex,schedule,targetValue,isCountdown,isActive,
                  uuid,failMode,activityRate,activityRateUpdatedAt,createdAt,updatedAt)
                 VALUES(?,?,'','TIMER',1,'#123456','{"type":"daily"}',1,0,1,?,'STRICT',100,?,?,?)""",
-                arrayOf(habit, name, id(habit.toInt()), first, first, first))
+                arrayOf<Any>(habit, name, id(habit.toInt()), first, first, first))
         }
         val metrics = listOf(201 to historyMetricName, 202 to "Tempo", 203 to "Unlinked score")
         for ((metric, name) in metrics) {
             sql.execSQL("""INSERT INTO metrics
                 (id,name,description,unit,decimalPlaces,aggregationType,iconResId,colorHex,isActive,uuid,createdAt,updatedAt)
                 VALUES(?,?,'','points',1,'average',1,'#123456',1,?,?,?)""",
-                arrayOf(metric, name, id(metric), first, first))
+                arrayOf<Any>(metric, name, id(metric), first, first))
         }
         for ((habit, metric) in listOf(101 to 201, 102 to 202)) {
             sql.execSQL("""INSERT INTO habit_metric_links
                 (habitId,habitUuid,metricId,metricUuid,coefficient,showInHabitDetail,promptOnComplete,isActive,uuid,createdAt,updatedAt)
-                VALUES(?,?,?,?,1,1,1,1,?,?,?)""", arrayOf(habit, id(habit), metric, id(metric), id(habit + 200), first, first))
+                VALUES(?,?,?,?,1,1,1,1,?,?,?)""", arrayOf<Any>(habit, id(habit), metric, id(metric), id(habit + 200), first, first))
         }
         // Reconstruct the v20 persisted terminal shape, including the two original commands,
         // segment and UTC day allocation. Neither old timer has a per-Stop observation receipt.
@@ -118,24 +118,24 @@ abstract class LegacyTimerHintUpgradeFixture : CountCommandMigrationFixture() {
             sql.execSQL("""INSERT INTO timelogs
                 (habitId,startTime,endTime,durationSeconds,isPaused,accumulatedPauseMillis,timerNextCommandSequence,
                  timerControlGeneration,timerLastCommandAt,timerTimezone,timerActiveElapsedMillis,date,uuid,createdAt,updatedAt)
-                VALUES(?,?,?,60,0,0,3,1,?,'UTC',60000,?,?,?,?)""", arrayOf(habit, start, end, end, midnight, session, start, end))
+                VALUES(?,?,?,60,0,0,3,1,?,'UTC',60000,?,?,?,?)""", arrayOf<Any>(habit, start, end, end, midnight, session, start, end))
             sql.execSQL("INSERT INTO timer_segments(sessionUuid,sequence,startedAt,endedAt) VALUES(?,1,?,?)",
-                arrayOf(session, start, end))
+                arrayOf<Any>(session, start, end))
             sql.execSQL("""INSERT INTO timelog_day_allocations(sessionUuid,habitId,localDate,localDateEpoch,timezone,durationMillis)
-                VALUES(?,?,?,?,'UTC',60000)""", arrayOf(session, habit, day.toString(), midnight))
+                VALUES(?,?,?,?,'UTC',60000)""", arrayOf<Any>(session, habit, day.toString(), midnight))
             sql.execSQL("""INSERT INTO timer_command_outbox
                 (commandId,sessionUuid,sequence,commandType,occurredAt,expectedControlGeneration,activityUuid,timezone,attemptCount,createdAt)
-                VALUES(?,?,1,'start',?,0,?,'UTC',0,?)""", arrayOf(id(sequenceBase + 1), session, start, id(habit), start))
+                VALUES(?,?,1,'start',?,0,?,'UTC',0,?)""", arrayOf<Any>(id(sequenceBase + 1), session, start, id(habit), start))
             sql.execSQL("""INSERT INTO timer_command_outbox
                 (commandId,sessionUuid,sequence,commandType,occurredAt,expectedControlGeneration,activeElapsedMillis,attemptCount,createdAt)
-                VALUES(?,?,2,'stop',?,1,60000,0,?)""", arrayOf(id(sequenceBase + 2), session, end, end))
+                VALUES(?,?,2,'stop',?,1,60000,0,?)""", arrayOf<Any>(id(sequenceBase + 2), session, end, end))
         }
         for ((metric, note) in listOf(201 to historyNote, 203 to unrelatedNote)) {
             val at = first + 900_000L
             sql.execSQL("""INSERT INTO metric_logs
                 (metricId,date,value,unit,note,uuid,createdAt,updatedAt,recordedTimezone,recordedLocalDate,timeMetadataSource)
                 VALUES(?,?,7.5,'points',?,?,?,?,'UTC',?,'captured')""",
-                arrayOf(metric, at, note, id(metric + 400), at, at, day.toString()))
+                arrayOf<Any>(metric, at, note, id(metric + 400), at, at, day.toString()))
         }
         // The real v20 sync triggers produced both original metric operations.
         sql.query("SELECT entityUuid FROM sync_outbox WHERE recordType='metric_log' ORDER BY entityUuid").use { cursor ->
