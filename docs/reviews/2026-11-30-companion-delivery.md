@@ -129,3 +129,9 @@ Mi 6 候选 `70e451ea` 运行 `08c0ee5fefbc42b5b9d5c8d1c79535e5`。使用同源�
 在完整档实际拖动期间，窗口收到 53 个有期限的帧，1 个超过应用期限（42.15 毫秒，对应期限 20.67 毫秒），全窗丢回调 0。按拖动标记和测试包进程查 Perfetto，53 个目标 surface 帧均为 Late Present，其中 1 个标为 App Deadline Missed，52 个标为 Buffer Stuffing。两种计数的观察层次不同，不能据此宣布其余 52 帧都按时上屏。终帧原图已核对角色、气泡、系统栏及底部导航的位置。
 
 原 XML SHA-256 为 `b37a9126f488eb4820f444fdc90a9e16b6db2773f94bec8ce12d248b8bdee41c`，Perfetto 轨迹为 `aa8896200042a817f43f294a08f6368618fb6863517e600fa4657ddf2019b380`。完整数据在 `df-160-companion-mi6/android/app/build/reports/dayforge-device/08c0ee5fefbc42b5b9d5c8d1c79535e5/`，含两包摘要、四份 observation、实际窗口截图、原 trace 和 `drag-frames.csv`。后续优化单列真实本机回执首次可见时间，保留这组原终点作为对照。
+
+## 相邻存储和历史版本回归
+
+R1 在 `70e451ea` 完成 27 个完整类 124/124 项，覆盖历代 Room 迁移、旧 COUNT 签名锚点和原账本接续。run `52b697bea2074359bc0b5f5126874f0a` 的 XML 用时 667.032 秒，SHA-256 `3576cee95d97cc5d9be2512bc6542bc83302cd0b161413fb594b51e8f4622d44`。运行使用同一台 Mi 6，零失败、错误和跳过，保留原 45 分钟设备容量。
+
+增加旧提醒具名入口后，`70e451ea` 也以通过 29 项门禁的同一 APK 完成两项专用复验。跨进程运行 `88780e5e-075c-4204-a796-f52546efec9d` 的 PID 依次为 31714、31774，双阶段成功且清理完成，合计 54.734 秒。真实已绑定 v20 源再次通过覆盖升级，前后摘要均为 `2512929960f31ac60c61bbe0eb62396cc593072c98394b2d30e923ffcdc1d78d`。两套原件分别在同一设备工作树 reports/dayforge-device 下的 `88780e5e075c4204a796f52546efec9d/` 和 `bound-count-v20-v21-70e451ea-20261201-0143/`。
