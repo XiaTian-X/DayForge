@@ -72,6 +72,14 @@ trace_processor query -f docs/testing/companion-drag-frames.sql "$RUN_DIR/compar
 
 自动筛选用例专门控制一次 Compose 帧，让生产筛选先收到真实 CHECK 结果，构造原卡来不及展示的竞态。计时和人眼体验分别取自然时序的原窗旅程与真人观察。完整类样本取自 `78d6c2e97e8843508b2455e81340b99a`、`a389925dce4c410a93a1e9d1ffe5f508`、`a9bf9558091f4790a67ecea2388ad43d` 与 `5db2a2f502f745c7b41dc39aa77ca52f`。
 
+### 真实窗口形态与折叠后的业务回滚
+
+`8a64cf5e` 补齐三条可以直接在已授权 Mi 6 上取证的路径。前一批执行 `CompanionRotationWindowTest`、`CollapsedCheckRollbackJourneyTest` 及 `JourneyPointerTest` 三个完整类（4 项）。首次旋转和折叠回滚各按原 150 秒单项上限预留，手势边界另计 10 秒，按规范加余量约 11 分钟。后一批单独执行 `CompanionSplitWindowTest` 完整类（1 项），原单项 150 秒，设备预算约 7 分钟。两批普通定向总限均为 2700 秒，冷构建单列 3600 秒。
+
+- 在隔离 Activity 内请求重新定向，分别记录 Resource Configuration、系统 rotation、真实 decor 及 WindowMetrics、伙伴与控件位置；回到原竖屏后核对原 CHECK 及其唯一待同步请求。
+- 同一测试包尝试在当前任务旁启动另一个自有任务。两边必须实际进入多窗口且非画中画，任务不同，屏幕上的窗口矩形真正分隔。若系统没建立分屏，失败记录包含真实窗口与任务证据。该场景不操作系统分屏菜单或用户的其他应用。
+- 展开真实目标并点击原子项。原 SQLite 事务中确有子项事实、outbox 和请求，在原父卡真正收起后制造回滚。核对当前页的具名入口、可访问的“查看记录”、原详情，以及事务前后一致的业务数据。
+
 ### 存储、恢复与相邻入口
 
 R3、R4 已取得的原 XML 可以缩小修复后的立即复验范围。第一批取五个受影响的 GC 完整类（`CountCommandNodeGcCommitTest`、`CountCommandNodeGcLifecycleTest`、`CountCommandNodeGcSafetyTest`、`CountDualNodeMaintenanceTest`、`CountNodeGcRecoveryTest`），再加 `CountTrustRecoveryCapacityTest` 与普通、直接两条 v21 迁移类，共 8 类 32 项。近期同机 GC 取保守值合计 400.032 秒，后三类 303.196、26.312、11.675 秒，新增容量反例另计 30 秒，按规范共约 23 分钟。第二批跑 `G0InteractionScreenTest`、`G0RecoveredPendingScreenTest`、`G0InteractionContentionScreenTest` 三个直接使用原 Activity 窗口的完整类共 4 项。前两类同机 77.672、5.536 秒，竞争类按原单项 900 秒例外和原 100 毫秒产品门槛，整批预算 28 分钟。其派生场景与独立成本诊断各保留自己的归属。
