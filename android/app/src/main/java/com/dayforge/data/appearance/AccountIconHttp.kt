@@ -39,6 +39,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
 
+private const val DEFAULT_PACK_PATH = "/api/v2/appearance/default-pack"
+
 internal class MaterialHttpFailure(val status: Int, val code: String?) : IOException("MATERIAL_HTTP_$status")
 internal class MaterialReplyInvalid : IOException("MATERIAL_RESPONSE_INVALID")
 
@@ -131,7 +133,27 @@ class AccountIconHttp private constructor(
         private var closed = false
         internal fun close() { closed = true }
         private val json = Json { encodeDefaults = true }
-        internal suspend fun identity(): MaterialServerIdentity = value(request(MaterialHttpRoute.IDENTITY_PATH))
+        internal var supportsDefaultPack = false
+            private set
+        internal suspend fun identity(): MaterialServerIdentity = value<MaterialServerIdentity>(request(MaterialHttpRoute.IDENTITY_PATH)).also {
+            supportsDefaultPack = "appearance_default_pack_v1" in it.capabilities
+        }
+
+        internal suspend fun defaultPack(): AccountPackDefault {
+            check(supportsDefaultPack && context.recovery == null)
+            val reply: AccountPackDefault = value(request(DEFAULT_PACK_PATH, query = true).get())
+            valid { require(reply.context == context.binding) }
+            return reply
+        }
+
+        internal suspend fun setDefaultPack(change: AccountPackChange): AccountPackDefault {
+            check(supportsDefaultPack && context.recovery == null && change.context == context.binding)
+            val reply: AccountPackDefault = value(request(DEFAULT_PACK_PATH)
+                .put(json.encodeToString(change).toRequestBody(JSON_TYPE)))
+            valid { require(reply.context == change.context && reply.primaryEditor &&
+                reply.version == change.expectedVersion + 1 && reply.pack == change.pack) }
+            return reply
+        }
 
         internal suspend fun authorize(expected: AccountIconContext) {
             authorizeAccess(tokens, context)

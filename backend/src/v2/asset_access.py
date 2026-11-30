@@ -15,9 +15,9 @@ from src.v2.invariants import require_internal
 from src.v2.models import ClientDevice, ServerInstance
 
 
-async def require_asset_access(
+async def asset_authority(
     session: AsyncSession, user: User, context: AssetSyncContext, *, write: bool = False
-) -> int:
+) -> tuple[int, bool]:
     """The User must come from authentication; no client-supplied owner is used.
 
     Do not touch last_seen, create a policy or initialize a server identity while
@@ -37,7 +37,7 @@ async def require_asset_access(
         raise DomainError(
             "DEVICE_NOT_FOUND", "Device is not registered or has been revoked"
         )
-    capabilities, _ = await capabilities_for_device(session, device)
+    capabilities, primary = await capabilities_for_device(session, device)
     if (STRUCTURE_CAPABILITY if write else READ_CAPABILITY) not in capabilities:
         raise DomainError(
             "DEVICE_CAPABILITY_DENIED",
@@ -54,4 +54,11 @@ async def require_asset_access(
             "SYNC_EPOCH_MISMATCH",
             "The synchronization epoch no longer matches this request",
         )
+    return owner, primary
+
+
+async def require_asset_access(
+    session: AsyncSession, user: User, context: AssetSyncContext, *, write: bool = False
+) -> int:
+    owner, _ = await asset_authority(session, user, context, write=write)
     return owner

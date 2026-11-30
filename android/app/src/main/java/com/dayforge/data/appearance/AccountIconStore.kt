@@ -15,23 +15,54 @@ internal class AccountIconStore(private val metadata: AccountIconRepository, pri
     internal fun replicaFiles(): AccountIconFiles = files
     /** A local display choice, not a structural write. Validate the whole pack, not only visible icons. */
     suspend fun select(context: AccountIconContext, expectedGeneration: Long,
-        version: IconPackVersion?): AccountIconSelection = select(context, expectedGeneration, version, restoring = false)
+        version: IconPackVersion?): AccountIconSelection = select(context, expectedGeneration, version, IconSelectionAction.Local)
 
     /** No caller-selected version or arbitrary no-pack fallback. Normal selection stays frozen. */
     internal suspend fun restoreReplicaSelection(context: AccountIconContext): AccountIconSelection {
         val intent = requireNotNull(context.recovery).intent
         val current = metadata.selection(context)
         if (current != AccountIconSelection(0, null)) intent.requireRestored(current)
-        return select(context, current.generation, intent.version, restoring = true).also { intent.requireRestored(it) }
+        return select(context, current.generation, intent.version, IconSelectionAction.Restore).also { intent.requireRestored(it) }
+    }
+
+    internal suspend fun selectAccountDefault(context: AccountIconContext, expectedGeneration: Long,
+        version: IconPackVersion?, expectedDefaultVersion: Long) =
+        select(context, expectedGeneration, version, IconSelectionAction.Publish(expectedDefaultVersion))
+
+    internal suspend fun followAccount(context: AccountIconContext, expectedGeneration: Long): AccountIconSelection {
+        val policy = metadata.preference(context)
+        val catalog = metadata.library(context)
+        val desired = policy.remote?.pack
+        val usable = policy.remote != null && policy.pending == null && (desired == null || desired in catalog.readyVersions)
+        return select(context, expectedGeneration, if (usable) desired else catalog.selection.pack, IconSelectionAction.Follow(policy))
+    }
+
+    /** Legacy and newly selected defaults both need an owned, readable local pack at publication. */
+    internal suspend fun verifyDefaultPublication(context: AccountIconContext, change: AccountPackChange) {
+        val version = change.pack ?: return
+        val pack = checkNotNull(metadata.pack(context, version.packId, version.revision)) { "ICON_PACK_NOT_OWNED" }
+        val verified = mutableSetOf<String>()
+        for (asset in pack.assets) for (blob in listOfNotNull(asset.light, asset.dark)) {
+            if (verified.add(blob.sha256)) read(context, asset.assetId, blob.sha256)
+        }
+    }
+
+    internal suspend fun applyDefaultIfReady(context: AccountIconContext, policy: AccountPackPreference): Boolean {
+        val default = policy.remote ?: return true
+        if (!policy.following || policy.pending != null) return true
+        val catalog = metadata.library(context)
+        if (default.pack == catalog.selection.pack) return true
+        if (default.pack != null && default.pack !in catalog.readyVersions) return false
+        select(context, catalog.selection.generation, default.pack, IconSelectionAction.ApplyDefault(policy))
+        return true
     }
 
     private suspend fun select(context: AccountIconContext, expectedGeneration: Long,
-        version: IconPackVersion?, restoring: Boolean): AccountIconSelection {
+        version: IconPackVersion?, action: IconSelectionAction): AccountIconSelection {
         require(expectedGeneration >= 0)
         metadata.reauthorize(context)
         val result = if (version == null) {
-            if (restoring) metadata.restoreReplicaSelectionValidated(context, expectedGeneration, null, emptyMap())
-            else metadata.selectValidated(context, expectedGeneration, null, emptyMap())
+            metadata.selectValidated(context, expectedGeneration, null, emptyMap(), action)
         } else files.exclusive(context.namespace, create = false, beforeAccess = { metadata.reauthorize(context) }) { directory ->
             val pack = requireNotNull(metadata.pack(context, version.packId, version.revision)) { "ICON_PACK_NOT_OWNED" }
             check(metadata.selection(context).generation == expectedGeneration) { "ICON_SELECTION_CHANGED" }
@@ -45,11 +76,10 @@ internal class AccountIconStore(private val metadata: AccountIconRepository, pri
                     receipts[blob.sha256] = receipt
                 } else check(receipts[blob.sha256] == receipt) { "ICON_INSTALL_CHANGED" }
             }
-            if (restoring) metadata.restoreReplicaSelectionValidated(context, expectedGeneration, pack, receipts)
-            else metadata.selectValidated(context, expectedGeneration, pack, receipts)
+            metadata.selectValidated(context, expectedGeneration, pack, receipts, action)
         }
         // A concurrent choice can commit while withContext queues delivery back to the caller.
-        return if (restoring) {
+        return if (action == IconSelectionAction.Restore) {
             check(metadata.selection(context) == result) { "ICON_SELECTION_CHANGED" }; result
         } else metadata.withSelection(context, result) { result }
     }

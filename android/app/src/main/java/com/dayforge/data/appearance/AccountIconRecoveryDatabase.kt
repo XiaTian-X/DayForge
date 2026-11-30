@@ -18,13 +18,13 @@ internal class IconRecoveryDatabaseProof internal constructor(
     val original: LocalIconAccess, val contents: JsonObject, val hash: String,
     val metadata: AccountIconRecoveryMetadata, val remote: AccountIconRemoteRecovery
 ) {
-    val hasUnresolvedTransfers: Boolean get() = remote.transfers.any { it.state != "complete" }
+    val hasUnresolvedTransfers: Boolean get() = metadata.preference?.pending != null || remote.transfers.any { it.state != "complete" }
     val activationAuthorized: Boolean get() = false
 }
 
 /**
- * Read the eight actual old-namespace tables, including unused packs/retained transfer history.
- * Compare the whole physical schema with this build's private Room5 reference, but NEVER export
+ * Read the nine actual old-namespace tables, including unused packs/retained transfer history.
+ * Compare the whole physical schema with this build's private Room reference, but NEVER export
  * another account's rows or copy the whole database file. All source access is SELECT/PRAGMA only;
  * ANALYZE runs solely in the owned in-memory reference. File and business closures are separate.
  */
@@ -75,7 +75,8 @@ internal class AccountIconRecoveryDatabase(
                 val raw = contents(sql, original.namespace, tables)
                 val rows = raw.getValue("tables").jsonObject
                 fun size(table: String) = rows.getValue(table).jsonArray.size
-                require(size("icon_assets") == catalog.assets.size && size("icon_packs") == catalog.packs.size &&
+                require(size("icon_pack_preferences") == (if (catalog.preference == null) 0 else 1) &&
+                    size("icon_assets") == catalog.assets.size && size("icon_packs") == catalog.packs.size &&
                     size("icon_blob_reservations") == catalog.installations.size &&
                     size("icon_blob_ready") == catalog.installations.count { it.validationProfile != null } &&
                     size("icon_transfers") == receipts.transfers.size && size("icon_catalog_entries") == receipts.entries.size &&
@@ -192,7 +193,7 @@ internal class AccountIconRecoveryDatabase(
         private const val ROW_LIMIT = 1_048_576L + 4096
         private const val PREVIEW_LIMIT = 32 * 1024 * 1024L
         private val TABLE_LIMITS = mapOf("icon_assets" to 1000, "icon_packs" to 32768,
-            "icon_blob_reservations" to 2000, "icon_blob_ready" to 2000, "icon_pack_selection" to 1,
+            "icon_blob_reservations" to 2000, "icon_blob_ready" to 2000, "icon_pack_selection" to 1, "icon_pack_preferences" to 1,
             "icon_transfers" to AccountIconTransfers.MAX_JOBS, "icon_catalog_entries" to 33768, "icon_catalog_state" to 1)
     }
 }

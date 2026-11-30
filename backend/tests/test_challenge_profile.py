@@ -537,7 +537,7 @@ async def test_backup_and_archive_preserve_original_scope_and_reject_tampered_co
     assert inspect_database(source).valid
     backup, _ = create_backup(source, tmp_path / "backups", kind="manual")
     restored = tmp_path / "physical.sqlite"
-    restore_backup(backup, restored, expected_alembic_head="000000000009")
+    restore_backup(backup, restored, expected_alembic_head="000000000010")
     assert inspect_database(restored).valid
     archive = tmp_path / "archive.zip"
     export_archive(f"sqlite:///{source}", archive)

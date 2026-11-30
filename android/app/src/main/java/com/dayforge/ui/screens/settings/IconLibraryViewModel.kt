@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -27,8 +28,13 @@ internal data class IconLibraryState(
     val busy: Boolean = false,
     val picking: Boolean = false,
     val error: String? = null,
-    val installed: Boolean = false
-)
+    val installConfirmed: Boolean = false
+) {
+    val installed: Boolean get() {
+        val pack = source?.preview?.manifest ?: return false
+        return installConfirmed && IconPackVersion(pack.packId, pack.revision) in catalog?.readyVersions.orEmpty()
+    }
+}
 
 /** Page state is deliberately not restored from a Bundle: previews and picker authority expire. */
 @HiltViewModel
@@ -62,11 +68,14 @@ class IconLibraryViewModel @Inject constructor(internal val icons: AccountIconCo
                 put(request) { IconLibraryState(loading = true, picking = picker != null, error = pickerNotice) }
                 try {
                     val context = icons.capture()
-                    val catalog = icons.library(context)
-                    icons.publish(context) { put(request) {
-                        IconLibraryState(context, catalog, picking = picker != null,
-                            error = failure?.takeIf { it.first == context.access }?.second ?: pickerNotice)
-                    } }
+                    icons.observeLibrary(context).collect { catalog ->
+                        icons.publish(context) { put(request) { current ->
+                            current.copy(context = context, catalog = catalog, loading = false,
+                                source = current.source?.takeIf { it.preview != null || it.pack in catalog.packs },
+                                picking = picker != null,
+                                error = failure?.takeIf { it.first == context.access }?.second ?: pickerNotice)
+                        } }
+                    }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
                     put(request) { IconLibraryState(error = error.code(), picking = picker != null) }
@@ -88,7 +97,10 @@ class IconLibraryViewModel @Inject constructor(internal val icons: AccountIconCo
         operation?.cancel()
     }
     internal fun refresh() = synchronized(monitor) {
-        if (open && !blocked && !mutable.value.loading && operation?.isActive != true && picker == null) invalidate()
+        if (open && !blocked && !mutable.value.loading && operation?.isActive != true && picker == null) {
+            icons.requestMaterialSync()
+            invalidate()
+        }
     }
     private fun put(request: Any, update: (IconLibraryState) -> IconLibraryState) = synchronized(monitor) {
         if (open && !blocked && stamp === request) mutable.value = update(mutable.value)
@@ -102,7 +114,7 @@ class IconLibraryViewModel @Inject constructor(internal val icons: AccountIconCo
         else {
             picker = Picker(context, stamp)
             pickerNotice = null
-            mutable.value = mutable.value.copy(picking = true, error = null, installed = false)
+            mutable.value = mutable.value.copy(picking = true, error = null)
             true
         }
     }
@@ -127,7 +139,7 @@ class IconLibraryViewModel @Inject constructor(internal val icons: AccountIconCo
         act(ticket.context, ticket.stamp) {
             val preview = icons.preview(ticket.context, uri)
             icons.publish(ticket.context) { put(ticket.stamp) {
-                it.copy(source = IconPackSource(ticket.context, preview.manifest, preview), installed = false)
+                it.copy(source = IconPackSource(ticket.context, preview.manifest, preview), installConfirmed = false)
             } }
         }
     }
@@ -145,25 +157,36 @@ class IconLibraryViewModel @Inject constructor(internal val icons: AccountIconCo
         val current = mutable.value
         if (!open || blocked || current.busy || current.picking) return@synchronized
         if (current.catalog?.packs?.contains(pack) == true && current.context != null)
-            mutable.value = current.copy(source = IconPackSource(current.context, pack), installed = false, error = null)
+            mutable.value = current.copy(source = IconPackSource(current.context, pack), installConfirmed = false, error = null)
     }
     internal fun dismissPreview() = synchronized(monitor) {
-        if (!mutable.value.busy) mutable.value = mutable.value.copy(source = null, error = null, installed = false)
+        if (!mutable.value.busy) mutable.value = mutable.value.copy(source = null, error = null, installConfirmed = false)
     }
     internal fun install() {
         val (request, current) = synchronized(monitor) { stamp to mutable.value }
         val preview = current.source?.preview ?: return
         act(preview.context, request) {
             icons.install(preview)
-            val catalog = icons.library(preview.context)
-            icons.publish(preview.context) { put(request) { it.copy(catalog = catalog, installed = true) } }
+            icons.publish(preview.context) { put(request) { it.copy(installConfirmed = true) } }
         }
     }
-    internal fun select(version: IconPackVersion?) {
-        val (request, current) = synchronized(monitor) { stamp to mutable.value }
-        val context = current.context ?: return
-        val catalog = current.catalog ?: return
-        act(context, request) { icons.select(context, catalog.selection.generation, version) }
+    internal fun select(version: IconPackVersion?, displayed: IconLibraryState = state.value) = withChoice(displayed) { context, catalog ->
+        icons.select(context, catalog.selection.generation, version)
+    }
+    internal fun followAccount(displayed: IconLibraryState) = withChoice(displayed) { context, catalog ->
+        icons.followAccount(context, catalog.selection.generation)
+    }
+    internal fun selectAccountDefault(version: IconPackVersion?, displayed: IconLibraryState) = withChoice(displayed) { context, catalog ->
+        icons.selectAccountDefault(context, catalog.selection.generation, version, requireNotNull(catalog.defaultVersion))
+    }
+    private fun withChoice(displayed: IconLibraryState, action: suspend (AccountIconContext, AccountIconCatalog) -> Unit) {
+        val context = displayed.context ?: return
+        val catalog = displayed.catalog ?: return
+        val request = synchronized(monitor) {
+            if (mutable.value.context !== context || picker != null) return
+            stamp
+        }
+        act(context, request) { action(context, catalog) }
     }
     private fun act(context: AccountIconContext, request: Any, action: suspend () -> Unit) {
         synchronized(monitor) {

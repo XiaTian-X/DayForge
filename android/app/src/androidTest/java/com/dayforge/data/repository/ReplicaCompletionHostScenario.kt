@@ -169,7 +169,7 @@ internal class ReplicaCompletionHostScenario(private val protocol: ReplicaComple
         db = HabitDatabaseProvider.build(app).also(HabitDatabaseProvider::setInstanceForTesting)
         check(db.openHelper.writableDatabase.isOpen)
         iconDb = AccountIconDatabase.open(app)
-        assertEquals(5, iconDb.openHelper.writableDatabase.version)
+        assertEquals(6, iconDb.openHelper.writableDatabase.version)
         materialParticipants()
         themes = ThemeFileRepository(directory); builtIns = BuiltInThemes(app.assets)
         if (preparing) {

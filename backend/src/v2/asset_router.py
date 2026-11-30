@@ -37,10 +37,13 @@ from src.v2.asset_api_contract import (
     AssetRecord,
     AssetSyncContext,
     AssetTransferReceipt,
+    DefaultPackState,
+    DefaultPackUpdate,
     PackDeclaration,
     Variant,
 )
 from src.v2.asset_catalog import read_catalog
+from src.v2.asset_default_pack import read_default_pack, write_default_pack
 from src.v2.asset_http_input import (
     AppearanceRequest,
     JSON_LIMIT,
@@ -398,6 +401,30 @@ async def get_pack(
 ):
     await authorize(request, session, user, scope)
     return await read_pack(session, user, scope, pack_id, revision)
+
+
+@router.get("/default-pack", response_model=DefaultPackState)
+async def get_default_pack(
+    request: Request,
+    scope: Context,
+    session: Session,
+    user: Actor,
+    x_protocol: Protocol,
+):
+    await authorize(request, session, user, scope)
+    return await read_default_pack(session, user, scope)
+
+
+@router.put("/default-pack", response_model=DefaultPackState)
+async def put_default_pack(
+    body: DefaultPackUpdate,
+    request: Request,
+    session: Session,
+    user: Actor,
+    x_protocol: Protocol,
+):
+    await authorize(request, session, user, body.context)
+    return await write_default_pack(session, user, body)
 
 
 @router.get("/quota", response_model=AppearanceQuota)

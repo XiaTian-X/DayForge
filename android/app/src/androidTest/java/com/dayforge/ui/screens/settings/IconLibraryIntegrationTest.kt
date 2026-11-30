@@ -27,7 +27,11 @@ import com.dayforge.data.appearance.AccountIconDatabase
 import com.dayforge.data.appearance.IconPackVersion
 import com.dayforge.data.appearance.IconTransferKind
 import com.dayforge.data.appearance.IconTransferState
+import com.dayforge.data.appearance.ValidatedIconPack
 import com.dayforge.data.local.TokenManager
+import com.dayforge.domain.model.AppearanceCatalogEntry
+import com.dayforge.domain.model.AppearanceCatalogPage
+import com.dayforge.domain.model.AssetSyncContext
 import com.dayforge.domain.service.AccountIconController
 import com.dayforge.domain.service.AccountSessionCoordinator
 import dagger.hilt.android.testing.HiltAndroidRule
@@ -216,6 +220,38 @@ class IconLibraryIntegrationTest {
         assertPixels(id(11), IconLibraryFixture.red)
         assertEquals(1, launches.get())
         runBlocking { assertEquals(jobs, icons.transferJobs(context)) }
+    }
+    @Test fun openLibraryEnablesDownloadedPackWithoutRefreshOrProviderImport() {
+        val archive = ValidatedIconPack.parse(IconLibraryFixture.archive())
+        val manifest = archive.manifest
+        val version = IconPackVersion(manifest.packId, manifest.revision)
+        val context = runBlocking { icons.capture() }
+        val pick = "icon-library-select:${version.packId}:${version.revision}"
+        val entries = manifest.assets.mapIndexed { index, asset ->
+            AppearanceCatalogEntry.Asset(index + 1L, asset)
+        } + AppearanceCatalogEntry.Pack(manifest.assets.size + 1L, manifest)
+        val end = entries.last().sequence
+        runBlocking {
+            icons.withReplicaRuntime { storage ->
+                storage.catalog.accept(storage.catalog.next(context), AppearanceCatalogPage(
+                    AssetSyncContext(id(2), id(3), id(4)), entries, end, end, false))
+            }
+        }
+        compose.waitUntil(5000) { model.state.value.catalog?.packs?.contains(manifest) == true }
+        compose.onNodeWithTag("icon-library-list").performScrollToNode(hasTestTag(pick))
+        compose.onNodeWithTag(pick).assertIsNotEnabled()
+        compose.onNodeWithText(app.getString(R.string.icon_library_incomplete)).assertExists()
+        runBlocking {
+            icons.withReplicaRuntime { storage ->
+                for (asset in manifest.assets) for (blob in listOfNotNull(asset.light, asset.dark)) {
+                    storage.store.installDownloaded(context, asset.assetId, blob.sha256, archive.readBlob(blob.sha256))
+                }
+            }
+        }
+        compose.waitUntil(5000) { version in model.state.value.catalog?.readyVersions.orEmpty() }
+        compose.onNodeWithTag(pick).assertIsEnabled().performClick()
+        compose.waitUntil(5000) { model.state.value.catalog?.selection?.pack == version }
+        assertEquals(0, launches.get())
     }
     @Test fun logoutDropsPageDirectoryAndFrozenPixelsWithoutRemovingDurableInstallation() {
         preview(); touch("icon-library-install")

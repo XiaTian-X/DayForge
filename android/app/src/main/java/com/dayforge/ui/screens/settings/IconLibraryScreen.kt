@@ -33,13 +33,12 @@ import com.dayforge.ui.theme.LocalResolvedTheme
 import com.dayforge.ui.theme.toComposeImage
 import kotlinx.coroutines.Dispatchers
 
-/** Local library only: online v4 business references remain unchanged until coordinated v5. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun IconLibraryScreen(onNavigateBack: () -> Unit, viewModel: IconLibraryViewModel = hiltViewModel()) {
     // Guarded publication runs on IO. Dispatch collection instead of allowing an
     // eager composition continuation to mutate snapshots on the publisher thread.
-    val state by viewModel.state.collectAsState(context = Dispatchers.Main)
+    val state = viewModel.state.collectAsState(context = Dispatchers.Main).value
     DisposableEffect(viewModel) {
         viewModel.openPage()
         onDispose { viewModel.closePage() }
@@ -61,7 +60,9 @@ fun IconLibraryScreen(onNavigateBack: () -> Unit, viewModel: IconLibraryViewMode
             catch (_: ActivityNotFoundException) { viewModel.pickerUnavailable() }
             catch (_: SecurityException) { viewModel.pickerUnavailable() }
         }, onInspect = viewModel::inspect, onInstall = viewModel::install,
-            onSelect = viewModel::select, onDismissPreview = viewModel::dismissPreview,
+            onSelect = { viewModel.select(it, state) },
+            onAccountDefault = { viewModel.selectAccountDefault(it, state) },
+            onFollowAccount = { viewModel.followAccount(state) }, onDismissPreview = viewModel::dismissPreview,
             onRefresh = viewModel::refresh, modifier = Modifier.padding(padding))
     }
 }
@@ -71,15 +72,16 @@ internal fun IconLibraryContent(
     state: IconLibraryState, icons: AccountIconController, onImport: () -> Unit,
     onInspect: (com.dayforge.domain.model.IconPack) -> Unit, onInstall: () -> Unit,
     onSelect: (IconPackVersion?) -> Unit, onDismissPreview: () -> Unit, onRefresh: () -> Unit,
+    onAccountDefault: (IconPackVersion?) -> Unit, onFollowAccount: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val enabled = !state.busy && !state.loading && !state.picking
     val source = state.source
+    val catalog = state.catalog
     var dark by remember(source) { mutableStateOf(false) }
     LazyColumn(modifier.fillMaxSize().testTag("icon-library-list"),
         contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Text(stringResource(R.string.icon_library_local_only), style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onImport, enabled = enabled && state.context != null,
                     modifier = Modifier.testTag("icon-library-import")) { Text(stringResource(R.string.icon_library_import)) }
@@ -115,7 +117,8 @@ internal fun IconLibraryContent(
             items(source.pack.assets, key = { "asset:${it.assetId}" }) { asset ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    IconLibraryImage(icons, source, asset, dark)
+                    IconLibraryImage(icons, source, asset, dark, source.preview == null &&
+                        IconPackVersion(source.pack.packId, source.pack.revision) in catalog?.readyVersions.orEmpty())
                     Column(Modifier.weight(1f)) {
                         Text(asset.name, style = MaterialTheme.typography.bodyLarge)
                         Text(stringResource(if (asset.purpose == "task") R.string.icon_library_task else R.string.icon_library_general) +
@@ -130,24 +133,50 @@ internal fun IconLibraryContent(
         }
         item {
             Text(stringResource(R.string.icon_library_packages), style = MaterialTheme.typography.titleMedium)
-            if (state.catalog?.packs?.isEmpty() == true) Text(stringResource(R.string.icon_library_empty))
-            if (state.catalog?.selection?.pack != null) TextButton(onClick = { onSelect(null) }, enabled = enabled,
-                modifier = Modifier.testTag("icon-library-clear")) { Text(stringResource(R.string.icon_library_clear)) }
+            if (catalog?.defaultSupported == true) {
+                Text(stringResource(if (catalog.followingAccount) R.string.icon_library_following
+                    else R.string.icon_library_overridden), style = MaterialTheme.typography.bodyMedium)
+                if (catalog.defaultPublishConflict) Text(stringResource(R.string.icon_library_default_conflict),
+                    color = MaterialTheme.colorScheme.error)
+                else if (catalog.defaultPublishPending) Text(stringResource(R.string.icon_library_default_pending))
+                else if (catalog.followingAccount && catalog.accountDefault != null &&
+                    catalog.accountDefault !in catalog.readyVersions) Text(stringResource(R.string.icon_library_default_waiting))
+                if (!catalog.followingAccount) TextButton(onClick = onFollowAccount, enabled = enabled,
+                    modifier = Modifier.testTag("icon-library-follow")) { Text(stringResource(R.string.icon_library_follow)) }
+                if (catalog.canSetAccountDefault && (catalog.accountDefault != null || catalog.defaultPublishConflict))
+                    TextButton(onClick = { onAccountDefault(null) }, enabled = enabled && !catalog.defaultPublishPending,
+                        modifier = Modifier.testTag("icon-library-clear-default")) { Text(stringResource(R.string.icon_library_clear_default)) }
+            }
+            if (catalog?.packs?.isEmpty() == true) Text(stringResource(R.string.icon_library_empty))
+            if (catalog != null && (catalog.selection.pack != null || catalog.defaultSupported && catalog.followingAccount))
+                TextButton(onClick = { onSelect(null) }, enabled = enabled,
+                    modifier = Modifier.testTag("icon-library-clear")) { Text(stringResource(R.string.icon_library_clear)) }
         }
-        items(state.catalog?.packs.orEmpty(), key = { "pack:${it.packId}:${it.revision}" }) { pack ->
+        items(catalog?.packs.orEmpty(), key = { "pack:${it.packId}:${it.revision}" }) { pack ->
             val version = IconPackVersion(pack.packId, pack.revision)
-            val selected = state.catalog?.selection?.pack == version
-            val ready = version in state.catalog?.readyVersions.orEmpty()
+            val selected = catalog?.selection?.pack == version
+            val ready = version in catalog?.readyVersions.orEmpty()
+            val accountDefault = catalog?.defaultSupported == true && catalog.accountDefault == version
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
                     Text(pack.name, style = MaterialTheme.typography.titleSmall)
                     Text("${pack.packId} · ${pack.revision}", style = MaterialTheme.typography.bodySmall)
-                    Text(stringResource(if (selected) R.string.icon_library_selected else if (ready)
+                    if (accountDefault) Text(stringResource(R.string.icon_library_account_default),
+                        style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(if (selected && ready) R.string.icon_library_selected else if (ready)
                         R.string.icon_library_ready else R.string.icon_library_incomplete), style = MaterialTheme.typography.bodySmall)
+                    if (catalog?.canSetAccountDefault == true) {
+                        FilledTonalButton(onClick = { onAccountDefault(version) }, enabled = enabled && ready &&
+                            !catalog.defaultPublishPending && (!accountDefault || !catalog.followingAccount || catalog.defaultPublishConflict),
+                            modifier = Modifier.testTag("icon-library-account-default:${pack.packId}:${pack.revision}")) {
+                            Text(stringResource(R.string.icon_library_select_default))
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { onInspect(pack) }, enabled = enabled,
                             modifier = Modifier.testTag("icon-library-inspect:${pack.packId}:${pack.revision}")) { Text(stringResource(R.string.icon_library_preview)) }
-                        TextButton(onClick = { onSelect(version) }, enabled = enabled && ready && !selected,
+                        TextButton(onClick = { onSelect(version) }, enabled = enabled && ready &&
+                            (!selected || catalog?.followingAccount == true),
                             modifier = Modifier.testTag("icon-library-select:${pack.packId}:${pack.revision}")) { Text(stringResource(R.string.icon_library_select)) }
                     }
                 }
@@ -157,12 +186,13 @@ internal fun IconLibraryContent(
 }
 
 @Composable
-internal fun IconLibraryImage(icons: AccountIconController, source: IconPackSource, asset: IconAsset, dark: Boolean) {
+internal fun IconLibraryImage(icons: AccountIconController, source: IconPackSource, asset: IconAsset, dark: Boolean,
+    installedReady: Boolean = false) {
     val resolved = LocalResolvedTheme.current
     val theme = ThemeVersionRef(resolved?.themeId ?: BuiltInTheme.OCEAN.themeId, resolved?.revision ?: 1)
     val size = with(LocalDensity.current) { 48.dp.roundToPx().coerceIn(1, 1024) }.let { IconRasterSize(it, it) }
     val tint = MaterialTheme.colorScheme.primary.toArgb()
-    val handle = remember(icons, source, asset.assetId, theme, dark, size, tint) { icons.image() }
+    val handle = remember(icons, source, asset.assetId, theme, dark, size, tint, installedReady) { icons.image() }
     DisposableEffect(handle) { onDispose { handle.close() } }
     LaunchedEffect(handle) { icons.load(handle, source, asset.assetId, theme, dark, size, tint) }
     val image by handle.state.collectAsState(context = Dispatchers.Main)

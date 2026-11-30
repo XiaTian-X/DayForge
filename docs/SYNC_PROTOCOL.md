@@ -31,6 +31,14 @@ SHA-256：`protocol_version` 固定整数 5，`request_kind` 为 `sync_operation
 另有 `server_instance_id`、`sync_epoch`、`payload`（原请求模型的 JSON 序列化）。
 v4 原哈希保持逐字节不变。跨协议/副本相同 ID 返回 `OPERATION_ID_REUSED` /
 `COMMAND_ID_REUSED`；同副本响应丢失仍按原 ID、原内容重放，不创建第二份业务数据。
+
+v5 身份发现可以声明 `appearance_default_pack_v1`。已注册设备用素材协议的账户凭据、
+协议头和副本上下文读取 `GET /api/v2/appearance/default-pack`。回复包含原上下文、
+单调版本、包引用及当前设备是否为主编辑设备。初始版本为 0，包为空。主设备用同一路径
+的 PUT 提交原上下文、`expected_version` 和 `pack`，包引用含 `pack_id` 与 `revision`；
+空引用代表显式使用内置图标。成功推进版本。若回复丢失，重发同一请求且服务端恰处于
+下一版本、包也相同，返回该结果。其他版本冲突返回 `DEFAULT_PACK_VERSION_CONFLICT`，
+客户端保留冲突供用户重新选择。每台设备的手动覆盖仅保存在本机。[本机与账户选包](APPEARANCE_CONTRACT.md)
 副本改变必须进入受控恢复，不自动给冻结请求换身份、重算回执或清除待同步队列。
 
 正式 register/push/bootstrap/changes 及 timer commands/active/status/heartbeat 八个入口现已接入

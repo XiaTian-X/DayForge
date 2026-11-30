@@ -108,7 +108,7 @@ class NextReplicaArchiveTest : NextCoreRequestFixture() {
     }
     @Before fun materialSetup() {
         assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
-        iconDb = AccountIconDatabase.open(app); assertEquals(5, iconDb.openHelper.writableDatabase.version); configureIcons()
+        iconDb = AccountIconDatabase.open(app); assertEquals(6, iconDb.openHelper.writableDatabase.version); configureIcons()
         themes = ThemeFileRepository(directory); builtIns = BuiltInThemes(app.assets)
     }
     @After fun materialCleanup() {
@@ -670,7 +670,7 @@ class NextReplicaArchiveTest : NextCoreRequestFixture() {
             assertEquals(NextReplicaRecoveryReader.TABLES, input.storage.contents.getValue("tables").jsonObject.keys
                 .filterNot { it.startsWith("sqlite_") || it in setOf("android_metadata", "room_master_table") }.toSet())
             assertTrue(input.storage.contents.getValue("tables").jsonObject.keys.containsAll(com.dayforge.data.local.CountTrustSchema.LOCAL_TABLES))
-            assertEquals(8, input.icons.contents.getValue("tables").jsonObject.size); assertTrue(input.iconFiles.files.isEmpty())
+            assertEquals(9, input.icons.contents.getValue("tables").jsonObject.size); assertTrue(input.iconFiles.files.isEmpty())
             assertNull(input.themes.preferences.selectionRaw); assertNull(input.themes.preferences.catalogRaw); assertTrue(input.themes.files.isEmpty())
             assertEquals(setOf("current", "authority"), input.uses.map { it.source }.toSet())
             assertFalse(input.manifest.toString().contains("synthetic-first")); assertFalse(input.manifest.toString().contains("synthetic-refresh"))

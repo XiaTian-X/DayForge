@@ -847,6 +847,73 @@
         "title": "ChallengeSourceContext",
         "type": "object"
       },
+      "DefaultPackState": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "$ref": "#/components/schemas/AssetSyncContext"
+          },
+          "is_primary_editor": {
+            "title": "Is Primary Editor",
+            "type": "boolean"
+          },
+          "pack": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PackVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "context",
+          "version",
+          "pack",
+          "is_primary_editor"
+        ],
+        "title": "DefaultPackState",
+        "type": "object"
+      },
+      "DefaultPackUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "$ref": "#/components/schemas/AssetSyncContext"
+          },
+          "expected_version": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "pack": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PackVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "context",
+          "expected_version",
+          "pack"
+        ],
+        "title": "DefaultPackUpdate",
+        "type": "object"
+      },
       "DeviceEditingUpdate": {
         "additionalProperties": false,
         "properties": {
@@ -1318,6 +1385,28 @@
           "pack"
         ],
         "title": "PackDeclaration",
+        "type": "object"
+      },
+      "PackVersion": {
+        "additionalProperties": false,
+        "properties": {
+          "pack_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "title": "Pack Id",
+            "type": "string"
+          },
+          "revision": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pack_id",
+          "revision"
+        ],
+        "title": "PackVersion",
         "type": "object"
       },
       "RecoveryPackVersion": {
@@ -4376,6 +4465,174 @@
           }
         ],
         "summary": "Get Catalog",
+        "tags": [
+          "v5-appearance"
+        ]
+      }
+    },
+    "/api/v2/appearance/default-pack": {
+      "get": {
+        "operationId": "get_default_pack_api_v2_appearance_default_pack_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "server_instance_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "title": "Server Instance Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sync_epoch",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "title": "Sync Epoch",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "title": "Device Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Protocol",
+            "required": true,
+            "schema": {
+              "pattern": "^5$",
+              "title": "X-Dayforge-Protocol",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultPackState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Device capability denied"
+          },
+          "404": {
+            "description": "Owned identity or declared variant not found"
+          },
+          "409": {
+            "description": "Immutable conflict, stale context or pending content; inspect detail.code"
+          },
+          "413": {
+            "description": "Input or account quota limit exceeded"
+          },
+          "422": {
+            "description": "Invalid input or path binding"
+          },
+          "426": {
+            "description": "Coordinated v5 activation and explicit device/request proofs required"
+          },
+          "503": {
+            "description": "Temporarily unavailable; retain original identity and retry with backoff"
+          }
+        },
+        "security": [
+          {
+            "AppearanceBearer": []
+          },
+          {
+            "AppearanceApiToken": []
+          }
+        ],
+        "summary": "Get Default Pack",
+        "tags": [
+          "v5-appearance"
+        ]
+      },
+      "put": {
+        "operationId": "put_default_pack_api_v2_appearance_default_pack_put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-DayForge-Protocol",
+            "required": true,
+            "schema": {
+              "pattern": "^5$",
+              "title": "X-Dayforge-Protocol",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DefaultPackUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefaultPackState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Device capability denied"
+          },
+          "404": {
+            "description": "Owned identity or declared variant not found"
+          },
+          "409": {
+            "description": "Immutable conflict, stale context or pending content; inspect detail.code"
+          },
+          "413": {
+            "description": "Input or account quota limit exceeded"
+          },
+          "422": {
+            "description": "Invalid input or path binding"
+          },
+          "426": {
+            "description": "Coordinated v5 activation and explicit device/request proofs required"
+          },
+          "503": {
+            "description": "Temporarily unavailable; retain original identity and retry with backoff"
+          }
+        },
+        "security": [
+          {
+            "AppearanceBearer": []
+          },
+          {
+            "AppearanceApiToken": []
+          }
+        ],
+        "summary": "Put Default Pack",
         "tags": [
           "v5-appearance"
         ]

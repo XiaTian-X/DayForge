@@ -44,7 +44,11 @@ async def server_identity_response(session: AsyncSession) -> ServerIdentityRespo
             "server_instance_id": identity.instance_uuid,
             "sync_epoch": identity.sync_epoch,
             "protocol_version": identity.protocol_version,
-            "capabilities": CAPABILITIES,
+            "capabilities": (
+                [*CAPABILITIES, "appearance_default_pack_v1"]
+                if identity.protocol_version == 5
+                else CAPABILITIES
+            ),
             "server_time": utc_now(),
         }
     )

@@ -140,6 +140,25 @@ class AccountIconPack(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+class AccountDefaultPack(SQLModel, table=True):
+    __tablename__ = "account_default_packs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_id", "pack_version_id"],
+            ["account_icon_packs.owner_user_id", "account_icon_packs.id"],
+            name="fk_default_pack_owner_version",
+        ),
+        CheckConstraint(
+            "version >= 1 AND version <= 9223372036854775807",
+            name="ck_default_pack_version",
+        ),
+    )
+
+    user_id: int = Field(foreign_key="users.id", primary_key=True)
+    version: int = Field(sa_type=BigInteger)
+    pack_version_id: int | None = None
+
+
 class AppearanceCatalog(SQLModel, table=True):
     __tablename__ = "appearance_catalog"
     __table_args__ = (

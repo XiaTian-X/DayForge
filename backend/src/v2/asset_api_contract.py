@@ -28,6 +28,24 @@ class PackDeclaration(ContractModel):
     pack: IconPack
 
 
+class PackVersion(ContractModel):
+    pack_id: PublicId
+    revision: int = Field(ge=1, le=2_147_483_647)
+
+
+class DefaultPackUpdate(ContractModel):
+    context: AssetSyncContext
+    expected_version: Sequence
+    pack: PackVersion | None
+
+
+class DefaultPackState(ContractModel):
+    context: AssetSyncContext
+    version: Sequence
+    pack: PackVersion | None
+    is_primary_editor: bool
+
+
 class AssetRecord(ContractModel):
     context: AssetSyncContext
     asset: IconAsset

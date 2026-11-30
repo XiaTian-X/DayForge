@@ -76,7 +76,7 @@ abstract class NextReplicaDestinationFixture internal constructor(
     @Before fun appearanceSetup() {
         assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
         iconDb = AccountIconDatabase.open(app)
-        assertEquals(5, iconDb.openHelper.writableDatabase.version)
+        assertEquals(6, iconDb.openHelper.writableDatabase.version)
         materialParticipants()
         themes = ThemeFileRepository(directory); builtIns = BuiltInThemes(app.assets)
     }

@@ -8,7 +8,7 @@ import com.dayforge.data.local.ReplicaReferenceSchema
 import com.dayforge.data.local.ReplicaReferenceSchemaCache
 import com.dayforge.data.local.ReplicaSqlSchema
 
-/** This process's generated Room5/SQLite template only, never an observed icon database.
+/** This process's generated Room/SQLite template only, never an observed icon database.
  * The shared cache owns/finalizes the reference before publishing deeply frozen values.
  * Context/Room/Job/source proof/authority are not retained; every actual read still validates
  * complete current schema, identity, types, integrity, foreign keys and owned raw contents.

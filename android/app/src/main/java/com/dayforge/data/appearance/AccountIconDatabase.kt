@@ -67,7 +67,7 @@ internal data class AccountIconSelectionRow(
 /** Fresh SQL scalars, not a cached proof or a stored row; checked before Room coerces values. */
 internal data class AccountIconAudit(
     val invalidStoredValues: Boolean, val invalidReadyValues: Boolean, val invalidSelectionValues: Boolean,
-    val assetCount: Long, val packCount: Long, val metadataBytes: Long
+    val assetCount: Long, val packCount: Long, val metadataBytes: Long, val preferenceContents: String? = null
 )
 
 @Dao
@@ -82,12 +82,20 @@ internal interface AccountIconDao {
         EXISTS(SELECT 1 FROM icon_pack_selection WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch AND (typeof(generation)<>'integer' OR generation<1 OR (packId IS NULL)!=(revision IS NULL) OR (packId IS NOT NULL AND (typeof(packId)<>'text' OR typeof(revision)<>'integer' OR revision<1 OR revision>2147483647)))) AS invalidSelectionValues,
         (SELECT COUNT(*) FROM icon_assets WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch) AS assetCount,
         (SELECT COUNT(*) FROM icon_packs WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch) AS packCount,
-        (SELECT COALESCE(SUM(size), 0) FROM (SELECT LENGTH(CAST(metadataJson AS BLOB)) AS size FROM icon_assets WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch UNION ALL SELECT LENGTH(CAST(metadataJson AS BLOB)) AS size FROM icon_packs WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch)) AS metadataBytes
+        (SELECT COALESCE(SUM(size), 0) FROM (SELECT LENGTH(CAST(metadataJson AS BLOB)) AS size FROM icon_assets WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch UNION ALL SELECT LENGTH(CAST(metadataJson AS BLOB)) AS size FROM icon_packs WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch)) AS metadataBytes,
+        (SELECT CASE WHEN typeof(contents)='text' AND length(CAST(contents AS BLOB)) BETWEEN 1 AND 4096
+            THEN contents ELSE '' END FROM icon_pack_preferences WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch) AS preferenceContents
     """)
     suspend fun audit(account: String, server: String, epoch: String): AccountIconAudit
 
     @Query("SELECT * FROM icon_pack_selection WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch")
     suspend fun selection(account: String, server: String, epoch: String): AccountIconSelectionRow?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM icon_pack_preferences WHERE accountId=:account AND serverInstanceId=:server AND syncEpoch=:epoch)")
+    suspend fun hasPackPreference(account: String, server: String, epoch: String): Boolean
+
+    @androidx.room.Upsert
+    suspend fun savePreference(row: AccountPackPreferenceRow)
 
     @Insert
     suspend fun insertSelection(row: AccountIconSelectionRow)
@@ -122,8 +130,8 @@ internal interface AccountIconDao {
 @Database(
     entities = [AccountIconAssetRow::class, AccountIconPackRow::class, AccountIconBlobRow::class,
         AccountIconReadyRow::class, AccountIconSelectionRow::class, AccountIconTransferRow::class,
-        AccountIconCatalogStateRow::class, AccountIconCatalogEntryRow::class],
-    version = 5, exportSchema = true
+        AccountIconCatalogStateRow::class, AccountIconCatalogEntryRow::class, AccountPackPreferenceRow::class],
+    version = 6, exportSchema = true
 )
 internal abstract class AccountIconDatabase : RoomDatabase() {
     abstract fun icons(): AccountIconDao
@@ -213,8 +221,24 @@ internal abstract class AccountIconDatabase : RoomDatabase() {
                 db.execSQL("CREATE UNIQUE INDEX `index_icon_catalog_entries_accountId_serverInstanceId_syncEpoch_kind_targetId_revision` ON `icon_catalog_entries` (`accountId`, `serverInstanceId`, `syncEpoch`, `kind`, `targetId`, `revision`)")
             }
         }
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val identities = mapOf(1 to "897ac35249ffe16fe3d16ea58dac5b54", 2 to "04c8718e516aed6eaacbdc5777ea61af",
+                    3 to "4e6a7afa36b3ad419626fcdfbe1e7817", 4 to "05aff81105a9e40dca1abe3a8357bd64",
+                    5 to "2d2d7168e78f5924a1c0800a8e3159f9")
+                val expected = identities.getValue(db.version)
+                db.query("SELECT id,identity_hash,typeof(id),typeof(identity_hash) FROM room_master_table").use {
+                    check(it.moveToFirst() && it.getString(2) == "integer" && it.getLong(0) == 42L &&
+                        it.getString(3) == "text" && it.getString(1) == expected && !it.moveToNext()) { "ICON_PREFERENCE_SCHEMA_IDENTITY" }
+                }
+                db.query("SELECT 1 FROM sqlite_master WHERE name = 'icon_pack_preferences' COLLATE NOCASE").use {
+                    check(!it.moveToFirst()) { "ICON_PREFERENCE_SCHEMA_COLLISION" }
+                }
+                db.execSQL("CREATE TABLE `icon_pack_preferences` (`accountId` TEXT NOT NULL, `serverInstanceId` TEXT NOT NULL, `syncEpoch` TEXT NOT NULL, `contents` TEXT NOT NULL, PRIMARY KEY(`accountId`, `serverInstanceId`, `syncEpoch`))")
+            }
+        }
         fun open(context: Context): AccountIconDatabase =
             Room.databaseBuilder(context.applicationContext, AccountIconDatabase::class.java, NAME)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
     }
 }

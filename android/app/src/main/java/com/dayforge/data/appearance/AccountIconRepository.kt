@@ -15,6 +15,7 @@ import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.decodeFromString
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -34,7 +35,10 @@ internal class AccountIconContext internal constructor(internal val access: Loca
 internal data class IconReservation(val blob: IconBlob, val operationId: String)
 internal data class IconInstallation(val reservation: IconReservation, val validationProfile: String?)
 
-internal data class IconPackVersion(val packId: String, val revision: Int) {
+@kotlinx.serialization.Serializable
+internal data class IconPackVersion(@kotlinx.serialization.SerialName("pack_id")
+    @kotlinx.serialization.Serializable(with = com.dayforge.domain.model.ContractStringSerializer::class) val packId: String,
+    @kotlinx.serialization.Serializable(with = com.dayforge.domain.model.ContractIntegerSerializer::class) val revision: Int) {
     init { require(isContractUuid(packId) && revision > 0) }
 }
 internal data class AccountIconSelection(val generation: Long, val pack: IconPackVersion?) {
@@ -58,13 +62,16 @@ internal data class ConfigIconDependencies(
 
 /** Readiness is an advisory local receipt, not a fresh file proof or server acknowledgement. */
 internal data class AccountIconCatalog(
-    val packs: List<IconPack>, val selection: AccountIconSelection, val readyVersions: Set<IconPackVersion>
+    val packs: List<IconPack>, val selection: AccountIconSelection, val readyVersions: Set<IconPackVersion>,
+    val followingAccount: Boolean = false, val canSetAccountDefault: Boolean = false,
+    val accountDefault: IconPackVersion? = null, val defaultPublishPending: Boolean = false,
+    val defaultPublishConflict: Boolean = false, val defaultSupported: Boolean = false, val defaultVersion: Long? = null
 )
 
 /** Full owned catalog, not only selected/referenced configuration dependencies. No file proof. */
 internal data class AccountIconRecoveryMetadata(
     val selection: AccountIconSelection, val assets: List<IconAsset>, val packs: List<IconPack>,
-    val installations: List<IconInstallation>
+    val installations: List<IconInstallation>, val preference: AccountPackPreference? = null
 )
 
 /** Local safety ceilings; lower limits retain existing data and permit exact replay. */
@@ -162,13 +169,20 @@ internal class AccountIconRepository(
         catalog(context.namespace).selection
     }
 
+    internal fun observeLibrary(context: AccountIconContext) = database.invalidationTracker.createFlow(
+        "icon_assets", "icon_packs", "icon_blob_reservations", "icon_blob_ready", "icon_pack_selection", "icon_pack_preferences"
+    ).map { library(context) }
+
     suspend fun library(context: AccountIconContext): AccountIconCatalog = scoped(context) {
         val state = catalog(context.namespace)
         val packs = state.packs.values.sortedWith(compareBy<IconPack> { it.name }.thenBy { it.packId }.thenBy { it.revision })
         val ready = packs.filter { pack -> pack.assets.all { asset ->
             listOfNotNull(asset.light, asset.dark).all { it.sha256 in state.ready }
         } }.map { IconPackVersion(it.packId, it.revision) }.toSet()
-        AccountIconCatalog(Collections.unmodifiableList(packs), state.selection, Collections.unmodifiableSet(ready))
+        val preference = state.currentPreference()
+        AccountIconCatalog(Collections.unmodifiableList(packs), state.selection, Collections.unmodifiableSet(ready),
+            preference.following, preference.canPublish(context), preference.remote?.pack, preference.pending != null,
+            preference.conflict, preference.supported(context), preference.remote?.version)
     }
 
     /** Short read-only transaction; the file lease must be acquired before this account lock. */
@@ -194,7 +208,7 @@ internal class AccountIconRepository(
             Collections.unmodifiableList(state.packs.values.sortedWith(compareBy<IconPack> { it.packId }.thenBy { it.revision })),
             Collections.unmodifiableList(state.blobs.toSortedMap().map { (hash, reservation) ->
                 IconInstallation(reservation, state.ready[hash]?.validationProfile)
-            }))
+            }), state.preference)
     }
 
     /** One owned metadata/receipt snapshot, not the display resolver's placeholder fallback. */
@@ -253,23 +267,62 @@ internal class AccountIconRepository(
         result
     }
 
-    /** Only the file store may activate a pack, after proving all its real ready variants. */
-    suspend fun selectValidated(context: AccountIconContext, expectedGeneration: Long,
-        pack: IconPack?, receipts: Map<String, IconInstallation>): AccountIconSelection =
-        selectValidated(context, expectedGeneration, pack, receipts, restoring = false)
+    private suspend fun savePreference(namespace: AccountIconNamespace, preference: AccountPackPreference) {
+        database.icons().savePreference(AccountPackPreferenceRow(namespace.accountId, namespace.serverInstanceId,
+            namespace.syncEpoch, preference.validatedFor(namespace).encode()))
+    }
 
-    /** Only the archived exact preference is accepted, after the store's real file verification. */
-    internal suspend fun restoreReplicaSelectionValidated(context: AccountIconContext, expectedGeneration: Long,
-        pack: IconPack?, receipts: Map<String, IconInstallation>): AccountIconSelection =
-        selectValidated(context, expectedGeneration, pack, receipts, restoring = true)
+    internal suspend fun preference(context: AccountIconContext) = scoped(context) {
+        tokens.requireOrdinaryReplicaAccess()
+        catalog(context.namespace).currentPreference()
+    }
 
-    private suspend fun selectValidated(context: AccountIconContext, expectedGeneration: Long,
-        pack: IconPack?, receipts: Map<String, IconInstallation>, restoring: Boolean): AccountIconSelection {
+    /** A verified identity response can withdraw this extension. Keep the exact pending request
+     * for later reconciliation, but disallow new publications until the endpoint is proven again. */
+    internal suspend fun defaultUnavailable(context: AccountIconContext) = scoped(context) {
+        tokens.requireOrdinaryReplicaAccess()
+        val ns = context.namespace
+        if (database.icons().hasPackPreference(ns.accountId, ns.serverInstanceId, ns.syncEpoch)) {
+            val before = catalog(ns)
+            val preference = requireNotNull(before.preference)
+            if (preference.remote != null && preference.capabilityPresent) {
+                val next = preference.copy(capabilityPresent = false)
+                savePreference(ns, next)
+                check(catalog(ns) == before.copy(preference = next)) { "ICON_STORE_CORRUPT" }
+            }
+        }
+        tokens.requireOrdinaryReplicaAccess()
+        check(context)
+    }
+
+    /** A GET/PUT receipt can advance a preference only in its original authenticated namespace. */
+    internal suspend fun observeDefault(context: AccountIconContext, reply: AccountPackDefault) = scoped(context) {
+        tokens.requireOrdinaryReplicaAccess()
+        val before = catalog(context.namespace)
+        val existing = before.currentPreference()
+        var next = existing.observe(context, reply)
+        if (before.preference == null && before.selection.pack != null && reply.version == 0L &&
+            next.canPublish(context)) {
+            next = next.copy(following = true, pending = AccountPackChange(context.binding, 0, before.selection.pack))
+        }
+        if (next != before.preference) {
+            savePreference(context.namespace, next)
+            check(catalog(context.namespace) == before.copy(preference = next)) { "ICON_STORE_CORRUPT" }
+        }
+        tokens.requireOrdinaryReplicaAccess()
+        check(context)
+        next
+    }
+
+    /** The file store proves the actual ready variants before either local or inherited activation. */
+    internal suspend fun selectValidated(context: AccountIconContext, expectedGeneration: Long,
+        pack: IconPack?, receipts: Map<String, IconInstallation>,
+        action: IconSelectionAction = IconSelectionAction.Local): AccountIconSelection {
         require(expectedGeneration >= 0)
         var transitioning = false
         try {
             return scoped(context) {
-                val intent = if (restoring) requireNotNull(context.recovery).also { it.authorize(tokens) }.intent
+                val intent = if (action == IconSelectionAction.Restore) requireNotNull(context.recovery).also { it.authorize(tokens) }.intent
                     else { tokens.requireOrdinaryReplicaAccess(); null }
                 val ns = context.namespace
                 val before = catalog(ns)
@@ -286,18 +339,52 @@ internal class AccountIconRepository(
                     }.associateBy { it.reservation.blob.sha256 }
                     check(variants == receipts && variants.values.all { it.validationProfile != null }) { "ICON_NOT_READY" }
                 } else require(receipts.isEmpty())
-                if (before.selection.pack == version &&
-                    !(intent != null && intent.originalGeneration > 0 && before.selection.generation == 0L)) return@scoped before.selection
-                check(expectedGeneration < Long.MAX_VALUE) { "ICON_SELECTION_EXHAUSTED" }
-                val next = AccountIconSelection(expectedGeneration + 1, version)
-                tokens.beginIconSelectionTransition(); transitioning = true
-                val dao = database.icons()
-                if (expectedGeneration == 0L) {
-                    dao.insertSelection(AccountIconSelectionRow(ns.accountId, ns.serverInstanceId, ns.syncEpoch,
-                        next.generation, version?.packId, version?.revision))
-                } else check(dao.updateSelection(ns.accountId, ns.serverInstanceId, ns.syncEpoch,
-                    expectedGeneration, next.generation, version?.packId, version?.revision) == 1) { "ICON_SELECTION_CHANGED" }
-                check(catalog(ns) == before.copy(selection = next)) { "ICON_STORE_CORRUPT" }
+                val original = before.currentPreference()
+                val policy = when (action) {
+                    IconSelectionAction.Local -> original.copy(following = false, conflict = false)
+                    is IconSelectionAction.Publish -> {
+                        check(original.canPublish(context) && original.remote?.version == action.expectedVersion) {
+                            "ICON_DEFAULT_CHANGED"
+                        }
+                        val pending = AccountPackChange(context.binding, action.expectedVersion, version)
+                        original.copy(following = true, pending = pending, conflict = false)
+                    }
+                    is IconSelectionAction.Follow -> {
+                        check(original == action.observed && original.supported(context)) { "ICON_DEFAULT_CHANGED" }
+                        original.copy(following = true, conflict = false)
+                    }
+                    is IconSelectionAction.ApplyDefault -> {
+                        check(original == action.observed && original.following && original.pending == null &&
+                            original.remote != null && version == original.remote.pack) { "ICON_DEFAULT_CHANGED" }
+                        original
+                    }
+                    IconSelectionAction.Restore -> {
+                        val restored = requireNotNull(intent).restoredPreference()
+                        check(before.preference == null || before.preference == restored) { "ICON_RECOVERY_SELECTION_CHANGED" }
+                        restored
+                    }
+                }
+                val changed = policy != before.preference
+                val modeChanged = policy != null && policy.following != original.following
+                val updateSelection = before.selection.pack != version || (modeChanged && intent == null) ||
+                    (intent != null && intent.originalGeneration > 0 && expectedGeneration == 0L)
+                var next = before.selection
+                if (changed) savePreference(ns, requireNotNull(policy))
+                if (updateSelection) {
+                    check(expectedGeneration < Long.MAX_VALUE) { "ICON_SELECTION_EXHAUSTED" }
+                    next = AccountIconSelection(expectedGeneration + 1, version)
+                    tokens.beginIconSelectionTransition(); transitioning = true
+                    val dao = database.icons()
+                    if (expectedGeneration == 0L) {
+                        dao.insertSelection(AccountIconSelectionRow(ns.accountId, ns.serverInstanceId, ns.syncEpoch,
+                            next.generation, version?.packId, version?.revision))
+                    } else check(dao.updateSelection(ns.accountId, ns.serverInstanceId, ns.syncEpoch,
+                        expectedGeneration, next.generation, version?.packId, version?.revision) == 1) { "ICON_SELECTION_CHANGED" }
+                }
+                if (changed || updateSelection) check(catalog(ns) == before.copy(selection = next, preference = policy)) {
+                    "ICON_STORE_CORRUPT"
+                }
+                if (intent == null) tokens.requireOrdinaryReplicaAccess()
                 check(context)
                 next
             }
@@ -514,7 +601,7 @@ internal class AccountIconRepository(
                 }
                 check(after.blobs == expectedBlobs) { "ICON_STORE_CORRUPT" }
                 check(after.ready == before.ready) { "ICON_STORE_CORRUPT" }
-                check(after.selection == before.selection) { "ICON_STORE_CORRUPT" }
+                check(after.selection == before.selection && after.preference == before.preference) { "ICON_STORE_CORRUPT" }
                 val value = block(AccountIconTransferMetadata(
                     Collections.unmodifiableMap(after.assets), Collections.unmodifiableMap(after.packs)))
                 check(catalog(ns) == after) { "ICON_TRANSFER_CHANGED_METADATA" }
@@ -528,8 +615,9 @@ internal class AccountIconRepository(
     private data class Catalog(
         val assets: Map<String, IconAsset>, val packs: Map<Pair<String, Int>, IconPack>,
         val blobs: Map<String, IconReservation>, val metadataBytes: Long, val ready: Map<String, AccountIconReadyRow>,
-        val selection: AccountIconSelection
+        val selection: AccountIconSelection, val preference: AccountPackPreference?
     ) {
+        fun currentPreference() = preference ?: AccountPackPreference(following = selection.generation == 0L)
         val byteCount get() = blobs.values.sumOf { it.blob.byteLength.toLong() }
     }
 
@@ -617,7 +705,9 @@ internal class AccountIconRepository(
         check(metadataBytes <= 8_388_608L && blobs.values.sumOf { it.blob.byteLength.toLong() } <= 268_435_456L) {
             "ICON_STORE_CORRUPT"
         }
-        return Catalog(assets, packs, blobs, metadataBytes, ready, selection)
+        val preference = audit.preferenceContents?.let { AccountPackPreference.decode(it, ns) }
+        preference?.pending?.pack?.let { check((it.packId to it.revision) in packs) { "ICON_PACK_NOT_OWNED" } }
+        return Catalog(assets, packs, blobs, metadataBytes, ready, selection, preference)
     }
 
     private suspend fun strict(text: String): String {

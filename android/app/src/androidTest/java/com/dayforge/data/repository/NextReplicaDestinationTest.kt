@@ -626,10 +626,10 @@ class NextReplicaDestinationTest : NextReplicaDestinationFixture() {
         assertEquals(AccountIconSelection(0, null), icons.selection(icons.capture())); assertFrozen(destination)
         ReplicaMaterialAccess.verified(db, tokens, sessions, ReplicaPrivateArchiveStore(directory), destination) { context ->
             assertEquals("ICON_RECOVERY_PACK_CHANGED", rejected {
-                icons.restoreReplicaSelectionValidated(context, 0, another, emptyMap())
+                icons.selectValidated(context, 0, another, emptyMap(), IconSelectionAction.Restore)
             }.message)
             assertEquals("ICON_RECOVERY_PACK_CHANGED", rejected {
-                icons.restoreReplicaSelectionValidated(context, 0, pack.copy(name = "Altered immutable metadata"), emptyMap())
+                icons.selectValidated(context, 0, pack.copy(name = "Altered immutable metadata"), emptyMap(), IconSelectionAction.Restore)
             }.message)
             assertNotNull(rejected { store.select(context, 0, IconPackVersion(another.packId, another.revision)) })
             assertNotNull(rejected { icons.withSelection(context, AccountIconSelection(0, null)) { fail("Publication") } })

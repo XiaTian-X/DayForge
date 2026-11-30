@@ -33,13 +33,14 @@ class AccountIconCatalogMigrationTest {
                 else c.getString(i)
         })
     } }
-    private fun snapshot(db: SupportSQLiteDatabase) = tables.associateWith { rows(db, "SELECT * FROM $it ORDER BY rowid") }
+    private fun snapshot(db: SupportSQLiteDatabase, names: List<String> = tables) =
+        names.associateWith { rows(db, "SELECT * FROM $it ORDER BY rowid") }
     private fun ddl(db: SupportSQLiteDatabase) = rows(db,
-        "SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'room_%' AND tbl_name NOT IN ('icon_catalog_state','icon_catalog_entries') ORDER BY type,name")
-    private fun seed(): Pair<Map<String, List<List<String>>>, List<List<String>>> {
-        val old = schema(4)
+        "SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'room_%' AND tbl_name NOT IN ('icon_catalog_state','icon_catalog_entries','icon_pack_preferences') ORDER BY type,name")
+    private fun seed(version: Int = 4): Pair<Map<String, List<List<String>>>, List<List<String>>> {
+        val old = schema(version)
         return FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(app).name(name)
-            .callback(object : SupportSQLiteOpenHelper.Callback(4) {
+            .callback(object : SupportSQLiteOpenHelper.Callback(version) {
                 override fun onCreate(db: SupportSQLiteDatabase) {
                     for (entity in old.getValue("entities").jsonArray.map { it.jsonObject }) {
                         val table = entity.getValue("tableName").jsonPrimitive.content
@@ -58,9 +59,18 @@ class AccountIconCatalogMigrationTest {
             db.execSQL("INSERT INTO icon_blob_ready VALUES('owner','server','epoch','hash','original operation','png-v1')")
             db.execSQL("INSERT INTO icon_pack_selection VALUES('owner','server','epoch',42,'pack',7)")
             db.execSQL("INSERT INTO icon_transfers VALUES('owner','server','epoch','opaque transfer','declare_asset','asset',0,'','opaque hash','complete',42,'device',NULL,'original ack',0)")
+            if (version == 5) {
+                db.execSQL("INSERT INTO icon_pack_selection VALUES('other','server','epoch',3,NULL,NULL)")
+                db.execSQL("INSERT INTO icon_catalog_state VALUES('owner','server','epoch',9,4,7)")
+                db.execSQL("INSERT INTO icon_catalog_entries VALUES('owner','server','epoch',4,'asset','asset',0,'original proof')")
+                return@use snapshot(db, v5Tables) to v5Ddl(db)
+            }
             snapshot(db) to ddl(db)
         }
     }
+    private val v5Tables get() = tables + listOf("icon_catalog_state", "icon_catalog_entries")
+    private fun v5Ddl(db: SupportSQLiteDatabase) = rows(db,
+        "SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'room_%' AND tbl_name != 'icon_pack_preferences' ORDER BY type,name")
     private fun open() = AccountIconDatabase.open(app).also { room = it }.openHelper.writableDatabase
     private fun raw(block: (SQLiteDatabase) -> Unit) = SQLiteDatabase.openDatabase(app.getDatabasePath(name).path, null, 0).use(block)
     private fun absent(db: SQLiteDatabase) = db.rawQuery("SELECT name FROM sqlite_master WHERE name IN ('icon_catalog_state','icon_catalog_entries',?)",
@@ -68,14 +78,50 @@ class AccountIconCatalogMigrationTest {
     @Before fun setup() { check(app.packageName == "com.dayforge.testbed"); assertFalse(app.getDatabasePath(name).exists()) }
     @After fun cleanup() { room?.close(); assertTrue(app.deleteDatabase(name) || !app.getDatabasePath(name).exists()) }
 
+    @Test fun v5PreservesAllRowsAndExplicitLocalChoicesWithoutInventingAnAccountDefault() {
+        val (before, structure) = seed(5)
+        repeat(2) {
+            val db = open()
+            assertEquals(6, db.version)
+            assertEquals(before, snapshot(db, v5Tables))
+            assertEquals(structure, v5Ddl(db))
+            assertTrue(rows(db, "SELECT * FROM icon_pack_preferences").isEmpty())
+            assertTrue(rows(db, "PRAGMA foreign_key_check").isEmpty())
+            assertEquals("3:" + schema(6).getValue("identityHash").jsonPrimitive.content,
+                rows(db, "SELECT identity_hash FROM room_master_table WHERE id=42").single().single())
+            room!!.close()
+        }
+    }
+
+    @Test fun v5RejectsAnUnownedPreferenceTableAndPreservesTheOriginalChoiceForRetry() {
+        val (before, structure) = seed(5)
+        raw { it.execSQL("CREATE TABLE ICON_PACK_PREFERENCES(marker TEXT)") }
+        assertThrows(IllegalStateException::class.java) { open() }
+        room!!.close()
+        raw {
+            assertEquals(5, it.version)
+            it.rawQuery("SELECT generation,packId,revision FROM icon_pack_selection WHERE accountId='owner'", null).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(42L, c.getLong(0))
+                assertEquals("pack", c.getString(1))
+                assertEquals(7, c.getInt(2))
+            }
+            it.execSQL("DROP TABLE ICON_PACK_PREFERENCES")
+        }
+        val db = open()
+        assertEquals(before, snapshot(db, v5Tables))
+        assertEquals(structure, v5Ddl(db))
+        assertTrue(rows(db, "SELECT * FROM icon_pack_preferences").isEmpty())
+    }
+
     @Test fun directV4PreservesAllSixTablesTypesDdlReadySelectionAndTransferProofsThroughColdReopen() {
         val (before, structure) = seed()
         var db = open()
-        assertEquals(5, db.version); assertEquals(before, snapshot(db)); assertEquals(structure, ddl(db))
+        assertEquals(6, db.version); assertEquals(before, snapshot(db)); assertEquals(structure, ddl(db))
         assertTrue(rows(db, "SELECT * FROM icon_catalog_state").isEmpty())
         assertTrue(rows(db, "SELECT * FROM icon_catalog_entries").isEmpty())
         assertTrue(rows(db, "PRAGMA foreign_key_check").isEmpty())
-        assertEquals("3:" + schema(5).getValue("identityHash").jsonPrimitive.content,
+        assertEquals("3:" + schema(6).getValue("identityHash").jsonPrimitive.content,
             rows(db, "SELECT identity_hash FROM room_master_table WHERE id=42").single().single())
         room!!.close(); db = open()
         assertEquals(before, snapshot(db)); assertEquals(structure, ddl(db))
@@ -96,7 +142,7 @@ class AccountIconCatalogMigrationTest {
                 it.execSQL("INSERT OR REPLACE INTO room_master_table VALUES(42,'05aff81105a9e40dca1abe3a8357bd64')")
             }
         }
-        val db = open(); assertEquals(before, snapshot(db)); assertEquals(structure, ddl(db)); assertEquals(5, db.version)
+        val db = open(); assertEquals(before, snapshot(db)); assertEquals(structure, ddl(db)); assertEquals(6, db.version)
     }
 
     @Test fun validForeignCatalogTablesViewsAndCaseVariantReservedIndexCannotBeAdopted() {
@@ -131,7 +177,7 @@ class AccountIconCatalogMigrationTest {
                 it.execSQL(drop)
             }
         }
-        val db = open(); assertEquals(before, snapshot(db)); assertEquals(5, db.version)
+        val db = open(); assertEquals(before, snapshot(db)); assertEquals(6, db.version)
     }
 
     @Test fun finalSchemaFailureRollsBackBothCatalogTablesIndexIdentityAndAllSixOldTablesThenRepairsExactly() {
@@ -148,7 +194,7 @@ class AccountIconCatalogMigrationTest {
             it.execSQL(entity.getValue("indices").jsonArray.single().jsonObject.getValue("createSql").jsonPrimitive.content
                 .replace("\${TABLE_NAME}", "icon_transfers"))
         }
-        val db = open(); assertEquals(before, snapshot(db)); assertEquals(structure, ddl(db)); assertEquals(5, db.version)
+        val db = open(); assertEquals(before, snapshot(db)); assertEquals(structure, ddl(db)); assertEquals(6, db.version)
         assertTrue(rows(db, "SELECT * FROM icon_catalog_state").isEmpty()); assertTrue(rows(db, "SELECT * FROM icon_catalog_entries").isEmpty())
     }
 }

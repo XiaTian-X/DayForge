@@ -14,6 +14,8 @@ import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -153,14 +155,57 @@ internal class AccountIconRuntime(
                 if (transferred.completed > 0) dependenciesChanged()
                 val directory = catalogProcessor.admitted(context, session)
                 if (directory.batch.entries > 0) dependenciesChanged()
+                val defaultOutcome = when {
+                    context.recovery != null -> IconMaterialOutcome.COMPLETE
+                    session.supportsDefaultPack -> synchronizeDefault(context, session)
+                    else -> {
+                        metadata.defaultUnavailable(context)
+                        IconMaterialOutcome.COMPLETE
+                    }
+                }
                 val work = transfers.work(context)
                 when {
                     directory.retryable || directory.batch.limited || work.pending -> IconMaterialOutcome.RETRY
                     directory.batch.stopped || work.blocked -> IconMaterialOutcome.ATTENTION
-                    else -> IconMaterialOutcome.COMPLETE
+                    else -> defaultOutcome
                 }
-            } ?: IconMaterialOutcome.UNSUPPORTED
+            } ?: run {
+                if (context.recovery == null) metadata.defaultUnavailable(context)
+                IconMaterialOutcome.UNSUPPORTED
+            }
         } ?: IconMaterialOutcome.RETRY // Only our deadline; parent cancellation still propagates after IO joins.
+
+    private suspend fun synchronizeDefault(context: AccountIconContext, session: AccountIconHttp.Session): IconMaterialOutcome {
+        return try {
+            var preference = metadata.observeDefault(context, session.defaultPack())
+            val change = preference.pending
+            if (change != null) {
+                store.verifyDefaultPublication(context, change)
+                if (metadata.preference(context) != preference) return IconMaterialOutcome.RETRY
+                session.authorize(context)
+                val reply = try {
+                    session.setDefaultPack(change)
+                } catch (error: MaterialHttpFailure) {
+                    if (error.status != 409 || error.code != "DEFAULT_PACK_VERSION_CONFLICT") throw error
+                    session.defaultPack()
+                }
+                preference = metadata.observeDefault(context, reply)
+            }
+            if (store.applyDefaultIfReady(context, preference)) IconMaterialOutcome.COMPLETE else IconMaterialOutcome.RETRY
+        } catch (error: MaterialHttpFailure) {
+            metadata.reauthorize(context)
+            if (error.code in setOf("SERVER_IDENTITY_MISMATCH", "SYNC_EPOCH_MISMATCH"))
+                throw IllegalStateException("ICON_SERVER_IDENTITY_CHANGED")
+            if (error.code in setOf("PACK_NOT_FOUND", "ASSET_CONTENT_PENDING") || materialRetryable(error))
+                IconMaterialOutcome.RETRY else IconMaterialOutcome.ATTENTION
+        } catch (error: java.io.IOException) {
+            metadata.reauthorize(context)
+            if (materialRetryable(error)) IconMaterialOutcome.RETRY else IconMaterialOutcome.ATTENTION
+        } catch (error: IllegalStateException) {
+            if (error.message in setOf("ICON_DEFAULT_CHANGED", "ICON_SELECTION_CHANGED")) IconMaterialOutcome.RETRY else throw error
+        }
+    }
+
 }
 
 /** Lazy process-singleton storage, using the same authoritative credentials/coordinator as login. */
@@ -247,6 +292,10 @@ class AccountIconController internal constructor(
     internal suspend fun library(context: AccountIconContext) = io {
         it.metadata.library(context)
     }
+    internal fun observeLibrary(context: AccountIconContext) = kotlinx.coroutines.flow.flow {
+        emitAll(io { it.metadata.observeLibrary(context) })
+    }.flowOn(Dispatchers.IO)
+
     /** New fixed references require owned immutable metadata; an unchanged missing reference is retained. */
     internal suspend fun authorizeEditReference(session: com.dayforge.data.local.LocalDataSession,
         reference: IconReference, previous: IconReference, oneTime: Boolean) {
@@ -325,6 +374,13 @@ class AccountIconController internal constructor(
     } finally { materialWakeups.tryEmit(Unit) }
     internal suspend fun select(context: AccountIconContext, expected: Long, version: IconPackVersion?) =
         io { it.store.select(context, expected, version) }
+    internal suspend fun followAccount(context: AccountIconContext, expectedGeneration: Long) =
+        io { it.store.followAccount(context, expectedGeneration) }.also { requestMaterialSync() }
+    internal suspend fun selectAccountDefault(context: AccountIconContext, expectedGeneration: Long,
+        version: IconPackVersion?, expectedDefaultVersion: Long) = try {
+        io { it.store.selectAccountDefault(context, expectedGeneration, version, expectedDefaultVersion) }
+    } finally { requestMaterialSync() }
+
     internal fun image(): IconImageHandle = IconImageHandle().also(::registerConsumer)
     internal fun referenceImage(key: IconDisplayKey? = null): IconImageHandle =
         IconImageHandle(key).also { handle ->

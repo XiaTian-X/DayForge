@@ -110,6 +110,138 @@ class AccountIconSelectionTest {
         assertEquals(AccountIconSelection(2, null), store.select(fresh, 2, null))
     }
 
+    @Test fun followerWaitsForAllFilesAndManualChoiceSurvivesLaterSyncAndColdOpen() = runBlocking<Unit> {
+        val manual = pack(11)
+        val inherited = pack(10, dark = true)
+        val owner = install(manual)
+        repo.reservePack(owner, inherited)
+        login(readOnly = true)
+        val context = repo.capture()
+        val reply = AccountPackDefault(context.binding, 1, version(inherited), primaryEditor = false)
+        val initial = repo.observeDefault(context, reply)
+        assertFalse(store.applyDefaultIfReady(context, initial))
+        assertEquals(AccountIconSelection(0, null), repo.selection(context))
+        store.installDownloaded(context, id(10), blob(10).sha256, source(10))
+        assertTrue(store.applyDefaultIfReady(context, initial))
+        assertEquals(version(inherited), repo.selection(context).pack)
+
+        val shown = repo.library(context)
+        assertTrue(shown.followingAccount)
+        assertFalse(shown.canSetAccountDefault)
+        store.select(context, shown.selection.generation, version(manual))
+        val cleared = repo.observeDefault(context, reply.copy(version = 2, pack = null))
+        assertTrue(store.applyDefaultIfReady(context, cleared))
+        db.close()
+        db = AccountIconDatabase.open(app)
+        repo = AccountIconRepository(db, tokens, sessions)
+        store = AccountIconStore(repo, AccountIconFiles(parent))
+        val reopened = repo.library(context)
+        assertFalse(reopened.followingAccount)
+        assertEquals(version(manual), reopened.selection.pack)
+        rejected { store.selectAccountDefault(context, reopened.selection.generation, version(manual), 2) }
+        store.followAccount(context, reopened.selection.generation)
+        assertNull(repo.selection(context).pack)
+        assertTrue(repo.library(context).followingAccount)
+        val latest = repo.observeDefault(context, reply.copy(version = 3))
+        assertTrue(store.applyDefaultIfReady(context, latest))
+        assertEquals(version(inherited), repo.selection(context).pack)
+    }
+
+    @Test fun pendingPrimaryChoiceRequiresOriginalVersionAndSurvivesLostReplyOrExplicitConflict() = runBlocking<Unit> {
+        val first = pack(10)
+        val second = pack(11)
+        val context = install(first)
+        install(second)
+        val empty = AccountPackDefault(context.binding, 0, null, primaryEditor = true)
+        repo.observeDefault(context, empty)
+        store.selectAccountDefault(context, 0, version(first), 0)
+        val pending = requireNotNull(repo.preference(context).pending)
+        assertEquals(AccountPackChange(context.binding, 0, version(first)), pending)
+        db.close()
+        db = AccountIconDatabase.open(app)
+        repo = AccountIconRepository(db, tokens, sessions)
+        store = AccountIconStore(repo, AccountIconFiles(parent))
+        assertEquals(pending, repo.observeDefault(context, empty).pending)
+        val accepted = empty.copy(version = 1, pack = version(first))
+        assertNull(repo.observeDefault(context, accepted).pending)
+        val selected = repo.selection(context)
+        rejected { store.selectAccountDefault(context, selected.generation, version(second), 0) }
+        store.selectAccountDefault(context, selected.generation, version(second), 1)
+        val conflicting = repo.observeDefault(context, accepted.copy(version = 2, pack = null))
+        assertTrue(conflicting.conflict)
+        assertFalse(conflicting.following)
+        assertNull(conflicting.pending)
+        assertEquals(version(second), repo.selection(context).pack)
+        rejected { repo.observeDefault(context, accepted) }
+    }
+
+    @Test fun explicitSamePackOrBuiltInOverrideSurvivesLateServerReceipts() = runBlocking<Unit> {
+        val first = pack()
+        val context = install(first)
+        val initial = AccountPackDefault(context.binding, 0, null, primaryEditor = true)
+        repo.observeDefault(context, initial)
+        store.select(context, 0, null)
+        assertFalse(repo.library(context).followingAccount)
+        store.followAccount(context, repo.selection(context).generation)
+        assertTrue(repo.library(context).followingAccount)
+
+        val selected = store.selectAccountDefault(context, repo.selection(context).generation, version(first), 0)
+        store.select(context, selected.generation, version(first))
+        val accepted = repo.observeDefault(context, initial.copy(version = 1, pack = version(first)))
+        assertNull(accepted.pending)
+        assertFalse(accepted.following)
+        val later = repo.observeDefault(context, initial.copy(version = 2))
+        assertTrue(store.applyDefaultIfReady(context, later))
+        assertEquals(version(first), repo.selection(context).pack)
+    }
+
+    @Test fun serverWithoutCapabilityDisablesSharedActionsAndLaterReconcilesOriginalRequest() = runBlocking<Unit> {
+        val pack = pack()
+        val context = install(pack)
+        val initial = AccountPackDefault(context.binding, 0, null, primaryEditor = true)
+        repo.observeDefault(context, initial)
+        val choice = store.selectAccountDefault(context, 0, version(pack), 0)
+        val pending = requireNotNull(repo.preference(context).pending)
+        repo.defaultUnavailable(context)
+        val unsupported = repo.library(context)
+        assertFalse(unsupported.canSetAccountDefault)
+        assertFalse(unsupported.defaultSupported)
+        rejected { store.selectAccountDefault(context, choice.generation, null, 0) }
+        rejected { store.followAccount(context, choice.generation) }
+        assertEquals(pending, repo.preference(context).pending)
+        store.select(context, choice.generation, null)
+        val restored = repo.observeDefault(context, initial.copy(version = 1, pack = version(pack)))
+        assertNull(restored.pending)
+        assertFalse(restored.following)
+        assertTrue(repo.library(context).canSetAccountDefault)
+        assertNull(repo.selection(context).pack)
+    }
+
+    @Test fun onlyLegacyPrimarySeedsExplicitChoiceWhileAccountDefaultIsUninitialized() = runBlocking<Unit> {
+        val pack = pack()
+        val context = install(pack)
+        db.icons().insertSelection(AccountIconSelectionRow(id(1), id(2), id(3), 42, pack.packId, pack.revision))
+        val empty = AccountPackDefault(context.binding, 0, null, primaryEditor = true)
+        val preference = repo.observeDefault(context, empty)
+        val pending = requireNotNull(preference.pending)
+        assertTrue(preference.following)
+        assertEquals(version(pack), pending.pack)
+        store.verifyDefaultPublication(context, pending)
+        val changed = repo.observeDefault(context, empty.copy(version = 1))
+        assertTrue(changed.conflict)
+        assertNull(changed.pending)
+        assertEquals(AccountIconSelection(42, version(pack)), repo.selection(context))
+
+        login(owner = id(5))
+        val other = install(pack)
+        db.icons().insertSelection(AccountIconSelectionRow(id(5), id(2), id(3), 13, pack.packId, pack.revision))
+        val alreadyCleared = repo.observeDefault(other, AccountPackDefault(other.binding, 2, null, primaryEditor = true))
+        assertNull(alreadyCleared.pending)
+        assertFalse(alreadyCleared.following)
+        assertEquals(AccountIconSelection(13, version(pack)), repo.selection(other))
+        rejected { repo.observeDefault(context, empty) }
+    }
+
     @Test fun readOnlyMayChooseReadyOwnedPackButCannotInstallOrDeclare() = runBlocking<Unit> {
         val pack = pack(); install(pack); login(readOnly = true); val context = repo.capture()
         assertEquals(AccountIconSelection(1, version(pack)), store.select(context, 0, version(pack)))

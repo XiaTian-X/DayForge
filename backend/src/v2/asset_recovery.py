@@ -115,6 +115,7 @@ def validate_asset_rows(
 
     blobs: dict[tuple[int, int], IconBlob] = {}
     digests: set[tuple[int, str]] = set()
+    pending_digests: set[tuple[int, str]] = set()
     for row in rows["account_icon_blobs"]:
         owner = _owner(row, accounts)
         identity = (owner, _integer(row["id"], minimum=1))
@@ -133,6 +134,8 @@ def validate_asset_rows(
             raise AssetRecoveryError(
                 "pending appearance blob cannot have a validation profile"
             )
+        else:
+            pending_digests.add((owner, blob.sha256))
         blobs[identity] = blob
         digests.add((owner, blob.sha256))
 
@@ -167,6 +170,13 @@ def validate_asset_rows(
     if used_blobs != set(blobs):
         raise AssetRecoveryError("unreferenced account blob")
 
+    defaults: set[tuple[int, int]] = set()
+    for row in rows.get("account_default_packs", []):
+        owner = _integer(row["user_id"], minimum=1)
+        _integer(row["version"], minimum=1)
+        if row["pack_version_id"] is not None:
+            defaults.add((owner, _integer(row["pack_version_id"], minimum=1)))
+
     pack_ids: set[tuple[int, int]] = set()
     versions: set[tuple[int, str, int]] = set()
     for row in rows["account_icon_packs"]:
@@ -185,9 +195,18 @@ def validate_asset_rows(
         for asset in pack.assets:
             if assets.get((owner, asset.asset_id)) != asset:
                 raise AssetRecoveryError("pack references undeclared account asset")
+            if identity in defaults and any(
+                (owner, blob.sha256) in pending_digests
+                for blob in (asset.light, asset.dark)
+                if blob is not None
+            ):
+                raise AssetRecoveryError("account default pack content is pending")
         pack_ids.add(identity)
         versions.add(version_key)
         charges[owner] += row["metadata_bytes"]
+
+    if not defaults <= pack_ids:
+        raise AssetRecoveryError("invalid account default pack reference")
 
     sequences: dict[int, set[int]] = {owner: set() for owner in accounts}
     seen_assets: set[tuple[int, int]] = set()
@@ -237,10 +256,12 @@ def read_asset_metadata(
     read_rows: Callable[[str], list[dict[str, Any]]],
     *,
     verify_ready: ReadyVerifier | None = None,
+    include_default_packs: bool = False,
 ) -> None:
     try:
+        tables = (*TABLES, "account_default_packs") if include_default_packs else TABLES
         validate_asset_rows(
-            {name: read_rows(f"SELECT * FROM {name}") for name in TABLES},
+            {name: read_rows(f"SELECT * FROM {name}") for name in tables},
             verify_ready=verify_ready,
         )
     except ValidationError as error:

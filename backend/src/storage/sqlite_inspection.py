@@ -137,6 +137,8 @@ def _inspect_database(
             )
 
         domain_errors: list[str] = []
+        if alembic_head == "000000000010" and "account_default_packs" not in tables:
+            domain_errors.append("missing account default pack table")
         if "appearance_accounts" in tables:
 
             def verify_snapshot(values: tuple[ReadyBlob, ...]) -> None:
@@ -168,6 +170,7 @@ def _inspect_database(
                         dict(row) for row in connection.execute(statement)
                     ],
                     verify_ready=verify_snapshot if verify_assets is not None else None,
+                    include_default_packs="account_default_packs" in tables,
                 )
             except AssetRecoveryError as error:
                 domain_errors.append(f"invalid appearance metadata: {error}")
