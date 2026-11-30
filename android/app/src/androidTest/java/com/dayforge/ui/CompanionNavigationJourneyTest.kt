@@ -2,6 +2,7 @@ package com.dayforge.ui
 
 import android.Manifest
 import android.content.Intent
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -10,6 +11,8 @@ import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -86,6 +89,7 @@ class CompanionNavigationJourneyTest {
     private var originalPreferences: Pair<Boolean, String>? = null
     private var originalBattery: Boolean? = null
     private var activity: ActivityScenario<MainActivity>? = null
+    private lateinit var uiResources: Resources
     private var windows: CountJourneyWindows? = null
     private var timerId = 0L
     private var countId = 0L
@@ -96,7 +100,7 @@ class CompanionNavigationJourneyTest {
     private val goalName = "Journey learning"
     private val checkName = "Journey reading"
     private val metricName = "Journey pages"
-    private fun label(id: Int, vararg args: Any): String = app.getString(id, *args)
+    private fun label(id: Int, vararg args: Any): String = uiResources.getString(id, *args)
 
     @Suppress("DEPRECATION")
     private fun outputDirectory(): File {
@@ -159,25 +163,41 @@ class CompanionNavigationJourneyTest {
         windows = CountJourneyWindows(output, inspectTags = true)
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
         activity = ActivityScenario.launch(MainActivity::class.java)
-        requireNotNull(activity).onActivity { requireNotNull(windows).observeInput(it.window) { false } }
+        requireNotNull(activity).onActivity {
+            uiResources = it.resources
+            requireNotNull(windows).observeInput(it.window) { false }
+        }
         native.arm()
     }
 
     private fun waitFor(matcher: SemanticsMatcher): SemanticsNodeInteraction {
-        compose.waitUntil(12_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+        try {
+            compose.waitUntil(12_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+        } catch (failure: ComposeTimeoutException) {
+            android.util.Log.e("CompanionJourney", "Timed out waiting for ${matcher.description}")
+            try {
+                File(output, "failed_screen.txt").writeText(matcher.description + "\n" +
+                    compose.onAllNodes(isRoot()).printToString(maxDepth = 12))
+                screenshot("failed_screen")
+            } catch (diagnostic: Exception) {
+                failure.addSuppressed(diagnostic)
+            }
+            throw failure
+        }
         return compose.onNode(matcher)
     }
     private fun text(id: Int) = hasText(label(id))
     private fun click(matcher: SemanticsMatcher) = waitFor(matcher and hasClickAction()).performClick()
-    private fun tab(id: Int) = click(hasContentDescription(label(id)))
+    private fun tab(id: Int) = click(text(id) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
     private fun back() = requireNotNull(activity).onActivity { it.onBackPressedDispatcher.onBackPressed() }
     private fun row(name: String) {
         waitFor(hasScrollToIndexAction()).performScrollToNode(hasText(name))
     }
     private fun settings() {
         tab(R.string.tab_profile)
-        waitFor(hasScrollToIndexAction()).performScrollToNode(hasContentDescription(label(R.string.profile_settings)))
-        click(hasContentDescription(label(R.string.profile_settings)))
+        val settingsRow = text(R.string.profile_settings) and hasClickAction()
+        waitFor(hasScrollToIndexAction()).performScrollToNode(settingsRow)
+        waitFor(settingsRow).assertIsDisplayed().performClick()
         waitFor(hasTestTag("settings-list")).performScrollToNode(hasTestTag("settings-companion-library"))
         click(hasTestTag("settings-companion-library"))
     }
