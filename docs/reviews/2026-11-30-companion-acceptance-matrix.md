@@ -60,6 +60,20 @@ trace_processor query -f docs/testing/companion-drag-frames.sql "$RUN_DIR/compar
 
 ## 剩余受影响矩阵
 
+### 原卡消失、进度刷新与原窗触摸
+
+从 `9c6176f2` 起，Mi 6 的真实点按与拖动逐样本核对原窗口、指针、时刻与屏幕坐标。`21ea36ee` 接入同页显式刷新。用 `cacb47f5` 统一验证以下完整类，冷构建单列 3600 秒，普通定向整批 2700 秒，既有单项上限不变。
+
+| 批次 | 真实验收及预算 |
+|---|---|
+| 原窗贯穿 | `CompanionNavigationJourneyTest` 与 `JourneyPointerTest`。3 项。贯穿含真实一分钟计时，与其他页面操作重叠，按其完整 150 秒和两个指针边界用例共 10 秒估算，另加余量共 7 分钟。核实源窗口触摸、原事务、最终卡片与截图。 |
+| 普通四档和两页回执 | `CompanionCountComparisonTest`、`CountButtonCommandPhysicalTest`、`CompanionInteractionPhysicalTest`、`CompanionProgressReadTest`、`DataReadMonitorTest`、`DashboardBatchReadTest`、`DashboardViewModelTest`、`NestedViewModelTest`。按当前源码约 86 项，以 runner 发现为准。四档、原计数按钮和交互同机的最近完整类分别约 177、210、24 秒，首页批读 183 秒、两个 ViewModel 合计 85 秒。为新增的 5 个业务按钮场景预留 200 秒，新增交互、进度和批读场景再留 90 秒。设备预计 28 分钟。分别验证真实自动筛除后的具名回执、隐藏/折叠的来源重新读取、过期结果与无关成功、原行及 outbox 去重。 |
+| 近发布四档 | 待普通四档完成，同一候选使用 `run_companion_calibration` 执行独立四项。最近同机 XML 97 秒，按 1.5 倍加 3 分钟取整，另为真实 Worker、轨迹收尾和安装预留至 8 分钟。确认原窗输入、真实提交与画面时序。 |
+
+自动筛选用例专门控制一次 Compose 帧，让生产筛选先收到真实 CHECK 结果，构造原卡来不及展示的竞态。计时和人眼体验分别取自然时序的原窗旅程与真人观察。完整类样本取自 `78d6c2e97e8843508b2455e81340b99a`、`a389925dce4c410a93a1e9d1ffe5f508`、`a9bf9558091f4790a67ecea2388ad43d` 与 `5db2a2f502f745c7b41dc39aa77ca52f`。
+
+### 存储、恢复与相邻入口
+
 按 `fe2e5819..fc8280fd` 的 88 个 AndroidTest Kotlin 文件核对，66 个文件直接声明 JUnit 用例，其余为夹具、测量工具和仪器驱动。补入已改原生观察器及迁移夹具的完整使用类，以及[一期规划](../designs/2026-11-30-companion-delivery-plan.md#六验收矩阵与完成条件)点名的相邻类。两个优先批次的 22 个类及单列的伙伴包库不再重复编排。余下 94 个不同完整类中，六个普通批次覆盖 88 类、源码可识别的 544 个方法，另有 1 个正式可见旅程和 5 个 GC 专项。方法数用于预算，执行范围依当次安装包真实发现。可在正式整片预算决策前顺序运行。
 
 **旧快照的覆盖差额。** 新候选的包库已有 11 项，`0122420f` 的包库 10 项实测 21.800 秒、v21 信任迁移 5 项 37.223 秒（`332f2450`）。七日里程碑的持久认领、切号及冷重开属于新增包库方法，必须在最终候选重验整个 `com.dayforge.data.companion.CompanionLibraryTest`；若未排入单列包库批，直接用 `./tools/verify android-targeted com.dayforge.data.companion.CompanionLibraryTest`，按原 10 项加新项 30 秒，预计 5 分钟。首次 14 项原件保留，最终计数按钮 11 项、原设备设置 6 项、伙伴设置 3 项、伙伴交互 9 项由优先批 2 验证。首次 15 项也不覆盖已绑定旧 APK 的留数据升级。
