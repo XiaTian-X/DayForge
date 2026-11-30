@@ -1,0 +1,435 @@
+package com.dayforge.ui
+
+import android.Manifest
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.MotionEvent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.room.withTransaction
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.filters.SdkSuppress
+import androidx.test.platform.app.InstrumentationRegistry
+import com.dayforge.MainActivity
+import com.dayforge.R
+import com.dayforge.data.companion.*
+import com.dayforge.data.local.*
+import com.dayforge.data.local.entity.MetricEntity
+import com.dayforge.data.local.entity.TimeLogEntity
+import com.dayforge.data.model.*
+import com.dayforge.data.repository.CheckHouseholdNativeTrace
+import com.dayforge.data.repository.NEXT_OPERATION
+import com.dayforge.data.repository.NEXT_TIMER
+import com.dayforge.domain.model.IconReference
+import com.dayforge.domain.model.ObjectAppearance
+import com.dayforge.domain.service.DeviceThemeController
+import com.dayforge.domain.service.TimerElapsedCalculator
+import com.dayforge.domain.service.TimerService
+import com.dayforge.sync.AutoSyncCoordinator
+import com.dayforge.widget.IsolatedWidgetRefreshRule
+import dagger.hilt.android.testing.BindValue
+import dagger.hilt.android.testing.HiltAndroidRule
+import dagger.hilt.android.testing.HiltAndroidTest
+import io.mockk.mockk
+import java.io.File
+import java.util.UUID
+import javax.inject.Inject
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** One real Activity, navigation stack, foreground timer service and account-owned SQLite database.
+ * Widget refresh and network scheduling are isolated so local facts/outbox remain independently inspectable.
+ */
+@HiltAndroidTest
+@SdkSuppress(minSdkVersion = 29)
+@RunWith(AndroidJUnit4::class)
+class CompanionNavigationJourneyTest {
+    private val native = CheckHouseholdNativeTrace(observeCompanionJourney = true)
+    @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
+    @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = native }
+    @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
+    @get:Rule(order = 3) val compose = createEmptyComposeRule()
+    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
+    @Inject lateinit var preferences: PreferencesManager
+    @Inject lateinit var themes: DeviceThemeController
+    @Inject internal lateinit var library: CompanionLibrary
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val app get() = instrumentation.targetContext
+    private val account = UUID.randomUUID().toString()
+    private lateinit var access: CompanionLibraryAccess
+    private lateinit var image: CompanionEntry
+    private lateinit var speech: CompanionEntry
+    private lateinit var output: File
+    private val timings = linkedMapOf<String, JsonElement>()
+    private val businessInputs = linkedMapOf<String, Long>()
+    private var lastStep = "prepare"
+    private var complete = false
+    private var ownerDirectory: File? = null
+    private var originalPreferences: Pair<Boolean, String>? = null
+    private var originalBattery: Boolean? = null
+    private var activity: ActivityScenario<MainActivity>? = null
+    private var windows: CountJourneyWindows? = null
+    private var timerId = 0L
+    private var countId = 0L
+    private var checkId = 0L
+    private var metricId = 0L
+    private val timerName = "Journey study"
+    private val countName = "Journey water"
+    private val goalName = "Journey learning"
+    private val checkName = "Journey reading"
+    private val metricName = "Journey pages"
+    private fun label(id: Int, vararg args: Any): String = app.getString(id, *args)
+
+    @Suppress("DEPRECATION")
+    private fun outputDirectory(): File {
+        val supplied = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir")
+        val root = if (supplied == null) app.filesDir else File(supplied).canonicalFile.also { target ->
+            require(app.externalMediaDirs.filterNotNull().any { target == File(it, "additional_test_output").canonicalFile })
+        }
+        return File(root, "companion-navigation/$account").also { check(it.mkdirs()) }
+    }
+
+    private suspend fun prepare() {
+        check(app.packageName == "com.dayforge.testbed")
+        output = outputDirectory()
+        hilt.inject()
+        themes.current()
+        epochs.connect()
+        epochs.sessions.exclusive {
+            epochs.tokens.clearTokens()
+            epochs.tokens.saveLoginSession("synthetic-journey-access", "synthetic-journey-refresh", "member", account, false)
+            epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString())
+            epochs.tokens.getOrCreateInstallationId()
+            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
+                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
+        }
+        epochs.current { graph ->
+            val create = graph.nextObjectCreator.capture()
+            fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#476476", "object")
+            metricId = graph.metricRepository.createMetric(MetricEntity(name = metricName, unit = "pages",
+                iconResId = 0, colorHex = "#476476", appearance = art("metric.custom")), creationAuthority = create)
+            val child = HabitDraft(name = checkName, habitType = HabitType.CHECK_IN, appearance = art("habit.custom"),
+                completionPolicy = "recurring", selectedMetricIds = setOf(metricId))
+            graph.habitRepository.createGoal(HabitDraft(name = goalName, habitType = HabitType.GOAL,
+                appearance = art("goal.custom")), listOf(child), creationAuthority = create)
+            checkId = requireNotNull(graph.habitDao.getHabitByUuid(child.id)).id
+            suspend fun habit(name: String, kind: HabitType, target: Int, countdown: Boolean) =
+                graph.habitRepository.createHabit(name, "", kind, 0, "#476476", HabitSchedule.Daily, targetValue = target,
+                    isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = create)
+            timerId = habit(timerName, HabitType.TIMER, 1, false)
+            countId = habit(countName, HabitType.COUNTING, 3, true)
+            assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
+            assertEquals(0, graph.metricLogDao.countAll())
+        }
+
+        originalPreferences = preferences.countCompanionEnabled.first() to preferences.filterMode.first()
+        originalBattery = DataStoreProvider.get(app).data.first()[booleanPreferencesKey("battery_guidance_shown")]
+        preferences.setCountCompanionEnabled(true)
+        preferences.setFilterMode("all")
+        preferences.setBatteryGuidanceShown()
+        access = library.capture(requireNotNull(epochs.tokens.localFactAccess()).session) { true }
+        val directory = File(File(app.noBackupFilesDir, "companion-library-v1"), access.owner)
+        check(!directory.exists()); ownerDirectory = directory
+        assertNull(library.catalog(access).selection)
+        suspend fun install(kind: CompanionKind, file: String): CompanionEntry {
+            val bytes = instrumentation.context.assets.open("check-in-companion-v2/$file").use { it.readBytes() }
+            return library.install(access, CompanionCandidate.parse(access, kind, bytes, access::checkLive))
+        }
+        image = install(CompanionKind.APPEARANCE, "cat-clerk-r2.zip")
+        speech = install(CompanionKind.PERSONALITY, "playful-r2.json")
+        assertNull(library.catalog(access).selection)
+        windows = CountJourneyWindows(output, inspectTags = true)
+        if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        requireNotNull(activity).onActivity { requireNotNull(windows).observeInput(it.window) { false } }
+        native.arm()
+    }
+
+    private fun waitFor(matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        compose.waitUntil(12_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+        return compose.onNode(matcher)
+    }
+    private fun text(id: Int) = hasText(label(id))
+    private fun click(matcher: SemanticsMatcher) = waitFor(matcher and hasClickAction()).performClick()
+    private fun tab(id: Int) = click(hasContentDescription(label(id)))
+    private fun back() = requireNotNull(activity).onActivity { it.onBackPressedDispatcher.onBackPressed() }
+    private fun row(name: String) {
+        waitFor(hasScrollToIndexAction()).performScrollToNode(hasText(name))
+    }
+    private fun settings() {
+        tab(R.string.tab_profile)
+        waitFor(hasScrollToIndexAction()).performScrollToNode(hasContentDescription(label(R.string.profile_settings)))
+        click(hasContentDescription(label(R.string.profile_settings)))
+        waitFor(hasTestTag("settings-list")).performScrollToNode(hasTestTag("settings-companion-library"))
+        click(hasTestTag("settings-companion-library"))
+    }
+    private fun choose(matcher: SemanticsMatcher) {
+        waitFor(matcher and hasClickAction()).performScrollTo().performClick()
+    }
+    private suspend fun hitBusinessButton(stage: String, habit: String, icon: Int? = null) {
+        lastStep = stage
+        val observer = requireNotNull(windows)
+        val controlId = icon?.let { waitFor(hasContentDescription(label(it)) and hasClickAction()).fetchSemanticsNode().id }
+        val button = awaitResult {
+            withContext(Dispatchers.Main.immediate) {
+                val snapshot = observer.focusedSnapshot() ?: return@withContext null
+                (if (controlId == null) snapshot.button(label(R.string.action_check_in), habit)
+                 else snapshot.nodes.singleOrNull { it.id == controlId && it.click })?.takeIf { it.enabled && it.fullyVisible }
+            }
+        }
+        val press = observer.tap(button)
+        val dispatch = observer.dispatches(press)
+        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), dispatch.map { it.action })
+        assertTrue(dispatch.all { it.handled && button.bounds.contains(Offset(it.rawX, it.rawY)) })
+        businessInputs[stage] = dispatch.first().enteredAt
+        timings["${stage}_touch"] = buildJsonObject {
+            put("injection_requested_ns", press.started); put("down_entered_ns", dispatch.first().enteredAt)
+            put("up_entered_ns", dispatch.last().enteredAt); put("up_returned_ns", dispatch.last().returnedAt)
+        }
+    }
+
+    private fun observed(stage: String, state: String) {
+        val now = SystemClock.elapsedRealtimeNanos()
+        timings["${stage}_$state"] = buildJsonObject {
+            put("observed_ns", now); put("elapsed_from_down_ns", now - businessInputs.getValue(stage))
+            put("measurement", "observation_upper_bound")
+        }
+    }
+
+    private fun proveEnd(stage: String, kind: CheckHouseholdNativeTrace.Kind, id: String, request: String) {
+        val end = native.ends.single { it.kind == kind && id in (it.factUuids + it.metricUuids + it.timerCommands) }
+        assertEquals(listOf(request), end.originRequests)
+        val down = businessInputs.getValue(stage)
+        assertTrue(end.endAt >= end.acquiredAt && end.acquiredAt >= end.beginAt && end.beginAt >= down)
+        timings["${stage}_commit"] = buildJsonObject {
+            put("original_id", id); put("request_id", request); put("native_sequence", end.sequence)
+            put("actual_sqlite_end_returned_ns", end.endAt); put("elapsed_from_down_ns", end.endAt - down)
+        }
+    }
+
+    private suspend fun assertImportedCharacter() {
+        val node = waitFor(hasTestTag("companion-character"))
+        val width = node.captureToImage().width
+        val appearance = library.read(access, image)
+        val references = listOf(false, true).map { requireNotNull(appearance.raster("idle", it, width)) }
+        try {
+            compose.waitUntil(10_000) {
+                val actual = node.captureToImage().toPixelMap()
+                references.any { expected ->
+                    var compared = 0
+                    var matches = 0
+                    for (y in 2 until minOf(actual.height, expected.height) - 2 step 4)
+                        for (x in 2 until minOf(actual.width, expected.width) - 2 step 4) {
+                            val argb = expected.getPixel(x, y)
+                            if (android.graphics.Color.alpha(argb) == 255) {
+                                compared++
+                                if (actual[x, y].toArgb() == argb) matches++
+                            }
+                        }
+                    compared >= 24 && matches >= compared * 0.90
+                }
+            }
+        } finally { references.forEach { it.recycle() } }
+    }
+    private fun screenshot(name: String) {
+        val frame = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+        try { File(output, "$name.png").outputStream().use { check(frame.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+        finally { frame.recycle() }
+    }
+
+    private suspend fun <T : Any> awaitResult(read: suspend () -> T?): T = withTimeout(15_000) {
+        var result = read()
+        while (result == null) { delay(150); result = read() }
+        result
+    }
+
+    private suspend fun timer(): TimeLogEntity? = epochs.current { it.timeLogDao.getActiveTimeLogForHabit(timerId) }
+
+    @Test(timeout = 150_000) fun originalControlsKeepOneAccountAndOneTimerAcrossTheCompanionJourney() = runBlocking<Unit> {
+        prepare()
+        settings()
+        waitFor(text(R.string.companion_legacy_enabled)).assertExists()
+        choose(hasText("${image.name} · r${image.revision}"))
+        choose(hasText("${speech.name} · r${speech.revision}"))
+        choose(text(R.string.companion_full))
+        choose(hasTestTag("companion-apply"))
+        val applied = awaitResult { library.catalog(access).selection }
+        assertEquals(image, applied.appearance); assertEquals(speech, applied.personality); assertEquals(CompanionMode.FULL, applied.mode)
+        back(); waitFor(hasTestTag("settings-list")); back(); tab(R.string.dashboard_tab_habits)
+
+        assertImportedCharacter()
+        row(timerName)
+        hitBusinessButton("timer_start", timerName, R.string.action_start_timer)
+        val started = awaitResult { timer() }
+        waitFor(hasContentDescription(label(R.string.action_pause)) and hasClickAction()).assertIsDisplayed()
+        observed("timer_start", "running_control")
+        row(countName)
+        hitBusinessButton("home_count_control", countName)
+        tab(R.string.tab_nested)
+        val counted = awaitResult { epochs.current { it.completionDao.getByHabitOnce(countId).singleOrNull() } }
+        assertEquals(1, counted.value)
+        observed("home_count_control", "fact_read_after_navigation")
+        row(goalName)
+        waitFor(hasText(goalName)).assertIsDisplayed()
+        compose.onNodeWithTag("companion-bubble").assertDoesNotExist()
+        if (compose.onAllNodes(hasText(checkName)).fetchSemanticsNodes().isEmpty()) {
+            val expand = hasContentDescription(label(R.string.content_description_expand)) and
+                hasAnyAncestor(hasText(goalName))
+            click(expand)
+        }
+        row(checkName)
+        hitBusinessButton("nested_check_control", checkName)
+        val checked = awaitResult { epochs.current { it.completionDao.getByHabitOnce(checkId).singleOrNull() } }
+        assertEquals(1, checked.value); assertNotEquals(counted.uuid, checked.uuid)
+        val invitation = hasText(label(R.string.followup_fill_metric, checkName)) and hasClickAction()
+        waitFor(invitation).assertIsDisplayed()
+        observed("nested_check_control", "named_invitation")
+        click(invitation)
+        val input = hasSetTextAction() and hasText("$metricName (pages)")
+        waitFor(input).performTextReplacement("12")
+        val submittedInput = input and hasText("12")
+        waitFor(submittedInput).assertExists()
+        requireNotNull(activity).onActivity { assertTrue(it.moveTaskToBack(true)) }
+        compose.waitUntil(12_000) { requireNotNull(activity).state == Lifecycle.State.CREATED }
+        assertEquals(started.uuid, requireNotNull(timer()).uuid)
+        val resume = instrumentation.uiAutomation.executeShellCommand(
+            "am start -W --activity-reorder-to-front --activity-single-top -n ${app.packageName}/com.dayforge.MainActivity")
+        ParcelFileDescriptor.AutoCloseInputStream(resume).bufferedReader().use { result -> check("Status: ok" in result.readText()) }
+        compose.waitUntil(12_000) { requireNotNull(activity).state == Lifecycle.State.RESUMED }
+        waitFor(submittedInput).assertExists()
+        click(text(R.string.post_checkin_record))
+        val observation = awaitResult { epochs.current { it.metricLogDao.getAllLogsForMetric(metricId).singleOrNull() } }
+        assertEquals(12.0, observation.value, 0.0)
+        compose.waitUntil(12_000) { compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty() }
+
+        row(checkName)
+        click(hasText(checkName))
+        waitFor(hasTestTag("companion-quiet")).assertExists()
+        compose.onNodeWithTag("companion-bubble").assertDoesNotExist()
+        waitFor(hasText(checkName)).assertIsDisplayed()
+        screenshot("reading_detail")
+        back(); tab(R.string.dashboard_tab_metrics)
+        waitFor(hasText(metricName)).assertIsDisplayed()
+        waitFor(hasTestTag("companion-quiet")).assertExists()
+        compose.onNodeWithTag("companion-bubble").assertDoesNotExist()
+        settings()
+        choose(text(R.string.companion_compact))
+        choose(hasTestTag("companion-trial-next"))
+        assertEquals(applied, library.catalog(access).selection)
+        screenshot("unapplied_settings_trial")
+        back(); waitFor(hasTestTag("settings-list")); back(); tab(R.string.dashboard_tab_habits)
+        waitFor(hasTestTag("companion-character")).assertExists()
+        assertEquals(applied, library.catalog(access).selection)
+        row(countName)
+        waitFor(hasText(label(R.string.timer_countdown_remaining, 2L))).assertIsDisplayed()
+        observed("home_count_control", "remaining_on_home_revisit")
+        row(timerName)
+        val same = requireNotNull(timer())
+        assertEquals(started.uuid, same.uuid)
+        val remaining = 60_000L - TimerElapsedCalculator.elapsedMillis(same, app)
+        if (remaining > 0) delay(remaining + 100L)
+        hitBusinessButton("timer_stop", timerName, R.string.action_stop)
+        val done = awaitResult { epochs.current { it.timeLogDao.getTimeLogByUuid(started.uuid)?.takeIf { row -> row.endTime != null } } }
+        observed("timer_stop", "completed_session_read")
+        assertTrue(done.durationSeconds >= 60)
+        row(timerName)
+        val completedTimerCard = hasText(timerName) and hasText(label(R.string.habit_card_status_completed))
+        waitFor(completedTimerCard).assertIsDisplayed()
+        observed("timer_stop", "completed_card")
+        epochs.current { graph -> graph.database.withTransaction {
+            val facts = graph.completionDao.getAllCompletionsOnce()
+            assertEquals(setOf(counted.uuid, checked.uuid), facts.map { it.uuid }.toSet()); assertEquals(2, facts.size)
+            assertEquals(requireNotNull(graph.habitDao.getHabitById(countId)).uuid, counted.habitUuid)
+            assertEquals(requireNotNull(graph.habitDao.getHabitById(checkId)).uuid, checked.habitUuid)
+            assertEquals(listOf(observation), graph.metricLogDao.getAllLogsForMetric(metricId))
+            for (fact in listOf(counted.uuid, checked.uuid, observation.uuid)) {
+                val operation = graph.syncOutboxDao.getAll().single { it.entityUuid == fact }
+                assertNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, operation.operationId))
+                when (fact) {
+                    counted.uuid -> proveEnd("home_count_control", CheckHouseholdNativeTrace.Kind.COUNT, fact, operation.operationId)
+                    checked.uuid -> proveEnd("nested_check_control", CheckHouseholdNativeTrace.Kind.CHECK, fact, operation.operationId)
+                }
+            }
+            val commands = graph.timeLogDao.getPendingTimerCommands().filter { it.sessionUuid == started.uuid }
+            assertEquals(listOf("start", "stop"), commands.map { it.commandType })
+            commands.forEach { assertNotNull(graph.database.nextRequestDao().origin(NEXT_TIMER, it.commandId)) }
+            proveEnd("timer_start", CheckHouseholdNativeTrace.Kind.TIMER, commands.first().commandId, commands.first().commandId)
+            proveEnd("timer_stop", CheckHouseholdNativeTrace.Kind.TIMER, commands.last().commandId, commands.last().commandId)
+            graph.database.openHelper.writableDatabase.query("SELECT r.commandId,s.execution,s.delivery " +
+                "FROM count_command_results r JOIN count_command_status s ON s.commandId=r.commandId WHERE r.factUuid=?",
+                arrayOf(counted.uuid)).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("APPLIED", cursor.getString(1)); assertEquals("DELIVERED", cursor.getString(2))
+                timings["count_receipt"] = buildJsonObject {
+                    put("command_id", cursor.getString(0)); put("fact_uuid", counted.uuid); put("delivery", cursor.getString(2))
+                }
+                assertFalse(cursor.moveToNext())
+            }
+            val receipt = requireNotNull(graph.database.timerMetricStopDao().get(started.uuid))
+            assertEquals(commands.last().commandId, receipt.stopCommandId)
+            assertEquals(commands.last().sequence, receipt.stopSequence)
+            assertEquals("SCREEN", receipt.origin); assertEquals("inactive", receipt.metricStage)
+            assertEquals(done.timerActiveElapsedMillis, graph.timeLogDao.getDayAllocations(started.uuid).sumOf { it.durationMillis })
+            assertNull(graph.timeLogDao.getActiveTimeLog())
+        } }
+        assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
+        screenshot("home_stopped")
+        complete = true
+    }
+
+    @After fun cleanup() = runBlocking<Unit> {
+        if (::output.isInitialized) File(output, "journey.json").writeText(buildJsonObject {
+            put("format", "companion-original-controls/v1"); put("completed", complete); put("last_input", lastStep)
+            put("monotonic_clock", "elapsedRealtimeNanos"); put("timings", JsonObject(timings.toMap()))
+            put("samples_per_action", 1); put("screenshots_are_first_visible_frames", false)
+            put("native_observation_failures", JsonArray(native.observationFailures.map(::JsonPrimitive)))
+            put("observed_native_ends", JsonArray(native.ends.map { end -> buildJsonObject {
+                put("kind", end.kind.name); put("sequence", end.sequence); put("ended_ns", end.endAt)
+                put("facts", JsonArray(end.factUuids.map(::JsonPrimitive)))
+                put("observations", JsonArray(end.metricUuids.map(::JsonPrimitive)))
+                put("timer_commands", JsonArray(end.timerCommands.map(::JsonPrimitive)))
+                put("origin_requests", JsonArray(end.originRequests.map(::JsonPrimitive)))
+            } }))
+        }.toString())
+        var lifecycle: Job? = null
+        activity?.onActivity { lifecycle = it.lifecycleScope.coroutineContext[Job] }
+        activity?.close()
+        withTimeout(5_000) { lifecycle?.join() }
+        windows?.close()
+        app.stopService(Intent(app, TimerService::class.java))
+        withTimeout(15_000) {
+            do {
+                val descriptor = instrumentation.uiAutomation.executeShellCommand("dumpsys activity services ${app.packageName}/com.dayforge.domain.service.TimerService")
+                val active = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText().contains("ServiceRecord{") }
+                if (active) delay(150)
+            } while (active)
+        }
+        originalPreferences?.let { (flag, filter) ->
+            preferences.setCountCompanionEnabled(flag); preferences.setFilterMode(filter)
+            DataStoreProvider.get(app).edit {
+                val key = booleanPreferencesKey("battery_guidance_shown")
+                originalBattery?.let { previous -> it[key] = previous } ?: it.remove(key)
+            }
+        }
+        if (::themes.isInitialized) withTimeout(5_000) { themes.close() }
+        ownerDirectory?.let { directory -> assertTrue(directory.deleteRecursively()) }
+    }
+}

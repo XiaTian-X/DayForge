@@ -14,18 +14,19 @@ import java.util.concurrent.atomic.AtomicLong
  * authority or receipt is added. SQL counters describe successful native calls; the test
  * independently proves their exact durable effects and binds every fact/request ID.
  */
-internal class CheckHouseholdNativeTrace : SupportSQLiteOpenHelper.Factory {
-    enum class Kind { CHECK, METRICS, PLAN, ACK }
+internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Boolean = false) : SupportSQLiteOpenHelper.Factory {
+    enum class Kind { CHECK, METRICS, PLAN, ACK, COUNT, TIMER }
     data class End(val kind: Kind, val sequence: Long, val nativeIdentity: Int,
         val beginAt: Long, val acquiredAt: Long, val endAt: Long,
         val factUuids: List<String>, val metricUuids: List<String>,
-        val originRequests: List<String>, val acceptedRequests: List<String>)
+        val originRequests: List<String>, val acceptedRequests: List<String>, val timerCommands: List<String>)
     private class Tx(val sequence: Long, val native: SupportSQLiteDatabase, val beginAt: Long) {
         var acquiredAt = 0L
         val successful = arrayListOf(false)
         var rolledBackChild = false
         val factUuids = arrayListOf<String>(); val metricUuids = arrayListOf<String>()
         val originRequests = arrayListOf<String>(); val acceptedRequests = arrayListOf<String>()
+        val timerCommands = arrayListOf<String>()
         var forbiddenCommands = 0
     }
     private val sequence = AtomicLong()
@@ -54,6 +55,7 @@ internal class CheckHouseholdNativeTrace : SupportSQLiteOpenHelper.Factory {
         val key = when (table) {
             "completions", "metric_logs" -> "uuid"
             "next_request_origins", "next_acceptances" -> "requestid"
+            "timer_command_outbox" -> if (observeCompanionJourney) "commandid" else return null
             else -> return null
         }
         val normalized = sql.trim().lowercase(Locale.ROOT).replace("`", "").replace("\"", "")
@@ -71,14 +73,21 @@ internal class CheckHouseholdNativeTrace : SupportSQLiteOpenHelper.Factory {
         when (INSERT.find(text)?.groupValues?.get(1)) {
             "completions" -> id(tx.factUuids, identity, "fact")
             "metric_logs" -> id(tx.metricUuids, identity, "metric")
+            "timer_command_outbox" -> if (observeCompanionJourney) id(tx.timerCommands, identity, "timer")
             "next_request_origins" -> id(tx.originRequests, identity, "origin")
             "next_acceptances" -> id(tx.acceptedRequests, identity, "acceptance")
             "count_command_intents", "count_command_results" -> tx.forbiddenCommands++
         }
     }
     private fun completed(tx: Tx, endAt: Long) {
-        if (tx.forbiddenCommands != 0) failure("CHECK_borrowed_typed_command")
+        if (!observeCompanionJourney && tx.forbiddenCommands != 0) failure("CHECK_borrowed_typed_command")
         val kind = when {
+            observeCompanionJourney && tx.timerCommands.size == 1 && tx.originRequests == tx.timerCommands &&
+                tx.factUuids.isEmpty() && tx.metricUuids.isEmpty() && tx.acceptedRequests.isEmpty() -> Kind.TIMER
+            observeCompanionJourney && tx.forbiddenCommands > 0 && tx.factUuids.size == 1 && tx.originRequests.size == 1 &&
+                tx.metricUuids.isEmpty() && tx.acceptedRequests.isEmpty() -> Kind.COUNT
+            observeCompanionJourney && tx.forbiddenCommands == 0 && tx.metricUuids.size == 1 && tx.originRequests.size == 1 &&
+                tx.factUuids.isEmpty() && tx.acceptedRequests.isEmpty() -> Kind.METRICS
             tx.acceptedRequests.isNotEmpty() && tx.originRequests.isEmpty() -> Kind.ACK
             tx.acceptedRequests.isEmpty() && tx.factUuids.size == 1 && tx.metricUuids.isEmpty() && tx.originRequests.size == 1 -> Kind.CHECK
             tx.acceptedRequests.isEmpty() && tx.factUuids.isEmpty() && tx.metricUuids.size == 2 && tx.originRequests.size == 2 -> Kind.METRICS
@@ -91,7 +100,7 @@ internal class CheckHouseholdNativeTrace : SupportSQLiteOpenHelper.Factory {
             return
         }
         val end = End(kind, tx.sequence, System.identityHashCode(tx.native), tx.beginAt, tx.acquiredAt, endAt,
-            tx.factUuids.toList(), tx.metricUuids.toList(), tx.originRequests.toList(), tx.acceptedRequests.toList())
+            tx.factUuids.toList(), tx.metricUuids.toList(), tx.originRequests.toList(), tx.acceptedRequests.toList(), tx.timerCommands.toList())
         synchronized(ends) { if (ends.size < 128) ends.add(end) else failure("trace_capacity") }
     }
 
