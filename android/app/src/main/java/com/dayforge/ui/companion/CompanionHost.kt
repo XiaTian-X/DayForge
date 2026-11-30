@@ -3,7 +3,10 @@ package com.dayforge.ui.companion
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitDragOrCancellation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +20,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.*
@@ -106,9 +110,15 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     fun drop(point: Offset, allowCard: Boolean) {
         if (!visit.mayDraw()) { places.cancelDrag(); return }
         moving = false
-        val free = places.drop(point, viewport, avatarSize, snap, allowCard) ?: return
-        val next = CompanionPosition(if (width > 0) ((free.x - viewport.left) / width).coerceIn(0f, 1f) else 0f,
-            if (height > 0) ((free.y - viewport.top) / height).coerceIn(0f, 1f) else 0f)
+        val bounds = viewport
+        val free = places.drop(point, bounds, avatarSize, snap, allowCard) ?: return
+        // Persist against the very same measured area that admitted this drop.
+        val horizontalRange = bounds.width - avatarSize.width
+        val verticalRange = bounds.height - avatarSize.height
+        val next = CompanionPosition(
+            if (horizontalRange > 0f) ((free.x - bounds.left) / horizontalRange).coerceIn(0f, 1f) else 0f,
+            if (verticalRange > 0f) ((free.y - bounds.top) / verticalRange).coerceIn(0f, 1f) else 0f
+        )
         placed = true
         position = next
         scope.launch {
@@ -116,8 +126,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             catch (error: Exception) { if (error is CancellationException) throw error }
         }
     }
-    val currentDrop by rememberUpdatedState<(Offset, Boolean) -> Unit>(::drop)
-    val currentRest by rememberUpdatedState(resting)
+    var artCoordinates by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
     val attempt = visit.current?.takeIf { it.visible() }
     val phase = attempt?.phase
     val week = attempt?.weekCandidate
@@ -153,15 +162,15 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
         }
     }
     BackHandler(enabled = moving) { moving = false }
-    Box(Modifier.fillMaxSize().drawWithContent { if (state.live() && visit.mayDraw()) drawContent() }
+    Box(Modifier.fillMaxSize().testTag("companion-viewport").drawWithContent { if (state.live() && visit.mayDraw()) drawContent() }
         .onGloballyPositioned { viewport = it.boundsInRoot(); places.setViewport(viewport) }) {
         if (viewport.isEmpty || !state.live()) return@Box
         val moveLabel = stringResource(R.string.companion_move)
         val leftLabel = stringResource(R.string.companion_left)
         val rightLabel = stringResource(R.string.companion_right)
         if (moving) {
-            Box(Modifier.matchParentSize().pointerInput(visit, viewport) {
-                detectTapGestures { currentDrop(viewport.topLeft + it - Offset(side / 2, side / 2), true) }
+            Box(Modifier.matchParentSize().pointerInput(visit, viewport, side) {
+                detectTapGestures { drop(viewport.topLeft + it - Offset(side / 2, side / 2), true) }
             })
             Surface(Modifier.align(Alignment.BottomCenter), tonalElevation = 4.dp, shape = RoundedCornerShape(12.dp)) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -180,14 +189,25 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             val local = resting - viewport.topLeft
             val artModifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
                 .size(64.dp).testTag("companion-character")
-                .pointerInput(visit, viewport.size) {
-                    var finger = Offset.Zero
+                .onGloballyPositioned { artCoordinates = it }
+                .pointerInput(visit, viewport, side) {
                     try {
-                        detectDragGestures(onDragStart = { finger = currentRest ?: Offset.Zero },
-                            onDragEnd = { currentDrop(finger, true) }, onDragCancel = places::cancelDrag) { pointer, delta ->
-                            pointer.consume()
-                            finger += delta
-                            places.drag(finger)
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            var sample = awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+                            while (sample != null && sample.id == down.id && visit.mayDraw()) {
+                                val coordinates = artCoordinates?.takeIf { it.isAttached } ?: break
+                                // Retain the original grab point while the character itself moves.
+                                val topLeft = coordinates.localToRoot(sample.position) - down.position
+                                sample.consume()
+                                if (!sample.pressed) {
+                                    drop(topLeft, true)
+                                    break
+                                }
+                                places.drag(topLeft)
+                                sample = awaitDragOrCancellation(down.id)
+                            }
+                            places.cancelDrag()
                         }
                     } finally { places.cancelDrag() }
                 }.clickable(onClickLabel = moveLabel) { moving = !moving }
