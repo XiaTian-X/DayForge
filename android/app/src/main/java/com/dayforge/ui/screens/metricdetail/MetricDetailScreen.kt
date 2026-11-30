@@ -341,7 +341,7 @@ fun MetricDetailScreen(
                     }
 
                     if (uiState.metricSaved) {
-                        if (confirmation != null && visit != null) {
+                        if (confirmation != null) {
                             key(confirmation) { RecordedMetricConfirmation(visit, confirmation) }
                         } else Text(stringResource(if (uiState.metricSavePendingDelivery)
                             R.string.independent_metric_pending_delivery else R.string.independent_metric_saved))
