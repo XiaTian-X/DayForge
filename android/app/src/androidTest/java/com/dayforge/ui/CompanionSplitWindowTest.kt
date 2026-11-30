@@ -5,6 +5,8 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentName
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -18,7 +20,6 @@ import androidx.annotation.RequiresApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import com.dayforge.MainActivity
-import com.dayforge.R
 import com.dayforge.sync.AutoSyncCoordinator
 import dagger.hilt.android.testing.BindValue
 import dagger.hilt.android.testing.HiltAndroidTest
@@ -160,29 +161,34 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
                 own.moveToFront()
             }
             waitFor("source_focused_split") { a, b -> b != null && a.focus && partitions(a, b, full) }
-            var button: CountJourneyWindows.Node? = null
-            var hasCharacter = false
-            waitFor("original_card_ready_in_split") { a, b ->
-                val owner = state(main)
-                val snap = windows.snapshotOf(main.window)
-                val node = snap?.button(main.getString(R.string.action_check_in), checkName)
-                if (b == null || !a.focus || !partitions(a, b, full) || owner == null || snap == null ||
-                    node == null || !node.fullyVisible || !node.enabled || snap.nodes.none { it.tag == cardTag }) false
-                else {
-                    button = node
-                    hasCharacter = snap.nodes.any { it.tag == "companion-character" }
-                    assertTrue(owner.safe.contains(node.bounds.topLeft) && node.bounds.right <= owner.safe.right &&
-                        node.bounds.bottom <= owner.safe.bottom)
-                    true
+            stage = "reveal_original_card_in_split"
+            val control = revealOriginalCheck("split_check") { it.taskId == sourceTask && it.multiWindow }
+            withContext(Dispatchers.Main.immediate) {
+                val owner = requireNotNull(state(main))
+                val snap = requireNotNull(windows.snapshotOf(main.window))
+                check(owner.windowId == control.window && main.hasWindowFocus() &&
+                    partitions(pane(main), pane(requireNotNull(peer)), full))
+                val card = snap.nodes.single { it.tag == cardTag }
+                check(control.id in card.descendants && control.id != card.id)
+                check(control.enabled && control.fullyVisible && owner.safe.contains(control.bounds.topLeft) &&
+                    control.bounds.right <= owner.safe.right && control.bounds.bottom <= owner.safe.bottom)
+                val chrome = requireNotNull(protectedChrome(main, owner))
+                check(chrome.none { it.contains(control.bounds.center) }) { "Original check touch point is behind page controls" }
+                val guards = chrome + control.bounds
+                val actor = snap.nodes.singleOrNull { it.tag == "companion-character" }
+                if (actor != null) {
+                    check(actor.fullyVisible && owner.safe.contains(actor.bounds.topLeft) &&
+                        actor.bounds.right <= owner.safe.right && actor.bounds.bottom <= owner.safe.bottom)
+                    check(guards.none { it.overlaps(actor.bounds) })
+                }
+                observations += buildJsonObject {
+                    put("stage", "split_action"); put("habit", checkUuid); put("window", control.window)
+                    put("button_screen_px", control.bounds.toString()); put("card_screen_px", card.bounds.toString())
+                    put("character_screen_px", actor?.bounds?.toString()?.let(::JsonPrimitive) ?: JsonNull)
+                    put("guarded_px", JsonArray(guards.map { JsonPrimitive(it.toString()) }))
                 }
             }
-            val control = if (hasCharacter) windowFrame("split_dashboard") { it.taskId == sourceTask && it.multiWindow }.button
-                else requireNotNull(button)
             assertEquals(preference, position())
-            observations += buildJsonObject {
-                put("stage", "split_action"); put("habit", checkUuid); put("window", control.window)
-                put("button_screen_px", control.bounds.toString()); put("character_visible", hasCharacter)
-            }
             stage = "check_in_split"
             val savedFact = tapAndProve(control)
             visibleSavedCheck("split_saved")
@@ -205,6 +211,24 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
             stage = "restored"
         } catch (error: Throwable) {
             failure = error
+            try {
+                val source = withContext(Dispatchers.Main.immediate) { pane(main) }
+                windows.failureEvidence(stage, source.json())
+                // Only crop a visible owned source pane. The complete observation retains the physical display coordinates.
+                if (source.split && source.visible) {
+                    val screen = requireNotNull(BitmapFactory.decodeFile(File(evidence, "failure.png").path))
+                    try {
+                        val area = Rect(source.pixels)
+                        check(area.intersect(0, 0, screen.width, screen.height))
+                        val crop = Bitmap.createBitmap(screen, area.left, area.top, area.width(), area.height())
+                        try {
+                            File(evidence, "failed_source_pane.png").outputStream().use {
+                                check(crop.compress(Bitmap.CompressFormat.PNG, 100, it))
+                            }
+                        } finally { if (crop !== screen) crop.recycle() }
+                    } finally { screen.recycle() }
+                }
+            } catch (evidenceFailure: Exception) { error.addSuppressed(evidenceFailure) }
             throw error
         } finally {
             try {
