@@ -5,12 +5,17 @@ import android.os.Trace
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.testTag
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
@@ -20,6 +25,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.BuildConfig
+import com.dayforge.MainNavigationBar
 import com.dayforge.R
 import com.dayforge.data.companion.*
 import com.dayforge.data.local.*
@@ -29,6 +35,7 @@ import com.dayforge.data.repository.*
 import com.dayforge.domain.service.*
 import com.dayforge.ui.companion.CompanionDisplayModel
 import com.dayforge.ui.companion.CompanionHost
+import com.dayforge.ui.theme.DayForgeWindow
 import com.dayforge.ui.metrics.LinkedMetricCoordinator
 import com.dayforge.ui.screens.dashboard.*
 import com.dayforge.widget.CountJourneyWidgetRule
@@ -181,13 +188,61 @@ class CompanionCountComparisonTest {
             requireNotNull(observer).observeInput(screen.window) { trackedHabit in counts.busyHabitIds.value }
             screen.setContent {
                 MaterialTheme {
-                    CompanionHost(display, "habits", screen, { true }, Modifier.fillMaxSize()) {
-                        DashboardScreen(dashboard, calculateWindowSizeClass(screen), { navigation.incrementAndGet() },
-                            { navigation.incrementAndGet() }, { navigation.incrementAndGet() }, { navigation.incrementAndGet() },
-                            onHabitSelection = { navigation.incrementAndGet() }, onEditHabitSelection = { navigation.incrementAndGet() })
+                    DayForgeWindow(screen, NavigationBarDefaults.containerColor, bottomBar = {
+                        Box(Modifier.testTag("comparison-bottom-navigation")) {
+                            MainNavigationBar(0) { navigation.incrementAndGet() }
+                        }
+                    }) { contentModifier ->
+                        CompanionHost(display, "habits", screen, { true }, contentModifier) {
+                            DashboardScreen(dashboard, calculateWindowSizeClass(screen), { navigation.incrementAndGet() },
+                                { navigation.incrementAndGet() }, { navigation.incrementAndGet() }, { navigation.incrementAndGet() },
+                                onHabitSelection = { navigation.incrementAndGet() }, onEditHabitSelection = { navigation.incrementAndGet() })
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private fun windowSafeBounds(): Rect {
+        var safe: Rect? = null
+        requireNotNull(activity).onActivity { screen ->
+            val decor = screen.window.decorView
+            val insets = requireNotNull(ViewCompat.getRootWindowInsets(decor))
+            val status = insets.getInsets(WindowInsetsCompat.Type.statusBars())
+            check(status.top > 0) { "Missing visible status-bar witness" }
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val at = IntArray(2).also(decor::getLocationOnScreen)
+            safe = Rect((at[0] + bars.left).toFloat(), (at[1] + bars.top).toFloat(),
+                (at[0] + decor.width - bars.right).toFloat(), (at[1] + decor.height - bars.bottom).toFloat())
+        }
+        return requireNotNull(safe)
+    }
+
+    private fun verifyPlacement(screen: CountJourneyWindows.Snapshot, window: Rect,
+        habits: List<HabitEntity>, requireBubble: Boolean): JsonObject {
+        val bar = screen.nodes.single { it.tag == "comparison-bottom-navigation" }
+        val safe = Rect(window.left, window.top, window.right, minOf(window.bottom, bar.bounds.top))
+        val character = screen.nodes.single { it.tag == "companion-character" }
+        val bubble = screen.nodes.singleOrNull { it.tag == "companion-bubble" }
+        if (requireBubble) assertNotNull("No rendered feedback bubble was observed", bubble)
+        val controls = habits.map { requireNotNull(screen.action(it)) }
+        val titles = habits.map { habit -> screen.nodes.filter { it.text.contains(habit.name) }
+            .minBy { it.bounds.width * it.bounds.height } }
+        fun box(r: Rect) = JsonArray(listOf(r.left, r.top, r.right, r.bottom).map(::JsonPrimitive))
+        for (overlay in listOfNotNull(character, bubble)) {
+            val r = overlay.bounds
+            assertTrue("Clipped or empty overlay", overlay.fullyVisible && !r.isEmpty)
+            assertTrue("Overlay outside real system insets or over navigation: $r / $safe",
+                r.left >= safe.left && r.top >= safe.top && r.right <= safe.right && r.bottom <= safe.bottom)
+            assertFalse("Overlay covers an original button or card name", (controls + titles).any { it.bounds.overlaps(r) })
+        }
+        assertFalse("Bubble covers the character", bubble?.bounds?.overlaps(character.bounds) == true)
+        return buildJsonObject {
+            put("safe_screen_px", box(safe)); put("character_px", box(character.bounds))
+            put("bubble_px", bubble?.let { box(it.bounds) } ?: JsonNull)
+            put("buttons_px", JsonArray(controls.map { box(it.bounds) }))
+            put("names_px", JsonArray(titles.map { box(it.bounds) }))
         }
     }
 
@@ -276,7 +331,9 @@ class CompanionCountComparisonTest {
         }
         observations["screen_open_to_both_actions_observed_ns"] = JsonPrimitive(now() - opened)
         assertNotEquals(ready.action(habits[0])!!.id, ready.action(habits[1])!!.id)
+        val safe = if (mode == CompanionMode.FULL) windowSafeBounds() else null
         if (mode == CompanionMode.FULL) {
+            observations["ready_placement"] = verifyPlacement(ready, requireNotNull(safe), habits, requireBubble = false)
             stage = "drag"
             val character = ready.nodes.single { it.tag == "companion-character" }
             val button = requireNotNull(ready.action(habits.first()))
@@ -297,6 +354,7 @@ class CompanionCountComparisonTest {
                 assertTrue(graph.syncOutboxDao.getAll().isEmpty()) }
             assertEquals(0, navigation.get())
         }
+        var firstBubble: CountJourneyWindows.Snapshot? = null
         val busyAt = mutableMapOf<String, Long>()
         val savedAt = mutableMapOf<String, Long>()
         stage = "two_original_taps"
@@ -305,6 +363,8 @@ class CompanionCountComparisonTest {
                 while (savedAt.size != 2) {
                     awaitFrame()
                     val frame = seen.focusedSnapshot() ?: continue
+                    if (mode == CompanionMode.FULL && firstBubble == null && frame.nodes.any { it.tag == "companion-bubble" })
+                        firstBubble = frame
                     for (habit in habits) when (frame.status(habit)) {
                         processing -> busyAt.putIfAbsent(habit.uuid, now())
                         saved -> savedAt.putIfAbsent(habit.uuid, now())
@@ -350,6 +410,12 @@ class CompanionCountComparisonTest {
             habits.all { screen.status(it) == saved && screen.text(app.getString(R.string.timer_countup_progress, 1L, it.targetValue)) } &&
                 (screen.nodes.count { it.tag == "count-companion-saved" } == if (mode == null) 1 else 0) &&
                 (screen.nodes.count { it.tag == "companion-character" } == if (mode == CompanionMode.FULL) 1 else 0)
+        }
+        if (safe != null) {
+            val visible = firstBubble ?: end.snapshot.takeIf { it.nodes.any { node -> node.tag == "companion-bubble" } }
+                ?: waitScreen { it.nodes.any { node -> node.tag == "companion-bubble" } }
+            observations["feedback_placement"] = verifyPlacement(visible, safe, habits, requireBubble = true)
+            observations["saved_placement"] = verifyPlacement(end.snapshot, safe, habits, requireBubble = false)
         }
         val confirmed = assertTerminal(baseline, habits, results)
         assertEquals(0, navigation.get())

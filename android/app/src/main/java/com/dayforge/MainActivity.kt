@@ -202,34 +202,7 @@ internal fun MainScreen(
             else MaterialTheme.colorScheme.background,
         bottomBar = {
             // Hide bottom bar on detail screens
-            if (isOnMainTab) {
-                DayForgeNavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = stringResource(R.string.dashboard_tab_habits)) },
-                        label = { Text(stringResource(R.string.dashboard_tab_habits)) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Default.AccountTree, contentDescription = stringResource(R.string.tab_nested)) },
-                        label = { Text(stringResource(R.string.tab_nested)) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = stringResource(R.string.dashboard_tab_metrics)) },
-                        label = { Text(stringResource(R.string.dashboard_tab_metrics)) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = { selectedTab = 3 },
-                        icon = { Icon(Icons.Default.Person, contentDescription = stringResource(R.string.tab_profile)) },
-                        label = { Text(stringResource(R.string.tab_profile)) }
-                    )
-                }
-            }
+            if (isOnMainTab) MainNavigationBar(selectedTab) { selectedTab = it }
         }
     ) { contentModifier ->
         androidx.compose.foundation.layout.Column(contentModifier) {
@@ -277,5 +250,35 @@ internal fun MainScreen(
             permit.canRender() && navController.currentBackStackEntry === entry && selectedTab == tab
         }, area) { navContent(androidx.compose.ui.Modifier.fillMaxSize()) }
         }
+    }
+}
+
+@Composable
+internal fun MainNavigationBar(selectedTab: Int, onTabSelected: (Int) -> Unit) {
+    DayForgeNavigationBar {
+        NavigationBarItem(
+            selected = selectedTab == 0,
+            onClick = { onTabSelected(0) },
+            icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = stringResource(R.string.dashboard_tab_habits)) },
+            label = { Text(stringResource(R.string.dashboard_tab_habits)) }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 1,
+            onClick = { onTabSelected(1) },
+            icon = { Icon(Icons.Default.AccountTree, contentDescription = stringResource(R.string.tab_nested)) },
+            label = { Text(stringResource(R.string.tab_nested)) }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 2,
+            onClick = { onTabSelected(2) },
+            icon = { Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = stringResource(R.string.dashboard_tab_metrics)) },
+            label = { Text(stringResource(R.string.dashboard_tab_metrics)) }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 3,
+            onClick = { onTabSelected(3) },
+            icon = { Icon(Icons.Default.Person, contentDescription = stringResource(R.string.tab_profile)) },
+            label = { Text(stringResource(R.string.tab_profile)) }
+        )
     }
 }
