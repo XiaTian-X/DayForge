@@ -175,6 +175,31 @@ class AccountIconSelectionTest {
         rejected { repo.observeDefault(context, accepted) }
     }
 
+    @Test fun stalePublishCannotReplaceAnUnacknowledgedInitialBuiltInRequest() = runBlocking<Unit> {
+        val other = pack()
+        val context = install(other)
+        val unset = AccountPackDefault(context.binding, 0, null, primaryEditor = true)
+        repo.observeDefault(context, unset)
+        val shown = repo.library(context)
+        val selected = store.selectAccountDefault(context, shown.selection.generation, null, 0)
+        assertEquals(shown.selection, selected)
+        val pending = AccountPackChange(context.binding, 0, null)
+        assertEquals(pending, repo.preference(context).pending)
+        assertEquals(selected, store.selectAccountDefault(context, shown.selection.generation, null, 0))
+        val failure = runCatching {
+            store.selectAccountDefault(context, shown.selection.generation, version(other), 0)
+        }.exceptionOrNull()
+        assertEquals("ICON_DEFAULT_CHANGED", failure?.message)
+        assertEquals(pending, repo.preference(context).pending)
+        assertEquals(selected, repo.selection(context))
+
+        val received = repo.observeDefault(context, unset.copy(version = 1))
+        assertNull(received.pending)
+        assertFalse(received.conflict)
+        store.selectAccountDefault(context, selected.generation, version(other), 1)
+        assertEquals(AccountPackChange(context.binding, 1, version(other)), repo.preference(context).pending)
+    }
+
     @Test fun explicitSamePackOrBuiltInOverrideSurvivesLateServerReceipts() = runBlocking<Unit> {
         val first = pack()
         val context = install(first)

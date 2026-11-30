@@ -347,6 +347,7 @@ internal class AccountIconRepository(
                             "ICON_DEFAULT_CHANGED"
                         }
                         val pending = AccountPackChange(context.binding, action.expectedVersion, version)
+                        check(original.pending == null || original.pending == pending) { "ICON_DEFAULT_CHANGED" }
                         original.copy(following = true, pending = pending, conflict = false)
                     }
                     is IconSelectionAction.Follow -> {
