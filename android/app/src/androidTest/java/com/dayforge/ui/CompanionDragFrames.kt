@@ -10,7 +10,6 @@ import android.view.MotionEvent
 import android.view.Window
 import androidx.annotation.RequiresApi
 import androidx.compose.ui.geometry.Offset
-import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.serialization.json.*
 
 /** The window deadline is a budget, in ns. Vsync timestamps and System.nanoTime use
@@ -27,35 +26,50 @@ internal class CompanionDragFrames(private val window: Window) {
     }
     private var start = 0L
     private var end = 0L
+    private var downTimeMs = 0L
+    private var pointerStage = "not_started"
 
     init { window.addOnFrameMetricsAvailableListener(listener, Handler(thread.looper)) }
 
     fun drag(from: Offset, to: Offset): CountJourneyWindows.Input {
-        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val down = SystemClock.uptimeMillis()
-        fun inject(action: Int, fraction: Float) {
+        val downTime = SystemClock.uptimeMillis()
+        downTimeMs = downTime
+        fun event(action: Int, fraction: Float): MotionEvent {
             val point = from + (to - from) * fraction
-            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, point.x, point.y, 0)
-            try {
-                event.source = InputDevice.SOURCE_TOUCHSCREEN
-                check(automation.injectInputEvent(event, true))
-            } finally { event.recycle() }
+            return MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, point.x, point.y, 0)
+                .apply { source = InputDevice.SOURCE_TOUCHSCREEN }
         }
+        val down = event(MotionEvent.ACTION_DOWN, 0f)
         val began = SystemClock.elapsedRealtimeNanos()
         start = System.nanoTime()
         Trace.beginSection("DF.companion.full.drag")
         try {
-            inject(MotionEvent.ACTION_DOWN, 0f)
-            val downReturned = SystemClock.elapsedRealtimeNanos()
-            // Pacing belongs only to this physical finger, never to a business write.
-            for (index in 1..24) {
-                SystemClock.sleep(16)
-                inject(MotionEvent.ACTION_MOVE, index / 24f)
+            return withJourneyPointer(down, "drag") { inject ->
+                fun send(action: Int, fraction: Float) {
+                    val sample = event(action, fraction)
+                    try { inject(sample) } finally { sample.recycle() }
+                }
+                try {
+                    pointerStage = "down"
+                    inject(down)
+                    val downReturned = SystemClock.elapsedRealtimeNanos()
+                    // Pacing belongs only to this physical finger, never to a business write.
+                    for (index in 1..24) {
+                        SystemClock.sleep(16)
+                        pointerStage = "move_$index"
+                        send(MotionEvent.ACTION_MOVE, index / 24f)
+                    }
+                    pointerStage = "up"
+                    send(MotionEvent.ACTION_UP, 1f)
+                    pointerStage = "up_returned"
+                    CountJourneyWindows.Input(downTime, began, downReturned, SystemClock.elapsedRealtimeNanos())
+                } finally {
+                    // Diagnostic cleanup can itself redraw the window. Keep those frames out of the gesture.
+                    end = System.nanoTime()
+                }
             }
-            inject(MotionEvent.ACTION_UP, 1f)
-            return CountJourneyWindows.Input(down, began, downReturned, SystemClock.elapsedRealtimeNanos())
         } finally {
-            end = System.nanoTime()
+            down.recycle()
             Trace.endSection()
         }
     }
@@ -71,7 +85,9 @@ internal class CompanionDragFrames(private val window: Window) {
         val gesture = all.filter { it.intended in start..end }
         val known = gesture.filter { it.deadline > 0 && it.total >= 0 }
         return buildJsonObject {
-            put("clock", "CLOCK_MONOTONIC"); put("down_requested_ns", start); put("up_returned_ns", end)
+            put("clock", "CLOCK_MONOTONIC"); put("down_requested_ns", start)
+            put("down_event_uptime_ms", downTimeMs); put("pointer_stage", pointerStage); put("gesture_ended_ns", end)
+            put("up_returned_ns", if (pointerStage == "up_returned") JsonPrimitive(end) else JsonNull)
             put("window_reports", all.size); put("dropped_callbacks_whole_window", all.sumOf { it.dropped })
             put("gesture_reports", gesture.size); put("known_deadlines", known.size)
             put("observed_over_deadline", known.count { it.total > it.deadline })

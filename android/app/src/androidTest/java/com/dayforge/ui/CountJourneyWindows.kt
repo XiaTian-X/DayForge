@@ -474,14 +474,16 @@ internal class CountJourneyWindows(private val directory: File, private val insp
     /** A second actual input at the original coordinates may be ignored by the disabled
      * button. Do not invoke its callback or simulate a successful queued command. */
     fun touch(bounds: Rect): Input {
-        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val uptime = SystemClock.uptimeMillis(); val started = SystemClock.elapsedRealtimeNanos()
         val down = MotionEvent.obtain(uptime, uptime, MotionEvent.ACTION_DOWN, bounds.center.x, bounds.center.y, 0)
         val up = MotionEvent.obtain(uptime, uptime + 1, MotionEvent.ACTION_UP, bounds.center.x, bounds.center.y, 0)
         try {
-            check(automation.injectInputEvent(down, true)); val returned = SystemClock.elapsedRealtimeNanos()
-            check(automation.injectInputEvent(up, true))
-            return Input(uptime, started, returned, SystemClock.elapsedRealtimeNanos())
+            return withJourneyPointer(down, "tap") { inject ->
+                inject(down)
+                val returned = SystemClock.elapsedRealtimeNanos()
+                inject(up)
+                Input(uptime, started, returned, SystemClock.elapsedRealtimeNanos())
+            }
         } finally { down.recycle(); up.recycle() }
     }
     suspend fun close() = withContext(Dispatchers.Main.immediate) {
