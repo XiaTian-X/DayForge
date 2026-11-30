@@ -909,10 +909,11 @@ class DashboardViewModel internal constructor(
         if (receipt == null) return true
         val model = com.dayforge.ui.CountButtonModel.committed(receipt)
         if (!countButtonModels.accept(habitUuid, model, original)) return false
+        // The button has accepted this command. A later delivery failure cannot undo that result.
+        companion?.committed(model)
         if (!receipt.requiresMetricFollowUp) com.dayforge.domain.service.afterCommittedAction {
             completionCoordinator.acknowledgeCountResultDelivery(receipt)
         }
-        companion?.committed(model)
         return true
     }
 
@@ -944,7 +945,6 @@ class DashboardViewModel internal constructor(
                 else com.dayforge.domain.service.CompletionActionTiming.withOperation(timing, admitted)
             }
             catch (error: Exception) {
-                companion?.clear()
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 Log.e(TAG, "Completion operation failed", error)
                 android.widget.Toast.makeText(context, com.dayforge.ui.actionFailureMessage(context, error),

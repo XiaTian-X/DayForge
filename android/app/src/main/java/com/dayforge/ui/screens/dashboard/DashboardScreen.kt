@@ -122,9 +122,9 @@ fun DashboardScreen(
     fun habitSelection(id: Long): DatabaseObjectSelection? = renderedHabits.find { it.habit.id == id }?.renderedSelection()
     val companionEnabled by viewModel.countCompanionEnabled.collectAsStateWithLifecycle(initialValue = false)
     val companionPage = remember(viewModel, companionEnabled) { if (companionEnabled) com.dayforge.ui.CountCompanionPage() else null }
-    androidx.lifecycle.compose.LifecycleStartEffect(companionPage) {
+    androidx.lifecycle.compose.LifecycleResumeEffect(companionPage) {
         companionPage?.enter()
-        onStopOrDispose { companionPage?.leave() }
+        onPauseOrDispose { companionPage?.leave() }
     }
     fun incrementVisibleCount(id: Long) {
         val selection = habitSelection(id)

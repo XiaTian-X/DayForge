@@ -27,10 +27,13 @@ import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
+import com.dayforge.data.repository.CountCommandPendingRepository
 import com.dayforge.data.repository.CountCommandRecords
 import com.dayforge.data.repository.CountCommandStore
 import com.dayforge.domain.service.*
 import com.dayforge.ui.metrics.LinkedMetricCoordinator
+import com.dayforge.ui.recovery.CountCommandRecoveryPanel
+import com.dayforge.ui.recovery.CountCommandRecoveryViewModel
 import com.dayforge.ui.screens.dashboard.*
 import com.dayforge.ui.screens.nested.*
 import com.dayforge.widget.IsolatedWidgetRefreshRule
@@ -57,8 +60,9 @@ import org.junit.runner.RunWith
 @HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
 class CountButtonCommandPhysicalTest {
+    private val readFault = CountCompanionReadFault()
     @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
-    @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture()
+    @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = readFault }
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
     @get:Rule(order = 3) val compose = createEmptyComposeRule()
     @Inject lateinit var preferences: PreferencesManager
@@ -278,6 +282,83 @@ class CountButtonCommandPhysicalTest {
             writing.assertDoesNotExist()
             assertNative(2, 2)
         } finally { preferences.setCountCompanionEnabled(previous) }
+    }
+
+    @Test(timeout = 150_000) fun savedCountWithFailedProgressHasNoAcceptedButtonOrWaveAndIsRecoverable() =
+        runBlocking { verifyFailedRead(CountCompanionReadFault.At.PROGRESS) }
+
+    @Test(timeout = 150_000) fun failedMetricPreparationRetainsTheAcceptedCountAndWaveOnlyOnTheOriginalPage() =
+        runBlocking { verifyFailedRead(CountCompanionReadFault.At.PROMPT_PREFERENCE) }
+
+    private suspend fun verifyFailedRead(at: CountCompanionReadFault.At) {
+        val previous = preferences.countCompanionEnabled.first()
+        try {
+            preferences.setCountCompanionEnabled(true)
+            open(child = false)
+            val button = context.getString(R.string.action_check_in)
+            compose.waitUntil(45_000) { compose.onAllNodesWithText(button).fetchSemanticsNodes().isNotEmpty() }
+            readFault.arm(at)
+            compose.onNodeWithText(button).assertIsEnabled().performClick()
+            val command = withTimeout(45_000) { readFault.failedCommand.await() }
+            withTimeout(45_000) { counts.busyHabitIds.first { habit.id !in it } }
+            val saved = compose.onNodeWithTag("count-companion-saved", useUnmergedTree = true)
+            val savedStatus = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,
+                context.getString(R.string.count_action_saved_add))
+            compose.onNodeWithTag("count-companion-recording", useUnmergedTree = true).assertDoesNotExist()
+            if (at == CountCompanionReadFault.At.PROGRESS) {
+                assertNull(frames.value?.value?.get(habit.uuid))
+                compose.onAllNodes(savedStatus).assertCountEquals(0)
+                saved.assertDoesNotExist()
+            } else {
+                assertEquals(command, accepted(CountButtonModel.Kind.SAVED_ADD).commandId)
+                compose.onAllNodes(savedStatus).assertCountEquals(1)
+                saved.assertIsDisplayed()
+            }
+            verifyOriginalRecovery(command)
+        } finally {
+            preferences.setCountCompanionEnabled(previous)
+        }
+    }
+
+    private suspend fun originalBusinessRows() = epochs.current { graph -> graph.database.withTransaction {
+        val fact = graph.completionDao.getAllCompletionsOnce().single()
+        val outbox = graph.database.syncOutboxDao().getAll().single { it.recordType == "completion" }
+        assertEquals(habit.id, fact.habitId)
+        assertEquals(1, fact.value)
+        assertEquals(fact.uuid, outbox.entityUuid)
+        assertEquals(0, graph.metricLogDao.countAll())
+        fact to outbox
+    } }
+
+    private suspend fun verifyOriginalRecovery(command: String) {
+        val original = originalBusinessRows()
+        val workflow = CountCommandRecoveryWorkflow(context, epochs.host, counts)
+        val recovery = withContext(Dispatchers.Main.immediate) {
+            CountCommandRecoveryViewModel(epochs.host, workflow).also { models.put("original-recovery", it) }
+        }
+        requireNotNull(activity).onActivity { screen ->
+            screen.setContent { MaterialTheme { CountCommandRecoveryPanel(recovery) } }
+        }
+        compose.onNodeWithText(context.getString(R.string.count_recovery_open)).performClick()
+        val page = withTimeout(45_000) { recovery.frames.first { it != null } }!!.value.page
+        val entry = page.value.entries.single()
+        assertEquals(command, entry.reference.commandId)
+        assertEquals(CountCommandRecords.Execution.APPLIED, entry.execution)
+        assertEquals(CountCommandRecords.Delivery.FOLLOW_UP_PENDING, entry.delivery)
+        compose.onNodeWithText(context.getString(R.string.count_recovery_add, command.takeLast(8))).assertIsDisplayed()
+        compose.onNodeWithTag("count-companion-saved", useUnmergedTree = true).assertDoesNotExist()
+        assertEquals(original, originalBusinessRows())
+
+        // Use the same explicit business continuation as the panel without launching another Activity.
+        val followUp = workflow.resume(page, entry.reference) { result ->
+            val saved = result as CountCommandPendingRepository.Result.Saved
+            assertEquals(entry.reference, saved.receipt.reference)
+            assertEquals(original.first.uuid, saved.receipt.factUuid)
+            assertTrue(saved.receipt.recorded)
+            true
+        }
+        assertEquals(entry.reference, requireNotNull(followUp).reference)
+        assertEquals(original, originalBusinessRows())
     }
 
     @Test(timeout = 150_000) fun originalVisibleCallbackAfterCredentialReplacementCannotCreateOrDeliverACommand() = runBlocking<Unit> {
