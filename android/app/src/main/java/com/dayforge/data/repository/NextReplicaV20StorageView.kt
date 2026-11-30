@@ -40,7 +40,8 @@ internal object NextReplicaV20StorageView {
         val names = TimerMetricStopV21Schema.names
         val rows = schema.map { element ->
             val row = element.jsonObject
-            require(row.keys == setOf("type","name","tbl_name","sql","rootpage"))
+            // Both the retained v20 rows and the six v21 additions share the original proof row format.
+            NextReplicaV19StorageView.requireSchemaColumns(row)
             val type = text(row,"type")
             val name = text(row,"name")
             val page = number(row,"rootpage")

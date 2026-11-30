@@ -204,14 +204,18 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
                 entry.jsonObject["name"]?.jsonObject?.get("value") == JsonPrimitive("count_trust_dirty_completions_insert")
             })))
             assertNotNull(runCatching { ReplicaStorageBudget.requireWithin(incomplete) }.exceptionOrNull())
-            val hiddenData = JsonObject(atLimit + ("schema" to JsonArray(schema.map { entry ->
-                val row = entry.jsonObject
-                if (row["name"]?.jsonObject?.get("value") == JsonPrimitive("count_trust_dirty_completions_insert"))
-                    JsonObject(row + ("hidden_payload" to JsonPrimitive("must-not-be-exempt"))) else row
-            })))
-            assertTrue(hiddenData.toString().toByteArray(Charsets.UTF_8).size <= ReplicaStorageBudget.RAW_LIMIT)
-            assertEquals(if (version == 19) "SYNC_REPLICA_V18_VIEW_INVALID" else "SYNC_REPLICA_V19_VIEW_INVALID",
-                runCatching { ReplicaStorageBudget.requireWithin(hiddenData) }.exceptionOrNull()?.message)
+            val rowsToTamper = if (version == 21) listOf("count_trust_dirty_completions_insert", "timer_metric_stops")
+                else listOf("count_trust_dirty_completions_insert")
+            for (name in rowsToTamper) {
+                val hiddenData = JsonObject(atLimit + ("schema" to JsonArray(schema.map { entry ->
+                    val row = entry.jsonObject
+                    if (row["name"]?.jsonObject?.get("value") == JsonPrimitive(name))
+                        JsonObject(row + ("hidden_payload" to JsonPrimitive("must-not-be-exempt"))) else row
+                })))
+                assertTrue(hiddenData.toString().toByteArray(Charsets.UTF_8).size <= ReplicaStorageBudget.RAW_LIMIT)
+                assertEquals("v$version / $name", if (version == 19) "SYNC_REPLICA_V18_VIEW_INVALID" else "SYNC_REPLICA_V19_VIEW_INVALID",
+                    runCatching { ReplicaStorageBudget.requireWithin(hiddenData) }.exceptionOrNull()?.message)
+            }
         }
     }
 

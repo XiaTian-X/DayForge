@@ -112,13 +112,17 @@ internal object NextReplicaV19StorageView {
         return previousContents(proof, schema)
     }
 
+    internal fun requireSchemaColumns(row: JsonObject) {
+        require(row.keys == setOf("type", "name", "tbl_name", "rootpage", "sql")) { "SYNC_REPLICA_V19_VIEW_INVALID" }
+    }
+
     private fun validatedSchema(proof: ReplicaStorageProof): JsonArray {
         val schema = proof.contents.getValue("schema").jsonArray
         val tables = proof.contents.getValue("tables").jsonObject
         require(tables.keys.containsAll(CountCommandV20Schema.currentLocalTables)) { "SYNC_REPLICA_V19_VIEW_INVALID" }
         val untyped = schema.map { item ->
             val row = item.jsonObject
-            require(row.keys == setOf("type", "name", "tbl_name", "rootpage", "sql")) { "SYNC_REPLICA_V19_VIEW_INVALID" }
+            requireSchemaColumns(row)
             require(number(row, "rootpage") >= 0)
             listOf(text(row, "type"), text(row, "name"), text(row, "tbl_name"), nullableText(row, "sql"))
         }
