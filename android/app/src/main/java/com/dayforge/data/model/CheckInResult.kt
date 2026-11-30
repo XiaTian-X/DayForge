@@ -1,15 +1,15 @@
 package com.dayforge.data.model
 
+/** Evidence from one top-level ordinary CHECK operation. Row ids are scoped to its original database. */
+data class CheckFactChange(val kind: Kind, val factId: Long?, val reachedFirstWeek: Boolean = false) {
+    enum class Kind { ADDED, REMOVED, NO_CHANGE }
+    init { require(!reachedFirstWeek || kind == Kind.ADDED); require(if (kind == Kind.NO_CHANGE) factId == null else factId != null && factId > 0) }
+}
+
 /**
  * Result of a check-in operation.
  * Provides completion status, progress count, and goal detection.
  */
-/** Evidence from one top-level ordinary CHECK operation. Row ids are scoped to its original database. */
-data class CheckFactChange(val kind: Kind, val factId: Long?) {
-    enum class Kind { ADDED, REMOVED, NO_CHANGE }
-    init { require(if (kind == Kind.NO_CHANGE) factId == null else factId != null && factId > 0) }
-}
-
 sealed class CheckInResult {
     /** Interaction was not admitted. No write, failure toast or success follow-up. */
     data object Ignored : CheckInResult()

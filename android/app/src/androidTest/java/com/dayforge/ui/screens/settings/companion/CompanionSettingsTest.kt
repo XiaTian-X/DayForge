@@ -112,12 +112,20 @@ class CompanionSettingsTest {
         receive(pick(CompanionKind.PERSONALITY), speech)
         val both = form { it.appearance.frozen != null && it.personality.frozen != null }
         assertTrue(File(dir, requireNotNull(speech.lastPathSegment)).delete())
+        val liveSelection = library.selectionChanges.value
         withContext(Dispatchers.Main) { model.install(both, CompanionKind.APPEARANCE) }
         val half = form { it.appearance.entry != null }
         assertNull(half.appearance.frozen)
         assertSame(both.personality.frozen, half.personality.frozen)
         assertNull(library.catalog(half.access).selection)
         withContext(Dispatchers.Main) { model.apply(half) }
+        assertSame(half, form { !it.busy })
+        assertNull(library.catalog(half.access).selection)
+        withContext(Dispatchers.Main) { model.install(half, CompanionKind.PERSONALITY) }
+        val ready = form { it.appearance.entry != null && it.personality.entry != null && !it.busy }
+        assertNull(library.catalog(ready.access).selection)
+        assertEquals(liveSelection, library.selectionChanges.value)
+        withContext(Dispatchers.Main) { model.apply(ready) }
         val applied = form { it.catalog.selection != null }
         assertEquals("小猫记录员", applied.catalog.selection!!.appearance!!.name)
         assertEquals("小小感叹号", applied.catalog.selection!!.personality!!.name)

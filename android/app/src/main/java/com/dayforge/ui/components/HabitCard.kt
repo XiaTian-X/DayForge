@@ -97,7 +97,7 @@ fun HabitCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .companionBounds(edge = true)
+            .companionBounds(cardUuid = habit.uuid)
             .graphicsLayer { alpha = if (habit.isActive && isCheckInAllowed) 1f else 0.5f },
         onClick = onClick,
         colors = CardDefaults.cardColors(

@@ -53,7 +53,7 @@ class HabitCompletionCoordinator private constructor(
         val habit = success.followUp?.habit ?: displayed
         if (habit.appearance != null && habit.completionPolicy == "recurring")
             requireNotNull(success.followUp) { "COMPLETION_FOLLOW_UP_REQUIRED" }
-        val isTemporaryTask = finalizeTemporaryTasks && habit.isTemporaryTask()
+        val isTemporaryTask = finalizeTemporaryTasks && habit.isLegacyTemporaryTask()
 
         val temporaryTaskHasPromptMetrics = if (success.goalReached && isTemporaryTask) {
             hasPromptMetrics(habitId)
@@ -127,18 +127,14 @@ class HabitCompletionCoordinator private constructor(
     private suspend fun hasPromptMetrics(habitId: Long): Boolean =
         metricRepository.getLinkedMetricSnapshots(habitId).any { it.promptOnComplete }
 
-    private fun HabitEntity?.isTemporaryTask(): Boolean =
-        this != null &&
-            completionPolicy == null &&
-            targetCycles == 1 &&
-            failMode == FailMode.LOOSE &&
-            habitType == HabitType.CHECK_IN &&
-            iconResId == TEMPORARY_TASK_ICON_ID
-
-    private companion object {
-        const val TEMPORARY_TASK_ICON_ID = 53
-    }
 }
+
+private const val TEMPORARY_TASK_ICON_ID = 53
+
+/** The legacy one-visit task workflow precedes explicit one_and_done plans. */
+internal fun HabitEntity.isLegacyTemporaryTask(): Boolean =
+    completionPolicy == null && targetCycles == 1 && failMode == FailMode.LOOSE &&
+        habitType == HabitType.CHECK_IN && iconResId == TEMPORARY_TASK_ICON_ID
 
 data class HabitCompletionOutcome(
     val goalProgress: Int? = null,

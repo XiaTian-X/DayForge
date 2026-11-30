@@ -1108,8 +1108,10 @@ internal class CountTrustOpenHelperFactory(
                 val result = callback()
                 if (source == CountCommandInitializationPermit.Source.NEW_DATABASE) context.enlisted = true
                 check(context.enlisted) { "COMMAND_REQUIRED_MIGRATION_NOT_ENLISTED" }
+                if (targetVersion == TimerMetricStopV21Schema.VERSION) TimerMetricStopV21Schema.requireInitialState(db)
                 CountCommandStorageInitialization.initialize(db, BootstrapInitialization(context))
                 check(context.finished)
+                if (targetVersion == TimerMetricStopV21Schema.VERSION) TimerMetricStopV21Schema.requireInitialState(db)
                 if (source == CountCommandInitializationPermit.Source.MIGRATION_19_20) expectedMigrationReopen = readSchema(db)
                 result
             }
@@ -1291,8 +1293,7 @@ internal class CountTrustOpenHelperFactory(
                         callback.onUpgrade(wrap(db), oldVersion, newVersion)
                         val after = readSchema(db)
                         check(TimerMetricStopV21Schema.previousSchema(after) == before) { "TIMER_STOP_MIGRATION_SCHEMA_CHANGED" }
-                        TimerMetricStopV21Schema.requireIdentity(db, 21)
-                        db.query("SELECT 1 FROM main.timer_metric_stops LIMIT 1").use { check(!it.moveToFirst()) }
+                        TimerMetricStopV21Schema.requireInitialState(db)
                         check(CountCommandMigrationRows.fingerprint(db, before, sourceVersion = 20) == contents) {
                             "TIMER_STOP_MIGRATION_CONTENT_CHANGED"
                         }

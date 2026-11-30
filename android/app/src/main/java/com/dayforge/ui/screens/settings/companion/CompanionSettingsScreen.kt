@@ -119,10 +119,11 @@ private fun Form(form: CompanionForm, model: CompanionSettingsViewModel) {
                 label = { Text(label) }, enabled = enabled)
         }
     }
-    Button({ model.apply(form) }, enabled = enabled, modifier = Modifier.fillMaxWidth().testTag("companion-apply")) {
-        Text(stringResource(if (form.appearance.frozen != null || form.personality.frozen != null)
-            R.string.companion_install_apply else R.string.companion_apply))
+    val ready = form.appearance.frozen == null && form.personality.frozen == null
+    Button({ model.apply(form) }, enabled = enabled && ready, modifier = Modifier.fillMaxWidth().testTag("companion-apply")) {
+        Text(stringResource(R.string.companion_apply))
     }
+    if (!ready) Text(stringResource(R.string.companion_install_before_apply), style = MaterialTheme.typography.bodySmall)
     OutlinedButton({ model.disable(form) }, enabled = enabled && selection?.mode != CompanionMode.OFF,
         modifier = Modifier.fillMaxWidth().testTag("companion-disable")) { Text(stringResource(R.string.companion_disable)) }
     if (form.busy) LinearProgressIndicator(Modifier.fillMaxWidth())

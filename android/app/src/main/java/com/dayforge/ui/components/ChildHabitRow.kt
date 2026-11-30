@@ -121,7 +121,7 @@ fun ChildHabitRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp).companionBounds(edge = true)
+            .padding(horizontal = 12.dp, vertical = 8.dp).companionBounds(cardUuid = habit.uuid)
             .graphicsLayer { alpha = if (childHabit.habit.isActive && isCheckInAllowed) 1f else 0.5f }
     ) {
         // Row 1: Icon + Name + Type labels + Menu button (menu fixed right)

@@ -215,6 +215,29 @@ class CompanionLibraryTest {
         assertEquals(listOf(entry), library.catalog(again).entries)
     }
 
+    @Test fun weeklyCelebrationIsClaimedOnceForTheOriginalBusinessDayAndNamespace() = runBlocking<Unit> {
+        fun claim(origin: CompanionLibraryAccess, day: String, fact: String = id(30), round: String? = null) =
+            com.dayforge.data.repository.WidgetFactClaim(origin.session.authentication.userId,
+                origin.session.authentication.generation, origin.session.serverInstanceId, origin.session.syncEpoch,
+                null, 1, id(10), kotlinx.serialization.json.JsonObject(emptyMap()), day, "Asia/Shanghai", fact, null, null,
+                challengeContract = if (round == null) 0 else 1,
+                roundHead = round?.let { com.dayforge.domain.model.ChallengeRoundHead(id(10), it, 1) })
+        val source = claim(access, "2026-11-30")
+        assertTrue(library.claimFirstWeek(access, source))
+        assertFalse(library.claimFirstWeek(access, source))
+        assertFalse(reopen().claimFirstWeek(access, claim(access, "2026-11-30", fact = id(31))))
+        assertFalse(library.claimFirstWeek(access, claim(access, "2026-11-29")))
+        assertTrue(library.claimFirstWeek(access, claim(access, "2026-11-30", round = id(41))))
+        val other = login(user = 2)
+        assertFalse(library.claimFirstWeek(other, source))
+        assertTrue(library.claimFirstWeek(other, claim(other, "2026-11-30")))
+        val back = login()
+        assertFalse(library.claimFirstWeek(back, claim(back, "2026-11-30")))
+        assertTrue(library.claimFirstWeek(back, claim(back, "2026-12-08")))
+        assertTrue(library.catalog(back).entries.isEmpty())
+        assertEquals(0L, library.catalog(back).generation)
+    }
+
     @Test fun confirmedJournalRecoversOnlyTargetInstanceAndUnconfirmedDraftStaysOut() = runBlocking<Unit> {
         val original = library.install(access, candidate(personality, 1))
         val incoming = candidate(personality, 2)

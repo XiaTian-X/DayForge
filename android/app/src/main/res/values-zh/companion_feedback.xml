@@ -18,8 +18,11 @@
     <string name="companion_count_saved">本子上又添了一笔。</string>
     <string name="companion_time_saved">这段专注记好啦。</string>
     <string name="companion_working">收到！</string>
-    <string name="companion_minutes_saved">已保存 %1$d 分钟</string>
-    <string name="companion_goal_days">本轮已达标 %1$d 天</string>
+    <plurals name="companion_goal_days">
+        <item quantity="other">本轮已达标 %1$d 天</item>
+    </plurals>
     <string name="companion_refresh_progress">刷新%1$s的进度</string>
     <string name="companion_not_recorded">习惯已变化，本次未记录</string>
+    <string name="companion_review_child">%1$s · 查看处理</string>
+    <string name="companion_week_saved">已保存 · 已连续 7 天</string>
 </resources>

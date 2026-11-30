@@ -35,6 +35,7 @@ internal data class CompanionCatalog(
     val generation: Long get() = selection?.generation ?: 0L
 }
 
+private const val COMPANION_WEEK_LIMIT = 512
 private const val INDEX_LIMIT = 262_144
 internal const val COMPANION_READY_LIMIT = 64
 internal const val COMPANION_VERSION_LIMIT = 512
@@ -58,8 +59,9 @@ private data class Pick(val generation: Long, val appearance: String?, val perso
 }
 @Serializable
 private data class Index(val versions: List<Version> = emptyList(), val pick: Pick? = null,
-    val positions: Map<String, CompanionPosition> = emptyMap()) {
+    val positions: Map<String, CompanionPosition> = emptyMap(), val weekDays: Map<String, Long> = emptyMap()) {
     init {
+        require(weekDays.size <= COMPANION_WEEK_LIMIT && weekDays.keys.all(digestPattern::matches))
         require(positions.size <= 32 && positions.keys.all { pageName.matches(it) })
         require(versions.size <= COMPANION_VERSION_LIMIT) { "COMPANION_LIMIT" }
         require(versions.distinctBy { Triple(it.kind, it.id, it.revision) }.size == versions.size)
@@ -189,6 +191,16 @@ internal class CompanionFiles(parent: File, private val owner: String, private v
     }
 
     fun requireInstalled(entry: CompanionEntry) { requireEntry(entry) }
+
+    fun claimFirstWeek(habitUuid: String, round: String?, day: java.time.LocalDate): Boolean {
+        require(isContractUuid(habitUuid) && (round == null || isContractUuid(round)))
+        val scope = companionHash("$habitUuid/${round.orEmpty()}".toByteArray(Charsets.US_ASCII))
+        val previous = state.weekDays[scope]
+        val epochDay = day.toEpochDay()
+        if (previous != null && previous >= epochDay || previous == null && state.weekDays.size >= COMPANION_WEEK_LIMIT) return false
+        commit(state.copy(weekDays = state.weekDays + (scope to epochDay)))
+        return true
+    }
 
     fun position(page: String): CompanionPosition? {
         require(pageName.matches(page))

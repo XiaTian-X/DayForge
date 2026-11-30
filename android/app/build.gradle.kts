@@ -44,6 +44,8 @@ require(!releaseCalibration.get() || !deviceTestCoverageCalibration.get()) {
 }
 
 android {
+    // The local companion preview can switch between both bundled languages while offline.
+    bundle { language { enableSplit = false } }
     namespace = "com.dayforge"
     compileSdk = 36
     buildToolsVersion = "36.0.0"

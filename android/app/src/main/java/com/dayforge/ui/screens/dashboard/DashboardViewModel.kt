@@ -1,6 +1,7 @@
 package com.dayforge.ui.screens.dashboard
 
 import com.dayforge.ui.companion.CompanionAttempt
+import com.dayforge.domain.service.isLegacyTemporaryTask
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
@@ -516,9 +517,7 @@ class DashboardViewModel internal constructor(
     private suspend fun showBoundPostCheckInDialog(habitId: Long, habitName: String,
         page: com.dayforge.ui.metrics.CompletionPromptRequest? = null, expectedUuid: String? = null) {
         val habit = overviewReads.habit(habitId)
-        val isTempTask = habit?.let { h ->
-            h.completionPolicy == null && h.targetCycles == 1 && h.failMode == com.dayforge.data.model.FailMode.LOOSE && h.habitType == HabitType.CHECK_IN && h.iconResId == 53
-        } ?: false
+        val isTempTask = habit?.isLegacyTemporaryTask() == true
         linkedMetricCoordinator.showPromptIfNeeded(habitId, habitName, isTempTask, page, expectedUuid)
     }
 

@@ -46,7 +46,8 @@ internal class CompanionLibrary(
             context.contentResolver.openAssetFileDescriptor(uri, "r", signal)
         })
     private val revision = MutableStateFlow(0L)
-    val changes = revision.asStateFlow()
+    /** Installing or deleting an unselected pack cannot end an active check-in visit. */
+    val selectionChanges = revision.asStateFlow()
     private companion object { val writer = Mutex() }
 
     suspend fun capture(expected: LocalDataSession, live: () -> Boolean): CompanionLibraryAccess = sessions.exclusive {
@@ -125,14 +126,19 @@ internal class CompanionLibrary(
     suspend fun catalog(access: CompanionLibraryAccess): CompanionCatalog = inspect(access) { it.catalog() }
     suspend fun install(access: CompanionLibraryAccess, candidate: CompanionCandidate): CompanionEntry {
         check(candidate.access === access) { "COMPANION_ACCESS_CHANGED" }
-        return files(access, notify = true) { it.install(candidate) }
+        return files(access) { it.install(candidate) }
     }
-    suspend fun delete(access: CompanionLibraryAccess, entry: CompanionEntry) = files(access, notify = true) { it.delete(entry) }
+    suspend fun delete(access: CompanionLibraryAccess, entry: CompanionEntry) = files(access) { it.delete(entry) }
     suspend fun apply(access: CompanionLibraryAccess, expectedGeneration: Long, appearance: CompanionEntry?,
         personality: CompanionEntry?, mode: CompanionMode): CompanionSelection =
         files(access, notify = true) { it.apply(expectedGeneration, appearance, personality, mode) }
     suspend fun disable(access: CompanionLibraryAccess, expectedGeneration: Long): CompanionSelection =
         files(access, notify = true) { it.disable(expectedGeneration) }
+
+    suspend fun claimFirstWeek(access: CompanionLibraryAccess, claim: com.dayforge.data.repository.WidgetFactClaim): Boolean {
+        if (access.session != claim.session() || claim.completionUuid == null) return false
+        return files(access) { it.claimFirstWeek(claim.habitUuid, claim.roundHead?.roundUuid, java.time.LocalDate.parse(claim.date)) }
+    }
 
     suspend fun position(access: CompanionLibraryAccess, page: String): CompanionPosition? =
         inspect(access) { it.position(page) }

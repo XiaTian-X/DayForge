@@ -84,11 +84,11 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
         val empty = emptyList<TimerMetricStop>() to emptyList<HistoricalTimerStop>()
         if (!replica.isOpenWhileAccountLocked()) return@withTransaction empty
         val access = owner() ?: return@withTransaction empty
-        val habit = habitId?.let { db.habitDao().getHabitById(it) ?: return@withTransaction empty }
+        val habit = habitId?.let { db.habitDao().getVisibleHabitById(it) ?: return@withTransaction empty }
         val storage = LocalReplicaIdentity.readInTransaction(db)
         val rows = dao.outstanding(habit?.uuid)
         val active = rows.filter { owns(it, access, storage) }.mapNotNull { row ->
-            val current = db.habitDao().getHabitByUuid(row.habitUuid)?.takeIf { it.habitType == HabitType.TIMER }
+            val current = db.habitDao().getVisibleHabitByUuid(row.habitUuid)?.takeIf { it.habitType == HabitType.TIMER }
                 ?: return@mapNotNull null
             if (row.goalStage != "pending" && row.metricStage == "pending" &&
                 (preferences?.getNeverAskAgain(access.session, row.habitUuid)?.first() == true ||
@@ -137,7 +137,7 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
         if (permission) check(access.append) { "TIMER_FOLLOW_UP_DENIED" }
         val actual = requireNotNull(dao.get(row.sessionUuid))
         check(actual.copy(metricStage = row.metricStage, submission = row.submission, goalStage = row.goalStage) == row)
-        val habit = requireNotNull(db.habitDao().getHabitByUuid(row.habitUuid))
+        val habit = requireNotNull(db.habitDao().getVisibleHabitByUuid(row.habitUuid))
         val stop = decode(actual, habit)
         val log = requireNotNull(db.timeLogDao().getTimeLogByUuid(row.sessionUuid))
         check(habit.habitType == HabitType.TIMER && log.habitId == habit.id && log.endTime == row.stoppedAt &&

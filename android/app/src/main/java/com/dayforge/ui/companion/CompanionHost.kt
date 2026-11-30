@@ -99,25 +99,34 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     val width = (viewport.width - side).coerceAtLeast(0f)
     val height = (viewport.height - side).coerceAtLeast(0f)
     val desired = viewport.topLeft + Offset(position.x * width, position.y * height)
-    val resting = places.fit(viewport, Size(side, side), desired, snap)
-    fun change(point: Offset, finish: Boolean) {
-        val safe = places.fit(viewport, Size(side, side), point, if (finish) snap else 0f) ?: return
-        val next = CompanionPosition(if (width > 0) ((safe.x - viewport.left) / width).coerceIn(0f,1f) else 0f,
-            if (height > 0) ((safe.y - viewport.top) / height).coerceIn(0f,1f) else 0f)
+    val avatarSize = Size(side, side)
+    val resting = places.resting(viewport, avatarSize, desired, snap)
+    fun drop(point: Offset, allowCard: Boolean) {
+        if (!visit.mayDraw()) { places.cancelDrag(); return }
+        moving = false
+        val free = places.drop(point, viewport, avatarSize, snap, allowCard) ?: return
+        val next = CompanionPosition(if (width > 0) ((free.x - viewport.left) / width).coerceIn(0f, 1f) else 0f,
+            if (height > 0) ((free.y - viewport.top) / height).coerceIn(0f, 1f) else 0f)
         placed = true
         position = next
-        if (finish) {
-            moving = false
-            scope.launch {
-                try { model.library.savePosition(access, page, next) }
-                catch (error: Exception) { if (error is CancellationException) throw error }
-            }
+        scope.launch {
+            try { model.library.savePosition(access, page, next) }
+            catch (error: Exception) { if (error is CancellationException) throw error }
         }
     }
-    val tryPlace by rememberUpdatedState<(Offset, Boolean) -> Unit> { point, finish -> change(point, finish) }
+    val currentDrop by rememberUpdatedState<(Offset, Boolean) -> Unit>(::drop)
     val currentRest by rememberUpdatedState(resting)
     val attempt = visit.current?.takeIf { visit.accepts(it) }
     val phase = attempt?.phase
+    val week = attempt?.weekCandidate
+    LaunchedEffect(attempt, week) {
+        if (attempt != null && week != null && attempt.weekShown == null) {
+            val show = try { model.library.claimFirstWeek(access, week) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { false }
+            attempt.weekReviewed(week, show)
+        }
+    }
     val accessibility = LocalAccessibilityManager.current
     val group = attempt?.group
     LaunchedEffect(attempt, phase, group?.lastAdmission, group?.pending, group?.additions) {
@@ -132,10 +141,10 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
         if (attempt != null && phase == CompanionPhase.WRITING) { delay(150); longWrite = true }
     }
     val summary = attempt?.summary ?: 0
-    LaunchedEffect(attempt, phase, summary) {
+    LaunchedEffect(attempt, phase, summary, attempt?.weekShown) {
         if (attempt != null && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED)) {
             if (phase == CompanionPhase.COUNT_SAVED && summary == 0) return@LaunchedEffect
-            val readingTime = if (attempt.targetProgress != null || summary > 1) 5000L else 4000L
+            val readingTime = if (attempt.targetProgress != null || attempt.weekShown == true || summary > 1) 5000L else 4000L
             val duration = accessibility?.calculateRecommendedTimeoutMillis(readingTime, containsText = true) ?: readingTime
             delay(duration)
             visit.dismiss(attempt)
@@ -143,21 +152,21 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     }
     BackHandler(enabled = moving) { moving = false }
     Box(Modifier.fillMaxSize().drawWithContent { if (state.live() && visit.mayDraw()) drawContent() }
-        .onGloballyPositioned { viewport = it.boundsInRoot() }) {
+        .onGloballyPositioned { viewport = it.boundsInRoot(); places.setViewport(viewport) }) {
         if (viewport.isEmpty || !state.live()) return@Box
         val moveLabel = stringResource(R.string.companion_move)
         val leftLabel = stringResource(R.string.companion_left)
         val rightLabel = stringResource(R.string.companion_right)
         if (moving) {
             Box(Modifier.matchParentSize().pointerInput(visit, viewport) {
-                detectTapGestures { tryPlace(viewport.topLeft + it - Offset(side / 2, side / 2), true) }
+                detectTapGestures { currentDrop(viewport.topLeft + it - Offset(side / 2, side / 2), true) }
             })
             Surface(Modifier.align(Alignment.BottomCenter), tonalElevation = 4.dp, shape = RoundedCornerShape(12.dp)) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.companion_place))
                     Row {
-                        TextButton({ change(Offset(viewport.left, desired.y), true) }) { Text(leftLabel) }
-                        TextButton({ change(Offset(viewport.right - side, desired.y), true) }) { Text(rightLabel) }
+                        TextButton({ drop(Offset(viewport.left, resting?.y ?: desired.y), false) }) { Text(leftLabel) }
+                        TextButton({ drop(Offset(viewport.right - side, resting?.y ?: desired.y), false) }) { Text(rightLabel) }
                         TextButton({ moving = false }) { Text(stringResource(R.string.action_cancel)) }
                     }
                 }
@@ -167,27 +176,31 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             val local = resting - viewport.topLeft
             val artModifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
                 .size(64.dp).testTag("companion-character")
-                .pointerInput(visit) {
+                .pointerInput(visit, viewport.size) {
                     var finger = Offset.Zero
-                    var start = position
-                    detectDragGestures(onDragStart = { finger = currentRest ?: Offset.Zero; start = position },
-                        onDragEnd = { tryPlace(finger, true) }, onDragCancel = { position = start }) { pointer, delta ->
-                        pointer.consume()
-                        finger += delta
-                        tryPlace(finger, false)
-                    }
+                    try {
+                        detectDragGestures(onDragStart = { finger = currentRest ?: Offset.Zero },
+                            onDragEnd = { currentDrop(finger, true) }, onDragCancel = places::cancelDrag) { pointer, delta ->
+                            pointer.consume()
+                            finger += delta
+                            places.drag(finger)
+                        }
+                    } finally { places.cancelDrag() }
                 }.clickable(onClickLabel = moveLabel) { moving = !moving }
                 .semantics { contentDescription = moveLabel; customActions = listOf(
-                    CustomAccessibilityAction(leftLabel) { change(Offset(viewport.left, desired.y), true); true },
-                    CustomAccessibilityAction(rightLabel) { change(Offset(viewport.right - side, desired.y), true); true }) }
+                    CustomAccessibilityAction(leftLabel) { drop(Offset(viewport.left, resting?.y ?: desired.y), false); true },
+                    CustomAccessibilityAction(rightLabel) { drop(Offset(viewport.right - side, resting?.y ?: desired.y), false); true }) }
             CompanionArt(phase?.pose ?: visit.timerPose ?: "idle", state.appearance, 64.dp, artModifier)
         }
         if (!moving && attempt != null && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
             (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED)) {
             val language = LocalConfiguration.current.locales[0].language
+            val milestone = attempt.targetProgress != null || attempt.weekShown == true
+            val context = LocalContext.current
             val phrase = if (phase == CompanionPhase.SAVED || phase == CompanionPhase.COUNT_SAVED)
-                remember(attempt, phase, state.personality, language) {
-                    state.personality?.line(attempt.activity.savedLine, language, attempt.targetProgress != null)
+                remember(attempt, phase, state.personality, language, milestone) {
+                    state.personality?.line(attempt.activity.savedLine, language, milestone)
+                        ?: if (attempt.weekShown == true) com.dayforge.widget.motivation.MotivationMessages.getMessage(context, 7) else null
                 } else null
             val fact = factText(attempt)
             val stage = when (phase) {
@@ -204,7 +217,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                 "gentle" -> stringResource(R.string.trial_gentle)
                 else -> null
             }
-            val aside = if (!full || summary > 1) null else tone ?: phrase ?: when (phase) {
+            val aside = if (!full || summary > 1 || week != null && attempt.weekShown == null) null else tone ?: phrase ?: when (phase) {
                 CompanionPhase.WRITING -> stringResource(R.string.companion_working)
                 CompanionPhase.COUNT_SAVED -> stringResource(R.string.companion_count_saved)
                 CompanionPhase.SAVED -> stringResource(if (attempt.activity == CompanionActivity.TIMER)
@@ -215,8 +228,8 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             val bubbleHeight = (8f + (if (aside == null) 32f else 48f) * density.fontScale).dp
             val bubbleSize = with(density) { Size(bubbleWidth.toPx(), bubbleHeight.toPx()) }
             val spot = places.fit(viewport, bubbleSize, Offset((resting?.x ?: viewport.center.x) - bubbleSize.width,
-                resting?.y ?: viewport.top), 0f)
-            if (spot != null && (resting == null || !full || !Rect(spot, bubbleSize).overlaps(Rect(resting, Size(side,side))))) {
+                resting?.y ?: viewport.top), resting?.takeIf { full }?.let { Rect(it, avatarSize) })
+            if (spot != null) {
                 val local = spot - viewport.topLeft
                 CompanionBubble("${attempt.name} · $fact", aside, announce = summary > 1,
                     modifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
@@ -244,6 +257,8 @@ internal fun CompanionBubble(fact: String, aside: String?, announce: Boolean, mo
 internal fun factText(attempt: CompanionAttempt): String {
     if (attempt.phase == CompanionPhase.COUNT_SAVED && attempt.summary > 1)
         return androidx.compose.ui.res.pluralStringResource(R.plurals.companion_count_entries, attempt.summary, attempt.summary)
+    if (attempt.phase == CompanionPhase.SAVED && attempt.weekShown == true)
+        return stringResource(R.string.companion_week_saved)
     val seconds = attempt.durationSeconds
     if (attempt.phase == CompanionPhase.SAVED && seconds != null)
         return stringResource(R.string.companion_timer_duration, android.text.format.DateUtils.formatElapsedTime(seconds.toLong()))
@@ -274,7 +289,7 @@ internal fun CompanionCardStatus(uuid: String) {
     val remaining = current.remainingDays
     val progressText = when {
         remaining != null -> " · " + androidx.compose.ui.res.pluralStringResource(R.plurals.companion_remaining_days, remaining, remaining)
-        progress != null -> " · " + stringResource(R.string.companion_goal_days, progress)
+        progress != null -> " · " + androidx.compose.ui.res.pluralStringResource(R.plurals.companion_goal_days, progress, progress)
         else -> ""
     }
     Text(if (current.activity == CompanionActivity.COUNT && remaining != null) progressText.removePrefix(" · ") else factText(current) + progressText, Modifier.companionBounds().semantics { liveRegion = LiveRegionMode.Polite },

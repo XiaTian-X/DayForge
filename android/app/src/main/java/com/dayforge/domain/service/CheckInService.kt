@@ -206,8 +206,19 @@ class CheckInService @Inject constructor(
                 check(after != null || original != null) { "CHECK_READ_REQUIRED" }
                 val progress = after?.qualifiedDayCount ?: requireNotNull(original).qualifiedDates.size
                 val completed = after?.completedToday ?: requireNotNull(original).completedToday
+                val originalChange = change
+                val before = captured.evidence?.followUp
+                val checkedChange = if (originalChange?.kind == com.dayforge.data.model.CheckFactChange.Kind.ADDED &&
+                    before != null && projection?.sixDaysBeforeToday == true && !projection.completedToday &&
+                    projection.todayQuantity == 0L && after?.sixDaysBeforeToday == true && after.todayQuantity == 1L &&
+                    after.todayLatestCompletionId == originalChange.factId && after.today == projection.today &&
+                    after.zoneId == projection.zoneId && before.claim.completionUuid == null &&
+                    view.followUp.claim.completionUuid != null && view.followUp.claim.date == after.today.toString() &&
+                    view.followUp.claim.timezone == after.zoneId &&
+                    before.claim.copy(completionUuid = view.followUp.claim.completionUuid) == view.followUp.claim)
+                    originalChange.copy(reachedFirstWeek = true) else originalChange
                 CheckInResult.Success(completed, progress,
-                    lastId == null && current.targetCycles != null && progress >= current.targetCycles, followUp = view.followUp, checkChange = change)
+                    lastId == null && current.targetCycles != null && progress >= current.targetCycles, followUp = view.followUp, checkChange = checkedChange)
             } }
         }
 

@@ -101,3 +101,17 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w -r -e run "$timer_run" -e phase 
 ```
 
 每个 run 使用独立的合成数据、库名和密钥别名。两阶段都结束并归档输出后，按原隔离测试包流程清理。失败保留现场。此驱动只验本机旧协议路径；typed 的原 Stop 来源、轮次、回滚和真实服务沿用完整 `TimerCompletionFollowUpTest` 与 `TimerServicePersistenceTest`。升级和旧偏好另行验证，普通类中的关库重开单列，不折算为跨 PID 通过。
+
+## 已绑定 v20 COUNT 命令升级至 v21
+
+用原 v20 应用和测试 APK 在隔离真机执行 `post_t1_end_pre_return`。原驱动实际提交计数、事实和 outbox，在调用者收到结果前留下固定检查点，宿主核实 PID 并终止进程。宿主随后用 `adb install -r` 覆盖安装 v21 两个包，保留原数据库、认证偏好与 Android Keystore。独立二阶段入口只验证这一项跨版恢复。
+
+两组 APK 均使用 `deviceTest`。v20 可采用提交 `fe2e5819` 生成的应用与测试 APK，v21 使用待验候选源码生成的对应两包。准备包时在各自源码的 `android/` 目录运行 `./gradlew assembleDeviceTest assembleDeviceTestAndroidTest`，分别保留产物及对应构建记录。宿主检查两组包名、签名证书、测试包的 Room identity 和实际安装 SHA-256。使用同一已授权真机、一个新的证据目录及与 SDK 匹配的 JDK。
+
+```sh
+python3 -m tools.run_bound_count_upgrade \
+  --v20 "$OLD_APP" "$OLD_TEST" --v21 "$NEW_APP" "$NEW_TEST" \
+  --build-tools "$ANDROID_HOME/build-tools/36.0.0" --output "$NEW_EVIDENCE_DIR"
+```
+
+独立宿主总预算 600 秒，含四次安装和已安装包摘要核对。准备和恢复阶段各沿用 150 秒设备上限、180 秒宿主上限，构建单独预留。恢复进程先从实际 v20 文件核实原主根 MAC 与锚点、ACCOUNT_BOUND、原命令引用及 APPLIED/FOLLOW_UP_PENDING，再按 20→21 原迁移打开。空 Stop 表的精确 v20 投影须保留原 schema、rootpage、所有原生行与完整摘要。原场景随后复核原 Intent、Outcome、同一事实及出箱原请求，第二次恢复也须保持一份结果和原待交付命令。宿主将两阶段 PID、原始输出、两组包摘要和结论写入证据目录；通过标记为 `PASSED_BOUND_V20_UPGRADE`。

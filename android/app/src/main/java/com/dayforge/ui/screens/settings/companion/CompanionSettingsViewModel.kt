@@ -130,12 +130,12 @@ internal class CompanionSettingsViewModel(
             it.withSlot(kind, CompanionSlot(entry)).copy(catalog = library.catalog(form.access), notice = CompanionForm.Notice.INSTALLED)
         }
     }
-    fun apply(form: CompanionForm) = launch(form) {
-        suspend fun bind(slot: CompanionSlot) = slot.frozen?.let { library.install(form.access, it) } ?: slot.entry
-        val image = bind(form.appearance)
-        val speech = bind(form.personality)
-        library.apply(form.access, form.generation, image, speech, form.mode)
-        CompanionForm(form.access, library.catalog(form.access), form.legacyCount, notice = CompanionForm.Notice.APPLIED)
+    fun apply(form: CompanionForm) {
+        if (form.appearance.frozen != null || form.personality.frozen != null) return
+        launch(form) {
+            library.apply(form.access, form.generation, form.appearance.entry, form.personality.entry, form.mode)
+            CompanionForm(form.access, library.catalog(form.access), form.legacyCount, notice = CompanionForm.Notice.APPLIED)
+        }
     }
     fun disable(form: CompanionForm) = launch(form) {
         library.disable(form.access, form.generation)

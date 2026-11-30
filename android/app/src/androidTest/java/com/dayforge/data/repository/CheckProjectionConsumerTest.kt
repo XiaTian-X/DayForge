@@ -139,6 +139,35 @@ class CheckProjectionConsumerTest : NextObjectEditorFixture() {
     }
 
     @Test(timeout = 150_000)
+    fun onlyAnAddedExactFactCanCompleteSevenConsecutiveBusinessDates() = runBlocking<Unit> {
+        storage.ownRecoveryMethod(requireNotNull(coroutineContext[Job]))
+        configure()
+        val today = DateTimeUtils.today()
+        for (ago in 1L..6L) historical(today.minusDays(ago), 1)
+        val check = service()
+        suspend fun toggle(): CheckInResult.Success = check.toggleCheckIn(app, habit.id, habit.uuid,
+            identity = requireNotNull(checks().readProjection(habit).actionIdentity), captureChange = true) as CheckInResult.Success
+        val saved = toggle()
+        val change = requireNotNull(saved.checkChange)
+        assertTrue(change.reachedFirstWeek)
+        assertEquals(com.dayforge.data.model.CheckFactChange.Kind.ADDED, change.kind)
+        val fact = requireNotNull(db.completionDao().getCompletionById(requireNotNull(change.factId)))
+        assertEquals(fact.uuid, requireNotNull(saved.followUp).claim.completionUuid)
+        assertEquals(today.toString(), fact.recordedLocalDate)
+        repository().logCompletion(app, habit.id, 1)
+        val sameDay = toggle()
+        assertTrue(sameDay.completed)
+        assertFalse(requireNotNull(sameDay.checkChange).reachedFirstWeek)
+        val undone = toggle()
+        assertFalse(undone.completed)
+        assertFalse(requireNotNull(undone.checkChange).reachedFirstWeek)
+        historical(today.minusDays(7), 1)
+        val eighthDay = toggle()
+        assertTrue(eighthDay.completed)
+        assertFalse(requireNotNull(eighthDay.checkChange).reachedFirstWeek)
+    }
+
+    @Test(timeout = 150_000)
     fun actualToggleKeepsMultipleFactsMaxIdUndoAndOwnActivationWithoutTypedReceipt() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[Job]))
         configure()

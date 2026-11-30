@@ -18,8 +18,12 @@
     <string name="companion_count_saved">One more in the notebook.</string>
     <string name="companion_time_saved">That session is in the book.</string>
     <string name="companion_working">Got it!</string>
-    <string name="companion_minutes_saved">%1$d min saved</string>
-    <string name="companion_goal_days">%1$d qualifying days</string>
+    <plurals name="companion_goal_days">
+        <item quantity="one">%1$d qualifying day</item>
+        <item quantity="other">%1$d qualifying days</item>
+    </plurals>
     <string name="companion_refresh_progress">Refresh progress for %1$s</string>
     <string name="companion_not_recorded">Habit changed. This entry was not recorded.</string>
+    <string name="companion_review_child">%1$s · Review issue</string>
+    <string name="companion_week_saved">Saved · 7 days in a row</string>
 </resources>

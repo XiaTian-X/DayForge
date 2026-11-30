@@ -16,6 +16,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import com.dayforge.domain.model.TimerStopOrigin
 import com.dayforge.data.local.entity.TimerCommandEntity
@@ -63,7 +64,7 @@ class NextTimerWriter @Inject constructor(
     private val legacyWidgets = LegacyWidgetIdentityVerifier(database, tokens, replica)
     internal val accessChanges = tokens.coreAccessChanges
     private val stopStore = TimerMetricStopStore(database, tokens, sessions, timerHistoryReader, replica, preferences)
-    internal val pendingStopChanges get() = combine(database.timerMetricStopDao().observeOutstandingHabits(),
+    internal val pendingStopChanges get() = combine(database.timerMetricStopDao().observeCatalog().distinctUntilChanged(),
         tokens.factAccessChanges, preferences?.habitPreferenceChanges ?: kotlinx.coroutines.flow.flowOf(Unit)) { _, _, _ -> Unit }
     internal suspend fun pendingMetricStops(habitId: Long? = null) = stopStore.outstanding(habitId)
     internal suspend fun pendingMetricStopsWhileAccountLocked(habitId: Long) = stopStore.outstandingWhileAccountLocked(habitId)

@@ -39,6 +39,7 @@ import com.dayforge.domain.model.CardColorStyle
 import com.dayforge.ui.components.GoalCompletionDialog
 import com.dayforge.ui.components.ParentHabitCard
 import com.dayforge.ui.components.PostCheckInDialog
+import com.dayforge.domain.service.isLegacyTemporaryTask
 import com.dayforge.ui.companion.CompanionActivity
 import com.dayforge.ui.TimerLaunchInput
 import com.dayforge.ui.renderedSelection
@@ -156,7 +157,7 @@ fun NestedScreen(
         val selection = habitSelection(id) ?: return null
         val rendered = renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
         val row = rendered.habit
-        if (row.completionPolicy == "one_and_done" || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
+        if (row.completionPolicy == "one_and_done" || row.isLegacyTemporaryTask() || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
         return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid, refresh = viewModel::retryRead) {
             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
                 selection, onHabitClick, onHabitSelection)

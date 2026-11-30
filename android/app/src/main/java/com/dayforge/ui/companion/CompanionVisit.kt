@@ -5,6 +5,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.dayforge.data.local.DatabaseObjectSelection
@@ -36,9 +38,9 @@ internal fun currentCompanionVisit(): CompanionVisit? =
 
 /** Only an accepted addition contributes. The 700 ms starts at admission, even if its save takes longer. */
 internal class CompanionCountGroup(val uuid: String, val round: String?, private val clock: () -> Long) {
-    var lastAdmission by mutableStateOf(0L)
-    var pending by mutableStateOf(0)
-    var additions by mutableStateOf(0)
+    var lastAdmission by mutableLongStateOf(0L)
+    var pending by mutableIntStateOf(0)
+    var additions by mutableIntStateOf(0)
     var announced by mutableStateOf(false)
 
     fun remainingQuietMillis(): Long = (700L - (clock() - lastAdmission)).coerceAtLeast(0L)
@@ -134,10 +136,14 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         private set
     internal var remainingDays by mutableStateOf<Int?>(null)
         private set
+    internal var weekCandidate by mutableStateOf<com.dayforge.data.repository.WidgetFactClaim?>(null)
+        private set
+    internal var weekShown by mutableStateOf<Boolean?>(null)
+        private set
     internal var durationSeconds by mutableStateOf<Int?>(null)
         private set
     internal var group: CompanionCountGroup? = null
-    internal var summary by mutableStateOf(0)
+    internal var summary by mutableIntStateOf(0)
     private var admitted = false
     private var finished = false
     private var terminalKey: String? = null
@@ -220,6 +226,15 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         }
         result(phase, change.factId?.let { "check/${selection.uuid}/${change.kind}/$it" }, outcome.goalProgress)
         progress(outcome.followUp)
+        val claim = outcome.followUp?.claim
+        if (change.reachedFirstWeek && visit.current === this && visit.accepts(this) && phase == CompanionPhase.SAVED &&
+            claim != null && claim.habitId == selection.id && claim.habitUuid == selection.uuid &&
+            claim.roundHead?.roundUuid == round && claim.completionUuid != null) weekCandidate = claim
+    }
+
+    internal fun weekReviewed(claim: com.dayforge.data.repository.WidgetFactClaim, show: Boolean) {
+        if (visit.current === this && visit.accepts(this) && phase == CompanionPhase.SAVED &&
+            weekCandidate === claim && weekShown == null) weekShown = show
     }
 
     internal fun failed(error: Exception) {

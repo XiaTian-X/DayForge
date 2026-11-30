@@ -13,6 +13,9 @@ import com.dayforge.domain.service.DurationDayAllocator
 import com.dayforge.ui.components.MetricValueInput
 import com.dayforge.ui.metrics.LinkedMetricCoordinator
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -172,6 +175,39 @@ class TimerCompletionFollowUpTest : NextObjectEditorFixture() {
             db.habitMetricLinkDao().insert(HabitMetricLinkEntity(habitId = timerHabit.id, habitUuid = timerHabit.uuid,
                 metricId = metric.id, metricUuid = metric.uuid, coefficient = 1.0, showInHabitDetail = true, promptOnComplete = true))
         }
+    }
+
+    @Test fun liveStopMenuTracksTheVisiblePlanAndCurrentPromptEligibility() = runBlocking<Unit> {
+        linkMetric()
+        val stop = requireNotNull(complete().sessionUuid)
+        val writer = writer()
+        val captured = requireNotNull(writer.metricStop(timerHabit.id, stop))
+        val menu = writer.pendingStopChanges.map { writer.pendingMetricStops().map { it.habit.name } }
+            .distinctUntilChanged().produceIn(this)
+        suspend fun expect(vararg names: String) {
+            assertEquals(names.toList(), kotlinx.coroutines.withTimeout(15_000) { menu.receive() })
+        }
+        try {
+            expect(timerHabit.name)
+            val edit = goalHabits().getHabitForEditing(timerHabit.id)
+            val renamed = requireNotNull(edit.value).copy(name = "Renamed timer")
+            goalHabits().updateHabit(renamed, editAuthority = edit.authority)
+            expect(renamed.name)
+            val link = db.habitMetricLinkDao().getAllLinksForHabit(timerHabit.id).single()
+            producer().write(local()) { db.habitMetricLinkDao().update(link.copy(promptOnComplete = false)) }
+            expect()
+            producer().write(local()) { db.habitMetricLinkDao().update(link) }
+            expect(renamed.name)
+            val current = goalHabits().getHabitForEditing(timerHabit.id)
+            goalHabits().deleteHabit(requireNotNull(current.value), authority = current.authority)
+            expect()
+            assertNotNull(db.habitDao().getHabitByUuid(timerHabit.uuid))
+            assertNull(db.habitDao().getVisibleHabitByUuid(timerHabit.uuid))
+            assertTrue(writer.pendingMetricStops(timerHabit.id).isEmpty())
+            rejected { writer.metricStop(timerHabit.id, stop) }
+            rejected { writer.skipMetricStop(captured) }
+            assertEquals("pending", db.timerMetricStopDao().get(stop)?.metricStage)
+        } finally { menu.cancel() }
     }
 
     @Test fun twoUnfilledStopsSurviveColdReopenAndIndependentObservationIsNeverAdopted() = runBlocking<Unit> {

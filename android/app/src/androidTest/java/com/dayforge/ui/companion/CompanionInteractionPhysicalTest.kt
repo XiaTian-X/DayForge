@@ -1,5 +1,13 @@
 package com.dayforge.ui.companion
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -109,6 +117,110 @@ class CompanionInteractionPhysicalTest {
         compose.runOnIdle { assertNull(actualVisit.current) }
     }
 
+    @Test fun aCollapsedParentOpensOnlyTheOriginalChildIssue() {
+        val parent = com.dayforge.data.local.entity.HabitEntity(id = 10, uuid = UUID.randomUUID().toString(), name = "School",
+            habitType = com.dayforge.data.model.HabitType.GOAL, iconResId = 1, colorHex = "#123456",
+            schedule = com.dayforge.data.model.HabitSchedule.Daily)
+        val reading = parent.copy(id = first.id, uuid = first.uuid, name = "Reading",
+            habitType = com.dayforge.data.model.HabitType.CHECK_IN, parentHabitId = parent.uuid)
+        val child = com.dayforge.ui.screens.nested.ChildHabitWithStats(reading, false, 0, null, 0, 0, sourceEpoch = publication)
+        var visibleChild by androidx.compose.runtime.mutableStateOf(child)
+        var expanded by androidx.compose.runtime.mutableStateOf(true)
+        var opened = 0
+        var cardClicks = 0
+        val issue = requireNotNull(visit.request(first, reading.name, CompanionActivity.CHECK) { opened++ })
+        val other = requireNotNull(visit.request(second, "Different child", CompanionActivity.CHECK) { error("Other child") })
+        compose.setContent {
+            CompositionLocalProvider(LocalCompanionPresentation provides visit) {
+                MaterialTheme {
+                    com.dayforge.ui.components.ParentHabitCard(parent, listOf(visibleChild), 0, 1,
+                        isExpanded = expanded, onExpandToggle = { expanded = !expanded }, onClick = { cardClicks++ },
+                        onChildCheckIn = { _, _ -> }, onChildUndo = {}, onChildIncrement = {}, onChildDecrement = {},
+                        onChildTimerStart = { _, _ -> }, onChildTimerPause = {}, onChildTimerResume = {},
+                        onChildTimerStop = {}, activeTimer = null)
+                }
+            }
+        }
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.runOnIdle { issue.admitted(); other.admitted() }
+        compose.onNodeWithContentDescription(context.getString(R.string.content_description_collapse)).performClick()
+        compose.runOnIdle { issue.failed(IllegalStateException()); other.failed(IllegalStateException()) }
+        val label = context.getString(R.string.companion_review_child, reading.name)
+        compose.onNodeWithText(label).assertIsDisplayed().performClick()
+        compose.onNodeWithText(context.getString(R.string.companion_review_child, "Different child")).assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(1, opened)
+            assertEquals(0, cardClicks)
+            assertFalse(expanded)
+            visibleChild = child.copy(habit = reading.copy(uuid = UUID.randomUUID().toString()))
+        }
+        compose.onNodeWithText(label).assertDoesNotExist()
+    }
+
+    @Test fun aDropFollowsOnlyThatCardAndCancelOrScrollNeverOverwritesTheFreeSpot() {
+        val access = mockk<com.dayforge.data.companion.CompanionLibraryAccess> { every { isLive() } returns true }
+        val saved = mutableListOf<com.dayforge.data.companion.CompanionPosition>()
+        val fakeLibrary = mockk<com.dayforge.data.companion.CompanionLibrary>()
+        io.mockk.coEvery { fakeLibrary.position(access, "habits") } answers { saved.lastOrNull() }
+        io.mockk.coEvery { fakeLibrary.savePosition(access, "habits", any()) } answers { saved.add(thirdArg()); Unit }
+        val published = CompanionDisplay(false, { true }, access, com.dayforge.data.companion.CompanionMode.FULL)
+        val model = mockk<CompanionDisplayModel> {
+            every { library } returns fakeLibrary
+            every { display } returns kotlinx.coroutines.flow.MutableStateFlow(published)
+        }
+        var originalTop by androidx.compose.runtime.mutableIntStateOf(160)
+        var otherTop by androidx.compose.runtime.mutableIntStateOf(270)
+        var pageVisit by androidx.compose.runtime.mutableIntStateOf(0)
+        compose.setContent {
+            MaterialTheme {
+                CompanionHost(model, "habits", pageVisit, { true }, Modifier.fillMaxSize()) {
+                    Box(Modifier.fillMaxSize().testTag("placement-page")) {
+                        Box(Modifier.offset(x = 16.dp, y = originalTop.dp).size(180.dp, 55.dp)
+                            .companionBounds(first.uuid).testTag("original-card"))
+                        Box(Modifier.offset(x = 16.dp, y = otherTop.dp).size(180.dp, 55.dp)
+                            .companionBounds(first.uuid).testTag("duplicate-card"))
+                    }
+                }
+            }
+        }
+        fun bounds(tag: String) = compose.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val avatar = "companion-character"
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag(avatar, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        val page = bounds("placement-page")
+        fun place(center: Offset) {
+            compose.onNodeWithTag(avatar, useUnmergedTree = true).performClick()
+            compose.onNodeWithTag("placement-page").performTouchInput { click(center - page.topLeft) }
+            compose.waitForIdle()
+        }
+        // Make a real free drop before an attachment, so recreation has a previous preference to restore.
+        val height = bounds(avatar).height
+        place(Offset(page.right - height, page.center.y))
+        compose.runOnIdle { assertEquals(1, saved.size) }
+        val free = bounds(avatar).center
+        val original = bounds("original-card")
+        place(Offset(original.center.x, original.top - height / 2))
+        fun assertOnOriginal() = assertEquals(bounds("original-card").top, bounds(avatar).bottom, 1.5f)
+        assertOnOriginal()
+        compose.runOnIdle { originalTop += 28; otherTop -= 16 }
+        assertOnOriginal()
+        val anchored = bounds(avatar).center - page.topLeft
+        compose.onNodeWithTag("placement-page").performTouchInput {
+            down(anchored)
+            moveTo(anchored + Offset(height, height / 2))
+            cancel()
+        }
+        assertOnOriginal()
+        compose.runOnIdle { originalTop = -220 }
+        assertEquals(page.top, bounds(avatar).top, 1.5f)
+        compose.runOnIdle { otherTop = 160; originalTop = 188 }
+        assertEquals(page.top, bounds(avatar).top, 1.5f)
+        compose.runOnIdle { assertEquals(1, saved.size); pageVisit++ }
+        val restored = bounds(avatar).center
+        assertEquals(free.x, restored.x, 1.5f)
+        assertEquals(free.y, restored.y, 1.5f)
+        compose.runOnIdle { assertEquals(1, saved.size) }
+    }
+
     @Test fun anotherHabitRoundOrHiddenVisitCannotContributeToTheNextCount() {
         val original = count()
         original.count(receipt("first"))
@@ -160,6 +272,53 @@ class CompanionInteractionPhysicalTest {
             assertTrue(selected.isNotEmpty())
             assertEquals(listOf(null, visit), selected.takeLast(2))
         }
+    }
+
+    @Test fun weekFactRequiresTheVerifiedAdditionAndOnlyOnePresentationClaim() {
+        val originalClaim = mockk<com.dayforge.data.repository.WidgetFactClaim> {
+            every { habitId } returns first.id
+            every { habitUuid } returns first.uuid
+            every { roundHead } returns null
+            every { completionUuid } returns UUID.randomUUID().toString()
+        }
+        val snapshot = mockk<WidgetFactSnapshot> {
+            every { claim } returns originalClaim
+            every { habit.id } returns first.id
+            every { habit.uuid } returns first.uuid
+            every { habit.targetCycles } returns null
+        }
+        var redraw by androidx.compose.runtime.mutableIntStateOf(0)
+        compose.setContent {
+            CompositionLocalProvider(LocalCompanionPresentation provides visit) {
+                androidx.compose.foundation.layout.Column {
+                    androidx.compose.material3.Text(redraw.toString())
+                    CompanionCardStatus(first.uuid)
+                }
+            }
+        }
+        val added = requireNotNull(visit.request(first, "Reading", CompanionActivity.CHECK) {})
+        fun outcome(kind: com.dayforge.data.model.CheckFactChange.Kind, firstWeek: Boolean) =
+            com.dayforge.domain.service.HabitCompletionOutcome(followUp = snapshot,
+                checkChange = com.dayforge.data.model.CheckFactChange(kind, 32L, firstWeek))
+        val label = InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.companion_week_saved)
+        compose.runOnIdle {
+            added.admitted()
+            added.check(outcome(com.dayforge.data.model.CheckFactChange.Kind.ADDED, true))
+            assertSame(originalClaim, added.weekCandidate)
+        }
+        compose.onNodeWithText(label).assertDoesNotExist()
+        compose.runOnIdle { added.weekReviewed(originalClaim, true); redraw++ }
+        compose.onAllNodesWithText(label).assertCountEquals(1)
+        compose.runOnIdle { redraw++; added.weekReviewed(originalClaim, false) }
+        compose.onAllNodesWithText(label).assertCountEquals(1)
+        compose.runOnIdle {
+            val undo = requireNotNull(visit.request(first, "Reading", CompanionActivity.CHECK) {})
+            undo.admitted()
+            undo.check(outcome(com.dayforge.data.model.CheckFactChange.Kind.REMOVED, false))
+            assertNull(undo.weekCandidate)
+            added.weekReviewed(originalClaim, true)
+        }
+        compose.onNodeWithText(label).assertDoesNotExist()
     }
 
     @Test fun onlyTheSavedSourcesMatchingRoundAndGoalCanShowRemainingDaysOnItsCard() {

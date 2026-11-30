@@ -11,7 +11,7 @@
     <string name="companion_quiet">安静口吻</string>
     <string name="companion_damaged">%1$s 无法读取，暂用内置版本显示。</string>
     <string name="companion_display">展示档位</string>
-    <string name="companion_install_apply">安装并应用到当前账户</string>
+    <string name="companion_install_before_apply">先安装试搭中的包，再应用这套搭配。</string>
     <string name="companion_apply">应用到当前账户</string>
     <string name="companion_disable">为当前账户关闭</string>
     <string name="companion_installed">已安装到当前账户的包库。</string>

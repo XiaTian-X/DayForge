@@ -132,7 +132,7 @@ fun ParentHabitCard(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .companionBounds().graphicsLayer { alpha = if (parentHabit.isActive && isCheckInAllowed) 1f else 0.5f },
+                .companionBounds(cardUuid = parentHabit.uuid).companionBounds().graphicsLayer { alpha = if (parentHabit.isActive && isCheckInAllowed) 1f else 0.5f },
             onClick = onClick,
             colors = CardDefaults.cardColors(
                 containerColor = resolvedColors.backgroundColor
@@ -339,6 +339,7 @@ fun ParentHabitCard(
                         )
                     )
                 }
+                if (!isExpanded) CollapsedChildProblems(parentHabit.uuid, children)
             }
         }
 
@@ -475,6 +476,22 @@ fun ParentHabitCard(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CollapsedChildProblems(parentUuid: String, children: List<ChildHabitWithStats>) {
+    val visit = com.dayforge.ui.companion.currentCompanionVisit() ?: return
+    val latestChildren by rememberUpdatedState(children)
+    fun belongsToParent(entry: com.dayforge.ui.companion.CompanionAttempt) = latestChildren.any { child ->
+        child.habit.parentHabitId == parentUuid && child.habit.id == entry.selection.id &&
+            child.habit.uuid == entry.selection.uuid && child.sourceEpoch?.isCurrentInMemory() == true
+    }
+    for (issue in visit.problems.asReversed().filter { visit.canInspect(it) && belongsToParent(it) }
+        .distinctBy { it.selection.uuid }) {
+        TextButton(onClick = { if (belongsToParent(issue)) issue.inspect() }) {
+            Text(stringResource(R.string.companion_review_child, issue.name))
         }
     }
 }

@@ -11,7 +11,7 @@
     <string name="companion_quiet">Quiet voice</string>
     <string name="companion_damaged">%1$s is unreadable. The built-in option is shown.</string>
     <string name="companion_display">Display mode</string>
-    <string name="companion_install_apply">Install and apply to this account</string>
+    <string name="companion_install_before_apply">Install each previewed pack to apply this combination.</string>
     <string name="companion_apply">Apply to this account</string>
     <string name="companion_disable">Turn off for this account</string>
     <string name="companion_installed">Installed in this account’s library.</string>

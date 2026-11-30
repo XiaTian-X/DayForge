@@ -49,6 +49,14 @@ internal object TimerMetricStopV21Schema {
         VERSION -> previousSchema(rows)
         else -> error("COMMAND_UNKNOWN_DATABASE_VERSION")
     }
+    /** A newly created or upgraded v21 store may acquire STOP receipts only after its first commit. */
+    fun requireInitialState(sql: SupportSQLiteDatabase) {
+        check(sql.inTransaction())
+        requireIdentity(sql, VERSION)
+        sql.query("SELECT 1 FROM main.timer_metric_stops LIMIT 1").use {
+            check(!it.moveToFirst()) { "TIMER_STOP_MIGRATION_NOT_EMPTY" }
+        }
+    }
     fun requireIdentity(sql: SupportSQLiteDatabase, version: Int) {
         val expected = when (version) { 20 -> ROOM_V20; VERSION -> ROOM_V21; else -> error("COMMAND_UNKNOWN_DATABASE_VERSION") }
         sql.query("SELECT id,identity_hash FROM main.room_master_table ORDER BY id LIMIT 2").use {

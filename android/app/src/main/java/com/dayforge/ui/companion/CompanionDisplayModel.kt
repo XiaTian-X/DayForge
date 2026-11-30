@@ -34,7 +34,7 @@ internal class CompanionDisplayModel @Inject constructor(private val tokens: Tok
     init {
         tokens.registerPersonalDisplay(invalidator)
         viewModelScope.launch {
-            combine(tokens.factAccessChanges.map { it?.session }.distinctUntilChanged(), library.changes, revision) {
+            combine(tokens.factAccessChanges.map { it?.session }.distinctUntilChanged(), library.selectionChanges, revision) {
                 session, _, _ -> session
             }.collectLatest { session ->
                 mutable.value = null
