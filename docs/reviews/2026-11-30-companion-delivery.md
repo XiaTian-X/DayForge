@@ -61,3 +61,9 @@
 - 原 XML 为 `android/app/build/outputs/androidTest-results/connected/deviceTest/TEST-MI 6 - 15-_app-.xml`，SHA-256 为 `0348cc855eeb488e3788bb260dfb229d8d1ae8c920d21cc2bb3d9c7385ff12a5`。原始输出的相邻 `MI 6 - 15/` 目录按类名和方法名保存逐例 logcat。运行目录的 `failed-results/` 已另存同哈希 XML 和六份失败用例的完整 logcat，可在重新构建后核对。
 - 冻结树中本次 `app-deviceTest.apk` SHA-256 为 `325f1bf6b024f84efa5dbef99afc621eb92449bb0e73d7931c3f73328cc12bc1`，`app-deviceTest-androidTest.apk` 为 `8c8bb2c3b84c464f7101b6ae06faf5bd4a2288586922d7cd07ea8f9b96623741`。
 - 起始两项包查询均为空，两次安装和发现后的两次卸载均记录 `Success`。收尾执行强制停止，`final-packages-testbed.log` 与 `final-packages-tests.log` 均为空，对应隔离包 `com.dayforge.testbed`、`com.dayforge.testbed.test` 已不在设备上。本次结果不包含修订代码的复验。
+
+## 已绑定旧设备的覆盖安装
+
+2026-11-30 用同一 Mi 6 安装 `fe2e5819` 的 v20 应用及测试包，运行真实计数，在事务已提交、结果尚未返回时终止隔离包原进程。随后覆盖安装 `f107fd84` 的 v21 两包，保留原数据库、偏好及 Keystore。运行 `d79a97a8-b64b-4548-8346-f28347cd7ebc` 的旧版原摘要与新版投影摘要均为 `9f0397ed5876fa3e750aa7255ebd996913342b3c97d9e4a049bfcc89162eb016`。原命令恢复后，首次读取汇总在 `COUNT_SUMMARY_ENTERED` 返回 `COUNT_DISPLAY_HANDOFF_CHANGED`，本次升级验收未通过。完整输入、原进程中断证明及新版输出在构建工作树 `df-160-check-in-companion-build/android/app/build/reports/dayforge-device/bound-count-v20-v21-f107fd84-20261130155333/`。
+
+第一次汇总发现了两个先后发生的操作：准备阶段成功重签旧版摘要，展示交接随后检查准备期间是否有写入。修订 `b15b474a` 在发生重签时重新从只读阶段认证。原先用于识别意外写入、取消和 DDL 的校验仍然执行。APK 替换也可能先启动接收器进程，修订后的专用宿主在启动恢复前终止隔离包进程并核实退出，以便比对真实恢复 PID。
