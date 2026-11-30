@@ -395,6 +395,7 @@ class MetricRepository @Inject constructor(
             command = command) { currentMetrics ->
             val stop = (timerStop?.let { requireNotNull(timerWriter).requireStopInTransaction(it, append = true) }
                 ?: promptTimer?.let { requireNotNull(timerWriter).stopForSourceInTransaction(it) })?.also { current ->
+                check(!timerNeverAsk || current.supportsNeverAsk) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
                 check(!current.goalPending && current.metricStage in setOf("pending", "inactive")) { "TIMER_METRICS_ALREADY_HANDLED" }
                 check(current.source == promptTimer && (promptHabit == null || current.habitUuid == promptHabit.uuid))
             }

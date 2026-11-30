@@ -6,6 +6,7 @@ import com.dayforge.data.local.LocalDataSession
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.HabitEntity
+import com.dayforge.domain.model.isContractUuid
 import com.dayforge.domain.service.AccountSessionCoordinator
 import com.dayforge.domain.service.CompletionActionTiming
 import javax.inject.Inject
@@ -22,6 +23,11 @@ import kotlinx.coroutines.withContext
 class HabitPreferenceClaim internal constructor(internal val session: LocalDataSession,
     val habitId: Long, val habitUuid: String,
     internal val widgetIdentity: LegacyWidgetRestartClaim? = null)
+
+/** The stable format can promote a provisional login and stores pending epochs as contract UUIDs. */
+internal fun LocalDataSession.supportsHabitPreferences(habitUuid: String): Boolean =
+    (serverInstanceId == null) == (syncEpoch == null) &&
+        listOfNotNull(authentication.userId, authentication.generation, serverInstanceId, syncEpoch, habitUuid).all(::isContractUuid)
 
 data class HabitPreferenceSnapshot(val claim: HabitPreferenceClaim, val notificationEnabled: Boolean,
     val neverAsk: Boolean)
@@ -55,7 +61,21 @@ class HabitPreferenceRepository @Inject constructor(private val database: HabitD
         }
 
     internal suspend fun read(expected: HabitEntity, expectedSession: LocalDataSession? = null,
-        widgetIdentity: LegacyWidgetRestartClaim? = null): HabitPreferenceSnapshot = withContext(Dispatchers.IO) {
+        widgetIdentity: LegacyWidgetRestartClaim? = null): HabitPreferenceSnapshot =
+        withCurrentClaim(expected, expectedSession, widgetIdentity) { claim ->
+            val values = preferences.readHabitPreferences(claim.session, claim.habitUuid)
+            HabitPreferenceSnapshot(claim, values.notifications, values.neverAsk)
+        }
+
+    /** The original visible row and live login suffice to review a stop. No persistent preference is created. */
+    internal suspend fun timerReviewClaim(expected: HabitEntity, expectedSession: LocalDataSession?,
+        widgetIdentity: LegacyWidgetRestartClaim?): HabitPreferenceClaim {
+        require(expected.habitType == com.dayforge.data.model.HabitType.TIMER)
+        return withCurrentClaim(expected, expectedSession, widgetIdentity) { it }
+    }
+
+    private suspend fun <T> withCurrentClaim(expected: HabitEntity, expectedSession: LocalDataSession?,
+        widgetIdentity: LegacyWidgetRestartClaim?, read: suspend (HabitPreferenceClaim) -> T): T = withContext(Dispatchers.IO) {
         sessions.exclusive(AccountSessionCoordinator.Work.PROMPT_PREFERENCE_READ) {
             check(replica.isOpenWhileAccountLocked()) { "HABIT_PREFERENCE_RECOVERY_PENDING" }
             val session = requireNotNull(tokens.localFactAccess()?.session) { "HABIT_PREFERENCE_LOGIN_REQUIRED" }
@@ -65,9 +85,9 @@ class HabitPreferenceRepository @Inject constructor(private val database: HabitD
                 database.withTransaction { requireNotNull(widgetVerifier).requireIdentity(it, requirePlan = false) }
             }
             requireRow(expected.id, expected.uuid)
-            val values = preferences.readHabitPreferences(session, expected.uuid)
+            val result = read(HabitPreferenceClaim(session, expected.id, expected.uuid, widgetIdentity))
             check(tokens.localFactAccess()?.session == session) { "HABIT_PREFERENCE_SESSION_CHANGED" }
-            HabitPreferenceSnapshot(HabitPreferenceClaim(session, expected.id, expected.uuid, widgetIdentity), values.notifications, values.neverAsk)
+            result
         }
     }
 

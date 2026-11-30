@@ -91,7 +91,7 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
             val current = db.habitDao().getVisibleHabitByUuid(row.habitUuid)?.takeIf { it.habitType == HabitType.TIMER }
                 ?: return@mapNotNull null
             if (row.goalStage != "pending" && row.metricStage == "pending" &&
-                (preferences?.getNeverAskAgain(access.session, row.habitUuid)?.first() == true ||
+                (access.session.supportsHabitPreferences(row.habitUuid) && preferences?.getNeverAskAgain(access.session, row.habitUuid)?.first() == true ||
                     db.habitMetricLinkDao().getLinkedMetricSnapshots(current.id).none { it.promptOnComplete })) return@mapNotNull null
             decode(row, current)
         }

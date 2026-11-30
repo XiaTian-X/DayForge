@@ -8,6 +8,9 @@ import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.data.local.entity.TimerSegmentEntity
 import com.dayforge.data.model.FailMode
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
+import com.dayforge.ui.metrics.LinkedMetricCoordinator
+import com.dayforge.ui.components.MetricValueInput
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,6 +18,19 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class LegacyTimerGoalReviewTest : NextCoreRequestFixture() {
     private fun writer() = NextTimerWriter(db, tokens, sessions, preferences = preferences)
+
+    private suspend fun withMetricCoordinator(body: suspend (LinkedMetricCoordinator) -> Unit) {
+        val icons = com.dayforge.domain.service.AccountIconController(app, tokens, sessions)
+        try {
+            val writer = writer()
+            val editor = NextObjectEditor(db, tokens, sessions, icons)
+            val metrics = MetricRepository(db, db.metricDao(), db.metricLogDao(), db.habitDao(), db.habitMetricLinkDao(),
+                nextObjectEditor = editor, timerWriter = writer)
+            val replica = ReplicaPresentationRepository(db, tokens, sessions)
+            val prefs = HabitPreferenceRepository(db, tokens, sessions, preferences, replica, LegacyWidgetIdentityVerifier(db, tokens, replica))
+            body(LinkedMetricCoordinator(app, preferences, metrics, habits(), timerWriter = writer, habitPreferences = prefs))
+        } finally { icons.close() }
+    }
 
     private suspend fun stopWithLegacyAccount(target: Int?, bound: Boolean = false): TimerMetricStop {
         tokens.saveLoginSession("synthetic-old-login", "refresh", "old member", "old-v4-account", false)
@@ -79,6 +95,14 @@ class LegacyTimerGoalReviewTest : NextCoreRequestFixture() {
         assertTrue(finishedOutbox.size > outbox.size)
         rejected { writer().applyReviewedLegacyStopGoal(selected, true) }
         assertEquals(finishedOutbox, db.syncOutboxDao().getAll())
+        withMetricCoordinator { ui ->
+            ui.showTimerStopEntry(timerHabit.id, current.sessionUuid)
+            val form = requireNotNull(ui.postCheckInState.value)
+            assertFalse(requireNotNull(form.timerStop).supportsNeverAsk)
+            ui.skipPrompt(timerHabit.id, expectedPreferenceClaim = requireNotNull(form.preferenceClaim))
+            assertEquals("skipped", db.timerMetricStopDao().get(current.sessionUuid)?.metricStage)
+            assertEquals(0, db.metricLogDao().countAll())
+        }
     }
 
     @Test fun changedPlansAndMissingOriginalSnapshotsRemainReadOnly() = runBlocking<Unit> {
@@ -129,5 +153,26 @@ class LegacyTimerGoalReviewTest : NextCoreRequestFixture() {
         db.habitDao().update(timerHabit.copy(targetCycles = 1))
         assertFalse(writer().pendingMetricStops().single().needsLegacyGoalReview)
         rejected { writer().reviewLegacyStopGoal(captured) }
+        withMetricCoordinator { ui ->
+            ui.showPromptIfNeeded(timerHabit.id, timerHabit.name)
+            val form = requireNotNull(ui.postCheckInState.value)
+            val claim = requireNotNull(form.preferenceClaim)
+            assertEquals(captured.sessionUuid, form.timerStop?.sessionUuid)
+            assertFalse(requireNotNull(form.timerStop).supportsNeverAsk)
+            assertEquals(listOf(metric.id), form.linkedMetrics.map { it.metricId })
+            val values = listOf(MetricValueInput(metric.id, 4.0, "after focus"))
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                assertFalse(ui.recordMetricValues(timerHabit.id, values, expectedPreferenceClaim = claim, neverAskAgain = true))
+            }
+            assertEquals(0, db.metricLogDao().countAll())
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                assertTrue(ui.recordMetricValues(timerHabit.id, values, expectedPreferenceClaim = claim))
+                assertTrue(ui.recordMetricValues(timerHabit.id, values, expectedPreferenceClaim = claim))
+            }
+            assertEquals(1, db.metricLogDao().countAll())
+            assertEquals(1, db.syncOutboxDao().getAll().count { it.recordType == "metric_log" })
+            assertEquals("delivered", db.timerMetricStopDao().get(captured.sessionUuid)?.metricStage)
+            assertTrue(dataStore.data.first().asMap().keys.none { it.name.startsWith("stable_habit_preferences_") })
+        }
     }
 }

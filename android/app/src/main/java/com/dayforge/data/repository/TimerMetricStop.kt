@@ -15,6 +15,7 @@ class TimerMetricStop internal constructor(
 ) {
     internal val ownerSession get() = com.dayforge.data.local.LocalDataSession(
         com.dayforge.data.local.AuthenticationSession(row.accountId, row.authenticationGeneration), row.serverInstanceId, row.syncEpoch)
+    internal val supportsNeverAsk get() = ownerSession.supportsHabitPreferences(habitUuid)
     val sessionUuid get() = row.sessionUuid
     val habitId get() = habit.id
     val habitUuid get() = row.habitUuid

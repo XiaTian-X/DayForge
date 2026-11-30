@@ -246,7 +246,7 @@ class LinkedMetricCoordinatorTest {
         val preferences = mockk<com.dayforge.data.repository.HabitPreferenceRepository>()
         val writer = mockk<NextTimerWriter>()
         coEvery { habitRepository.getHabitById(habit.id) } returns habit
-        coEvery { preferences.read(habit, null, null) } returns com.dayforge.data.repository.HabitPreferenceSnapshot(claim, true, false)
+        coEvery { preferences.timerReviewClaim(habit, null, null) } returns claim
         coEvery { writer.pendingMetricStops(habit.id) } returns emptyList()
         every { preferencesManager.pendingMetricHabitUuids(claim.session, setOf(habit.uuid)) } returns flowOf(emptySet())
         coordinator = LinkedMetricCoordinator(mockk<Context>(relaxed = true), preferencesManager, metricRepository,

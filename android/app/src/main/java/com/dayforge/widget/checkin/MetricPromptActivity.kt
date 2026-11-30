@@ -145,6 +145,7 @@ class MetricPromptActivity : ComponentActivity() {
                     } else PostCheckInDialog(
                         habitName = prompt.habitName,
                         linkedMetrics = prompt.linkedMetrics,
+                        allowNeverAsk = prompt.timerStop?.supportsNeverAsk != false,
                         countInputDraft = prompt.countInputDraft,
                         submissionProgress = prompt.factPrompt?.submissionPhase,
                         savedSubmission = { prompt.factPrompt?.savedSubmissionForDisplay() },

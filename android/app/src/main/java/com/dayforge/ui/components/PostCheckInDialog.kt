@@ -93,7 +93,8 @@ fun PostCheckInDialog(
     submissionProgress: StateFlow<MetricSubmissionPhase?>? = null,
     savedSubmission: (() -> com.dayforge.ui.metrics.SavedMetricSubmission?)? = null,
     onContinue: (suspend () -> Unit)? = null,
-    countInputDraft: com.dayforge.ui.metrics.CountMetricInputDraft? = null
+    countInputDraft: com.dayforge.ui.metrics.CountMetricInputDraft? = null,
+    allowNeverAsk: Boolean = true
 ) {
     val showContent = presentation?.showContent != false
     val submissionPhase = submissionProgress?.let { progress ->
@@ -108,7 +109,7 @@ fun PostCheckInDialog(
     val retainedDraft = remember(editorIdentity, linkedMetrics, showContent) {
         if (showContent) countInputDraft?.snapshot(linkedMetrics) else null
     }
-    var neverAskAgain by remember(editorIdentity, showContent) { mutableStateOf(retainedDraft?.neverAskAgain == true) }
+    var neverAskAgain by remember(editorIdentity, showContent, allowNeverAsk) { mutableStateOf(allowNeverAsk && retainedDraft?.neverAskAgain == true) }
     var busy by remember(editorIdentity, showContent) { mutableStateOf(false) }
     fun busyNow() = busy || submissionProgress?.value in setOf(MetricSubmissionPhase.SAVING, MetricSubmissionPhase.SAVED_DELIVERING)
     val processing = busy || submissionPhase in setOf(MetricSubmissionPhase.SAVING, MetricSubmissionPhase.SAVED_DELIVERING)
@@ -256,8 +257,8 @@ fun PostCheckInDialog(
                         modifier = Modifier.fillMaxWidth())
                 }
 
-                // Never ask again checkbox (D-18)
-                Row(
+                // A session-only timer choice cannot persist a stable habit preference.
+                if (allowNeverAsk) Row(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(

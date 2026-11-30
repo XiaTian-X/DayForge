@@ -26,6 +26,7 @@ import com.dayforge.ui.components.LinkedMetricInfo
 import com.dayforge.ui.components.MetricValueInput
 import com.dayforge.ui.components.MetricSubmissionPhase
 import dagger.hilt.android.qualifiers.ApplicationContext
+import com.dayforge.data.repository.supportsHabitPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -622,9 +623,12 @@ class LinkedMetricCoordinator private constructor(
         } }
         command?.let { require(actualHabit.appearance == null && it.recorded && it.requiresMetricFollowUp &&
             it.sourceHabitUuid == actualHabit.uuid) { "COMMAND_PROMPT_SOURCE_CHANGED" } }
-        val preference = if (timerAuthority == null) habitPreferences?.read(actualHabit,
+        val sessionOnly = if (stop != null && !stop.supportsNeverAsk)
+            requireNotNull(habitPreferences).timerReviewClaim(actualHabit, stop.ownerSession, legacyIdentity) else null
+        val preference = if (timerAuthority == null && sessionOnly == null) habitPreferences?.read(actualHabit,
             expectedSession = countIdentity?.session ?: legacyIdentity?.session() ?: stop?.ownerSession, widgetIdentity = legacyIdentity) else null
-        if (legacyIdentity != null) requireNotNull(preference) { "LEGACY_WIDGET_PROMPT_OWNER_REQUIRED" }
+        val preferenceClaim = sessionOnly ?: preference?.claim
+        if (legacyIdentity != null) requireNotNull(preferenceClaim) { "LEGACY_WIDGET_PROMPT_OWNER_REQUIRED" }
         if (countIdentity != null) requireNotNull(preference) { "COUNT_PROMPT_OWNER_REQUIRED" }
         if (timerAuthority != null) {
             check(actualHabit.uuid == timerAuthority.habitUuid)
@@ -657,16 +661,16 @@ class LinkedMetricCoordinator private constructor(
                 }
                 TimerMetricPrompt(ticket, habit, metrics)
             }
-            val habitProof = preference?.let { captured ->
+            val habitProof = preferenceClaim?.let { captured ->
                 val metrics = metricRepository.getMetricsForEditing(metricInfos.map { it.metricId }).onEach {
                     val metric = requireNotNull(it.value) { "METRIC_PROMPT_METADATA_CHANGED" }
                     if (actualHabit.appearance == null) check(metric.appearance == null && it.authority == null) {
                         "METRIC_PROMPT_MIXED_PROTOCOL"
-                    } else check(metric.appearance != null && it.authority?.session == captured.claim.session) {
+                    } else check(metric.appearance != null && it.authority?.session == captured.session) {
                         "METRIC_PROMPT_STALE_METRIC"
                     }
                 }
-                HabitMetricPrompt(captured.claim, actualHabit, metrics, command, restored?.reference)
+                HabitMetricPrompt(captured, actualHabit, metrics, command, restored?.reference)
             }
             val state = LinkedMetricPromptState(
                 habitId = habitId,
@@ -680,14 +684,15 @@ class LinkedMetricCoordinator private constructor(
                 show = true,
                 isTempTask = isTempTask,
                 timerPrompt = timerProof, timerStop = stop,
-                preferenceClaim = preference?.claim,
+                preferenceClaim = preferenceClaim,
                 habitPrompt = habitProof,
                 habitUuid = actualHabit.uuid,
                 restoredChildId = restored?.reference?.commandId,
                 restoredInputs = restored?.inputs(requireNotNull(habitProof).metrics.map { requireNotNull(it.value) }).orEmpty()
             )
             fun publish() { deliver(state) }
-            if (timerAuthority != null) requireNotNull(timerWriter).publishPrompt(habitId, timerAuthority) { publish() }
+            if (sessionOnly != null) requireNotNull(timerWriter).publishStop(requireNotNull(stop)) { publish() }
+            else if (timerAuthority != null) requireNotNull(timerWriter).publishPrompt(habitId, timerAuthority) { publish() }
             else if (preference != null) requireNotNull(habitPreferences).publish(preference.claim) { publish() }
             else publish()
         } else command?.let { parent ->
@@ -712,9 +717,10 @@ class LinkedMetricCoordinator private constructor(
         expectedSession: com.dayforge.data.local.LocalDataSession? = null) {
         val generation = beginPrompt()
         val preferences = requireNotNull(habitPreferences)
-        val claim = preferences.read(habit, expectedSession = expectedSession ?: widget?.session(), widgetIdentity = widget).claim
+        val claim = preferences.timerReviewClaim(habit, expectedSession ?: widget?.session(), widget)
         val options = requireNotNull(timerWriter).pendingMetricStops(habit.id).filter { !it.goalPending && it.metricStage in setOf("pending", "saved") }
-        val legacy = habit.uuid in preferencesManager.pendingMetricHabitUuids(claim.session, setOf(habit.uuid)).first()
+        val legacy = claim.session.supportsHabitPreferences(habit.uuid) &&
+            habit.uuid in preferencesManager.pendingMetricHabitUuids(claim.session, setOf(habit.uuid)).first()
         if (!legacy && options.size == 1) {
             showTimerStopEntry(habit.id, options.single().sessionUuid)
             return
@@ -751,7 +757,10 @@ class LinkedMetricCoordinator private constructor(
 
     private suspend fun deliverStop(stop: TimerMetricStop) {
         requireNotNull(timerWriter).deliverMetricStop(stop) { never ->
-            if (never) preferencesManager.setNeverAskAgain(stop.ownerSession, stop.habitUuid, true)
+            if (never) {
+                check(stop.supportsNeverAsk) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
+                preferencesManager.setNeverAskAgain(stop.ownerSession, stop.habitUuid, true)
+            }
         }
     }
 
@@ -838,6 +847,7 @@ class LinkedMetricCoordinator private constructor(
                         (expectedPreferenceClaim != null && state.preferenceClaim === expectedPreferenceClaim)))
                     val writer = requireNotNull(timerWriter)
                     val current = requireNotNull(writer.metricStop(habitId, stop.sessionUuid))
+                    check(!neverAskAgain || current.supportsNeverAsk) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
                     val snapshots = requireNotNull(state.timerPrompt?.metrics ?: state.habitPrompt?.metrics)
                     require(values.isNotEmpty() && values.distinctBy { it.metricId }.size == values.size)
                     val targets = values.map { input -> requireNotNull(snapshots.single { it.value?.id == input.metricId }.value) }
@@ -1039,6 +1049,7 @@ class LinkedMetricCoordinator private constructor(
         frame: DatabaseEpochValue<LinkedMetricPromptState?>? = null) {
         promptWrites.withLock {
             requirePromptFrame(frame)
+            check(_postCheckInState.value?.timerStop?.supportsNeverAsk != false) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
             if (expectedFactPrompt != null) {
                 check(expectedFactPrompt.habit.id == habitId && _postCheckInState.value?.factPrompt === expectedFactPrompt)
                 publishFact(expectedFactPrompt) {

@@ -78,6 +78,17 @@ class PostCheckInDialogTest {
         compose.runOnIdle { assertEquals(listOf(MetricValueInput(7, 68.5)) to true, result) }
     }
 
+    @Test fun sessionOnlyTimerKeepsTheCurrentChoiceWithoutOfferingAPersistentPreference() {
+        var skipped: Boolean? = null
+        compose.setContent { MaterialTheme {
+            PostCheckInDialog("Focus", metrics, { _, _ -> fail("Unexpected write") }, { skipped = it }, {},
+                allowNeverAsk = false)
+        } }
+        compose.onNode(isToggleable()).assertDoesNotExist()
+        compose.onNodeWithText(compose.activity.getString(R.string.post_checkin_skip)).performClick()
+        compose.runOnIdle { assertEquals(false, skipped) }
+    }
+
     @Test fun invalidNonblankMetricKeepsTheWholePromptEditableUntilCorrected() {
         val recorded = mutableListOf<List<MetricValueInput>>()
         var dismissed = false
