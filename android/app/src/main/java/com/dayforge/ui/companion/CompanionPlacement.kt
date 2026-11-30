@@ -52,6 +52,6 @@ internal fun Modifier.companionBounds(edge: Boolean = false): Modifier = compose
     DisposableEffect(registry, token) { onDispose { registry.remove(token) } }
     onGloballyPositioned { coordinates ->
         val rect = coordinates.boundsInRoot()
-        if (!rect.isEmpty) registry[token] = rect else registry.remove(token)
+        if (rect.isEmpty) registry.remove(token) else registry[token] = rect
     }
 }

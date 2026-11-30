@@ -267,9 +267,9 @@ class NestedViewModel internal constructor(
         ?: kotlinx.coroutines.flow.emptyFlow()
     private val timerStopEntries = com.dayforge.ui.metrics.TimerStopEntries(context, viewModelScope, databaseHost, metricCoordinator)
     internal val timerFollowUps = timerStopEntries.entries
-    internal suspend fun openTimerFollowUp(item: com.dayforge.ui.metrics.PageTimerStop) {
-        try { timerStopEntries.open(item) } catch (error: Exception) { reportInputFailure(error) }
-    }
+    internal suspend fun openTimerFollowUp(item: com.dayforge.ui.metrics.PageTimerStop, complete: Boolean?):
+        com.dayforge.data.repository.LegacyTimerGoalReview? =
+        try { timerStopEntries.open(item, complete) } catch (error: Exception) { reportInputFailure(error); null }
     @Volatile internal var companionMetricInvitations = false
     internal val invitationFrames = databaseHost?.let { host ->
         com.dayforge.ui.producerEpochFrameState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,

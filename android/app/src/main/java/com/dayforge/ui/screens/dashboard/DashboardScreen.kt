@@ -133,7 +133,7 @@ fun DashboardScreen(
     fun habitSelection(id: Long): DatabaseObjectSelection? = renderedHabits.find { it.habit.id == id }?.renderedSelection()
     val visit = com.dayforge.ui.companion.currentCompanionVisit()
     val timerSelection = activeTimer?.habitId?.let(::habitSelection)
-    val markTimerAction = com.dayforge.ui.companion.rememberTimerCompanion(visit, activeTimer, timerSelection,
+    com.dayforge.ui.companion.ObserveTimerCompanion(visit, activeTimer, timerSelection,
         activeTimer?.habitId?.let { id -> renderedHabits.firstOrNull { it.habit.id == id }?.habit?.name }, viewModel.timerTerminals) {
         if (timerSelection != null) com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
             timerSelection.id, timerSelection, onHabitClick, onHabitSelection)
@@ -147,7 +147,7 @@ fun DashboardScreen(
         val rendered = renderedHabits.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
         val row = rendered.habit
         if (row.completionPolicy == "one_and_done" || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
-        return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid) {
+        return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid, refresh = viewModel::retryRead) {
             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
                 selection, onHabitClick, onHabitSelection)
         }
@@ -230,7 +230,6 @@ fun DashboardScreen(
         } else viewModel.startTimer(original.habitId, original.targetMinutes, original.selection)
     }
     fun continuePendingTimer() {
-        markTimerAction()
         val original = acceptPendingTimer() ?: return
         checkNotificationPermissionAndStartTimer(original)
     }
@@ -249,8 +248,10 @@ fun DashboardScreen(
             TopAppBar(
                 title = { Text(stringResource(R.string.dashboard_tab_habits), Modifier.companionBounds()) },
                 actions = {
-                    com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps) {
-                        scope.launch { viewModel.openTimerFollowUp(it) }
+                    com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps,
+                        viewModel::openTimerFollowUp) { selection ->
+                        com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
+                            selection.id, selection, onHabitClick, onHabitSelection)
                     }
                     com.dayforge.ui.companion.CompanionProblems()
                     // Filter menu
@@ -411,7 +412,7 @@ fun DashboardScreen(
                     },
                     onTimerPause = { viewModel.pauseTimer(renderedActiveTimerFrame) },
                     onTimerResume = { viewModel.resumeTimer(renderedActiveTimerFrame) },
-                    onTimerStop = { markTimerAction(); viewModel.stopTimer(renderedActiveTimerFrame) },
+                    onTimerStop = { viewModel.stopTimer(renderedActiveTimerFrame) },
                     onRecordMetrics = { habitId ->
                         scope.launch {
                             val habit = renderedHabits.find { it.habit.id == habitId }?.habit
@@ -497,7 +498,7 @@ fun DashboardScreen(
                             },
                             onTimerPause = { viewModel.pauseTimer(renderedActiveTimerFrame) },
                             onTimerResume = { viewModel.resumeTimer(renderedActiveTimerFrame) },
-                            onTimerStop = { markTimerAction(); viewModel.stopTimer(renderedActiveTimerFrame) },
+                            onTimerStop = { viewModel.stopTimer(renderedActiveTimerFrame) },
                             // Metric prompt for completed timer habits
                             showMetricPrompt = pendingMetricHabits.contains(habit.id),
                             onRecordMetrics = {

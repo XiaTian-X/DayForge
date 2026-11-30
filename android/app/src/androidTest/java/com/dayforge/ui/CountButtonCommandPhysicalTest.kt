@@ -462,6 +462,16 @@ class CountButtonCommandPhysicalTest {
         compose.onNodeWithText(context.getString(R.string.companion_place)).assertDoesNotExist()
         assertNative(0, 0)
         val original = pressAndSave()
+        lateinit var cover: android.app.AlertDialog
+        requireNotNull(activity).onActivity { screen ->
+            cover = android.app.AlertDialog.Builder(screen).setMessage("Cover").create().also { it.show() }
+        }
+        try {
+            compose.waitUntil(15_000) { compose.onAllNodesWithTag("companion-character")
+                .fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty() }
+        } finally { requireNotNull(activity).onActivity { cover.dismiss() } }
+        waitForTag("companion-character")
+        compose.onNodeWithTag("companion-bubble", useUnmergedTree = true).assertDoesNotExist()
         compose.runOnIdle { activePage.value = "profile" }
         waitForTag("companion-quiet")
         compose.onNodeWithTag("companion-character").assertDoesNotExist()

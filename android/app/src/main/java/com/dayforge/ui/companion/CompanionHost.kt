@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -67,10 +68,10 @@ internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId:
         LocalLegacyCountCompanion provides (state?.legacyAllowed == true && show && page == "habits"),
         LocalCompanionPresentation provides visit,
         LocalQuietCompanion provides state.takeIf { show && !interactive },
-        LocalCompanionPlaces provides places.takeIf { show && interactive && state?.mode == CompanionMode.FULL }) {
+        LocalCompanionPlaces provides places.takeIf { show && interactive && explicit }) {
         Box(modifier) {
             content()
-            if (show && interactive && state != null && visit != null && model != null)
+            if (show && interactive && visit != null)
                 CompanionOverlay(model, state, page, visit, places)
         }
     }
@@ -132,7 +133,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     }
     val summary = attempt?.summary ?: 0
     LaunchedEffect(attempt, phase, summary) {
-        if (attempt != null && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED)) {
+        if (attempt != null && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED)) {
             if (phase == CompanionPhase.COUNT_SAVED && summary == 0) return@LaunchedEffect
             val readingTime = if (attempt.targetProgress != null || summary > 1) 5000L else 4000L
             val duration = accessibility?.calculateRecommendedTimeoutMillis(readingTime, containsText = true) ?: readingTime
@@ -141,7 +142,8 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
         }
     }
     BackHandler(enabled = moving) { moving = false }
-    Box(Modifier.fillMaxSize().onGloballyPositioned { viewport = it.boundsInRoot() }) {
+    Box(Modifier.fillMaxSize().drawWithContent { if (state.live() && visit.mayDraw()) drawContent() }
+        .onGloballyPositioned { viewport = it.boundsInRoot() }) {
         if (viewport.isEmpty || !state.live()) return@Box
         val moveLabel = stringResource(R.string.companion_move)
         val leftLabel = stringResource(R.string.companion_left)
@@ -190,6 +192,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             val fact = factText(attempt)
             val stage = when (phase) {
                 CompanionPhase.WRITING -> if (longWrite) "writing" else "received"
+                CompanionPhase.NOT_RECORDED -> "rolled_back"
                 CompanionPhase.UNKNOWN -> "unknown"
                 CompanionPhase.REFRESH_FAILED -> "refresh_failed"
                 else -> null
@@ -201,28 +204,38 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                 "gentle" -> stringResource(R.string.trial_gentle)
                 else -> null
             }
-            val text = if (!full || attempt.durationSeconds != null || summary > 1) fact
-            else if (tone != null) "$fact · $tone" else phrase ?: when (phase) {
+            val aside = if (!full || summary > 1) null else tone ?: phrase ?: when (phase) {
                 CompanionPhase.WRITING -> stringResource(R.string.companion_working)
                 CompanionPhase.COUNT_SAVED -> stringResource(R.string.companion_count_saved)
                 CompanionPhase.SAVED -> stringResource(if (attempt.activity == CompanionActivity.TIMER)
                     R.string.companion_time_saved else R.string.companion_check_saved)
-                else -> fact
+                else -> null
             }
-            val bubbleSize = with(density) { Size(166.dp.toPx(), 48.dp.toPx()) }
+            val bubbleWidth = 180.dp
+            val bubbleHeight = (8f + (if (aside == null) 32f else 48f) * density.fontScale).dp
+            val bubbleSize = with(density) { Size(bubbleWidth.toPx(), bubbleHeight.toPx()) }
             val spot = places.fit(viewport, bubbleSize, Offset((resting?.x ?: viewport.center.x) - bubbleSize.width,
                 resting?.y ?: viewport.top), 0f)
             if (spot != null && (resting == null || !full || !Rect(spot, bubbleSize).overlaps(Rect(resting, Size(side,side))))) {
                 val local = spot - viewport.topLeft
-                Surface(Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }.widthIn(max = 166.dp)
-                    .heightIn(max = 48.dp).testTag("companion-bubble")
-                    .clearAndSetSemantics { if (summary > 1) { contentDescription = "${attempt.name} · $fact"; liveRegion = LiveRegionMode.Polite } },
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Text("${attempt.name} · $text", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-                }
+                CompanionBubble("${attempt.name} · $fact", aside, announce = summary > 1,
+                    modifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
+                        .widthIn(max = bubbleWidth).heightIn(max = bubbleHeight))
             }
+        }
+    }
+}
+
+/** The originating control announces its own result. Only a new grouped count is announced here. */
+@Composable
+internal fun CompanionBubble(fact: String, aside: String?, announce: Boolean, modifier: Modifier = Modifier) {
+    Surface(modifier.testTag("companion-bubble").clearAndSetSemantics {
+        if (announce) { contentDescription = fact; liveRegion = LiveRegionMode.Polite }
+    }, shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+            Text(fact, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+            if (aside != null) Text(aside, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelSmall)
         }
     }
 }
@@ -241,6 +254,7 @@ internal fun factText(attempt: CompanionAttempt): String {
     CompanionPhase.SAVED, CompanionPhase.COUNT_SAVED -> R.string.companion_confirmed
     CompanionPhase.UNDONE -> R.string.companion_removed
     CompanionPhase.NO_CHANGE -> R.string.companion_no_change
+    CompanionPhase.NOT_RECORDED -> R.string.companion_not_recorded
     CompanionPhase.UNKNOWN -> R.string.companion_verify
     CompanionPhase.REFRESH_FAILED -> R.string.companion_refresh
     CompanionPhase.FOCUS -> R.string.companion_focusing
@@ -276,9 +290,14 @@ internal fun CompanionProblems() {
     Box(Modifier.companionBounds()) {
         TextButton(onClick = { open = true }) { Text(stringResource(R.string.companion_problems, problems.size)) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            for (entry in problems) DropdownMenuItem(
+            for (entry in problems) {
+                if (entry.canRefresh) DropdownMenuItem(
+                    text = { Text(stringResource(R.string.companion_refresh_progress, entry.name)) },
+                    onClick = { open = false; entry.refresh() })
+                DropdownMenuItem(
                 text = { Text("${entry.name} · ${factText(entry)} · ${stringResource(R.string.companion_inspect)}") },
                 onClick = { open = false; entry.inspect() })
+            }
         }
     }
 }

@@ -33,4 +33,8 @@ internal data class StopMetricSubmission(val entries: List<Entry>, val neverAskA
         val value: Double, val unit: String, val note: String)
 }
 
-internal enum class LegacyTimerGoalReview { READY, ORIGINAL_PLAN_UNAVAILABLE, EDITOR_REQUIRED }
+internal enum class LegacyTimerGoalReview { READY, ORIGINAL_PLAN_UNAVAILABLE, EDITOR_REQUIRED, PREVIOUS_LOGIN }
+
+/** Read-only history. It carries neither the prior writer's token nor its submitted metrics. */
+internal data class HistoricalTimerStop(val sessionUuid: String, val habitId: Long, val habitUuid: String,
+    val name: String, val stoppedAt: Long)

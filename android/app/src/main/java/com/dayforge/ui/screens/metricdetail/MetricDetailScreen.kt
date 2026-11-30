@@ -111,13 +111,25 @@ fun MetricDetailScreen(
     val visit = com.dayforge.ui.companion.currentCompanionVisit()
     var confirmedMetric by remember(visit, metricId) { mutableStateOf<Pair<com.dayforge.data.local.DatabaseObjectSelection, String>?>(null) }
     val foreground = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
-    val ownerState by androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val ownerState by owner.lifecycle.currentStateAsState()
+    var resumedVisit by remember(visit, metricId) { mutableStateOf<Any?>(null) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(visit, metricId) {
+        resumedVisit = Any()
+        onPauseOrDispose { resumedVisit = null; confirmedMetric = null }
+    }
+    val sourceResume = resumedVisit
     val selection = uiState.sourceSelection
     val sourceMetric = uiState.metric
-    val confirmForVisit: ((String) -> Unit)? = if (visit != null && selection != null && sourceMetric?.uuid == selection.uuid)
-        { fact -> confirmedMetric = selection to fact } else null
-    LaunchedEffect(visit, confirmedMetric, foreground, ownerState, uiState.showValueInput) {
+    val confirmForVisit: ((String) -> Unit)? = if (visit != null && sourceResume != null && selection != null && sourceMetric?.uuid == selection.uuid)
+        { fact ->
+            if (resumedVisit === sourceResume && owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                selection.publication.isCurrentInMemory()) confirmedMetric = selection to fact
+        } else null
+    val otherDialog = uiState.showDeleteConfirm || uiState.showUnlinkConfirm != null || uiState.showLinkHabit
+    LaunchedEffect(visit, confirmedMetric, foreground, ownerState, uiState.showValueInput, otherDialog) {
         val (source, fact) = confirmedMetric ?: return@LaunchedEffect
+        if (otherDialog) { confirmedMetric = null; return@LaunchedEffect }
         if (foreground && ownerState == androidx.lifecycle.Lifecycle.State.RESUMED && !uiState.showValueInput) {
             confirmedMetric = null
             if (sourceMetric != null && source.uuid == sourceMetric.uuid && !uiState.sourceExpired)

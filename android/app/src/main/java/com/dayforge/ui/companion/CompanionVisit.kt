@@ -17,7 +17,7 @@ internal enum class CompanionActivity(val savedLine: String) {
 
 internal enum class CompanionPhase(val pose: String) {
     WRITING("writing"), SAVED("celebrate"), COUNT_SAVED("count_mark"), UNDONE("idle"),
-    NO_CHANGE("idle"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"),
+    NO_CHANGE("idle"), NOT_RECORDED("concerned"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"),
     FOCUS("timer_focus"), PAUSED("timer_pause"), ABANDONED("idle")
 }
 
@@ -59,10 +59,12 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
     private var countGroup: CompanionCountGroup? = null
 
     fun request(selection: DatabaseObjectSelection?, name: String, activity: CompanionActivity,
-        round: String? = null, inspect: () -> Unit): CompanionAttempt? {
+        round: String? = null, refresh: (() -> Unit)? = null, inspect: () -> Unit): CompanionAttempt? {
         if (!enabled || !live() || selection?.publication?.isCurrentInMemory() != true) return null
-        return CompanionAttempt(this, generation, selection, name, activity, inspect, round)
+        return CompanionAttempt(this, generation, selection, name, activity, inspect, round, refresh)
     }
+
+    fun mayDraw(): Boolean = enabled && belongsHere() && live()
 
     fun accepts(attempt: CompanionAttempt): Boolean =
         enabled && attempt.generation == generation && live() && attempt.selection.publication.isCurrentInMemory()
@@ -124,7 +126,8 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
 
 class CompanionAttempt internal constructor(private val visit: CompanionVisit, internal val generation: Long,
     internal val selection: DatabaseObjectSelection, internal val name: String,
-    internal val activity: CompanionActivity, private val inspectSource: () -> Unit, internal val round: String?) {
+    internal val activity: CompanionActivity, private val inspectSource: () -> Unit, internal val round: String?,
+    private val refreshSource: (() -> Unit)? = null) {
     internal var phase by mutableStateOf(CompanionPhase.WRITING)
         private set
     internal var targetProgress by mutableStateOf<Int?>(null)
@@ -202,6 +205,13 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
     }
 
     internal fun check(outcome: com.dayforge.domain.service.HabitCompletionOutcome) {
+        if (outcome.rejectedBeforeWrite) {
+            if (admitted && visit.accepts(this)) {
+                result(CompanionPhase.NOT_RECORDED)
+                visit.problem(this)
+            }
+            return
+        }
         val change = outcome.checkChange ?: return
         val phase = when (change.kind) {
             com.dayforge.data.model.CheckFactChange.Kind.ADDED -> CompanionPhase.SAVED
@@ -227,5 +237,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         if (phase == CompanionPhase.WRITING) visit.dismiss(this)
     }
 
+    internal val canRefresh get() = phase in setOf(CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED) && refreshSource != null
+    internal fun refresh() { if (canRefresh && visit.canInspect(this)) refreshSource?.invoke() }
     internal fun inspect() { if (visit.canInspect(this)) inspectSource() }
 }

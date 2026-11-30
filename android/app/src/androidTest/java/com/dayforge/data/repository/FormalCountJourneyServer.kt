@@ -15,7 +15,7 @@ import org.junit.Assert.*
 
 /** Fixed synthetic wire peer, adapted from the original formal profile fixture. The real
  * Hilt SyncManager performs discovery/register/bootstrap/SEND/ACK; no database is supplied. */
-internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
+internal class FormalCountJourneyServer(nested: Boolean, private val linkSelectedMetrics: Boolean = true) : AutoCloseable {
     val zone: ZoneId = ZoneId.systemDefault()
     val today: LocalDate = LocalDate.now(zone)
     private val now = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
@@ -87,7 +87,7 @@ internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
                     assertTrue(input.target.contains("challenge_contract=1")); val meta = metadata()
                     val changes = plans.map { canonical("plan_node", it.uuid, NextStructureMapper.writePlan(it), born.toString()) } +
                         metrics.map { canonical("metric", it.uuid, NextStructureMapper.writeMetric(it), born.toString()) } +
-                        links.map { canonical("activity_metric_link", it.uuid, SyncV2Mapper.link(it), born.toString()) } + historical
+                        links.filter { linkSelectedMetrics }.map { canonical("activity_metric_link", it.uuid, SyncV2Mapper.link(it), born.toString()) } + historical
                     reply(json.encodeToString(RoundSyncBootstrapResponse(changes, 20, now, emptyList(), 1, meta.checkpoints, meta.births)))
                 }
                 "/api/v2/sync/rounds/changes" -> {

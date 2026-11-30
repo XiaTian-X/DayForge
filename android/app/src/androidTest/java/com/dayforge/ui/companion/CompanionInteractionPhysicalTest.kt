@@ -1,6 +1,8 @@
 package com.dayforge.ui.companion
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -70,6 +72,43 @@ class CompanionInteractionPhysicalTest {
         assertEquals(CompanionPhase.UNDONE, undo.phase)
     }
 
+    @Test fun timerSpeechAccompaniesTheAppFactAndNeverJoinsItsAnnouncement() {
+        var announce by androidx.compose.runtime.mutableStateOf(false)
+        val fact = "Reading · 05:00 saved"
+        val aside = "Phew. My pen can take a breather."
+        compose.setContent { MaterialTheme { CompanionBubble(fact, aside, announce) } }
+        compose.onNodeWithText(fact, useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText(aside, useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithContentDescription(fact).assertCountEquals(0)
+        compose.runOnIdle { announce = true }
+        compose.onAllNodesWithContentDescription(fact).assertCountEquals(1)
+        compose.onAllNodesWithContentDescription(aside).assertCountEquals(0)
+    }
+
+    @Test fun aTerminalReceivedOutsideTheOriginalForegroundVisitIsNotReplayed() {
+        var foreground by androidx.compose.runtime.mutableStateOf(true)
+        val actualVisit = CompanionVisit { foreground }
+        val session = UUID.randomUUID().toString()
+        val ticket = mockk<com.dayforge.domain.model.TimerActionAuthority> {
+            every { habitUuid } returns first.uuid
+            every { sessionUuid } returns session
+            every { nextSequence } returns 2
+        }
+        val active = com.dayforge.domain.model.ActiveTimerState(first.id, 0, false, 1, authority = ticket)
+        val frames = kotlinx.coroutines.flow.MutableSharedFlow<com.dayforge.data.local.DatabaseEpochValue<com.dayforge.data.repository.TimerTerminalFeedback>>(extraBufferCapacity = 1)
+        compose.setContent { ObserveTimerCompanion(actualVisit, active, first, "Focus", frames) {} }
+        compose.waitUntil(5_000) { frames.subscriptionCount.value == 1 }
+        compose.runOnIdle {
+            foreground = false
+            val terminal = com.dayforge.data.repository.TimerTerminalFeedback(ticket, null, session, 2,
+                com.dayforge.data.repository.TimerTerminalFeedback.Saved(60))
+            assertTrue(frames.tryEmit(com.dayforge.data.local.DatabaseEpochValue(terminal, publication)))
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { assertNull(actualVisit.current); foreground = true }
+        compose.runOnIdle { assertNull(actualVisit.current) }
+    }
+
     @Test fun anotherHabitRoundOrHiddenVisitCannotContributeToTheNextCount() {
         val original = count()
         original.count(receipt("first"))
@@ -99,15 +138,40 @@ class CompanionInteractionPhysicalTest {
         assertEquals(1, fresh.summary)
     }
 
+    @Test fun outgoingNavigationContentCannotAcquireTheNewVisitOrDrawASecondQuietCharacter() {
+        val outgoing = mockk<androidx.navigation.NavBackStackEntry>(relaxed = true)
+        val incoming = mockk<androidx.navigation.NavBackStackEntry>(relaxed = true)
+        val active = CompanionDisplay(false, { true }, mode = com.dayforge.data.companion.CompanionMode.FULL)
+        val selected = mutableListOf<CompanionVisit?>()
+        compose.setContent {
+            CompositionLocalProvider(LocalCompanionEntry provides incoming, LocalQuietCompanion provides active,
+                LocalCompanionPresentation provides visit) {
+                for (owner in listOf(outgoing, incoming)) {
+                    CompositionLocalProvider(androidx.lifecycle.compose.LocalLifecycleOwner provides owner) {
+                        val candidate = currentCompanionVisit()
+                        androidx.compose.runtime.SideEffect { selected.add(candidate) }
+                        QuietCompanion()
+                    }
+                }
+            }
+        }
+        compose.onAllNodesWithTag("companion-quiet", useUnmergedTree = true).assertCountEquals(1)
+        compose.runOnIdle {
+            assertTrue(selected.isNotEmpty())
+            assertEquals(listOf(null, visit), selected.takeLast(2))
+        }
+    }
+
     @Test fun onlyTheSavedSourcesMatchingRoundAndGoalCanShowRemainingDaysOnItsCard() {
-        val round = UUID.randomUUID().toString()
+        val round = com.dayforge.domain.model.initialChallengeRoundUuid(first.uuid)
+        val head = com.dayforge.domain.model.ChallengeRoundHead(first.uuid, round, 0)
         val action = count(round = round)
         val snapshot = mockk<WidgetFactSnapshot> {
             every { habit.id } returns first.id
             every { habit.uuid } returns first.uuid
             every { habit.targetCycles } returns 7
             every { claim.habitUuid } returns first.uuid
-            every { claim.roundHead?.roundUuid } returns round
+            every { claim.roundHead } returns head
             every { targetProgress } returns 3
         }
         compose.setContent {
@@ -121,12 +185,12 @@ class CompanionInteractionPhysicalTest {
         compose.onNodeWithText(line).assertDoesNotExist()
         compose.runOnIdle {
             action.count(receipt("saved"))
-            every { snapshot.claim.roundHead?.roundUuid } returns UUID.randomUUID().toString()
+            every { snapshot.claim.roundHead } returns com.dayforge.domain.model.ChallengeRoundHead(first.uuid, UUID.randomUUID().toString(), 1)
             action.progress(snapshot)
         }
         compose.onNodeWithText(line).assertDoesNotExist()
         compose.runOnIdle {
-            every { snapshot.claim.roundHead?.roundUuid } returns round
+            every { snapshot.claim.roundHead } returns head
             action.progress(snapshot)
             action.finish()
         }

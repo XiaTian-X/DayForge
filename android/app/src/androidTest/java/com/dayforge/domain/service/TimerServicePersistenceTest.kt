@@ -470,7 +470,7 @@ class TimerServicePersistenceTest {
         val active = com.dayforge.domain.model.ActiveTimerState(habitId, 0, false, 1, legacyClaim = claim)
         activity.onActivity { screen -> screen.setContent {
             androidx.compose.runtime.CompositionLocalProvider(com.dayforge.ui.companion.LocalCompanionPresentation provides visit) {
-                com.dayforge.ui.companion.rememberTimerCompanion(visit, active, selection, "Focus", results) { }
+                com.dayforge.ui.companion.ObserveTimerCompanion(visit, active, selection, "Focus", results) { }
                 com.dayforge.ui.companion.CompanionCardStatus(selection.uuid)
             }
         } }

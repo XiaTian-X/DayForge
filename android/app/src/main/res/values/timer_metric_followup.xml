@@ -7,4 +7,10 @@
     <string name="timer_metrics_fill_time">Enter metrics · %1$s</string>
     <string name="timer_metrics_finish">Finish</string>
     <string name="timer_metrics_review_done">I checked the history · clear reminder</string>
+    <string name="timer_goal_review_choice">This timer met its goal. Finish the habit, or keep tracking in relaxed mode.</string>
+    <string name="timer_goal_review_editor">The timer met its goal. This device has no verified permission to edit the original plan. Open the habit to review its records and settings.</string>
+    <string name="timer_goal_review_plan">The timer met its goal when it stopped. Its original plan or qualifying history can no longer be verified. Open the habit to review its records.</string>
+    <string name="timer_goal_review_details">View habit details</string>
+    <string name="timer_review_previous_stop">Review earlier timer · %1$s</string>
+    <string name="timer_review_previous_login">This timer ended during an earlier sign-in. You can review its history in the habit details. Its earlier actions have expired.</string>
 </resources>

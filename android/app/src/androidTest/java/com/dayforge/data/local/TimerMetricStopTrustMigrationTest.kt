@@ -9,6 +9,7 @@ import com.dayforge.data.repository.CountCommandNativeRows
 import com.dayforge.data.repository.CountCommandRootAnchor
 import com.dayforge.data.repository.CountCommandSchemaBridge
 import com.dayforge.data.repository.CountTrustSeal
+import kotlinx.serialization.json.*
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -109,6 +110,25 @@ class TimerMetricStopTrustMigrationTest : CountCommandMigrationFixture() {
         }.exceptionOrNull()
         assertTrue(error is CountCommandSchemaBridge.Invalid)
         assertEquals(old, CountTrustSeal.read(db.openHelper.writableDatabase))
+    }
+
+    @Test(timeout = 150_000) fun empty21ProjectsBackToExactNative20ButAStopCanNeverDisappearFromAnArchive() = runBlocking<Unit> {
+        oldFile()
+        lateinit var frozen: com.dayforge.data.repository.ReplicaStorageProof
+        raw(20) { frozen = CountCommandMigrationFixture.snapshot(it) }
+        val db = openCurrent()
+        val current = db.withTransaction { com.dayforge.data.repository.NextReplicaStorageProof(db).readInTransaction() }
+        val projected = requireNotNull(com.dayforge.data.repository.NextReplicaV20StorageView.project(current))
+        assertTrue("Retain each old table, typed cell, rootpage and native DDL", frozen.contents == projected.contents)
+        assertEquals(frozen.hash, projected.hash)
+
+        // This exercises the archive comparison only. The business writer has separate STOP-origin tests.
+        val tables = current.contents.getValue("tables").jsonObject
+        val populated = JsonObject(current.contents + ("tables" to JsonObject(tables +
+            (TimerMetricStopMigration.TABLE to JsonArray(listOf(JsonObject(emptyMap())))))))
+        val changed = com.dayforge.data.repository.ReplicaStorageProof(populated,
+            com.dayforge.data.repository.syncPayloadHash(populated.toString()))
+        assertNull(com.dayforge.data.repository.NextReplicaV20StorageView.project(changed))
     }
 
     @Test(timeout = 150_000) fun coldV21RejectsMissingFenceBeforeRoomCanRepairIt() = runBlocking<Unit> {

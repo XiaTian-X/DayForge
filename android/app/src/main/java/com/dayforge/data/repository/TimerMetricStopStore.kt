@@ -57,7 +57,7 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
             when {
                 !goal -> null
                 source != null -> Json.encodeToString(TimerCompletionFollowUpClaim.displayed(habit, source))
-                legacy == null -> SyncV2Mapper.planNode(habit).toString()
+                legacy == null -> legacyGoalPlan(habit)
                 else -> null
             },
             if (pending) "pending" else "inactive", null)
@@ -74,21 +74,51 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
         outstandingWhileAccountLocked(habitId)
     }
 
-    suspend fun outstandingWhileAccountLocked(habitId: Long?): List<TimerMetricStop> = db.withTransaction {
-            if (!replica.isOpenWhileAccountLocked()) return@withTransaction emptyList()
-            val access = owner() ?: return@withTransaction emptyList()
-            val habit = habitId?.let { db.habitDao().getHabitById(it) ?: return@withTransaction emptyList() }
-            val storage = LocalReplicaIdentity.readInTransaction(db)
-            val result = dao.outstanding(habit?.uuid).filter { owns(it, access, storage) }.mapNotNull { row ->
-                val current = db.habitDao().getHabitByUuid(row.habitUuid)?.takeIf { it.habitType == HabitType.TIMER }
-                    ?: return@mapNotNull null
-                if (row.goalStage != "pending" && row.metricStage == "pending" &&
-                    (preferences?.getNeverAskAgain(access.session, row.habitUuid)?.first() == true ||
-                        db.habitMetricLinkDao().getLinkedMetricSnapshots(current.id).none { it.promptOnComplete })) return@mapNotNull null
-                decode(row, current)
-            }
-            check(owner() == access)
-            result
+    suspend fun outstandingWhileAccountLocked(habitId: Long?): List<TimerMetricStop> =
+        readCatalog(habitId, includeHistorical = false).first
+
+    suspend fun pageCatalog() = sessions.exclusive { readCatalog(null, includeHistorical = true) }
+
+    private suspend fun readCatalog(habitId: Long?, includeHistorical: Boolean):
+        Pair<List<TimerMetricStop>, List<HistoricalTimerStop>> = db.withTransaction {
+        val empty = emptyList<TimerMetricStop>() to emptyList<HistoricalTimerStop>()
+        if (!replica.isOpenWhileAccountLocked()) return@withTransaction empty
+        val access = owner() ?: return@withTransaction empty
+        val habit = habitId?.let { db.habitDao().getHabitById(it) ?: return@withTransaction empty }
+        val storage = LocalReplicaIdentity.readInTransaction(db)
+        val rows = dao.outstanding(habit?.uuid)
+        val active = rows.filter { owns(it, access, storage) }.mapNotNull { row ->
+            val current = db.habitDao().getHabitByUuid(row.habitUuid)?.takeIf { it.habitType == HabitType.TIMER }
+                ?: return@mapNotNull null
+            if (row.goalStage != "pending" && row.metricStage == "pending" &&
+                (preferences?.getNeverAskAgain(access.session, row.habitUuid)?.first() == true ||
+                    db.habitMetricLinkDao().getLinkedMetricSnapshots(current.id).none { it.promptOnComplete })) return@mapNotNull null
+            decode(row, current)
+        }
+        val historical = if (includeHistorical) historicalStops(rows, access, storage) else emptyList()
+        check(owner() == access)
+        active to historical
+    }
+
+    private suspend fun historicalStops(rows: List<TimerMetricStopEntity>, access: Owner, storage: String?): List<HistoricalTimerStop> {
+        val session = access.session
+        if (session.serverInstanceId == null || session.syncEpoch == null || access.device == null || storage == null)
+            return emptyList()
+        val earlier = rows.filter { row ->
+            row.accountId == session.authentication.userId && row.authenticationGeneration != session.authentication.generation &&
+                row.serverInstanceId == session.serverInstanceId && row.syncEpoch == session.syncEpoch &&
+                row.deviceId == access.device && row.storageId == storage
+        }
+        if (earlier.isEmpty() || !tokens.hasRegisteredTimerReviewCapability(session, access.device, "sync.read"))
+            return emptyList()
+        val result = earlier.mapNotNull { row ->
+            val log = db.timeLogDao().getTimeLogByUuid(row.sessionUuid) ?: return@mapNotNull null
+            val habit = db.habitDao().getVisibleHabitById(log.habitId) ?: return@mapNotNull null
+            if (habit.habitType != HabitType.TIMER || habit.uuid != row.habitUuid || log.isPaused ||
+                log.endTime != row.stoppedAt || log.timerNextCommandSequence != row.stopSequence + 1) return@mapNotNull null
+            HistoricalTimerStop(row.sessionUuid, habit.id, habit.uuid, habit.name, row.stoppedAt)
+        }
+        return result.takeIf { tokens.hasRegisteredTimerReviewCapability(session, access.device, "sync.read") }.orEmpty()
     }
 
     suspend fun get(habitId: Long, uuid: String): TimerMetricStop? = sessions.exclusive {
@@ -121,15 +151,22 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
         db.withTransaction { legacyGoalState(requireCurrent(stop.row, permission = false)) }
     }
 
+    private fun legacyGoalPlan(habit: HabitEntity): String? = try {
+        SyncV2Mapper.planNode(habit).toString()
+    } catch (_: ProtocolNextDataRequiresUpgradeException) {
+        // Mixed historical metadata is readable, but cannot witness a plain-plan decision.
+        null
+    }
+
     private suspend fun legacyGoalState(stop: TimerMetricStop): LegacyTimerGoalReview {
         check(stop.needsLegacyGoalReview) { "TIMER_GOAL_CHANGED" }
         val habit = stop.habit
         val target = habit.targetCycles
         if (stop.row.goalClaim == null || target == null || !habit.isActive ||
-            NextProtocolAdmission.hasNextState(db) || SyncV2Mapper.planNode(habit).toString() != stop.row.goalClaim ||
+            NextProtocolAdmission.hasNextState(db) || legacyGoalPlan(habit) != stop.row.goalClaim ||
             db.timeLogDao().getTargetMetDayCount(habit.id, habit.targetValue * 60) < target)
             return LegacyTimerGoalReview.ORIGINAL_PLAN_UNAVAILABLE
-        return if (tokens.hasRegisteredLegacyStructureAccess(stop.ownerSession, stop.row.deviceId))
+        return if (tokens.hasRegisteredTimerReviewCapability(stop.ownerSession, stop.row.deviceId, "structure.write"))
             LegacyTimerGoalReview.READY else LegacyTimerGoalReview.EDITOR_REQUIRED
     }
 
@@ -145,7 +182,7 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
                 db.habitDao().updateFailMode(habit.id, com.dayforge.data.model.FailMode.LOOSE)
             val linked = db.habitMetricLinkDao().getLinkedMetricSnapshots(habit.id).any { it.promptOnComplete }
             check(dao.resolveGoal(stop.sessionUuid, linked) == 1)
-            check(tokens.hasRegisteredLegacyStructureAccess(stop.ownerSession, stop.row.deviceId))
+            check(tokens.hasRegisteredTimerReviewCapability(stop.ownerSession, stop.row.deviceId, "structure.write"))
             habit
         }
     }

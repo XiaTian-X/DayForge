@@ -36,7 +36,7 @@ class HabitCompletionCoordinator private constructor(
         captureChange: Boolean = false,
         displayedHabit: () -> HabitEntity?
     ): HabitCompletionOutcome {
-        val displayed = displayedHabit() ?: return HabitCompletionOutcome.NONE
+        val displayed = displayedHabit() ?: return if (captureChange) HabitCompletionOutcome(rejectedBeforeWrite = true) else HabitCompletionOutcome.NONE
         check(displayed.id == habitId) { "CHECK_ACTION_EXPIRED" }
         val result = if (displayed.completionPolicy == "one_and_done")
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, oneTimeAuthority)
@@ -45,6 +45,9 @@ class HabitCompletionCoordinator private constructor(
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, identity = checkIdentity, captureChange = captureChange)
         }
         else checkInService.toggleCheckIn(context, habitId, captureChange = captureChange)
+        if (captureChange && result is CheckInResult.Error && result.rejectedBeforeWrite) {
+            return HabitCompletionOutcome(rejectedBeforeWrite = true)
+        }
         val success = result as? CheckInResult.Success ?: return HabitCompletionOutcome.NONE
         return afterCommittedAction {
         val habit = success.followUp?.habit ?: displayed
@@ -143,7 +146,8 @@ data class HabitCompletionOutcome(
     val shouldDeleteTemporaryTask: Boolean = false,
     val followUp: com.dayforge.data.repository.WidgetFactSnapshot? = null,
     val command: com.dayforge.data.repository.CountCommandReceipt? = null,
-    val checkChange: com.dayforge.data.model.CheckFactChange? = null
+    val checkChange: com.dayforge.data.model.CheckFactChange? = null,
+    val rejectedBeforeWrite: Boolean = false
 ) {
     companion object {
         val NONE = HabitCompletionOutcome()

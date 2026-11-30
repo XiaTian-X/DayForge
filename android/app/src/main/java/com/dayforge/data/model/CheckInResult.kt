@@ -36,5 +36,5 @@ sealed class CheckInResult {
      * Check-in operation failed.
      * @param message Error message describing the failure
      */
-    data class Error(val message: String) : CheckInResult()
+    data class Error(val message: String, val rejectedBeforeWrite: Boolean = false) : CheckInResult()
 }

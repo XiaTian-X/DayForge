@@ -67,6 +67,7 @@ class NextTimerWriter @Inject constructor(
         tokens.factAccessChanges, preferences?.habitPreferenceChanges ?: kotlinx.coroutines.flow.flowOf(Unit)) { _, _, _ -> Unit }
     internal suspend fun pendingMetricStops(habitId: Long? = null) = stopStore.outstanding(habitId)
     internal suspend fun pendingMetricStopsWhileAccountLocked(habitId: Long) = stopStore.outstandingWhileAccountLocked(habitId)
+    internal suspend fun pageStopCatalog() = stopStore.pageCatalog()
     internal suspend fun metricStop(habitId: Long, uuid: String) = stopStore.get(habitId, uuid)
     internal suspend fun reviewLegacyStopGoal(stop: TimerMetricStop) = stopStore.reviewLegacyGoal(stop)
     internal suspend fun applyReviewedLegacyStopGoal(stop: TimerMetricStop, complete: Boolean) =

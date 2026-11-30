@@ -521,16 +521,16 @@ class TokenManager @Inject constructor(
             values[DEVICE_CAPABILITY_REVISION_KEY], values[DEVICE_CAPABILITIES_DEVICE_KEY], values[DEVICE_PRIMARY_EDITOR_KEY])
     }
 
-    /** A new user-initiated v4 plan decision needs a positive grant for the exact registered
-     * device. A timer receipt and opaque metric access only establish the object to review. */
-    internal suspend fun hasRegisteredLegacyStructureAccess(session: LocalDataSession, device: String?): Boolean =
+    /** Fresh positive grant scoped to this registered device, including an authenticated v4
+     * identity. Reading a timer receipt by itself never grants permission to edit its habit. */
+    internal suspend fun hasRegisteredTimerReviewCapability(session: LocalDataSession, device: String?, capability: String): Boolean =
         withContext(Dispatchers.IO) {
             val values = dataStore.data.first()
             device != null && !ReplicaSwitchGuard.blocked(values) && factAccess(values)?.session == session &&
                 values[SYNC_DEVICE_ID_KEY] == device && values[DEVICE_CAPABILITIES_DEVICE_KEY] == device &&
                 values[DEVICE_CAPABILITIES_KNOWN_KEY] == true &&
                 values[DEVICE_CAPABILITY_REVISION_KEY]?.toIntOrNull()?.let { it > 0 } == true &&
-                "structure.write" in values[DEVICE_CAPABILITIES_KEY].orEmpty()
+                capability in values[DEVICE_CAPABILITIES_KEY].orEmpty()
         }
 
     /** Called inside the owning preferences actor after its caller proved the Room habit UUID.

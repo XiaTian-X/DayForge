@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
@@ -29,7 +30,9 @@ internal fun CompanionArt(pose: String, appearance: CompanionCandidate?, size: D
         }.value
     }
     if (bitmap != null && appearance?.access?.isLive() == true)
-        Image(bitmap.asImageBitmap(), null, modifier.size(size))
+        Image(bitmap.asImageBitmap(), null, modifier.size(size).drawWithContent {
+            if (appearance.access.isLive()) drawContent()
+        })
     else {
         val builtin = when (pose) {
             "writing" -> R.drawable.count_companion_recording

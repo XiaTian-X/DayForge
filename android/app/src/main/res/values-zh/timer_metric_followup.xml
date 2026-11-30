@@ -7,4 +7,10 @@
     <string name="timer_metrics_fill_time">填写指标 · %1$s</string>
     <string name="timer_metrics_finish">完成后续处理</string>
     <string name="timer_metrics_review_done">已核对历史，清除旧提醒</string>
+    <string name="timer_goal_review_choice">这次计时已达标。可以结束习惯，或以宽松模式继续追踪。</string>
+    <string name="timer_goal_review_editor">这次计时已达标。当前设备缺少已核实的原计划编辑权限，可打开习惯详情查看记录和设置。</string>
+    <string name="timer_goal_review_plan">这次计时结束时已达标。现在无法核实原计划或当时的达标记录，可打开习惯详情核对。</string>
+    <string name="timer_goal_review_details">查看习惯详情</string>
+    <string name="timer_review_previous_stop">核对上次登录的计时 · %1$s</string>
+    <string name="timer_review_previous_login">这次计时在上次登录时已结束。可到习惯详情查看记录，原会话中的操作已失效。</string>
 </resources>

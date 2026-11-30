@@ -74,8 +74,11 @@ private data class Index(val versions: List<Version> = emptyList(), val pick: Pi
 }
 
 private fun syncDir(dir: File) {
-    val fd = Os.open(dir.path, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY or OsConstants.O_NOFOLLOW, 0)
-    try { Os.fsync(fd) } finally { Os.close(fd) }
+    val fd = Os.open(dir.path, OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or OsConstants.O_NOFOLLOW, 0)
+    try {
+        check(OsConstants.S_ISDIR(Os.fstat(fd).st_mode)) { "COMPANION_DIRECTORY_REQUIRED" }
+        Os.fsync(fd)
+    } finally { Os.close(fd) }
 }
 private fun privateDirectory(parent: File, name: String): File {
     val directory = File(parent, name)

@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -62,7 +63,9 @@ internal fun CompanionSettingsPanel(model: CompanionSettingsViewModel, permit: R
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val form = (state as? CompanionSettingsState.Editing)?.form
             when {
-                form != null && form.access.isLive() -> key(form.access) { Form(form, model) }
+                form != null && form.access.isLive() -> key(form.access) {
+                    Box(Modifier.drawWithContent { if (form.access.isLive()) drawContent() }) { Form(form, model) }
+                }
                 state is CompanionSettingsState.Loading -> CircularProgressIndicator()
                 else -> {
                     Text(stringResource(R.string.companion_unavailable))

@@ -37,9 +37,9 @@ import kotlinx.serialization.json.*
  * No marker is rendered and no production UI/authority or Compose idle state is changed. */
 @RequiresApi(29)
 @OptIn(ExperimentalComposeUiApi::class)
-internal class CountJourneyWindows(private val directory: File) {
+internal class CountJourneyWindows(private val directory: File, private val inspectTags: Boolean = false) {
     data class Node(val id: Int, val text: List<String>, val editable: String?, val state: String?,
-        val click: Boolean, val enabled: Boolean, val bounds: Rect, val descendants: Set<Int>, val fullyVisible: Boolean)
+        val click: Boolean, val enabled: Boolean, val bounds: Rect, val descendants: Set<Int>, val fullyVisible: Boolean, val tag: String? = null)
     data class Snapshot(val window: Int, val focused: Boolean, val nodes: List<Node>,
         val imeVisible: Boolean?, val imeBottom: Int?) {
         fun texts(): List<String> = nodes.flatMap { it.text }
@@ -243,7 +243,8 @@ internal class CountJourneyWindows(private val directory: File) {
                         nodes += Node(node.id, config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text },
                             config.getOrNull(SemanticsProperties.EditableText)?.text,
                             config.getOrNull(SemanticsProperties.StateDescription),
-                            config.contains(SemanticsActions.OnClick), !off, visible, children, visible == bounds)
+                            config.contains(SemanticsActions.OnClick), !off, visible, children, visible == bounds,
+                            if (inspectTags) config.getOrNull(SemanticsProperties.TestTag) else null)
                     }
                     return children
                 }
@@ -251,6 +252,11 @@ internal class CountJourneyWindows(private val directory: File) {
             }
             return Snapshot(System.identityHashCode(window), window.hasWindowFocus(), nodes.sortedBy { it.id }, ime?.first, ime?.second)
         } finally { android.os.Trace.endSection() }
+    }
+    /** Direct observation for a physical comparison. No screenshot, redraw or Compose idle wait. */
+    fun focusedSnapshot(): Snapshot? {
+        check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+        return WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() && it.isShown }?.let(::snapshot)
     }
     private suspend fun current(window: Int): Snapshot? = withContext(Dispatchers.Main.immediate) {
         WindowInspector.getGlobalWindowViews().firstOrNull { System.identityHashCode(it) == window }?.let(::snapshot)

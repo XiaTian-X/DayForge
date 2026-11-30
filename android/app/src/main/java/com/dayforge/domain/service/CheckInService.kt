@@ -48,13 +48,13 @@ class CheckInService @Inject constructor(
                     if (projectChecks) habitRepository.prepareCheckCompletionProjected(id, includeHistory)
                     else habitRepository.prepareCompletion(id, includeHistory)
                 }
-                if (captured.edit.value == null) CheckInResult.Error("Habit not found") else block(captured)
+                if (captured.edit.value == null) CheckInResult.Error("Habit not found", rejectedBeforeWrite = true) else block(captured)
             } finally { lock.unlock() }
         }
         val snapshot = CompletionActionTiming.measure(CompletionActionTiming.Stage.PREPARE) {
             habitRepository.getHabitForEditing(id)
         }
-        if (snapshot.value == null) return CheckInResult.Error("Habit not found")
+        if (snapshot.value == null) return CheckInResult.Error("Habit not found", rejectedBeforeWrite = true)
         return lock.withLock { block(CompletionActionSnapshot(snapshot, null)) }
     }
 
@@ -162,7 +162,7 @@ class CheckInService @Inject constructor(
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority?, captured: CompletionActionSnapshot,
         identity: com.dayforge.domain.model.CheckActionIdentity?, captureChange: Boolean): CheckInResult {
         val habit = captured.evidence?.habit ?: currentHabit(requireNotNull(captured.edit.value))
-        if (expectedHabitUuid != null && habit.uuid != expectedHabitUuid) return CheckInResult.Error("Habit changed")
+        if (expectedHabitUuid != null && habit.uuid != expectedHabitUuid) return CheckInResult.Error("Habit changed", rejectedBeforeWrite = true)
         identity?.let {
             check(habit.id == it.habitId && habit.uuid == it.habitUuid &&
                 habit.habitType == com.dayforge.data.model.HabitType.CHECK_IN) { "CHECK_ACTION_EXPIRED" }

@@ -4,6 +4,8 @@ import android.content.Context
 import com.dayforge.data.local.DatabaseEpochPublication
 import com.dayforge.data.local.DatabaseEpochValue
 import com.dayforge.data.local.DatabaseRuntimeHost
+import com.dayforge.data.repository.HistoricalTimerStop
+import com.dayforge.data.repository.LegacyTimerGoalReview
 import com.dayforge.data.repository.TimerMetricStop
 import com.dayforge.domain.model.TimerStopOrigin
 import com.dayforge.ui.VisibleScreenSharing
@@ -14,7 +16,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 
-internal class PageTimerStop(val stop: TimerMetricStop, val publication: DatabaseEpochPublication)
+internal sealed class PageTimerStop(val habitId: Long, val habitUuid: String, val name: String, val stoppedAt: Long,
+    val publication: DatabaseEpochPublication) {
+    class Active(val stop: TimerMetricStop, publication: DatabaseEpochPublication) :
+        PageTimerStop(stop.habitId, stop.habitUuid, stop.habit.name, stop.stoppedAt, publication)
+    class Earlier(val history: HistoricalTimerStop, publication: DatabaseEpochPublication) :
+        PageTimerStop(history.habitId, history.habitUuid, history.name, history.stoppedAt, publication)
+
+    fun matches(other: PageTimerStop): Boolean = when (this) {
+        is Active -> other is Active && stop.row == other.stop.row
+        is Earlier -> other is Earlier && history == other.history
+    }
+}
 
 /** Required decisions survive a failed background Activity launch. Each row carries its original STOP. */
 internal class TimerStopEntries(private val context: Context, scope: CoroutineScope,
@@ -22,25 +35,35 @@ internal class TimerStopEntries(private val context: Context, scope: CoroutineSc
     val entries: StateFlow<List<PageTimerStop>> = if (host == null) MutableStateFlow(emptyList())
     else epochPublishedState(scope, host, VisibleScreenSharing, emptyList(), host.observe { graph ->
         graph.nextTimerWriter.pendingStopChanges.map {
-            graph.nextTimerWriter.pendingMetricStops().filter { stop ->
-                if (stop.goalPending) stop.goal != null || stop.legacy != null
-                else stop.metricStage == "pending" || stop.metricStage == "saved"
-            }
+            graph.nextTimerWriter.pageStopCatalog()
         }
     }.map { frame ->
-        DatabaseEpochValue(frame.value.map { PageTimerStop(it, frame.publication) }, frame.publication)
+        val (active, historical) = frame.value
+        val entries = active.map { PageTimerStop.Active(it, frame.publication) } +
+            historical.map { PageTimerStop.Earlier(it, frame.publication) }
+        DatabaseEpochValue(entries.sortedBy { it.stoppedAt }, frame.publication)
     })
 
-    suspend fun open(entry: PageTimerStop) {
+    suspend fun open(entry: PageTimerStop, complete: Boolean? = null): LegacyTimerGoalReview? =
         requireNotNull(host).withSourceGraph(entry.publication) { graph ->
-            val selected = entry.stop
             val writer = graph.nextTimerWriter
-            val current = writer.pendingMetricStops(selected.habitId).singleOrNull { it.sessionUuid == selected.sessionUuid &&
-                it.habitUuid == selected.habitUuid && it.stopSequence == selected.stopSequence &&
-                it.goalPending == selected.goalPending && it.metricStage == selected.metricStage } ?: return@withSourceGraph
+            val selected = when (entry) {
+                is PageTimerStop.Active -> entry.stop
+                is PageTimerStop.Earlier -> return@withSourceGraph LegacyTimerGoalReview.PREVIOUS_LOGIN.takeIf {
+                    complete == null && entry.history in writer.pageStopCatalog().second
+                }
+            }
+            val current = writer.pendingMetricStops(selected.habitId).singleOrNull { it.row == selected.row } ?: return@withSourceGraph null
+            if (current.needsLegacyGoalReview) {
+                val review = writer.reviewLegacyStopGoal(current)
+                if (complete == null || review != LegacyTimerGoalReview.READY) return@withSourceGraph review
+                graph.habitRepository.applyReviewedLegacyTimerGoal(context, current, complete)
+                return@withSourceGraph null
+            }
+            if (complete != null) return@withSourceGraph null
             if (!current.goalPending) {
                 metrics.showTimerStopEntry(current.habitId, current.sessionUuid)
-                return@withSourceGraph
+                return@withSourceGraph null
             }
             val claim = current.goal
             val legacy = current.legacy
@@ -50,6 +73,6 @@ internal class TimerStopEntries(private val context: Context, scope: CoroutineSc
                 requireNotNull(current.habit.targetCycles), legacyIdentity = legacy, timerCompletion = claim,
                 timerOrigin = TimerStopOrigin.valueOf(current.origin), stopSessionUuid = current.sessionUuid)
             if (entry.publication.isCurrentInMemory()) context.startActivity(intent)
+            null
         }
-    }
 }

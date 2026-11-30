@@ -32,6 +32,25 @@ v20→21 在已有 COUNT 主根上迁移，须核对迁移前后 Room identity�
 
 当次候选、实际运行范围、结果和待验项目见[伙伴一期验收记录](reviews/2026-11-30-companion-delivery.md)。
 
+### Mi 6 伙伴四档实屏对照
+
+同一来源分别执行功能和近发布两批。每批完整 `CompanionCountComparisonTest` 4 项，使用 API 31+ 的窗口帧期限。保持原设备开关开启，依次比较未显式选择的旧熊猫、账户简洁、内置完整、账户关闭。每例从相同两张计数卡、八条指定历史、空发送队列和未导入包开始。一次真实本地引导同步后，操作期间没有主动上传或关联指标弹窗。A、B 各触摸原按钮一次，两条命令的事务结束分别按命令 ID 与原按钮、事实和发送源对应。第二项只等原按钮可点，真实准入和最终保存均需观察。完整档另把角色拖至 A 的原按钮松手，先验证原事实与队列，再执行相同的两次点击。
+
+从仓库根目录运行，预先设好 JDK 17、Android SDK 和授权 Mi 6 的 `ANDROID_SERIAL`。两批顺序执行。历史相邻的两项家庭旅程合计 176.514 秒，当前四项首次估 6 分钟执行，按 1.5 倍加 3 分钟留出约 12 分钟的设备预算。近期本分支冷构建超过 1200 秒，本例在启动前单列 3600 秒冷构建上限。整批 2700 秒、单项 150 秒，功能与性能分别留档。[历史预算依据](../reviews/2026-11-30-companion-plan-review.md#历史数据与可移植性)
+
+```sh
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted com.dayforge.ui.CompanionCountComparisonTest
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 python3 -m tools.run_companion_calibration
+```
+
+普通批次使用覆盖构建和隔离 Widget，保留早期反馈与最终画面的截图候选。近发布批次使用无覆盖 `releaseCalibration`、真实 Widget Worker 和内置图，关键区间只采原窗触点、准入、语义、事务与系统 trace；截图在两张原卡均发布已存后采。启动命令打印独立证据目录，保存 APK 摘要、设备、预算、发现、XML、`observation.json`、PNG 与 `comparison.pftrace`。首次双按钮可操作的起点是已准备数据后的页面打开，应用进程已启动。以 100／500／700 ms 分别对照输入至原位反馈、原生提交及必要结果，逐笔报告超标。未采到处理中状态时保留空值。语义或截图时间不能确定熊猫写字或庆祝的首个实际呈现帧。
+
+完整档报告拖动期间窗口实际总时长与该帧期限，并列整段回调丢失数。复核系统结果时用下列查询查看该进程、该拖动切片的逐帧图层、迟呈现与归因，按应用窗口图层统计。没有匹配帧时记录未归属，不能报零卡顿。四次受控任务不能估算 P95。像素需另行查看原 PNG，首次使用者的保存判断、额外拖动及隔日是否继续使用须由独立真人试用记录。[Perfetto FrameTimeline](https://perfetto.dev/docs/data-sources/frametimeline) · [Perfetto 采集命令](https://perfetto.dev/docs/reference/perfetto-cli)
+
+```sh
+trace_processor query -f docs/testing/companion-drag-frames.sql "$RUN_DIR/comparison.pftrace"
+```
+
 ## Android 测试执行约定（2026-09-20 用户决策）
 
 后续所有 Android 测试统一使用已连接并授权的真机。不得下载、创建或运行模拟器、AVD 或系统镜像；

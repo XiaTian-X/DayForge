@@ -20,4 +20,6 @@
     <string name="companion_working">收到！</string>
     <string name="companion_minutes_saved">已保存 %1$d 分钟</string>
     <string name="companion_goal_days">本轮已达标 %1$d 天</string>
+    <string name="companion_refresh_progress">刷新%1$s的进度</string>
+    <string name="companion_not_recorded">习惯已变化，本次未记录</string>
 </resources>

@@ -20,4 +20,6 @@
     <string name="companion_working">Got it!</string>
     <string name="companion_minutes_saved">%1$d min saved</string>
     <string name="companion_goal_days">%1$d qualifying days</string>
+    <string name="companion_refresh_progress">Refresh progress for %1$s</string>
+    <string name="companion_not_recorded">Habit changed. This entry was not recorded.</string>
 </resources>
