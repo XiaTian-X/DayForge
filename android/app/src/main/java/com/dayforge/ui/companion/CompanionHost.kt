@@ -143,7 +143,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
         if (attempt != null && phase == CompanionPhase.WRITING) { delay(150); longWrite = true }
     }
     val summary = attempt?.summary ?: 0
-    LaunchedEffect(attempt, phase, summary, attempt?.weekShown) {
+    LaunchedEffect(attempt, phase, summary, attempt?.weekShown, attempt?.receiptPlace == CompanionReceiptPlace.HEADER) {
         if (attempt != null && phase?.readingCount != true && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED)) {
             if (phase == CompanionPhase.COUNT_SAVED && summary == 0) return@LaunchedEffect
             val readingTime = if (attempt.targetProgress != null || attempt.weekShown == true || summary > 1) 5000L else 4000L
@@ -194,7 +194,10 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                     CustomAccessibilityAction(rightLabel) { drop(Offset(viewport.right - side, resting?.y ?: desired.y), false); true }) }
             CompanionArt(phase?.pose ?: visit.timerPose ?: "idle", state.appearance, 64.dp, artModifier)
         }
-        if (!moving && attempt != null && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
+        val headerReceipt = attempt?.hasSavedReceipt == true && (attempt.activity != CompanionActivity.COUNT || summary == 1) &&
+            (attempt.receiptPlace == CompanionReceiptPlace.HEADER ||
+                attempt.receiptPlace == null && !places.hasVisibleCard(attempt.selection.uuid))
+        if (!moving && attempt != null && !headerReceipt && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
             (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED)) {
             val language = LocalConfiguration.current.locales[0].language
             val milestone = attempt.targetProgress != null || attempt.weekShown == true
@@ -300,6 +303,7 @@ internal fun factText(attempt: CompanionAttempt): String {
 internal fun CompanionCardStatus(uuid: String, titleClipped: Boolean = false) {
     val visit = currentCompanionVisit() ?: return
     val current = visit.cardStatus(uuid) ?: return
+    if (current.hasSavedReceipt && current.receiptPlace == CompanionReceiptPlace.HEADER) return
     // COUNT's original button already supplies one accessible saved/undo/no-effect state.
     if (current.activity == CompanionActivity.COUNT && current.phase in setOf(
             CompanionPhase.COUNT_SAVED, CompanionPhase.UNDONE, CompanionPhase.NO_CHANGE) && current.remainingDays == null) return
@@ -330,7 +334,9 @@ internal fun CompanionCardStatus(uuid: String, titleClipped: Boolean = false) {
             layout(placed.width, constraints.constrainHeight(height)) { placed.placeRelative(0, 0) }
         }
     } else Modifier
-    Text(if (titleClipped) named else fact, source.then(slot).companionBounds().semantics {
+    val drawn = if (current.hasSavedReceipt) Modifier.onVisibleReceiptDraw { current.markReceiptDrawn(CompanionReceiptPlace.CARD) }
+        else Modifier
+    Text(if (titleClipped) named else fact, source.then(slot).then(drawn).companionBounds().semantics {
         contentDescription = named
         liveRegion = LiveRegionMode.Polite
     }, style = MaterialTheme.typography.labelMedium)

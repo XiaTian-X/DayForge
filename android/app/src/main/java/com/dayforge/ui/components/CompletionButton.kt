@@ -50,6 +50,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
 import com.dayforge.R
+import com.dayforge.ui.companion.onVisibleReceiptDraw
 import com.dayforge.data.model.HabitType
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
@@ -137,7 +138,8 @@ fun CompletionButton(
     countRuleKnown: Boolean = true,
     busy: Boolean = false,
     countCommandModel: com.dayforge.ui.CountButtonModel? = null,
-    clippedCountName: String? = null
+    clippedCountName: String? = null,
+    countHabitUuid: String? = null
 ) {
     // Resolve text color: use provided color or fallback to theme default
     val resolvedTextColor = if (textColor != Color.Unspecified) {
@@ -155,6 +157,11 @@ fun CompletionButton(
     }
     val actionState = if (busy && habitType != HabitType.COUNTING)
         stringResource(R.string.metric_submission_processing) else countState
+    val countReceipt = if (countHabitUuid != null && !busy && habitType == HabitType.COUNTING &&
+        countCommandModel?.kind == com.dayforge.ui.CountButtonModel.Kind.SAVED_ADD)
+        com.dayforge.ui.companion.currentCompanionVisit()?.cardStatus(countHabitUuid) else null
+    val receiptDraw = if (countReceipt != null && countCommandModel != null)
+        Modifier.onVisibleReceiptDraw { countReceipt.countButtonDrawn(countCommandModel) } else Modifier
     AnimatedContent(
         targetState = when {
             // 1. TIMER 运行中/暂停中 - 最高优先级，不中断计时
@@ -193,7 +200,7 @@ fun CompletionButton(
             fadeIn(animationSpec = tween(150)) togetherWith
             fadeOut(animationSpec = tween(150))
         },
-        modifier = modifier.animateContentSize().semantics {
+        modifier = modifier.then(receiptDraw).animateContentSize().semantics {
             actionState?.let { stateDescription = if (countState != null && clippedCountName != null) "$clippedCountName · $it" else it }
         }
     ) { state ->

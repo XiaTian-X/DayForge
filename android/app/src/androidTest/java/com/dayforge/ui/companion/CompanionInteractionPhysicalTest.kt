@@ -80,6 +80,54 @@ class CompanionInteractionPhysicalTest {
         assertEquals(CompanionPhase.UNDONE, undo.phase)
     }
 
+    @Test fun aDrawnCheckNeverMovesToTheHeaderAndAnUnseenNewFactAppearsOnlyOnceInItsOriginalVisit() {
+        var accountGeneration by androidx.compose.runtime.mutableIntStateOf(1)
+        val original = DatabaseEpochPublication(Any(), { accountGeneration == 1 }, { it(); true }, { it() })
+        val selection = DatabaseObjectSelection.habit(first.id, first.uuid, original)
+        var active by androidx.compose.runtime.mutableStateOf(visit)
+        var card by androidx.compose.runtime.mutableStateOf(true)
+        var redraw by androidx.compose.runtime.mutableIntStateOf(0)
+        val places = CompanionPlaces()
+        val header = compose.onNodeWithTag("companion-header-receipt", useUnmergedTree = true)
+        val saved = "Reading · " + InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.companion_confirmed)
+        fun request() = requireNotNull(active.request(selection, "Reading", CompanionActivity.CHECK) {}).also { it.admitted() }
+        fun check(kind: com.dayforge.data.model.CheckFactChange.Kind, id: Long?) =
+            com.dayforge.domain.service.HabitCompletionOutcome(checkChange = com.dayforge.data.model.CheckFactChange(kind, id))
+        val added = com.dayforge.data.model.CheckFactChange.Kind.ADDED
+        compose.setContent {
+            CompositionLocalProvider(LocalCompanionPresentation provides active, LocalCompanionPlaces provides places) {
+                androidx.compose.foundation.layout.Column {
+                    CompanionReceiptTopBar { androidx.compose.material3.Text(redraw.toString()) }
+                    if (card) Box(Modifier.companionBounds(cardUuid = first.uuid)) { CompanionCardStatus(first.uuid) }
+                }
+            }
+        }
+        lateinit var seen: CompanionAttempt
+        compose.runOnIdle { seen = request(); seen.check(check(added, 10)) }
+        compose.waitUntil(5_000) { seen.receiptPlace == CompanionReceiptPlace.CARD }
+        compose.runOnIdle { card = false }
+        header.assertDoesNotExist()
+        compose.runOnIdle { request().check(check(added, 10)) }
+        header.assertDoesNotExist()
+        compose.runOnIdle { request().check(check(com.dayforge.data.model.CheckFactChange.Kind.NO_CHANGE, null)) }
+        header.assertDoesNotExist()
+        compose.runOnIdle { request().check(check(added, 11)) }
+        header.assertIsDisplayed().assertContentDescriptionEquals(saved)
+        val originalNode = header.fetchSemanticsNode().id
+        compose.runOnIdle { card = true; redraw++ }
+        compose.onAllNodesWithContentDescription(saved, useUnmergedTree = true).assertCountEquals(1)
+        assertEquals(originalNode, header.fetchSemanticsNode().id)
+        compose.runOnIdle { card = false; redraw++ }
+        assertEquals(originalNode, header.fetchSemanticsNode().id)
+        // A replaced visit and a revoked original publication each reject a late result.
+        lateinit var late: CompanionAttempt
+        compose.runOnIdle { late = request(); active.leave(); active = CompanionVisit { true }; late.check(check(added, 12)) }
+        header.assertDoesNotExist()
+        compose.runOnIdle { late = request(); accountGeneration = 2; late.check(check(added, 13)) }
+        header.assertDoesNotExist()
+        compose.runOnIdle { assertNull(active.request(selection, "Reading", CompanionActivity.CHECK) {}) }
+    }
+
     @Test fun timerSpeechAccompaniesTheAppFactAndNeverJoinsItsAnnouncement() {
         var announce by androidx.compose.runtime.mutableStateOf(false)
         val fact = "Reading · 05:00 saved"

@@ -246,7 +246,7 @@ fun DashboardScreen(
         com.dayforge.ui.LocalCountButtonModels provides countButtons,
         com.dayforge.ui.LocalCountCompanion provides companionPage?.current) {
     Scaffold(
-        topBar = {
+        topBar = { com.dayforge.ui.companion.CompanionReceiptTopBar {
             TopAppBar(
                 title = { Text(stringResource(R.string.dashboard_tab_habits), Modifier.companionBounds()) },
                 actions = {
@@ -301,7 +301,7 @@ fun DashboardScreen(
                     containerColor = MaterialTheme.colorScheme.surface
                 )
             )
-        },
+        } },
         floatingActionButton = {
             SpeedDialFAB(
                 isExpanded = isFabExpanded,

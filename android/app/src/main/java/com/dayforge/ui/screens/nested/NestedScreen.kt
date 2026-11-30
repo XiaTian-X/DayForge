@@ -260,7 +260,7 @@ fun NestedScreen(
     CompositionLocalProvider(com.dayforge.ui.LocalInFlightHabitIds provides busyHabitIds,
         com.dayforge.ui.LocalCountButtonModels provides countButtons) {
     Scaffold(
-        topBar = {
+        topBar = { com.dayforge.ui.companion.CompanionReceiptTopBar {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 com.dayforge.ui.companion.CompanionProblems()
                 if (metricInvitations.isNotEmpty() || timerFollowUps.isNotEmpty()) com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps,
@@ -269,7 +269,7 @@ fun NestedScreen(
                             selection.id, selection, onHabitClick, onHabitSelection)
                     }
             }
-        },
+        } },
         floatingActionButton = {
             FloatingActionButton(
                 onClick = onCreateGoalClick,

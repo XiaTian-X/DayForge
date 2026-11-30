@@ -277,6 +277,7 @@ fun ChildHabitRow(
                 CompletionButton(
                     busy = habit.id in com.dayforge.ui.LocalInFlightHabitIds.current,
                     countCommandModel = com.dayforge.ui.LocalCountButtonModels.current[habit.uuid],
+                    countHabitUuid = habit.uuid,
                     clippedCountName = if (titleClipped && com.dayforge.ui.companion.currentCompanionVisit() != null) habit.name else null,
                     completed = childHabit.completedForDisplay,
                     actionsEnabled = childHabit.oneTimeStatus?.canChange ?: true,

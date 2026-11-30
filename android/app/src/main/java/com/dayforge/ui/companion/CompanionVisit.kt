@@ -154,6 +154,24 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
     private val refreshSource: (() -> Unit)? = null) {
     internal var phase by mutableStateOf(CompanionPhase.WRITING)
         private set
+    internal var receiptPlace by mutableStateOf<CompanionReceiptPlace?>(null)
+        private set
+    private var confirmedAddition = false
+    private var acceptedCount: CountButtonModel? = null
+    private var drawnCount: CountButtonModel? = null
+
+    internal val hasSavedReceipt get() = confirmedAddition && (phase == CompanionPhase.SAVED || phase == CompanionPhase.COUNT_SAVED)
+
+    internal fun markReceiptDrawn(place: CompanionReceiptPlace) {
+        if (receiptPlace == null && hasSavedReceipt && visible()) receiptPlace = place
+    }
+
+    internal fun countButtonDrawn(model: CountButtonModel) {
+        if (!visible()) return
+        drawnCount = model
+        if (model === acceptedCount) markReceiptDrawn(CompanionReceiptPlace.CARD)
+    }
+
     internal var targetProgress by mutableStateOf<Int?>(null)
         private set
     internal var remainingDays by mutableStateOf<Int?>(null)
@@ -180,6 +198,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         admitted()
         when (val outcome = evidence.outcome) {
             is com.dayforge.data.repository.TimerTerminalFeedback.Saved -> {
+                confirmedAddition = true
                 durationSeconds = outcome.seconds
                 result(CompanionPhase.SAVED)
             }
@@ -247,13 +266,17 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
             }
             return
         }
-        if (result.kind == CountButtonModel.Kind.SAVED_ADD) group?.let { it.additions++ }
-        else visit.endGroup(this)
+        if (result.kind == CountButtonModel.Kind.SAVED_ADD) {
+            confirmedAddition = true
+            acceptedCount = result
+            group?.let { it.additions++ }
+        } else visit.endGroup(this)
         phase = when (result.kind) {
             CountButtonModel.Kind.SAVED_ADD -> CompanionPhase.COUNT_SAVED
             CountButtonModel.Kind.SAVED_UNDO -> CompanionPhase.UNDONE
             CountButtonModel.Kind.NO_EFFECT -> CompanionPhase.NO_CHANGE
         }
+        if (result === drawnCount) markReceiptDrawn(CompanionReceiptPlace.CARD)
     }
 
     internal fun result(value: CompanionPhase, key: String? = null, progress: Int? = null) {
@@ -286,6 +309,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
             com.dayforge.data.model.CheckFactChange.Kind.REMOVED -> CompanionPhase.UNDONE
             com.dayforge.data.model.CheckFactChange.Kind.NO_CHANGE -> CompanionPhase.NO_CHANGE
         }
+        confirmedAddition = change.kind == com.dayforge.data.model.CheckFactChange.Kind.ADDED && change.factId != null
         result(phase, change.factId?.let { "check/${selection.uuid}/${change.kind}/$it" }, outcome.goalProgress)
         progress(outcome.followUp)
         val claim = outcome.followUp?.claim

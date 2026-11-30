@@ -18,6 +18,8 @@ private data class CardDock(val card: CompanionCardInstance, val fraction: Float
 /** Coordinates and card attachments belong to one visit. Only an explicit free drop is persisted. */
 internal class CompanionPlaces {
     val occupied = mutableStateMapOf<Any, Rect>()
+    private val visibleCards = mutableStateMapOf<CompanionCardInstance, Unit>()
+    fun hasVisibleCard(uuid: String): Boolean = visibleCards.keys.any { it.habitUuid == uuid }
     private val edges = mutableStateMapOf<CompanionCardInstance, CardEdge>()
     private var viewport: Rect? = null
     private var dock by mutableStateOf<CardDock?>(null)
@@ -28,7 +30,7 @@ internal class CompanionPlaces {
         if (viewport == bounds) return
         viewport = bounds
         for ((card, edge) in edges.toMap()) {
-            if (!hasVisibleEdge(edge.bounds, edge.visible)) remove(card)
+            if (!hasVisibleEdge(edge.bounds, edge.visible)) removeEdge(card)
         }
     }
 
@@ -38,13 +40,19 @@ internal class CompanionPlaces {
     }
 
     fun register(card: CompanionCardInstance, bounds: Rect, visible: Rect) {
+        if (visible.isEmpty) visibleCards.remove(card) else visibleCards[card] = Unit
         // A scrolled-off top cannot become a new edge at the clip boundary.
         if (!hasVisibleEdge(bounds, visible)) {
-            remove(card)
+            removeEdge(card)
         } else edges[card] = CardEdge(bounds, visible)
     }
 
     fun remove(card: CompanionCardInstance) {
+        visibleCards.remove(card)
+        removeEdge(card)
+    }
+
+    private fun removeEdge(card: CompanionCardInstance) {
         edges.remove(card)
         if (dock?.card === card) {
             dock = null

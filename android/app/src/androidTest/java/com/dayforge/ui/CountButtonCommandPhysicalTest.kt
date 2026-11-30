@@ -119,7 +119,7 @@ class CountButtonCommandPhysicalTest {
         }
     }
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
-    private suspend fun open(child: Boolean) {
+    private suspend fun open(child: Boolean, scrollable: Boolean = false) {
         val goal = HabitEntity(id = 801, name = "Count command parent", habitType = HabitType.GOAL,
             iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily, uuid = UUID.randomUUID().toString())
         habit = HabitEntity(id = 802, name = "Count command button", habitType = HabitType.COUNTING,
@@ -130,6 +130,10 @@ class CountButtonCommandPhysicalTest {
             sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
             if (child) assertEquals(goal.id, graph.habitDao.insert(goal))
             assertEquals(habit.id, graph.habitDao.insert(habit))
+            if (scrollable) repeat(12) { index ->
+                graph.habitDao.insert(goal.copy(id = 900L + index, name = "Other goal $index",
+                    uuid = UUID.randomUUID().toString(), createdAt = goal.createdAt - 1000L - index))
+            }
             sql.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         } }
         if (child) preferences.setExpandedParentUuids(setOf(goal.uuid))
@@ -383,7 +387,7 @@ class CountButtonCommandPhysicalTest {
         assertEquals(original, originalBusinessRows())
     }
 
-    private suspend fun openCompanion(child: Boolean) {
+    private suspend fun openCompanion(child: Boolean, scrollable: Boolean = false) {
         epochs.sessions.exclusive { epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()) }
         val directory = java.nio.file.Files.createTempDirectory(context.noBackupFilesDir.toPath(), "companion-touch-").toFile()
         trialFiles = directory
@@ -393,7 +397,7 @@ class CountButtonCommandPhysicalTest {
         }
         withTimeout(15_000) { requireNotNull(display).display.first { it?.legacyAllowed == true } }
         activePage.value = if (child) "goals" else "habits"
-        open(child)
+        open(child, scrollable)
     }
 
     private suspend fun choose(mode: CompanionMode) {
@@ -481,6 +485,53 @@ class CountButtonCommandPhysicalTest {
         assertEquals(original.commandId, frames.value?.value?.get(habit.uuid)?.commandId)
         assertNative(1, 1)
     }
+
+    private suspend fun singleCountAfterSourceLeavesViewport(child: Boolean) {
+        val prior = preferences.filterMode.first()
+        try {
+            preferences.setFilterMode("all")
+            openCompanion(child, scrollable = true)
+            choose(CompanionMode.COMPACT)
+            val card = if (child) "nested-child-${habit.uuid}" else "dashboard-habit-${habit.uuid}"
+            val button = compose.onNode(hasText(context.getString(R.string.action_check_in)) and hasClickAction())
+            val list = compose.onNode(hasScrollToIndexAction())
+            list.performScrollToKey(if (child) requireNotNull(habit.parentHabitId) else habit.uuid)
+            compose.onNodeWithTag(card, useUnmergedTree = true).assertIsDisplayed()
+            val header = compose.onNodeWithTag("companion-header-receipt", useUnmergedTree = true)
+            // Hold the real credential lock before the original write. Scrolling an already loaded list needs no read.
+            epochs.sessions.exclusive {
+                button.assertIsDisplayed().performTouchInput { click(center) }
+                withTimeout(15_000) { counts.busyHabitIds.first { habit.id in it } }
+                list.performScrollToIndex(11)
+                assertTrue(compose.onAllNodesWithTag(card, useUnmergedTree = true).fetchSemanticsNodes()
+                    .all { it.boundsInRoot.isEmpty })
+                header.assertDoesNotExist()
+            }
+            val added = accepted(CountButtonModel.Kind.SAVED_ADD)
+            waitForTag("companion-header-receipt")
+            val named = "${habit.name} · ${context.getString(R.string.companion_confirmed)}"
+            val oneReading = hasContentDescription(named) and SemanticsMatcher.expectValue(
+                SemanticsProperties.LiveRegion, androidx.compose.ui.semantics.LiveRegionMode.Polite)
+            compose.onAllNodes(oneReading, useUnmergedTree = true).assertCountEquals(1)
+            header.assertIsDisplayed()
+            compose.runOnIdle { activePage.value = "profile" }
+            header.assertDoesNotExist()
+            compose.runOnIdle { activePage.value = if (child) "goals" else "habits" }
+            compose.waitUntil(15_000) { compose.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes().size == 1 }
+            list.performScrollToKey(if (child) requireNotNull(habit.parentHabitId) else habit.uuid)
+            waitForTag(card)
+            header.assertDoesNotExist()
+            assertEquals(added.commandId, frames.value?.value?.get(habit.uuid)?.commandId)
+            assertNative(1, 1)
+            assertEquals(CountCommandRecords.Delivery.CLOSED, status(added.commandId).delivery)
+        } finally { preferences.setFilterMode(prior) }
+    }
+
+    @Test(timeout = 150_000) fun compactDashboardNamesTheSingleRealSaveAfterItsCardScrollsOut() =
+        runBlocking { singleCountAfterSourceLeavesViewport(false) }
+
+    @Test(timeout = 150_000) fun compactGoalsNamesTheSingleRealSaveAfterItsChildScrollsOut() =
+        runBlocking { singleCountAfterSourceLeavesViewport(true) }
 
     @Test(timeout = 150_000) fun collapsedGoalStillNamesTheFailedChildAndInspectsTheOriginalSelection() = runBlocking<Unit> {
         openCompanion(child = true)
