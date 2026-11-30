@@ -45,12 +45,9 @@ class ReplicaRecoveryViewModelTest {
         every { unchangedRecords } returns 0
         every { assessment } returns mockk { every { reviewCounts } returns emptyMap() }
     }
-    private fun evidence(expectedStage: ReplicaSwitchStage, preview: ReplicaDifferencePreview): ReplicaRecoveryConfirmationEvidence = mockk {
-        every { stage } returns expectedStage
-        every { pendingAccountDefault } returns null
-        every { differences } returns preview
-        every { materials } returns mockk { every { unresolvedRoles } returns emptySet() }
-    }
+    private fun evidence(expectedStage: ReplicaSwitchStage, preview: ReplicaDifferencePreview,
+        pending: AccountPackChange? = null) = ReplicaRecoveryConfirmationEvidence(expectedStage, mockk(), preview,
+        mockk { every { unresolvedRoles } returns emptySet() }, pending)
     private suspend fun open(): ReplicaRecoveryViewModel = withContext(Dispatchers.Main) {
         ReplicaRecoveryViewModel(actions).also { model ->
             val store = ViewModelStore(); store.put("recovery", model); stores += store to model
@@ -65,8 +62,8 @@ class ReplicaRecoveryViewModelTest {
         control.set(ReplicaRecoveryControl(authentication, stage))
         invalidator.authenticationTransition(false)
     }
-    private suspend fun ready(model: ReplicaRecoveryViewModel): ReplicaRecoveryConfirmationEvidence {
-        val preview = preview(); val stage = stage(); val evidence = evidence(stage, preview)
+    private suspend fun ready(model: ReplicaRecoveryViewModel, pending: AccountPackChange? = null): ReplicaRecoveryConfirmationEvidence {
+        val preview = preview(); val stage = stage(); val evidence = evidence(stage, preview, pending)
         coEvery { actions.preview() } returns preview
         coEvery { actions.prepare(preview) } coAnswers { transition(stage); stage }
         coEvery { actions.confirmation(stage) } returns evidence
@@ -84,19 +81,20 @@ class ReplicaRecoveryViewModelTest {
 
     @Test fun staleCheckboxCannotApproveAColdEvidenceEvenForIdenticalPendingBytes() = runBlocking<Unit> {
         val model = open()
-        val prior = ready(model)
         val change = AccountPackChange(AssetSyncContext(recoveryId(2), recoveryId(3), recoveryId(4)), 7,
             IconPackVersion(recoveryId(18), 2))
-        every { prior.pendingAccountDefault } returns change
+        val prior = ready(model, change)
         withContext(Dispatchers.Main) { model.approve(true, prior) }
         assertFalse(model.state.value.canConfirm)
         withContext(Dispatchers.Main) { model.isolateDefault(true, prior) }
         assertTrue(model.state.value.canConfirm)
 
-        val fresh = evidence(prior.stage, prior.differences)
-        every { fresh.pendingAccountDefault } returns change
-        coEvery { actions.resume(prior.stage) } returns ReplicaRecoveryContinuation.Confirmation(fresh)
+        val frozen = prior.stage
+        val fresh = evidence(frozen, prior.differences, change)
+        coEvery { actions.resume(frozen) } returns ReplicaRecoveryContinuation.Confirmation(fresh)
         act(model) { model.resume() }
+        coVerify(exactly = 1) { actions.resume(frozen) }
+        assertNull(model.state.value.error)
         assertSame(fresh, model.state.value.evidence)
         withContext(Dispatchers.Main) {
             model.approve(true, fresh)
