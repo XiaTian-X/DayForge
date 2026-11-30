@@ -104,7 +104,7 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w -r -e run "$timer_run" -e phase 
 
 ## 已绑定 v20 COUNT 命令升级至 v21
 
-用原 v20 应用和测试 APK 在隔离真机执行 `post_t1_end_pre_return`。原驱动实际提交计数、事实和 outbox，在调用者收到结果前留下固定检查点，宿主核实 PID 并终止进程。宿主随后用 `adb install -r` 覆盖安装 v21 两个包，保留原数据库、认证偏好与 Android Keystore。独立二阶段入口只验证这一项跨版恢复。
+用原 v20 应用和测试 APK 在隔离真机执行 `post_t1_end_pre_return`。原驱动实际提交计数、事实和 outbox，在调用者收到结果前留下固定检查点，宿主核实 PID 并终止进程。宿主随后用 `adb install -r` 覆盖安装 v21 两个包，保留原数据库、认证偏好与 Android Keystore。覆盖安装可能唤醒接收器，宿主在恢复前先对隔离目标包执行 force-stop 并核实目标 PID 为空，再启动并比对恢复进程。独立二阶段入口只验证这一项跨版恢复。
 
 两组 APK 均使用 `deviceTest`。v20 可采用提交 `fe2e5819` 生成的应用与测试 APK，v21 使用待验候选源码生成的对应两包。准备包时在各自源码的 `android/` 目录运行 `./gradlew assembleDeviceTest assembleDeviceTestAndroidTest`，分别保留产物及对应构建记录。宿主检查两组包名、签名证书、测试包的 Room identity 和实际安装 SHA-256。使用同一已授权真机、一个新的证据目录及与 SDK 匹配的 JDK。
 

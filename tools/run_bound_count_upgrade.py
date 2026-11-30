@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import uuid
 import zipfile
 
@@ -18,6 +19,25 @@ CASE = "post_t1_end_pre_return"
 
 
 class UpgradeHost(Host):
+    def stop_replacement_process(self):
+        # Package replacement can start a receiver in a target process before instrumentation.
+        # Keep its PID out of the recovery witness without clearing the original app dataset.
+        self.call("shell", "am", "force-stop", TARGET)
+        self.stage_deadline = min(self.deadline, time.monotonic() + 30)
+        try:
+            while True:
+                result = self.call("shell", "pidof", TARGET, check=False)
+                if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+                    save(self.output / "replacement-stop.json", {"target": TARGET, "force_stopped": True,
+                        "target_pids_before_recovery": []})
+                    return
+                require(result.returncode == 0 and not result.stderr.strip() and
+                        re.fullmatch(rb"[1-9][0-9]*(?: [1-9][0-9]*)*", result.stdout.strip()),
+                        "Cannot establish absence of the replaced target process")
+                self.pause(0.25)
+        finally:
+            self.stage_deadline = None
+
     def begin(self, log, run, case, phase, nonce):
         if phase == "prepare":
             return super().begin(log, run, case, phase, nonce)
@@ -99,6 +119,7 @@ def main():
             install_pair(host, old)
             old_pid = host.phase1(run, CASE, nonce, args.output)
             install_pair(host, new)
+            host.stop_replacement_process()
             host.phase2(run, CASE, nonce, old_pid, args.output)
             report = (args.output / "recovery-instrumentation.txt").read_text()
             source = re.findall(r"^INSTRUMENTATION_STATUS: df_bound_upgrade_source_hash=([0-9a-f]{64})$", report, re.M)

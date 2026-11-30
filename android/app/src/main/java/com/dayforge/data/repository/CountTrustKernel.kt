@@ -515,7 +515,7 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
     private suspend fun qualify(access: LocalCoreWriteAccess, prepareTimers: Boolean, prepareOnce: Boolean = false, prepareMetrics: Boolean = false): Context? {
         val owner = runtime ?: return null
         if (owner.isRetired) { CountCommandSchemaBridge.pending(database, access); return null }
-        if (sql.version in 20..21) {
+        val envelopeWritten = if (sql.version in 20..21) {
             if (!ReplicaPresentationRepository(database, tokens, sessions).isOpenWhileAccountLocked()) {
                 CountCommandSchemaBridge.pending(database, access) // Validate only; frozen bytes are not rewritten.
                 return null
@@ -523,9 +523,16 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
             // One-time exact migration envelope conversion, inside the original fresh-auth,
             // write-capable qualification transaction. No legacy traversal on subsequent opens.
             CountCommandSchemaBridge.advance(database, access)
-        }
+        } else false
         val metricOnly = prepareMetrics && !prepareTimers && !prepareOnce
-        open(access)?.let { if ((metricOnly || !it.metricOnly) && (!prepareTimers || it.timers) && (!prepareOnce || it.once)) return it }
+        open(access)?.let {
+            if ((metricOnly || !it.metricOnly) && (!prepareTimers || it.timers) && (!prepareOnce || it.once)) {
+                // Like cold issuance below, a real envelope transfer changed SQLite in this
+                // preparation. Authenticate again inside the SELECT-only phase. Only a
+                // write-free preparation may lend this context through the warm handoff.
+                return it.takeUnless { envelopeWritten }
+            }
+        }
         if (owner.isRetired) return null // An active preview may retire this new physical owner.
         val environment = CountTrustValidationEnvironment.current() ?: run {
             lastQualificationFailure = "ENVIRONMENT_UNAVAILABLE:" + CountTrustValidationEnvironment.failure

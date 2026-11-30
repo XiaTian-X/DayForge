@@ -101,10 +101,10 @@ internal object CountCommandSchemaBridge {
      * this exact initialization edge can rewrite the envelope; never while a replica is frozen.
      * The root UPDATE does not clear dirty, rewrite nodes, change binding or invent a new key.
      */
-    suspend fun advance(database: HabitDatabase, access: LocalCoreWriteAccess) {
+    suspend fun advance(database: HabitDatabase, access: LocalCoreWriteAccess): Boolean {
       try {
-        if (database.openHelper.writableDatabase.version < CountCommandV20Schema.VERSION) return
-        val proof = inspectGuarded(database, access).legacy ?: return
+        if (database.openHelper.writableDatabase.version < CountCommandV20Schema.VERSION) return false
+        val proof = inspectGuarded(database, access).legacy ?: return false
         val owner = requireNotNull(CountTrustRuntime.forDatabase(database))
         owner.maintenance(database) {
             val sql = database.openHelper.writableDatabase
@@ -120,6 +120,7 @@ internal object CountCommandSchemaBridge {
             require(sql.query("SELECT changes()").use { it.moveToFirst() && it.getLong(0) == 1L && !it.moveToNext() })
             require(CountTrustSeal.read(sql) == fresh && control(database) == proof.control) { "COMMAND_SCHEMA_BRIDGE_CHANGED" }
         }
+        return true
       } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (invalid: Invalid) { throw invalid }
         catch (error: Exception) { throw Invalid(error) }
