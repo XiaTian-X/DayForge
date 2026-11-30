@@ -13,6 +13,8 @@ from src.v2.asset_api_contract import (  # noqa: E402
     AssetDeclaration,
     AssetRecord,
     AssetTransferReceipt,
+    DefaultPackState,
+    DefaultPackUpdate,
     PackDeclaration,
     AppearanceQuota,
     AppearanceCatalogPage,
@@ -52,6 +54,8 @@ MODELS = (
     AssetDeclaration,
     AssetRecord,
     AssetTransferReceipt,
+    DefaultPackState,
+    DefaultPackUpdate,
     PackDeclaration,
     AppearanceQuota,
     AppearanceCatalogPage,
@@ -313,6 +317,18 @@ def rendered_contract():
                 AppearanceQuota,
                 parameters=scope,
             )
+        },
+        "/api/v2/appearance/default-pack": {
+            "get": operation(
+                "Read the account default pack and current device role",
+                DefaultPackState,
+                parameters=scope,
+            ),
+            "put": operation(
+                "The primary editor sets or clears the account default using its expected version",
+                DefaultPackState,
+                request=DefaultPackUpdate,
+            ),
         },
     }
     upload = operation(

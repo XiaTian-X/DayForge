@@ -331,4 +331,5 @@ def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
         "/api/v2/sync/changes",
         "/api/v2/appearance/catalog",
         "/api/v2/appearance/quota",
+        "/api/v2/appearance/default-pack",
     }.issubset(document["paths"])
