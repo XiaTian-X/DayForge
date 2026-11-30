@@ -12,6 +12,7 @@ import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.dao.LinkedMetricSnapshot
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.repository.MetricRepository
+import com.dayforge.data.repository.MetricDefinitionChanged
 import com.dayforge.data.repository.MetricValueDraft
 import com.dayforge.data.repository.OneTimeRepository
 import com.dayforge.data.repository.OneTimeMetricPrompt
@@ -28,6 +29,8 @@ import com.dayforge.ui.components.MetricSubmissionPhase
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.dayforge.data.repository.supportsHabitPreferences
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1034,11 +1037,16 @@ class LinkedMetricCoordinator private constructor(
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             Log.e(TAG, "Failed to record linked metrics", error)
-            Toast.makeText(
-                context,
-                com.dayforge.ui.actionFailureMessage(context, error),
-                Toast.LENGTH_LONG
-            ).show()
+            val staleTimer = error is MetricDefinitionChanged && expectedTimerPrompt != null
+            if (staleTimer) synchronized(presentationMonitor) {
+                // Retire only the rejected editor. Its STOP is still pending in Room.
+                if (_postCheckInState.value?.timerPrompt === expectedTimerPrompt) dismissActivePrompt()
+            }
+            withContext(Dispatchers.Main.immediate) {
+                val message = if (staleTimer) context.getString(R.string.timer_metrics_definition_changed)
+                    else com.dayforge.ui.actionFailureMessage(context, error)
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            }
             false
         }
     }

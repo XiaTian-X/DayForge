@@ -534,6 +534,31 @@ class TimerServicePersistenceTest {
             creationAuthority = creator.capture())
     }
 
+    /** Complete an original START/STOP chain at a fixed business date through the real writer. */
+    private suspend fun completeTypedStop(habit: HabitEntity, day: java.time.LocalDate, seconds: Int): TimerActionAuthority {
+        val zone = java.time.ZoneId.systemDefault()
+        val elapsedMillis = seconds * 1_000L
+        val began = day.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val session = UUID.randomUUID().toString()
+        val logId = timerWriter.write(habitId, timerWriter.capture(habitId)) {
+            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Start(
+                com.dayforge.data.local.entity.TimeLogEntity(habitId = habitId, uuid = session, startTime = began,
+                    date = day.atStartOfDay(zone).toInstant().toEpochMilli(), endTime = null, durationSeconds = 0,
+                    timerNextCommandSequence = 2, timerControlGeneration = 1, timerLastCommandAt = began,
+                    timerTimezone = zone.id, createdAt = began, updatedAt = began),
+                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 1, commandType = "start",
+                    occurredAt = began, expectedControlGeneration = 0, activityUuid = habit.uuid, timezone = zone.id),
+                com.dayforge.data.local.entity.TimerSegmentEntity(sessionUuid = session, sequence = 1, startedAt = began)))
+        }
+        val source = requireNotNull(timerWriter.capture(habitId))
+        timerWriter.write(habitId, source) {
+            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(logId, began + elapsedMillis, seconds, 0, 3, elapsedMillis,
+                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 2, commandType = "stop",
+                    occurredAt = began + elapsedMillis, expectedControlGeneration = 1, activeElapsedMillis = elapsedMillis), false))
+        }
+        return source
+    }
+
     @Test(timeout = 150_000) fun typedManagerAndServiceKeepSeparateWarmStartGuardsAndRecoveryStillWins() = runBlocking<Unit> {
         typed(false)
         val habit = requireNotNull(database.habitDao().getHabitById(habitId))
@@ -568,24 +593,8 @@ class TimerServicePersistenceTest {
         // A complete original writer chain is the fixture for daily rejection. It does not
         // claim Service elapsed-clock proof; the earlier real Service start/recovery/cancel
         // above and the existing real-minute tests retain that separate responsibility.
-        val today = java.time.LocalDate.now(); val zone = java.time.ZoneId.systemDefault()
-        val began = today.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
-        val session = UUID.randomUUID().toString()
-        val logId = timerWriter.write(habitId, timerWriter.capture(habitId)) {
-            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Start(
-                com.dayforge.data.local.entity.TimeLogEntity(habitId = habitId, uuid = session, startTime = began,
-                    date = today.atStartOfDay(zone).toInstant().toEpochMilli(), endTime = null, durationSeconds = 0,
-                    timerNextCommandSequence = 2, timerControlGeneration = 1, timerLastCommandAt = began,
-                    timerTimezone = zone.id, createdAt = began, updatedAt = began),
-                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 1, commandType = "start",
-                    occurredAt = began, expectedControlGeneration = 0, activityUuid = habit.uuid, timezone = zone.id),
-                com.dayforge.data.local.entity.TimerSegmentEntity(sessionUuid = session, sequence = 1, startedAt = began)))
-        }
-        timerWriter.write(habitId, timerWriter.capture(habitId)) {
-            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(logId, began + 60_000, 60, 0, 3, 60_000,
-                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 2, commandType = "stop",
-                    occurredAt = began + 60_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), false))
-        }
+        val today = java.time.LocalDate.now()
+        completeTypedStop(habit, today, 60)
         val full = reader.read(habit)
         assertEquals(60L, full.todaySeconds); assertTrue(full.completedToday)
         val completedRoot = cleanRoot(); val commands = database.timeLogDao().getPendingTimerCommands()
@@ -677,13 +686,17 @@ class TimerServicePersistenceTest {
         val editMetric = metrics.getMetricForEditing(metricId)
         metrics.updateMetric(requireNotNull(editMetric.value).copy(unit = "g"), editMetric.authority)
         val inputs = listOf(com.dayforge.ui.components.MetricValueInput(metricId, 1.25, "widget completed timer"))
-        assertFalse(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+        assertFalse(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             epochs.host.withGraph { metricCoordinator.recordMetricValues(habitId, inputs, expectedTimerPrompt = metricProof, frame = promptFrame) }
         })
+        assertNull(metricCoordinator.postCheckInFrames.value)
+        assertEquals("pending", database.timerMetricStopDao().get(started.uuid)?.metricStage)
         assertTrue(database.metricLogDao().getAllLogsForMetric(metricId).isEmpty())
         epochs.host.withGraph { metricCoordinator.showPromptAfterTimerStop(habitId, stopAuthority) }
         val refreshedFrame = requireNotNull(metricCoordinator.postCheckInFrames.value)
         val refreshed = requireNotNull(refreshedFrame.value?.timerPrompt)
+        assertNotSame(metricProof, refreshed)
+        assertEquals("g", requireNotNull(refreshedFrame.value).linkedMetrics.single().unit)
         val link = requireNotNull(database.habitMetricLinkDao().getLink(habitId, metricId))
         assertTrue(epochs.host.withGraph { metricCoordinator.recordMetricValues(habitId, inputs, expectedTimerPrompt = refreshed, frame = refreshedFrame) })
         assertTrue(epochs.host.withGraph { metricCoordinator.recordMetricValues(habitId, inputs, expectedTimerPrompt = refreshed, frame = refreshedFrame) }) // exact UI retry, not another observation
@@ -691,8 +704,15 @@ class TimerServicePersistenceTest {
         assertEquals("g", metricLog.unit); assertEquals(1.25, metricLog.value, 0.0)
         val recordQueue = database.syncOutboxDao().getAll().single { it.recordType == "metric_log" }
         assertNotNull(database.nextRequestDao().origin(com.dayforge.data.repository.NEXT_OPERATION, recordQueue.operationId))
-        // A fresh, unsubmitted prompt is a new write, unlike the successful exact retry above.
+        // A delivered STOP cannot open another editable form. A separate unfilled STOP still
+        // exercises the original link-removal and account-change checks below.
+        epochs.host.withGraph { metricCoordinator.closePrompt(refreshedFrame.value, refreshedFrame) }
         epochs.host.withGraph { metricCoordinator.showPromptAfterTimerStop(habitId, stopAuthority) }
+        assertNull(metricCoordinator.postCheckInFrames.value)
+        val currentHabit = requireNotNull(database.habitDao().getHabitById(habitId))
+        val secondStop = completeTypedStop(currentHabit, java.time.LocalDate.now().plusDays(1), currentHabit.targetValue * 60)
+        assertNotEquals(stopAuthority.sessionUuid, secondStop.sessionUuid)
+        epochs.host.withGraph { metricCoordinator.showPromptAfterTimerStop(habitId, secondStop) }
         val unsubmittedFrame = requireNotNull(metricCoordinator.postCheckInFrames.value)
         val unsubmitted = requireNotNull(unsubmittedFrame.value?.timerPrompt)
         assertNotSame(refreshed, unsubmitted)
