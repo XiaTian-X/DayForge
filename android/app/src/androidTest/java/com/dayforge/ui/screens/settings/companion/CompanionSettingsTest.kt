@@ -28,6 +28,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
 import com.dayforge.data.companion.CompanionKind
 import com.dayforge.data.companion.CompanionLibrary
+import com.dayforge.data.companion.CompanionLibraryAccess
 import com.dayforge.data.companion.CompanionMode
 import com.dayforge.data.local.DatabaseEpochPublication
 import com.dayforge.data.local.DatabaseEpochValue
@@ -38,7 +39,7 @@ import com.dayforge.domain.service.ReplicaDisplayPermit
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
@@ -56,7 +57,7 @@ class CompanionSettingsTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val models = ViewModelStore()
     private val sessions = AccountSessionCoordinator()
-    private val opens = AtomicInteger()
+    private val openedDocuments = CopyOnWriteArrayList<String>()
     private val permit = ReplicaDisplayPermit(1) { true }
     private val publication = DatabaseEpochPublication(Any(), { true }, { it(); true }, { it() })
     private lateinit var dir: File
@@ -82,8 +83,9 @@ class CompanionSettingsTest {
         tokens = TokenManager(store)
         login(account)
         library = CompanionLibrary(dir, tokens, sessions) { uri, _ ->
-            opens.incrementAndGet()
-            val file = File(dir, requireNotNull(uri.lastPathSegment))
+            val name = requireNotNull(uri.lastPathSegment)
+            openedDocuments.add(name)
+            val file = File(dir, name)
             AssetFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), 0, file.length())
         }
         model = CompanionSettingsViewModel(library, tokens, prefs) {
@@ -181,7 +183,7 @@ class CompanionSettingsTest {
         assertEquals("小猫记录员", applied.catalog.selection!!.appearance!!.name)
         assertEquals("小小感叹号", applied.catalog.selection!!.personality!!.name)
         assertNull(applied.personality.frozen)
-        assertEquals(3, opens.get())
+        assertEquals(3, openedDocuments.size)
     }
 
     @Test fun invalidatedPickerCannotPublishAcrossReentryOrAccountAba() = runBlocking<Unit> {
@@ -190,7 +192,7 @@ class CompanionSettingsTest {
         withContext(Dispatchers.Main) { model.leave(); model.enter(permit) }
         val next = pick(CompanionKind.PERSONALITY)
         withContext(Dispatchers.Main) { model.receive(abandoned, uri) }
-        assertEquals(0, opens.get())
+        assertTrue(openedDocuments.isEmpty())
         assertSame(next, form().picker)
         login(UUID.randomUUID().toString())
         login(account)
@@ -199,7 +201,7 @@ class CompanionSettingsTest {
         assertNull(fresh.picker)
         assertNull(fresh.personality.frozen)
         assertTrue(fresh.catalog.entries.isEmpty())
-        assertEquals(0, opens.get())
+        assertTrue(openedDocuments.isEmpty())
     }
 
     @Test fun sampleStepsMakeNoChoiceAndAccountOffSurvivesReentryWithoutTouchingDevicePreference() = runBlocking<Unit> {
@@ -227,54 +229,88 @@ class CompanionSettingsTest {
         assertEquals(disabled.catalog.selection, library.catalog(reopened.access).selection)
         compose.onNodeWithTag("companion-disable").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
         assertTrue(prefs.countCompanionEnabled.first())
-        assertEquals(0, opens.get())
+        assertTrue(openedDocuments.isEmpty())
     }
 
     @Test fun touchBothImportSlotsApplyTheExactPairAndReopenItsDisabledSelection() = runBlocking<Unit> {
         val image = source("cat-clerk-r2.zip")
         val voice = source("playful-r2.json")
+        lateinit var original: CompanionLibraryAccess
+        val launched = CopyOnWriteArrayList<CompanionKind>()
+        fun awaitControlResult(step: String, ready: (CompanionForm) -> Boolean): CompanionForm {
+            // Tapping Import first requests a ticket. A following Compose frame registers
+            // OpenDocument and launches it. A DataStore/StateFlow-only wait cannot run that frame.
+            var confirmed: CompanionForm? = null
+            try {
+                compose.waitUntil(12_000) {
+                    val current = (model.screen.value as? CompanionSettingsState.Editing)?.form
+                    confirmed = current?.takeIf { !it.busy && ready(it) }
+                    confirmed != null
+                }
+            } catch (timeout: ComposeTimeoutException) {
+                val screen = model.screen.value
+                val current = (screen as? CompanionSettingsState.Editing)?.form
+                throw AssertionError("$step: screen=${screen.javaClass.simpleName}, live=${current?.access?.isLive()}, " +
+                    "busy=${current?.busy}, ticket=${current?.picker?.kind}, notice=${current?.notice}, " +
+                    "launched=$launched, opened=$openedDocuments", timeout)
+            }
+            return requireNotNull(confirmed)
+        }
         val picker = object : ActivityResultRegistryOwner {
             override val activityResultRegistry = object : ActivityResultRegistry() {
                 override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
                     input: I, options: ActivityOptionsCompat?) {
                     check(contract is ActivityResultContracts.OpenDocument)
                     val types = (input as Array<*>).toList()
-                    val file = when {
-                        "application/zip" in types -> image
-                        "application/json" in types -> voice
+                    val (kind, file) = when {
+                        "application/zip" in types -> CompanionKind.APPEARANCE to image
+                        "application/json" in types -> CompanionKind.PERSONALITY to voice
                         else -> error("Unexpected document picker types: $types")
                     }
-                    dispatchResult(requestCode, android.app.Activity.RESULT_OK, Intent().setData(file))
+                    val current = (model.screen.value as CompanionSettingsState.Editing).form
+                    assertSame(original, current.access)
+                    assertTrue(current.access.isLive())
+                    assertEquals(kind, current.picker?.kind)
+                    assertTrue(requireNotNull(current.picker).launched)
+                    launched.add(kind)
+                    assertTrue(dispatchResult(requestCode, android.app.Activity.RESULT_OK, Intent().setData(file)))
                 }
             }
         }
         showSettings(picker)
+        original = (model.screen.value as CompanionSettingsState.Editing).form.access
         val context = compose.activity
         val install = hasText(context.getString(R.string.companion_install)) and hasClickAction()
         touch(hasTestTag("companion-pick-appearance"))
-        form { it.appearance.frozen != null }
+        awaitControlResult("Preview appearance") { it.appearance.frozen != null }
+        assertEquals(listOf(CompanionKind.APPEARANCE), launched.toList())
+        assertEquals(listOf(image.lastPathSegment), openedDocuments.toList())
         compose.onNodeWithTag("companion-apply").assertIsNotEnabled()
         touch(install)
-        val installedImage = requireNotNull(form { it.appearance.entry != null }.appearance.entry)
+        val installedImage = requireNotNull(awaitControlResult("Install appearance") { it.appearance.entry != null }.appearance.entry)
         touch(hasTestTag("companion-pick-personality"))
-        form { it.personality.frozen != null }
+        awaitControlResult("Preview personality") { it.personality.frozen != null && it.appearance.entry == installedImage }
+        assertEquals(listOf(CompanionKind.APPEARANCE, CompanionKind.PERSONALITY), launched.toList())
         compose.onNodeWithTag("companion-apply").assertIsNotEnabled()
         touch(install)
-        val ready = form { it.appearance.entry == installedImage && it.personality.entry != null }
+        val ready = awaitControlResult("Install personality") { it.appearance.entry == installedImage && it.personality.entry != null }
         assertNull(library.catalog(ready.access).selection)
         val installedVoice = requireNotNull(ready.personality.entry)
         touch(hasTestTag("companion-apply"))
-        val applied = requireNotNull(form { it.catalog.selection?.mode == CompanionMode.FULL }.catalog.selection)
+        val applied = requireNotNull(awaitControlResult("Apply the pair") { it.catalog.selection?.mode == CompanionMode.FULL }.catalog.selection)
         assertEquals(installedImage, applied.appearance)
         assertEquals(installedVoice, applied.personality)
         assertEquals(1L, applied.generation)
         touch(hasTestTag("companion-disable"))
-        val disabled = requireNotNull(form { it.catalog.selection?.mode == CompanionMode.OFF }.catalog.selection)
+        val disabled = requireNotNull(awaitControlResult("Disable the pair") { it.catalog.selection?.mode == CompanionMode.OFF }.catalog.selection)
         assertEquals(applied.copy(generation = 2, mode = CompanionMode.OFF), disabled)
 
         leaveSettings()
+        assertFalse(original.isLive())
         enterSettings()
-        val reopened = form()
+        val reopened = awaitControlResult("Reopen disabled selection") { it.catalog.selection == disabled }
+        assertNotSame(original, reopened.access)
+        assertTrue(reopened.access.isLive())
         assertEquals(disabled, library.catalog(reopened.access).selection)
         val summary = context.getString(R.string.companion_selection,
             "${installedImage.name} · r${installedImage.revision}", "${installedVoice.name} · r${installedVoice.revision}",
@@ -282,6 +318,6 @@ class CompanionSettingsTest {
         compose.onNodeWithText(summary).performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("companion-disable").performScrollTo().assertIsDisplayed().assertIsNotEnabled()
         assertTrue(prefs.countCompanionEnabled.first())
-        assertEquals(2, opens.get())
+        assertEquals(listOf(image.lastPathSegment, voice.lastPathSegment), openedDocuments.toList())
     }
 }
