@@ -35,10 +35,11 @@ class CompanionRotationWindowTest : CompanionWindowJourneyFixture() {
         val originalCenter = placed.character.bounds.center
 
         scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
-        val landscape = windowFrame("landscape") {
-            !it.multiWindow && it.orientation == Configuration.ORIENTATION_LANDSCAPE &&
-                it.metrics.width() > it.metrics.height() && it.decor.width > it.decor.height
-        }
+        fun isLandscape(state: WindowState) = !state.multiWindow && state.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+            state.metrics.width() > state.metrics.height() && state.decor.width > state.decor.height
+        val exposed = revealOriginalCheck("landscape_column", ::isLandscape)
+        val landscape = windowFrame("landscape", ::isLandscape)
+        assertEquals(exposed.id, landscape.button.id)
         verifyCardExternalSlot(landscape)
         assertEquals(placed.state.taskId, landscape.state.taskId)
         assertNotEquals(placed.state.rotation, landscape.state.rotation)
@@ -46,15 +47,15 @@ class CompanionRotationWindowTest : CompanionWindowJourneyFixture() {
             landscape.state.decor.height < placed.state.decor.height)
         assertEquals(saved, position())
 
+        tapAndProve(landscape)
         scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
-        val restored = windowFrame("portrait_restored", ::portrait) {
+        val restored = windowFrame("portrait_restored", ::portrait, completed = true) {
             (originalCenter - it.center).getDistance() <= it.width / 4
         }
         assertEquals(placed.state.taskId, restored.state.taskId)
         assertEquals(placed.state.metrics, restored.state.metrics)
         assertEquals(placed.state.rotation, restored.state.rotation)
         assertEquals(saved, position())
-        tapAndProve(restored)
         visibleSavedCheck("portrait_saved")
         assertEquals(saved, position())
     }

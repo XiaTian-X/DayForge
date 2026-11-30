@@ -60,7 +60,7 @@ internal data class WindowState(val orientation: Int, val metrics: android.graph
     val taskId: Int, val multiWindow: Boolean, val windowId: Int, val activityId: Int,
     val decor: Rect, val rotation: Int)
 internal data class WindowFrame(val state: WindowState, val character: CountJourneyWindows.Node,
-    val button: CountJourneyWindows.Node, val source: CountJourneyWindows.Node, val guarded: List<Rect>)
+    val button: CountJourneyWindows.Node, val source: CountJourneyWindows.Node, val guarded: List<Rect>, val viewport: Rect)
 
 /** Both physical window changes use the original business Activity, card and account library. */
 @RequiresApi(31)
@@ -153,7 +153,7 @@ abstract class CompanionWindowJourneyFixture {
 
     /** Read the original controls without installing a Compose test clock in this physical Activity. */
     @OptIn(ExperimentalComposeUiApi::class)
-    private fun protectedChrome(owner: MainActivity, state: WindowState): List<Rect>? {
+    internal fun protectedChrome(owner: MainActivity, state: WindowState): List<Rect>? {
         val filterName = owner.getString(R.string.dashboard_filter_content_desc)
         val add = mutableListOf<Rect>()
         val filter = mutableListOf<Rect>()
@@ -187,10 +187,133 @@ abstract class CompanionWindowJourneyFixture {
         return listOf(addControl, filterControl) + tabs + Rect(state.safe.left, tabTop, state.safe.right, state.safe.bottom)
     }
 
-    internal suspend fun windowFrame(label: String, predicate: (WindowState) -> Boolean = { true }): WindowFrame =
-        windowFrame(label, predicate) { true }
+    private val cardByWindow = mutableMapOf<Int, Int>()
 
-    internal suspend fun windowFrame(label: String, predicate: (WindowState) -> Boolean, placement: (Rect) -> Boolean): WindowFrame {
+    private fun originalCard(tree: CountJourneyWindows.Snapshot): CountJourneyWindows.Node? {
+        val titled = tree.nodes.filter { checkName in it.text }.map { it.id }.toSet()
+        val tagged = tree.nodes.singleOrNull { it.tag == "dashboard-habit-$checkUuid" }
+        val remembered = cardByWindow[tree.window]?.let { id -> tree.nodes.singleOrNull { it.id == id } }
+        val source = tagged ?: remembered ?: tree.nodes.filter { node ->
+            node.click && node.descendants.any(titled::contains)
+        }.minByOrNull { it.bounds.width * it.bounds.height }
+        if (source != null) cardByWindow[tree.window] = source.id
+        return source
+    }
+
+    private fun originalAction(owner: MainActivity, tree: CountJourneyWindows.Snapshot, card: CountJourneyWindows.Node): CountJourneyWindows.Node? {
+        val labels = tree.nodes.filter { it.id in card.descendants && owner.getString(R.string.action_check_in) in it.text }.map { it.id }.toSet()
+        val minimum = 48f * owner.resources.displayMetrics.density - 1f
+        return tree.nodes.filter { it.id != card.id && it.id in card.descendants && it.click && it.enabled &&
+            it.fullyVisible && it.bounds.height >= minimum && it.bounds.width >= minimum &&
+            it.descendants.any(labels::contains) }.minByOrNull { it.bounds.width * it.bounds.height }
+    }
+
+    private fun boardLabels(owner: MainActivity, tree: CountJourneyWindows.Snapshot): List<CountJourneyWindows.Node> {
+        val labels = listOf(R.string.kanban_column_pending, R.string.kanban_column_completed, R.string.filter_mode_terminated,
+            R.string.filter_mode_all, R.string.dashboard_empty_checkable, R.string.dashboard_empty_checkable_hint,
+            R.string.dashboard_empty_completed, R.string.dashboard_empty_completed_hint, R.string.dashboard_empty_terminated,
+            R.string.dashboard_empty_terminated_hint, R.string.dashboard_empty_all, R.string.dashboard_empty_all_hint).map(owner::getString).toSet()
+        return tree.nodes.filter { n -> n.text.any(labels::contains) }
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun originalList(owner: MainActivity, cardId: Int): Rect? {
+        val lists = mutableListOf<Rect>()
+        fun visit(view: View) {
+            if (view is ViewRootForTest) {
+                val screen = IntArray(2).also(view.view::getLocationOnScreen)
+                val local = IntArray(2).also(view.view::getLocationInWindow)
+                val delta = Offset((screen[0] - local[0]).toFloat(), (screen[1] - local[1]).toFloat())
+                fun locate(node: SemanticsNode): Boolean {
+                    val containsCard = node.id == cardId || node.children.any(::locate)
+                    if (containsCard && node.config.contains(SemanticsProperties.VerticalScrollAxisRange) &&
+                        node.config.contains(SemanticsActions.ScrollBy)) lists += node.boundsInWindow.translate(delta)
+                    return containsCard
+                }
+                locate(view.semanticsOwner.unmergedRootSemanticsNode)
+            }
+            if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
+        }
+        visit(owner.window.decorView)
+        return lists.filterNot { it.isEmpty }.minByOrNull { it.width * it.height }
+    }
+
+    private data class ScrollView(val owner: MainActivity, val state: WindowState, val card: CountJourneyWindows.Node,
+        val list: Rect, val button: CountJourneyWindows.Node?, val partner: CountJourneyWindows.Node?, val guarded: List<Rect>)
+
+    internal suspend fun revealOriginalCheck(label: String, predicate: (WindowState) -> Boolean): CountJourneyWindows.Node {
+        suspend fun sample(): ScrollView? = withContext(Dispatchers.Main.immediate) {
+            val owner = currentActivity() ?: return@withContext null
+            val s = state(owner)?.takeIf(predicate) ?: return@withContext null
+            val tree = windows.focusedSnapshot()?.takeIf { it.window == s.windowId } ?: return@withContext null
+            val card = originalCard(tree) ?: return@withContext null
+            val list = originalList(owner, card.id)?.intersect(s.safe) ?: return@withContext null
+            val chrome = protectedChrome(owner, s) ?: return@withContext null
+            val columnText = boardLabels(owner, tree).map { it.bounds }
+            val partner = tree.nodes.singleOrNull { it.tag == "companion-character" }
+            val button = originalAction(owner, tree, card)?.takeIf { action ->
+                val b = action.bounds
+                list.contains(b.topLeft) && b.right <= list.right && b.bottom <= list.bottom &&
+                    chrome.none { it.contains(b.center) }
+            }
+            ScrollView(owner, s, card, list, button, partner, chrome + columnText)
+        }
+        suspend fun ready(test: (ScrollView) -> Boolean): ScrollView = withTimeout(15_000) {
+            var snapshot = sample()
+            while (snapshot == null || !test(snapshot)) { delay(24); snapshot = sample() }
+            snapshot
+        }
+        fun capture(phase: String, sample: ScrollView) {
+            val name = "${label}_$phase"
+            screenshot(name)
+            records += buildJsonObject {
+                put("stage", name); put("image", "$name.png"); put("window", sample.state.windowId); put("card_node", sample.card.id)
+                put("original_card_px", bounds(sample.card.bounds)); put("original_list_px", bounds(sample.list))
+                put("protected_text_and_chrome_px", JsonArray(sample.guarded.map(::bounds)))
+                put("character_px", sample.partner?.let { bounds(it.bounds) } ?: JsonNull)
+                put("enabled_button_px", sample.button?.let { bounds(it.bounds) } ?: JsonNull)
+            }
+            sample.partner?.let { assertTrue("Partner obscures a visible column label or system control in $name",
+                sample.guarded.none(it.bounds::overlaps)) }
+        }
+        val before = ready { true }
+        val saved = position()
+        capture("before_scroll", before)
+        before.button?.let { return it }
+        val visibleCard = before.card.bounds.intersect(before.list)
+        check(!visibleCard.isEmpty)
+        val margin = minOf(12f, visibleCard.height / 8)
+        val y = visibleCard.bottom - margin
+        val from = listOf(.50f, .30f, .72f).map { Offset(visibleCard.left + it * visibleCard.width, y) }.first { point ->
+            before.partner?.bounds?.contains(point) != true && before.guarded.none { it.contains(point) }
+        }
+        // Keep the stream captured by the original column while the finger moves above its header.
+        val to = Offset(from.x, maxOf(before.state.safe.top + 2 * margin, from.y - before.state.safe.height * .72f))
+        check(from.y - to.y > 3 * margin)
+        val drag = CompanionDragFrames(before.owner.window, windows)
+        try {
+            val touch = drag.drag(from, to)
+            val events = windows.dispatches(touch)
+            assertEquals(MotionEvent.ACTION_DOWN, events.first().action); assertEquals(MotionEvent.ACTION_UP, events.last().action)
+            assertTrue(events.any { it.action == MotionEvent.ACTION_MOVE })
+            assertTrue(events.all { it.window == before.state.windowId })
+        } finally { drag.close() }
+        val after = try {
+            ready { it.state.windowId == before.state.windowId && it.card.id == before.card.id && it.button != null }
+        } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+            sample()?.let { failed -> try { capture("failed_after_scroll", failed) } catch (other: Throwable) { timeout.addSuppressed(other) } }
+            throw timeout
+        }
+        capture("after_scroll", after)
+        assertEquals("Scrolling moved the user's saved partner position", saved, position())
+        epochs.current { assertTrue("Scrolling triggered an original business action", it.completionDao.getAllCompletionsOnce().isEmpty()) }
+        return requireNotNull(after.button)
+    }
+
+    internal suspend fun windowFrame(label: String, predicate: (WindowState) -> Boolean = { true }): WindowFrame =
+        windowFrame(label, predicate, false) { true }
+
+    internal suspend fun windowFrame(label: String, predicate: (WindowState) -> Boolean, completed: Boolean = false, placement: (Rect) -> Boolean): WindowFrame {
         var observedNodes = 0
         var sawOriginalCard = false
         var sawPartner = false
@@ -206,19 +329,19 @@ abstract class CompanionWindowJourneyFixture {
                     observedNodes = tree.nodes.size
                     sawOriginalCard = tree.nodes.any { checkName in it.text }
                     val actor = tree.nodes.singleOrNull { it.tag == "companion-character" && it.fullyVisible && placement(it.bounds) }
-                    val button = tree.button(owner.getString(R.string.action_check_in), checkName)?.takeIf { it.fullyVisible && it.enabled }
+                    val source = originalCard(tree) ?: return@withContext null
+                    val viewport = tree.nodes.singleOrNull { it.tag == "companion-viewport" }?.bounds ?: return@withContext null
+                    val button = if (completed) tree.nodes.singleOrNull { it.id in source.descendants && it.fullyVisible &&
+                        owner.getString(R.string.habit_card_status_completed) in it.text } else originalAction(owner, tree, source)
                     sawPartner = actor != null
                     sawButton = button != null
                     if (actor == null || button == null) return@withContext null
-                    val title = tree.nodes.filter { checkName in it.text }.minByOrNull { it.bounds.width * it.bounds.height } ?: return@withContext null
-                    val source = tree.nodes.singleOrNull { it.tag == "dashboard-habit-$checkUuid" } ?:
-                        tree.nodes.filter { button.id in it.descendants && title.id in it.descendants }
-                            .minByOrNull { it.bounds.width * it.bounds.height } ?: return@withContext null
-                    val headers = tree.nodes.filter { owner.getString(R.string.dashboard_tab_habits) in it.text }.map { it.bounds }
+                    val headers = tree.nodes.filter { owner.getString(R.string.dashboard_tab_habits) in it.text || checkName in it.text }.map { it.bounds } +
+                        boardLabels(owner, tree).map { it.bounds }
                     val chrome = protectedChrome(owner, s)
                     sawChrome = chrome != null
                     if (chrome == null) return@withContext null
-                    WindowFrame(s, actor, button, source, listOf(title.bounds, button.bounds) + headers + chrome)
+                    WindowFrame(s, actor, button, source, listOf(button.bounds) + headers + chrome, viewport)
                 }
                 if (found == null) delay(24)
             }
@@ -246,7 +369,7 @@ abstract class CompanionWindowJourneyFixture {
             put("stage", label); put("task", before.taskId); put("window", before.windowId); put("activity", before.activityId)
             put("orientation", before.orientation); put("rotation", before.rotation); put("multi_window", before.multiWindow)
             put("window_metrics", before.metrics.flattenToString()); put("decor_px", bounds(before.decor)); put("safe_px", bounds(before.safe))
-            put("character_px", bounds(actor)); put("button_px", bounds(result.button.bounds))
+            put("character_px", bounds(actor)); put("button_px", bounds(result.button.bounds)); put("viewport_px", bounds(result.viewport))
             put("guarded_px", JsonArray(result.guarded.map(::bounds))); put("image", "$label.png")
         }
         return result
@@ -254,7 +377,7 @@ abstract class CompanionWindowJourneyFixture {
 
     /** Independent free-area witness on the single-card screen; no slot inside the card counts. */
     internal fun verifyCardExternalSlot(frame: WindowFrame) {
-        val area = frame.state.safe
+        val area = frame.state.safe.intersect(frame.viewport)
         val size = frame.character.bounds.size
         val excluded = frame.guarded + frame.source.bounds
         val x = listOf(area.left) + excluded.map { it.right }
@@ -275,7 +398,7 @@ abstract class CompanionWindowJourneyFixture {
     }
 
     internal suspend fun placePartner(frame: WindowFrame): CompanionPosition {
-        val safe = frame.state.safe
+        val safe = frame.state.safe.intersect(frame.viewport)
         val actor = frame.character.bounds
         val candidates = listOf(.7f, .53f, .3f, .84f).flatMap { y -> listOf(.75f, .24f, .55f).map { x ->
             Offset(safe.left + x * safe.width, safe.top + y * safe.height)
@@ -287,20 +410,52 @@ abstract class CompanionWindowJourneyFixture {
         }
         val originalWindow = withContext(Dispatchers.Main.immediate) { requireNotNull(currentActivity()).window }
         val drag = CompanionDragFrames(originalWindow, windows)
-        try {
+        val drop = try {
             val input = drag.drag(actor.center, target)
             val events = windows.dispatches(input)
-            assertEquals(MotionEvent.ACTION_DOWN, events.first().action); assertEquals(MotionEvent.ACTION_UP, events.last().action)
+            val first = events.first()
+            val last = events.last()
+            assertEquals(MotionEvent.ACTION_DOWN, first.action); assertEquals(MotionEvent.ACTION_UP, last.action)
             assertTrue(events.any { it.action == MotionEvent.ACTION_MOVE })
             assertTrue(events.all { it.window == frame.state.windowId })
+            val grab = Offset(first.rawX, first.rawY) - actor.topLeft
+            val released = Offset(last.rawX, last.rawY)
+            val topLeft = released - grab
+            records += buildJsonObject {
+                put("stage", "free_drop_requested"); put("viewport_px", bounds(frame.viewport))
+                put("initial_character_px", bounds(actor)); put("source_card_px", bounds(frame.source.bounds))
+                put("grab_x", grab.x); put("grab_y", grab.y); put("release_x", released.x); put("release_y", released.y)
+                put("desired_left", topLeft.x); put("desired_top", topLeft.y)
+            }
+            topLeft
         } finally { drag.close() }
         val selected = withTimeout(6_000) {
             var saved = position()
             while (saved == null) { delay(24); saved = position() }
             saved
         }
+        val xRange = frame.viewport.width - actor.width
+        val yRange = frame.viewport.height - actor.height
+        check(xRange > 0f && yRange > 0f)
+        val savedLeft = frame.viewport.left + selected.x * xRange
+        val savedTop = frame.viewport.top + selected.y * yRange
+        val actual = withContext(Dispatchers.Main.immediate) {
+            windows.focusedSnapshot()?.takeIf { it.window == frame.state.windowId }?.nodes?.singleOrNull { it.tag == "companion-character" }?.bounds
+        }
+        records += buildJsonObject {
+            put("stage", "free_drop"); put("account_x", selected.x); put("account_y", selected.y)
+            put("saved_left_px", savedLeft); put("saved_top_px", savedTop); put("observed_px", actual?.let(::bounds) ?: JsonNull)
+        }
         assertTrue(selected.x in 0f..1f && selected.y in 0f..1f)
-        records += buildJsonObject { put("stage", "free_drop"); put("account_x", selected.x); put("account_y", selected.y) }
+        assertEquals("Free drop changed the original finger's horizontal placement", drop.x, savedLeft, 2f)
+        assertEquals("Free drop changed the original finger's vertical placement", drop.y, savedTop, 2f)
+        withTimeout(6_000) {
+            while (!withContext(Dispatchers.Main.immediate) {
+                val shown = windows.focusedSnapshot()?.takeIf { it.window == frame.state.windowId }?.nodes
+                    ?.singleOrNull { it.tag == "companion-character" && it.fullyVisible }?.bounds
+                shown != null && kotlin.math.abs(shown.left - drop.x) <= 2f && kotlin.math.abs(shown.top - drop.y) <= 2f
+            }) delay(24)
+        }
         epochs.current { assertTrue("Placement produced a business write", it.completionDao.getAllCompletionsOnce().isEmpty()) }
         return selected
     }
