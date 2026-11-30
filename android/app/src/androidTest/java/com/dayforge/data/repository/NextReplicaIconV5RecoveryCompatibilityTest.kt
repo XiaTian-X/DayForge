@@ -143,8 +143,21 @@ class NextReplicaIconV5RecoveryCompatibilityTest : NextReplicaDestinationFixture
         val saved = interruptedV5(true)
         val bytes = archive(saved).readBytes()
         assertEquals(saved, workflow().resume(saved))
-        assertEquals(saved, workflow().verifyForConfirmation(saved).stage)
-        assertArrayEquals(bytes, archive(saved).readBytes())
+        materialReply = { materialResponse(it, emptyList()) }
+        val evidence = workflow().verifyForConfirmation(saved)
+        assertEquals(saved, evidence.stage)
+        val committed = workflow().confirm(evidence)
+        val destination = workflow().bindDestination(committed)
+        val outcome = workflow().finishRecovery(destination, runtime(), AccountIconHttp(client, tokens, peer.origin))
+        val completed = (outcome as ReplicaCompletionOutcome.Completed).stage
+        assertEquals(ReplicaSwitchPhase.COMPLETED, completed.phase)
+        assertNull(tokens.activeReplicaStage())
+        assertEquals(saved.archive, completed.archive)
+        assertArrayEquals(bytes, archive(completed).readBytes())
+        val context = icons.capture()
+        assertEquals(id(99), context.namespace.syncEpoch)
+        assertEquals(AccountIconSelection(1, null), icons.selection(context))
+        assertEquals(AccountPackPreference(following = false), icons.preference(context))
     }
 
     @Test fun changedOldRowidOrNewPreferenceCannotQualifyForFrozenV5View() = recoveryRunBlocking<Unit> {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dayforge.data.local.LocalIconAccess
+import com.dayforge.data.local.ReplicaArchiveLimits
 import com.dayforge.data.local.ReplicaSqlSchema
 import com.dayforge.data.local.ReplicaRecoveryTiming
 import com.dayforge.data.repository.syncPayloadHash
@@ -123,7 +124,7 @@ internal class AccountIconRecoveryDatabase(
             }
         }.also {
             retained += it.toString().toByteArray(Charsets.UTF_8).size
-            require(retained <= PREVIEW_LIMIT) { "ICON_RECOVERY_PREVIEW_TOO_LARGE" }
+            require(retained <= ReplicaArchiveLimits.RAW_ICON_BYTES) { "ICON_RECOVERY_PREVIEW_TOO_LARGE" }
         }
         val schema = sql.query("SELECT type,name,tbl_name,rootpage,sql FROM sqlite_master ORDER BY type,name").use { cursor ->
             buildList { while (cursor.moveToNext()) add(row(cursor)) }
@@ -189,13 +190,12 @@ internal class AccountIconRecoveryDatabase(
             })
         }
         coroutine.ensureActive()
-        require(contents.toString().toByteArray(Charsets.UTF_8).size <= PREVIEW_LIMIT) { "ICON_RECOVERY_PREVIEW_TOO_LARGE" }
+        ReplicaIconV5Comparison.requireWithinBudget(contents, contents.toString().toByteArray(Charsets.UTF_8).size.toLong())
         return contents
     }
 
     companion object {
         private const val ROW_LIMIT = 1_048_576L + 4096
-        private const val PREVIEW_LIMIT = 32 * 1024 * 1024L
         private val TABLE_LIMITS = mapOf("icon_assets" to 1000, "icon_packs" to 32768,
             "icon_blob_reservations" to 2000, "icon_blob_ready" to 2000, "icon_pack_selection" to 1, "icon_pack_preferences" to 1,
             "icon_transfers" to AccountIconTransfers.MAX_JOBS, "icon_catalog_entries" to 33768, "icon_catalog_state" to 1)
