@@ -7,6 +7,7 @@ import com.dayforge.domain.appearance.DeviceThemeSelection
 import com.dayforge.domain.appearance.ThemeVersionRef
 import com.dayforge.domain.model.ContractIntegerSerializer
 import com.dayforge.domain.model.ContractLongSerializer
+import com.dayforge.domain.model.ThemeDefinition
 import com.dayforge.domain.model.isContractUuid
 import java.security.MessageDigest
 import java.util.Collections
@@ -120,14 +121,16 @@ internal data class ThemeCatalogState(
     }
 }
 
+internal fun ValidatedTheme.definitionDigest(): String = digest
+
 /** Semantic identity: map order, whitespace and a UTF-8 BOM do not change an immutable definition. */
-internal fun ValidatedTheme.definitionDigest(): String {
+internal fun ThemeDefinition.canonicalDigest(): String {
     fun sorted(value: JsonElement): JsonElement = when (value) {
         is JsonObject -> JsonObject(value.toSortedMap().mapValues { sorted(it.value) })
         is JsonArray -> JsonArray(value.map { sorted(it) })
         else -> value
     }
-    val canonical = sorted(Json.encodeToJsonElement(definition)).toString().toByteArray(Charsets.UTF_8)
+    val canonical = sorted(Json.encodeToJsonElement(this)).toString().toByteArray(Charsets.UTF_8)
     return MessageDigest.getInstance("SHA-256").digest(canonical).joinToString("") {
         (it.toInt() and 255).toString(16).padStart(2, '0')
     }

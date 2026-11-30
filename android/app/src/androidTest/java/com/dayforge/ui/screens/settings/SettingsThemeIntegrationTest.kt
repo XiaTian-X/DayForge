@@ -2,6 +2,7 @@ package com.dayforge.ui.screens.settings
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.SideEffect
@@ -10,6 +11,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.datastore.core.DataStore
@@ -96,6 +99,20 @@ class SettingsThemeIntegrationTest {
         compose.onNodeWithTag("settings-list").performScrollToNode(entry)
         compose.onNode(entry).performClick()
     }
+
+    private suspend fun awaitDeviceSwitch(reader: PreferencesManager, enabled: Boolean): SemanticsNodeInteraction {
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        withTimeout(5_000) { reader.countCompanionEnabled.first { it == enabled } }
+        val state = if (enabled) ToggleableState.On else ToggleableState.Off
+        val rendered = hasTestTag("settings-count-companion") and
+            SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, state)
+        val remaining = deadline - SystemClock.elapsedRealtime()
+        assertTrue("Device preference consumed the entire 5 s switch deadline", remaining > 0)
+        compose.waitUntil(remaining) { compose.onAllNodes(rendered).fetchSemanticsNodes().size == 1 }
+        val toggle = compose.onNode(rendered).assertIsDisplayed()
+        assertTrue("The $state switch was not visible within 5 s", SystemClock.elapsedRealtime() <= deadline)
+        return toggle
+    }
     private fun awaitChoice(expected: String, check: (DeviceThemeSelection) -> Boolean) = runBlocking<Unit> {
         val observed = withTimeoutOrNull(5_000) {
             combine(controller.state, model.themeActionError) { status, error ->
@@ -110,13 +127,14 @@ class SettingsThemeIntegrationTest {
         if (observed == null) {
             val status = controller.state.value
             val saved = (status as? DeviceThemeLoadState.Ready)?.theme?.saved
+            val requestsAtTimeout = widgets.requestCount
             val committed = withTimeoutOrNull(1_000) {
                 DeviceThemeStore(preferences, ThemeFileRepository(context.filesDir)).read()
             }
             val pickerOpen = compose.onAllNodesWithTag("theme-selection-list").fetchSemanticsNodes().isNotEmpty()
             throw AssertionError("Theme $expected was not observed within 5000 ms. " +
-                "Observed=$saved, status=${status.javaClass.simpleName}. Committed after timeout=$committed, " +
-                "pickerOpen=$pickerOpen, widgetRequests=${widgets.requestCount}")
+                "Observed=$saved, status=${status.javaClass.simpleName}, widgetRequestsAtTimeout=$requestsAtTimeout. " +
+                "Committed after timeout=$committed, pickerOpen=$pickerOpen, widgetRequestsAfterTimeout=${widgets.requestCount}")
         }
     }
 
@@ -215,10 +233,8 @@ class SettingsThemeIntegrationTest {
             val switch = compose.onNodeWithTag("settings-count-companion")
             compose.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("settings-count-companion"))
             switch.assertIsOff().performClick()
-            withTimeout(5_000) { reader.countCompanionEnabled.first { it } }
-            switch.assertIsOn().performClick()
-            withTimeout(5_000) { PreferencesManager(preferences).countCompanionEnabled.first { !it } }
-            switch.assertIsOff()
+            awaitDeviceSwitch(reader, true).assertIsOn().performClick()
+            awaitDeviceSwitch(PreferencesManager(preferences), false).assertIsOff()
         } finally {
             preferences.edit { if (old == null) it.remove(key) else it[key] = old }
         }
@@ -253,11 +269,9 @@ class SettingsThemeIntegrationTest {
                 assertNull(requireNotNull(display.display.value).access)
                 assertNull(requireNotNull(display.display.value).mode)
                 compose.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("settings-count-companion"))
-                val toggle = compose.onNodeWithTag("settings-count-companion")
-                toggle.assertIsOn().performClick()
-                withTimeout(5_000) { reader.countCompanionEnabled.first { !it } }
-                toggle.assertIsOff().performClick()
-                withTimeout(5_000) { reader.countCompanionEnabled.first { it } }
+                awaitDeviceSwitch(reader, true).assertIsOn().performClick()
+                awaitDeviceSwitch(reader, false).assertIsOff().performClick()
+                awaitDeviceSwitch(reader, true).assertIsOn()
                 val denied = try { display.library.capture(expected) { true }; false }
                     catch (error: IllegalStateException) { error.message == "COMPANION_BINDING_REQUIRED" }
                 assertTrue(denied)
