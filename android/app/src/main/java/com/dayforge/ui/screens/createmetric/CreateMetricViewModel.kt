@@ -13,12 +13,16 @@ import com.dayforge.data.repository.MetricRepository
 import com.dayforge.util.NumericInputUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -55,6 +59,7 @@ data class CreateMetricUiState(
     // Habit links (for 26-02)
     val availableHabits: List<HabitEntity> = emptyList(),
     val selectedHabitIds: Set<Long> = emptySet(),
+    val selectedHabitUuids: Map<Long, String> = emptyMap(),
 
     // Form state
     val isStepValid: Boolean = false,
@@ -69,7 +74,10 @@ data class CreateMetricUiState(
 
     // Error handling
     val errorMessage: String? = null
-)
+) {
+    internal val targetInputsValid: Boolean
+        get() = NumericInputUtils.validOptionalTargets(targetValueInput, targetValueUpperInput)
+}
 
 /**
  * ViewModel for creating metrics.
@@ -77,15 +85,28 @@ data class CreateMetricUiState(
  * Manages two-step creation flow with validation and persistence.
  */
 @HiltViewModel
-class CreateMetricViewModel @Inject constructor(
+class CreateMetricViewModel private constructor(
     @param:ApplicationContext private val context: Context,
-    private val metricRepository: MetricRepository,
-    private val metricDao: MetricDao,
-    private val habitDao: HabitDao
+    private val fixedMetricRepository: MetricRepository?,
+    private val fixedReads: com.dayforge.data.repository.CreationReadRepository?,
+    private val databases: com.dayforge.data.local.DatabaseRuntimeHost?
 ) : ViewModel() {
+    constructor(context: Context, metricRepository: MetricRepository, metricDao: MetricDao, habitDao: HabitDao) :
+        this(context, metricRepository, com.dayforge.data.repository.CreationReadRepository(habitDao, metricDao), null)
+    @Inject internal constructor(@ApplicationContext context: Context, databases: com.dayforge.data.local.DatabaseRuntimeHost) :
+        this(context, null, null, databases)
+    private val metricRepository get() = databases?.boundGraph()?.metricRepository ?: requireNotNull(fixedMetricRepository)
+    private val reads get() = databases?.boundGraph()?.creationReadRepository ?: requireNotNull(fixedReads)
 
-    private val _uiState = MutableStateFlow(CreateMetricUiState())
+    private val expiredMessage = context.getString(R.string.database_view_expired)
+    private val _uiState = com.dayforge.ui.CreationState(databases, CreateMetricUiState(),
+        { CreateMetricUiState(errorMessage = expiredMessage) })
     val uiState: StateFlow<CreateMetricUiState> = _uiState.asStateFlow()
+
+    internal fun beginSource(input: com.dayforge.data.local.DatabaseCreationInput) {
+        _uiState.bind(input)
+        input.authority?.let(::beginCreation)
+    }
 
     fun beginCreation(authority: com.dayforge.data.repository.ObjectCreationAuthority) {
         val current = _uiState.value
@@ -114,34 +135,55 @@ class CreateMetricViewModel @Inject constructor(
      * Lazy loading to avoid database query on ViewModel init.
      */
     fun loadHabitsIfNeeded() {
-        if (hasLoadedHabits) return
+        if (!_uiState.isCurrent() || hasLoadedHabits) return
         hasLoadedHabits = true
 
         viewModelScope.launch {
-            habitDao.getAllHabits().collect { habits ->
-                _uiState.value = _uiState.value.copy(availableHabits = habits)
+            _uiState.withGraph(com.dayforge.data.local.DatabaseRuntimeHost.Work.OBSERVATION) {
+                reads.habits().collect { habits ->
+                    _uiState.value = _uiState.value.copy(availableHabits = habits)
+                }
             }
         }
     }
 
     // ========== Step Navigation ==========
 
+    private var pendingNameCheck: Job? = null
+
     fun goToStep(step: Int) {
-        val currentState = _uiState.value
+        pendingNameCheck?.cancel()
+        val initial = _uiState.value
         if (step == 1) {
-            _uiState.value = currentState.copy(currentStep = step)
-        } else if (step == 2 && validateStep1(currentState)) {
-            // Check for duplicate name before proceeding to step 2
-            viewModelScope.launch {
-                val trimmedName = currentState.name.trim()
-                val existingMetric = metricDao.getMetricByName(trimmedName)
-                if (existingMetric != null) {
-                    _uiState.value = _uiState.value.copy(showDuplicateDialog = true)
-                } else {
-                    _uiState.value = currentState.copy(currentStep = step)
-                    // Lazy load habits when entering step 2
-                    loadHabitsIfNeeded()
+            _uiState.value = initial.copy(currentStep = 1)
+            return
+        }
+        if (step != 2 || initial.currentStep != 1 || !_uiState.isCurrent() ||
+            !initial.targetInputsValid || !validateStep1(initial)) return
+
+        val checkedName = initial.name.trim()
+        pendingNameCheck = viewModelScope.launch {
+            val existing = try {
+                _uiState.withGraph { reads.metricByName(checkedName) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                ensureActive()
+                if (_uiState.isCurrent()) {
+                    _uiState.value = _uiState.value.copy(errorMessage = com.dayforge.ui.actionFailureMessage(context, error))
                 }
+                return@launch
+            }
+            ensureActive()
+            // The name check covers only its key. All other fields can still be edited while Room reads.
+            val latest = _uiState.value
+            if (!_uiState.isCurrent() || latest.currentStep != 1 || latest.creationAuthority !== initial.creationAuthority ||
+                latest.name.trim() != checkedName || !latest.targetInputsValid || !validateStep1(latest)) return@launch
+            if (existing != null) {
+                _uiState.value = latest.copy(showDuplicateDialog = true)
+            } else {
+                _uiState.value = latest.copy(currentStep = 2, errorMessage = null)
+                loadHabitsIfNeeded()
             }
         }
     }
@@ -153,7 +195,9 @@ class CreateMetricViewModel @Inject constructor(
     // ========== Field Updates ==========
 
     fun updateName(name: String) {
-        val newState = _uiState.value.copy(
+        val current = _uiState.value
+        if (name.trim() != current.name.trim()) pendingNameCheck?.cancel()
+        val newState = current.copy(
             name = name,
             errorMessage = null
         )
@@ -199,12 +243,12 @@ class CreateMetricViewModel @Inject constructor(
     }
 
     fun updateTargetValueInput(value: String) {
-        val filtered = NumericInputUtils.filterNumericInput(value, _uiState.value.decimalPlaces)
+        val filtered = NumericInputUtils.editMetricTarget(value, _uiState.value.decimalPlaces)
         _uiState.value = _uiState.value.copy(targetValueInput = filtered)
     }
 
     fun updateTargetValueUpperInput(value: String) {
-        val filtered = NumericInputUtils.filterNumericInput(value, _uiState.value.decimalPlaces)
+        val filtered = NumericInputUtils.editMetricTarget(value, _uiState.value.decimalPlaces)
         _uiState.value = _uiState.value.copy(targetValueUpperInput = filtered)
     }
 
@@ -236,14 +280,19 @@ class CreateMetricViewModel @Inject constructor(
      * Toggle habit selection for metric linking.
      * Per D-09: 0 selections is valid (metric is independent)
      */
-    fun toggleHabitSelection(habitId: Long) {
+    fun toggleHabitSelection(habitId: Long, expectedUuid: String? = null) {
+        if (!_uiState.isCurrent()) return
+        if (databases != null) require(expectedUuid != null) { "DATABASE_EPOCH_INPUT_REQUIRED" }
         val currentSelection = _uiState.value.selectedHabitIds
         val newSelection = if (habitId in currentSelection) {
             currentSelection - habitId
         } else {
             currentSelection + habitId
         }
-        _uiState.value = _uiState.value.copy(selectedHabitIds = newSelection)
+        val identities = if (habitId in newSelection && expectedUuid != null)
+            _uiState.value.selectedHabitUuids + (habitId to expectedUuid)
+            else _uiState.value.selectedHabitUuids - habitId
+        _uiState.value = _uiState.value.copy(selectedHabitIds = newSelection, selectedHabitUuids = identities)
     }
 
     // ========== Dialog Toggles ==========
@@ -296,28 +345,21 @@ class CreateMetricViewModel @Inject constructor(
     // ========== Save ==========
 
     fun saveMetric() {
+        if (!_uiState.isCurrent()) return
         // Prevent double-click
         if (isSavingInProgress || _uiState.value.savedMetricId != null) return
 
         val currentState = _uiState.value
-        if (!validateStep1(currentState) || !validateStep2(currentState)) return
+        if (!currentState.targetInputsValid || !validateStep1(currentState) || !validateStep2(currentState)) return
 
         isSavingInProgress = true
         _uiState.value = currentState.copy(isSaving = true)
 
         viewModelScope.launch {
             try {
-                // Check for duplicate name
+                _uiState.withGraph {
+                // The repository checks the name in the same transaction as rows and links.
                 val trimmedName = currentState.name.trim()
-                val existingMetric = metricDao.getMetricByName(trimmedName)
-                if (existingMetric != null) {
-                    _uiState.value = _uiState.value.copy(
-                        isSaving = false,
-                        showDuplicateDialog = true
-                    )
-                    isSavingInProgress = false
-                    return@launch
-                }
 
                 // Pre-generate UUID for sync (D-08)
                 val metricUuid = java.util.UUID.randomUUID().toString()
@@ -329,8 +371,8 @@ class CreateMetricViewModel @Inject constructor(
                     decimalPlaces = currentState.decimalPlaces,
                     aggregationType = currentState.aggregationType,
                     targetDirection = currentState.targetDirection,
-                    targetValue = currentState.targetValueInput.toDoubleOrNull(),
-                    targetValueUpper = currentState.targetValueUpperInput.toDoubleOrNull(),
+                    targetValue = NumericInputUtils.parseFiniteDouble(currentState.targetValueInput),
+                    targetValueUpper = NumericInputUtils.parseFiniteDouble(currentState.targetValueUpperInput),
                     iconResId = currentState.iconResId,
                     colorHex = currentState.colorHex,
                     isActive = true,
@@ -338,7 +380,8 @@ class CreateMetricViewModel @Inject constructor(
                     appearance = currentState.appearance
                 )
 
-                val metricId = metricRepository.createMetric(metric, currentState.selectedHabitIds, currentState.creationAuthority)
+                val metricId = metricRepository.createMetric(metric, currentState.selectedHabitIds, currentState.creationAuthority,
+                    expectedHabitUuids = currentState.selectedHabitUuids.takeIf { databases != null })
 
                 _uiState.value = _uiState.value.copy(
                     isSaving = false,
@@ -347,6 +390,7 @@ class CreateMetricViewModel @Inject constructor(
                     showColorPicker = false,
                     showUnitPicker = false
                 )
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 _uiState.value = _uiState.value.copy(isSaving = false)
                 throw e

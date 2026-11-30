@@ -100,7 +100,9 @@ class SettingsAppearanceWorkflow @Inject constructor(
         _themeActionError.value = null
         try {
             val saved = themes.current().saved
-            themes.select(saved.revision, transform(saved.selection))
+            val selection = transform(saved.selection)
+            if (selection == saved.selection) return@withLock
+            themes.select(saved.revision, selection)
             WidgetRefreshScheduler.request(context)
         } catch (error: Exception) {
             if (error is CancellationException) throw error
@@ -122,6 +124,16 @@ class SettingsAppearanceWorkflow @Inject constructor(
     }) }
     private fun choice(id: String) = _choices.value.singleOrNull { it.id == id && it.available }
         ?: throw ThemeCatalogException("THEME_NOT_AVAILABLE")
+    suspend fun setCountCompanionEnabled(enabled: Boolean) = mutations.withLock {
+        _themeActionError.value = null
+        try {
+            preferencesManager.setCountCompanionEnabled(enabled)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            _themeActionError.value = error
+        }
+    }
+
     suspend fun setGlobalNotificationsEnabled(enabled: Boolean) = preferencesManager.setGlobalNotificationsEnabled(enabled)
 
     suspend fun importTheme(uri: Uri) = mutations.withLock {

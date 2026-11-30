@@ -93,6 +93,51 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
         bestTime = draft.bestTime, predefinedUuid = draft.id, selectedMetricIds = draft.selectedMetricIds,
         appearance = draft.appearance, completionPolicy = draft.completionPolicy, creationAuthority = ticket)
 
+    @Test fun fixedIconGraphChecksEveryPurposeAndOwnershipBeforeAtomicSave() = runBlocking<Unit> {
+        register()
+        val context = iconMetadata.capture()
+        val asset = IconAsset(id(180), "General", "general", "template",
+            IconBlob("1".repeat(64), 1, "image/svg+xml", 1, 1), null)
+        val task = asset.copy(assetId = id(181), name = "Task", purpose = "task")
+        iconMetadata.reserveAsset(context, asset); iconMetadata.reserveAsset(context, task)
+        val ticket = creator.capture()
+        val goal = draft(182, HabitType.GOAL).copy(appearance = appearance("goal.custom").copy(icon = IconReference.Asset(asset.assetId)))
+        val child = draft(183).copy(appearance = goal.appearance, selectedMetricIds = setOf(metric.id))
+        for (invalid in listOf(task.assetId, id(184))) {
+            rejected { creatingHabits().createGoal(goal, listOf(child.copy(appearance = child.appearance!!.copy(
+                icon = IconReference.Asset(invalid)))), creationAuthority = ticket) }
+            assertEquals(2, count("habits")); assertEquals(0, count("sync_outbox")); assertEquals(0, count("habit_metric_links"))
+        }
+        val saved = creatingHabits().createGoal(goal, listOf(child), creationAuthority = ticket)
+        assertEquals(4, count("habits")); assertEquals(3, count("next_request_origins"))
+        assertEquals(goal.appearance, db.habitDao().getHabitById(saved)!!.appearance)
+        assertEquals(child.appearance, db.habitDao().getHabitByUuid(child.id)!!.appearance)
+        assertEquals(1, count("habit_metric_links"))
+    }
+
+    @Test fun metricSaveDuplicateKeepsDraftAndTicketThenSingleRetryCreatesWithLinks() = runBlocking<Unit> {
+        val ticket = creator.capture()
+        val model = withContext(Dispatchers.Main) { own(CreateMetricViewModel(app, creatingMetrics(), db.metricDao(), db.habitDao())) }
+        withContext(Dispatchers.Main) {
+            model.beginCreation(ticket); model.updateName(metric.name); model.updateUnit("kg")
+            model.toggleHabitSelection(habit.id)
+            repeat(20) { model.saveMetric() }
+            assertTrue(model.uiState.value.isSaving)
+        }
+        withTimeout(5000) { model.uiState.first { !it.isSaving } }
+        assertTrue(model.uiState.value.showDuplicateDialog)
+        assertEquals(metric.name, model.uiState.value.name); assertSame(ticket, model.uiState.value.creationAuthority)
+        assertEquals(setOf(habit.id), model.uiState.value.selectedHabitIds)
+        assertEquals(0, count("sync_outbox"))
+        withContext(Dispatchers.Main) {
+            model.dismissDuplicateDialog(); model.updateName("Retried metric")
+            repeat(20) { model.saveMetric() }
+        }
+        val saved = withTimeout(5000) { model.uiState.first { it.savedMetricId != null || it.errorMessage != null } }
+        assertNull(saved.errorMessage); assertNotNull(saved.savedMetricId)
+        assertEquals(2, count("metrics")); assertEquals(1, count("habit_metric_links")); assertEquals(2, count("next_request_origins"))
+    }
+
     @Test fun formOpenedBeforeMidnightFreezesTimeOnlyAtFirstSaveAndKeepsItOnRetry() = runBlocking<Unit> {
         var now = java.time.Instant.parse("2026-10-07T15:59:59Z")
         var reads = 0
@@ -202,8 +247,18 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
         val model = withContext(Dispatchers.Main) { own(CreateMetricViewModel(app, creatingMetrics(), db.metricDao(), db.habitDao())) }
         withContext(Dispatchers.Main) {
             model.beginCreation(ticket); model.updateName("New metric"); model.updateUnit("kg")
+            model.updateTargetDirection("increase"); model.updateTargetValueInput("-")
+            model.goToStep(2); model.saveMetric()
+            assertEquals(1, model.uiState.value.currentStep)
+            assertEquals("-", model.uiState.value.targetValueInput)
+            assertFalse(model.uiState.value.isSaving)
+            assertNull(model.uiState.value.savedMetricId)
+        }
+        assertEquals(0, count("next_request_origins"))
+        assertNull(db.metricDao().getMetricByName("New metric"))
+        withContext(Dispatchers.Main) {
             model.updateAggregationType("sum"); model.updateDecimalPlaces(2); model.updateTargetDirection("range")
-            model.updateTargetValueInput("1.25"); model.updateTargetValueUpperInput("9.75")
+            model.updateTargetValueInput("\u00a01.25\u00a0"); model.updateTargetValueUpperInput("9.75")
             model.toggleHabitSelection(habit.id); model.updateAppearance(appearance("metric.weight")); model.saveMetric()
         }
         val state = withTimeout(5000) { model.uiState.first { it.savedMetricId != null || it.errorMessage != null } }
@@ -226,16 +281,43 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
     }
 
     @Test fun lateGraphOriginFailureRollsBackEverythingAndExactDraftRetryWorks() = runBlocking<Unit> {
+        val fault = GraphSecondOriginReadOnly()
+        storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) }
+        storage.reopen()
+        editor = NextObjectEditor(db, tokens, sessions, icons)
+        creator = NextObjectCreator(db, tokens, sessions, icons)
         val ticket = creator.capture()
         val goal = draft(100, HabitType.GOAL)
         val children = listOf(draft(101), draft(102).copy(selectedMetricIds = setOf(metric.id)))
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER fail_graph_origin BEFORE INSERT ON next_request_origins WHEN NEW.queueId > 1 BEGIN SELECT RAISE(ABORT, 'synthetic late origin'); END")
-        rejected { creatingHabits().createGoal(goal, children, app, ticket) }
+        val repo = creatingHabits()
+        val originalHabits = db.habitDao().getAllHabitsOnce().associateBy { it.uuid }
+        fault.arm()
+        val failure = rejected { repo.createGoal(goal, children, app, ticket) }
+        val readOnly = fault.nativeFailure ?: throw AssertionError("The second native origin INSERT did not reject", failure)
+        if (generateSequence(failure) { it.cause }.none { it === readOnly }) {
+            throw AssertionError("Graph creation did not return the original native failure", failure)
+        }
+        assertEquals(originalHabits, db.habitDao().getAllHabitsOnce().associateBy { it.uuid })
         assertEquals(2, count("habits")); assertEquals(0, count("habit_metric_links")); assertEquals(0, count("next_request_origins"))
         assertEquals(0, count("sync_outbox")); assertEquals(0, widgetRefresh.requestCount)
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_graph_origin")
-        creatingHabits().createGoal(goal, children, app, ticket)
+        for (draft in listOf(goal) + children) assertNull(db.habitDao().getHabitByUuid(draft.id))
+
+        val saved = repo.createGoal(goal, children, app, ticket)
         assertEquals(5, count("habits")); assertEquals(4, count("next_request_origins")); assertEquals(1, widgetRefresh.requestCount)
+        assertEquals(goal.id, requireNotNull(db.habitDao().getHabitById(saved)).uuid)
+        val savedChildren = children.map { requireNotNull(db.habitDao().getHabitByUuid(it.id)) }
+        assertTrue(savedChildren.all { it.parentHabitId == goal.id })
+        val link = requireNotNull(db.habitMetricLinkDao().getLink(savedChildren.last().id, metric.id))
+        assertEquals(1, count("habit_metric_links"))
+        assertEquals(metric.uuid, link.metricUuid)
+        val outbox = db.syncOutboxDao().getAll()
+        assertEquals(4, outbox.size)
+        assertEquals(setOf(goal.id, children[0].id, children[1].id, link.uuid), outbox.map { it.entityUuid }.toSet())
+        for (row in outbox) {
+            val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, row.operationId))
+            assertEquals(row.id, origin.queueId)
+            assertEquals(id(1), origin.accountId)
+        }
     }
 
     @Test fun staleAccountAndRevokedPermissionsCannotCreateOrAdoptSavedGoalDraft() = runBlocking<Unit> {

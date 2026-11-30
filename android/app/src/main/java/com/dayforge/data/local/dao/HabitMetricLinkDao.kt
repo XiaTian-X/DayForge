@@ -107,8 +107,10 @@ interface HabitMetricLinkDao {
         const val LINKED_METRIC_SNAPSHOT_QUERY = """
             SELECT links.habitId AS habitId,
                    metrics.id AS metricId,
+                   metrics.uuid AS metricUuid,
                    metrics.name AS metricName,
                    latest.value AS latestValue,
+                   latest.unit AS latestUnit,
                    metrics.unit AS unit,
                    metrics.decimalPlaces AS decimalPlaces,
                    links.showInHabitDetail AS showInHabitDetail,

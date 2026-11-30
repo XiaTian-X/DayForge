@@ -19,6 +19,19 @@ class MetricCardTest {
     private val metric = MetricEntity(name = "Weight", unit = "kg", decimalPlaces = 1,
         iconResId = 1, colorHex = "#123456")
 
+    @Test fun bothCardLayoutsKeepTheRecordedUnitForTheLatestValue() {
+        val definition = metric.copy(unit = "lb", decimalPlaces = 1)
+        compose.setContent { MaterialTheme {
+            androidx.compose.foundation.layout.Column {
+                MetricCard(definition, 68.5, null, onClick = {}, latestUnit = "kg")
+                CompactMetricCard(definition, 68.5, onClick = {}, latestUnit = "kg")
+            }
+        } }
+        val value = String.format(java.util.Locale.getDefault(), "%.1f", 68.5)
+        compose.onAllNodesWithText("$value kg").assertCountEquals(2)
+        compose.onNodeWithText("$value lb").assertDoesNotExist()
+    }
+
     @Test fun card_renders_rounded_value_and_invokes_detail_navigation() {
         var clicks = 0
         compose.setContent { MaterialTheme {

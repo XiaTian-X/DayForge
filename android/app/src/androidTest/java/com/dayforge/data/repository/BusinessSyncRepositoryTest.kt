@@ -122,12 +122,39 @@ class BusinessSyncRepositoryTest : NextObjectEditorFixture() {
         coVerify(exactly = 0) { legacy.retrySyncForAuthentication(any(), any()) }
     }
 
+    @Test fun priorLoginCannotStartInitialSyncForNewGenerationOfSameAccount() = runBlocking<Unit> {
+        val (http, server) = channel { error("Expired initial sync contacted the server") }
+        val manager = SyncManager(legacy, driver(http))
+        val original = requireNotNull(tokens.authenticationSnapshot()).session
+        val before = db.syncOutboxDao().getAll()
+        val queued = sessions.exclusive {
+            val call = async(start = CoroutineStart.UNDISPATCHED) { manager.syncForAuthentication(original) }
+            tokens.saveLoginSession("synthetic-replacement", "synthetic-refresh", "member", original.userId, false)
+            call
+        }
+        assertEquals("SYNC_ACCOUNT_CHANGED", queued.await().exceptionOrNull()?.message)
+        assertNotEquals(original, tokens.authenticationSnapshot()?.session)
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertTrue(server.requests.isEmpty())
+        assertEquals(com.dayforge.data.model.SyncProgress.Idle, manager.syncProgress.first())
+        coVerify(exactly = 0) { legacy.syncForAuthentication(any(), any(), any()) }
+    }
+
     @Test fun manualAndWorkerUseSameRealRegistrationAndRoundsChainAcrossColdReopen() = runBlocking<Unit> {
         db.clearAllData()
         db.openHelper.writableDatabase.execSQL("ANALYZE") // SQLite statistics are metadata, not business rows.
+        val retired = requireNotNull(com.dayforge.data.local.CountTrustRuntime.forDatabase(db))
+        assertTrue(retired.isRetired)
+        storage.reopen()
+        val reopened = requireNotNull(com.dayforge.data.local.CountTrustRuntime.forDatabase(db))
+        assertNotSame(retired, reopened)
+        assertFalse(reopened.isRetired)
+        db.openHelper.readableDatabase.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'").use {
+            assertTrue(it.moveToFirst())
+        }
         val (http, server) = channel { response(it) }
         val service = driver(http)
-        assertTrue(SyncManager(legacy, service).sync().isSuccess)
+        SyncManager(legacy, service).sync().getOrThrow()
         val installation = tokens.getOrCreateInstallationId()
         assertEquals(1, db.nextSyncStateDao().rows().single().challengeContract)
         assertEquals(id(4), tokens.localSyncAccess()!!.deviceId)

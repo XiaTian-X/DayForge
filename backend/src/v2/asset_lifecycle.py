@@ -30,7 +30,7 @@ class AppearanceLifecycle:
         self._wake = asyncio.Event()
         self.startup_finished = asyncio.Event()
         self.available = asyncio.Event()
-        self._closing = False
+        self._closing = asyncio.Event()
         self._close_task: asyncio.Task[None] | None = None
         self._recovery = (
             asyncio.create_task(self._recover()) if self.runtime is not None else None
@@ -39,7 +39,7 @@ class AppearanceLifecycle:
     async def _recover(self) -> None:
         assert self.runtime is not None
         delay = 1
-        while not self._closing:
+        while not self._closing.is_set():
             self.available.clear()
             try:
                 await self.runtime.recover()
@@ -49,23 +49,31 @@ class AppearanceLifecycle:
                 logger.warning("Appearance recovery deferred; content unavailable")
                 self.available.clear()
                 self.startup_finished.set()
+                if self._closing.is_set():
+                    return
                 # A coalesced request cannot bypass backoff or start another scan.
                 await self._wait_retry(delay)
                 delay = min(delay * 2, 60)
             else:
+                self.startup_finished.set()
+                if self._closing.is_set():
+                    return
                 # Rejections during this scan/backoff are already covered by
                 # the successful reconciliation, not a reason for another scan.
                 self._wake.clear()
                 self.available.set()
-                self.startup_finished.set()
                 delay = 1
                 await self._wake.wait()
 
     async def _wait_retry(self, seconds: int) -> None:
-        await asyncio.sleep(seconds)
+        try:
+            async with asyncio.timeout(seconds):
+                await self._closing.wait()
+        except TimeoutError:
+            pass
 
     def require_open(self) -> None:
-        if self._closing:
+        if self._closing.is_set():
             raise AssetIoClosed("appearance is closing")
 
     @asynccontextmanager
@@ -98,11 +106,9 @@ class AppearanceLifecycle:
     async def _finish_close(self) -> None:
         try:
             if self._recovery is not None:
-                self._recovery.cancel()
-                try:
-                    await self._recovery
-                except asyncio.CancelledError:
-                    pass
+                # A scan may be opening a SQLite connection in its worker thread.
+                # Finish that scan before disposing the engine or closing the loop.
+                await self._recovery
         finally:
             await self._idle.wait()
             try:
@@ -112,7 +118,8 @@ class AppearanceLifecycle:
                 await self.parser.aclose()
 
     async def aclose(self) -> None:
-        self._closing = True
+        self._closing.set()
+        self._wake.set()
         self.available.clear()
         if (
             self._close_task is None

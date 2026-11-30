@@ -89,7 +89,8 @@ fun MetricCard(
     onClick: () -> Unit,
     onAggregationTypeChange: ((String) -> Unit)? = null,
     cardColorStyle: CardColorStyle = CardColorStyle.DEFAULT,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    latestUnit: String = metric.unit
 ) {
     var isExpanded by remember { mutableStateOf(false) }
 
@@ -163,7 +164,7 @@ fun MetricCard(
                 // Value + Unit
                 if (latestValue != null) {
                     Text(
-                        text = "${formatMetricValue(latestValue, metric.decimalPlaces)} ${metric.unit}",
+                        text = "${formatMetricValue(latestValue, metric.decimalPlaces)} $latestUnit",
                         style = MaterialTheme.typography.titleLarge,
                         color = resolvedColors.textColor
                     )

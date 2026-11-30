@@ -20,7 +20,7 @@ class LinkedMetricsSectionTest {
         var selected: Long? = null
         compose.setContent { MaterialTheme {
             LinkedMetricsSection(listOf(
-                LinkedMetricInfo("Weight", 7, 68.56, "kg", 1),
+                LinkedMetricInfo("Weight", 7, 68.56, "lb", 1, latestUnit = "kg"),
                 LinkedMetricInfo("Steps", 9, null, "steps", 0)
             ), onMetricClick = { selected = it })
         } }

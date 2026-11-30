@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import secrets
 import signal
-import subprocess
 import time
 
 import pytest
@@ -16,6 +15,7 @@ from scripts.sync_acceptance_fixture import AcceptanceClient
 from src.config import Settings
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
 from tests.android_replica_recovery_server import USERNAME
+from tests.owned_android_host import start_owned_host
 from tests.test_android_replica_recovery_server import write_new_metric
 
 
@@ -44,33 +44,25 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
     )
     directory = tmp_path / "joint-backend"
     with (tmp_path / "process.log").open("x") as output:
-        process = subprocess.Popen(
+        deadline = time.monotonic() + 45
+        process = start_owned_host(
+            backend,
             [
-                "uv",
-                "run",
-                "--frozen",
-                "--no-env-file",
-                "--project",
-                str(backend),
-                "python",
                 "-c",
-                "import os, runpy; "
+                "import os, runpy; from pathlib import Path; "
+                "Path('owner.pid').write_text(str(os.getpid())); "
                 f"runpy.run_module('tests.{host}', run_name='__main__'); "
-                # Reproduce a wrapper relay arriving AFTER serve has returned but
-                # before Python exits. The CLI must still finish normally, not
-                # restore SIGINT's default KeyboardInterrupt in this window.
+                # A late signal after serve() returns must still allow normal exit.
                 f"os.kill(os.getpid(), {int(stop_signal)})",
                 "--directory",
                 str(directory),
             ],
             cwd=tmp_path,
             env=environment,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+            log=output,
+            timeout=45,
         )
         try:
-            deadline = time.monotonic() + 45
             while not (directory / "ready.json").exists():
                 assert process.poll() is None
                 assert time.monotonic() < deadline
@@ -92,10 +84,32 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                 token=logged_in["access_token"],
             )
             assert me["public_id"] == logged_in["user_id"]
+            if not recovery:
+                # A separate synthetic account owns the complete COUNT command journey.
+                # The extra seeded identity never borrows joint-core's private data.
+                count_login = client.login("joint-count-command", TEST_ACCOUNT_PASSWORD)
+                count_me = client.request(
+                    "GET", "/api/v1/auth/users/me", token=count_login["access_token"]
+                )
+                assert count_me["public_id"] == count_login["user_id"]
+                assert count_me["public_id"] != me["public_id"]
+                coalesced_login = client.login(
+                    "joint-scheduler-coalesced", TEST_ACCOUNT_PASSWORD
+                )
+                coalesced_me = client.request(
+                    "GET",
+                    "/api/v1/auth/users/me",
+                    token=coalesced_login["access_token"],
+                )
+                assert coalesced_me["public_id"] == coalesced_login["user_id"]
+                assert coalesced_me["public_id"] not in {
+                    me["public_id"],
+                    count_me["public_id"],
+                }
             if recovery:
                 asyncio.run(write_new_metric(ready))
-            # Exercise both the group and wrapper relay, as the physical gate
-            # does. Do not turn forced SIGKILL into a successful shutdown.
+            assert int((tmp_path / "owner.pid").read_text()) == process.pid
+            # Exercise both group delivery and a repeated direct signal.
             os.killpg(process.pid, stop_signal)
             if process.poll() is None:
                 process.send_signal(stop_signal)
@@ -115,7 +129,7 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                 assert proof["valid"] is True
                 assert proof["active_timer_count"] == 0
                 assert proof["protocol_version"] == 5
-                assert proof["row_counts"]["users"] == 9
+                assert proof["row_counts"]["users"] == 11
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)

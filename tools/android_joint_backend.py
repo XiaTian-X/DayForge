@@ -15,6 +15,9 @@ from uuid import UUID
 JOINT_CLASS = "com.dayforge.data.repository.RealBackendJointTest"
 JOINT_MATERIAL_CLASS = "com.dayforge.data.repository.RealBackendMaterialJointTest"
 JOINT_SCHEDULER_CLASS = "com.dayforge.data.repository.RealBackendSchedulerJointTest"
+JOINT_RECOVERY_401_CLASS = (
+    "com.dayforge.ui.screens.recovery.ReplicaRecoveryPreviewHostTest"
+)
 JOINT_RECOVERY_CLASS = (
     "com.dayforge.data.repository.RealBackendReplicaRecoveryJointTest"
 )
@@ -57,39 +60,34 @@ def fixture_environment(repo):
 @contextlib.contextmanager
 def _ordinary_backend_for_cases(gate, expected):
     if not any(
-        name in {JOINT_CLASS, JOINT_MATERIAL_CLASS, JOINT_SCHEDULER_CLASS}
+        name in {
+            JOINT_CLASS,
+            JOINT_MATERIAL_CLASS,
+            JOINT_SCHEDULER_CLASS,
+            JOINT_RECOVERY_401_CLASS,
+        }
         for name, _ in expected
     ):
         yield []
         return
     directory = gate.run / "joint-backend"
     log = gate.run / "joint-backend-process.log"
+    from backend.tests.owned_android_host import start_owned_host
+
     with log.open("x") as output:
-        process = subprocess.Popen(
-            [
-                "uv",
-                "run",
-                "--frozen",
-                "--no-env-file",
-                "--project",
-                str(gate.repo / "backend"),
-                "python",
-                "-m",
-                "tests.android_joint_server",
-                "--directory",
-                str(directory),
-            ],
+        deadline = time.monotonic() + 45
+        process = start_owned_host(
+            gate.repo / "backend",
+            ["-m", "tests.android_joint_server", "--directory", str(directory)],
             cwd=gate.run,
             env=fixture_environment(gate.repo),
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+            log=output,
+            timeout=45,
         )
         port = None
         reversed_port = False
         completed = False
         try:
-            deadline = time.monotonic() + 45
             while not (directory / "ready.json").exists():
                 if process.poll() is not None:
                     raise ValueError(
@@ -189,31 +187,21 @@ def _recovery_backend_for_cases(gate, expected):
         return
     directory = gate.run / "recovery-backend"
     log = gate.run / "recovery-backend-process.log"
+    from backend.tests.owned_android_host import start_owned_host
+
     with log.open("x") as output:
-        process = subprocess.Popen(
-            [
-                "uv",
-                "run",
-                "--frozen",
-                "--no-env-file",
-                "--project",
-                str(gate.repo / "backend"),
-                "python",
-                "-m",
-                "tests.android_replica_recovery_server",
-                "--directory",
-                str(directory),
-            ],
+        deadline = time.monotonic() + 90
+        process = start_owned_host(
+            gate.repo / "backend",
+            ["-m", "tests.android_replica_recovery_server", "--directory", str(directory)],
             cwd=gate.run,
             env=fixture_environment(gate.repo),
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+            log=output,
+            timeout=90,
         )
         owned_ports = []
         completed = False
         try:
-            deadline = time.monotonic() + 90
             while not (directory / "ready.json").exists():
                 if process.poll() is not None:
                     raise ValueError(

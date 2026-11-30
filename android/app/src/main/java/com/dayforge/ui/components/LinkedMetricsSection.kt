@@ -37,7 +37,9 @@ data class LinkedMetricInfo(
     val metricId: Long,
     val latestValue: Double?,
     val unit: String,
-    val decimalPlaces: Int
+    val decimalPlaces: Int,
+    val metricUuid: String? = null,
+    val latestUnit: String = unit
 )
 
 /**
@@ -165,7 +167,7 @@ private fun LinkedMetricItem(
         // Value + unit
         if (info.latestValue != null) {
             Text(
-                text = "${formatMetricValue(info.latestValue, info.decimalPlaces)} ${info.unit}",
+                text = "${formatMetricValue(info.latestValue, info.decimalPlaces)} ${info.latestUnit}",
                 style = resolvedStyle,
                 color = resolvedColor.copy(alpha = 0.8f)
             )
