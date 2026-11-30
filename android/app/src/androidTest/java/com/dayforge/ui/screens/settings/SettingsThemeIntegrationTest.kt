@@ -42,11 +42,13 @@ import javax.inject.Inject
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -94,9 +96,41 @@ class SettingsThemeIntegrationTest {
         compose.onNodeWithTag("settings-list").performScrollToNode(entry)
         compose.onNode(entry).performClick()
     }
-    private fun awaitChoice(check: (DeviceThemeSelection) -> Boolean) {
-        compose.waitUntil(5000) {
-            (controller.state.value as? DeviceThemeLoadState.Ready)?.theme?.saved?.selection?.let(check) == true
+    private fun awaitChoice(expected: String, check: (DeviceThemeSelection) -> Boolean) = runBlocking<Unit> {
+        val observed = withTimeoutOrNull(5_000) {
+            combine(controller.state, model.themeActionError) { status, error ->
+                error?.let { throw AssertionError("Changing theme to $expected failed", it) }
+                when (status) {
+                    is DeviceThemeLoadState.Ready -> check(status.theme.saved.selection)
+                    is DeviceThemeLoadState.Failed -> throw AssertionError("Resolving theme for $expected failed", status.error)
+                    DeviceThemeLoadState.Loading -> false
+                }
+            }.first { it }
+        }
+        if (observed == null) {
+            val status = controller.state.value
+            val saved = (status as? DeviceThemeLoadState.Ready)?.theme?.saved
+            val committed = withTimeoutOrNull(1_000) {
+                DeviceThemeStore(preferences, ThemeFileRepository(context.filesDir)).read()
+            }
+            val pickerOpen = compose.onAllNodesWithTag("theme-selection-list").fetchSemanticsNodes().isNotEmpty()
+            throw AssertionError("Theme $expected was not observed within 5000 ms. " +
+                "Observed=$saved, status=${status.javaClass.simpleName}. Committed after timeout=$committed, " +
+                "pickerOpen=$pickerOpen, widgetRequests=${widgets.requestCount}")
+        }
+    }
+
+    private fun awaitEditor(action: String, check: (ThemeEditorState) -> Boolean): ThemeEditorState = runBlocking {
+        withTimeoutOrNull(5_000) {
+            model.themeEditorState.first { state ->
+                state.error?.let { throw AssertionError("Theme editor $action failed", it) }
+                check(state)
+            }
+        } ?: model.themeEditorState.value.let { state ->
+            val slot = withTimeoutOrNull(1_000) { controller.catalog()?.slots?.singleOrNull { it.ref == imported } }
+            throw AssertionError("Theme editor $action was not observed within 5000 ms. " +
+                "Open=${state.open}, busy=${state.busy}, preview=${state.preview != null}, locked=${state.locked}, " +
+                "saved=${state.saved}. Catalog phase after timeout=${slot?.phase}")
         }
     }
 
@@ -263,13 +297,13 @@ class SettingsThemeIntegrationTest {
     @Test fun settingsTouchesPersistCompleteChoicesAndShareTheHiltWidgetSource() {
         settingsClick(R.string.settings_theme)
         click(R.string.settings_theme_dark)
-        awaitChoice { it.mode == DeviceThemeMode.DARK }
+        awaitChoice("dark mode") { it.mode == DeviceThemeMode.DARK }
         settingsClick(R.string.settings_dark_theme)
         click(R.string.theme_name_oled)
-        awaitChoice { it.dark.themeId == BuiltInTheme.OLED.themeId }
+        awaitChoice("OLED dark palette") { it.dark.themeId == BuiltInTheme.OLED.themeId }
         settingsClick(R.string.card_color_style_title)
         click(R.string.card_color_style_personalized)
-        awaitChoice { it.cardStyle == DeviceCardStyle.PERSONALIZED }
+        awaitChoice("personalized card style") { it.cardStyle == DeviceCardStyle.PERSONALIZED }
         compose.runOnIdle { assertEquals(0xff000000.toInt(), renderedBackground) }
         runBlocking {
             val cold = DeviceThemeRepository(preferences, ThemeFileRepository(context.filesDir), BuiltInThemes(context.assets)).load()
@@ -345,12 +379,15 @@ class SettingsThemeIntegrationTest {
         }
         input("theme-edit-name").performTextReplacement("Personal complete palette")
         input("theme-edit-color-light.material.primary").performTextReplacement("#112233")
-        compose.onNodeWithTag("theme-edit-save").assertIsEnabled().performClick()
-        compose.waitUntil(5000) { model.themeEditorState.value.preview != null }
-        val candidate = model.themeEditorState.value.preview!!
+        fun tapEditorAction(label: Int) {
+            val button = hasTestTag("theme-edit-save") and hasText(text(label)) and hasClickAction() and isEnabled()
+            compose.onNode(button).assertIsDisplayed().performTouchInput { click(center) }
+        }
+        tapEditorAction(R.string.theme_editor_preview)
+        val candidate = checkNotNull(awaitEditor("preview") { it.preview != null && !it.busy }.preview)
         assertEquals(selected, runBlocking { controller.current().saved })
-        compose.onNodeWithTag("theme-edit-save").performClick()
-        compose.waitUntil(5000) { model.themeEditorState.value.saved == imported }
+        tapEditorAction(R.string.theme_editor_save)
+        assertEquals(imported, awaitEditor("save") { it.saved != null }.saved)
         val exported = runBlocking { controller.export(checkNotNull(imported)) }
         assertEquals(candidate.definition, exported.definition)
         assertEquals("#112233", exported.definition.light.material["primary"])
@@ -378,10 +415,12 @@ class SettingsThemeIntegrationTest {
         fun select(ref: ThemeVersionRef) {
             settingsClick(R.string.settings_light_theme)
             compose.onNodeWithTag("theme-selection-list").performScrollToNode(hasTestTag("theme-choice-${ref.choiceKey()}"))
+            compose.onNodeWithTag("theme-choice-${ref.choiceKey()}").assertIsEnabled().assertIsNotSelected()
             compose.onNodeWithTag("theme-label-${ref.choiceKey()}", useUnmergedTree = true)
-                .performTouchInput { click(center) }
-            awaitChoice { it.light == ref }
-            compose.onNodeWithTag("theme-selected-light-identity", useUnmergedTree = true)
+                .performScrollTo().assertIsDisplayed().performTouchInput { click(center) }
+            awaitChoice(ref.choiceKey()) { it.light == ref }
+            compose.onNodeWithTag("theme-selection-list").assertDoesNotExist()
+            compose.onNodeWithTag("theme-selected-light-identity", useUnmergedTree = true).assertIsDisplayed()
                 .assertTextEquals(context.getString(R.string.theme_custom_version, ref.revision, id.replace("-", "").takeLast(8)))
         }
         select(refs[1])
