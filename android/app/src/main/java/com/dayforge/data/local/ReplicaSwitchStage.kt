@@ -77,6 +77,9 @@ internal object ReplicaArchiveLimits {
     const val BUSINESS_BYTES = 32 * 1024 * 1024L
     const val OWNED_METADATA_BYTES = 512 * 1024L
     const val RAW_STORAGE_BYTES = BUSINESS_BYTES + OWNED_METADATA_BYTES
+    // Two fixed v6 sqlite_master rows (including rootpage digits) and the empty JSON table.
+    // Both live capture and actual archive frames check their exact bytes before granting credit.
+    const val RAW_ICON_BYTES = BUSINESS_BYTES + 1024
 }
 
 /** Durable private receipt only; actual file verification remains mandatory after every reopen. */
@@ -91,7 +94,11 @@ internal data class ReplicaStageArchive(val archiveId: String, val inputHash: St
         require(entries.first().contentHash == inputHash && entries.withIndex().all { (index, entry) ->
             // business.json may additionally contain only the separately bounded owned v19
             // metadata. Creation AND cold file readback enforce the original data budget.
-            val limit = if (index == 1) ReplicaArchiveLimits.RAW_STORAGE_BYTES else ReplicaArchiveLimits.BUSINESS_BYTES
+            val limit = when (index) {
+                1 -> ReplicaArchiveLimits.RAW_STORAGE_BYTES
+                2 -> ReplicaArchiveLimits.RAW_ICON_BYTES
+                else -> ReplicaArchiveLimits.BUSINESS_BYTES
+            }
             entry.name.length in 1..160 && entry.byteLength in 0..limit && entry.contentHash.matches(replicaStageHashPattern)
         })
     }

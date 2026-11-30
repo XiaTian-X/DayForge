@@ -120,9 +120,9 @@ internal class ReplicaRecoveryRepository @Inject constructor(@param:ApplicationC
         workflow.verifyForConfirmation(expected)
     }
 
-    suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence): ReplicaCompletionOutcome = owned { connected, runtime, workflow ->
+    suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence, isolateDefault: ReplicaDefaultIsolationConsent? = null): ReplicaCompletionOutcome = owned { connected, runtime, workflow ->
         requireEpoch(connected, evidence.stage)
-        forward(workflow.confirm(evidence), connected, runtime, workflow)
+        forward(workflow.confirm(evidence, isolateDefault), connected, runtime, workflow)
     }
 
     /** Cold retry before COMMIT only returns fresh evidence; it MUST NOT manufacture consent.

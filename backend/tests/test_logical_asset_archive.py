@@ -495,16 +495,18 @@ def test_v2_cannot_publish_ready_metadata_even_when_no_byte_entries_remain(tmp_p
 
     command.downgrade(alembic_config(str(target)), "000000000007")
     before = database_dump(target)
+    later_collections = (
+        "activity_challenge_rounds",
+        "activity_challenge_heads",
+        "activity_challenge_event_bindings",
+        "activity_challenge_timer_bindings",
+        "account_default_packs",
+    )
 
     def strip(members):
         for entry, _ in entries:
             del members[entry.name]
-        for name in (
-            "activity_challenge_rounds",
-            "activity_challenge_heads",
-            "activity_challenge_event_bindings",
-            "activity_challenge_timer_bindings",
-        ):
+        for name in later_collections:
             del members[f"collections/{name}.jsonl"]
 
     def old_shape(bundle):
@@ -516,12 +518,7 @@ def test_v2_cannot_publish_ready_metadata_even_when_no_byte_entries_remain(tmp_p
             for row in rows:
                 assert row["data"].pop("challenge_context_json") is None
             replace_records(bundle, name, rows)
-        for name in (
-            "activity_challenge_rounds",
-            "activity_challenge_heads",
-            "activity_challenge_event_bindings",
-            "activity_challenge_timer_bindings",
-        ):
+        for name in later_collections:
             assert bundle["manifest"]["collections"][name]["rows"] == 0
             del bundle["manifest"]["collections"][name]
             del bundle["collections"][name]

@@ -37,14 +37,15 @@ internal data class ReplicaRecoveryUiState(val stamp: Any = Any(), val visible: 
     val busy: Boolean = false, val checked: Boolean = false, val entryAvailable: Boolean = false,
     val stage: ReplicaSwitchStage? = null,
     val preview: ReplicaDifferencePreview? = null, val evidence: ReplicaRecoveryConfirmationEvidence? = null,
-    val approved: Boolean = false, val detail: ReplicaRecoveryDetail? = null,
+    val approved: Boolean = false, val isolateDefault: ReplicaDefaultIsolationConsent? = null, val detail: ReplicaRecoveryDetail? = null,
     val material: ReplicaMaterialPreflight? = null, val error: ReplicaRecoveryError? = null,
     val notice: ReplicaRecoveryNotice? = null) {
     val review get() = evidence?.differences ?: preview
     val canPrepare get() = !busy && stage == null && preview != null && ReplicaDifferencePreview.isLive(preview) &&
         !preview.hasUnfinishedTimer && preview.unconfirmedLocalRecords.isEmpty() &&
         preview.assessment.reviewCounts.values.none { it > 0 }
-    val canConfirm get() = !busy && evidence != null && approved
+    val canConfirm get() = !busy && evidence != null && approved && isolateDefault?.request == evidence.pendingAccountDefault &&
+        (isolateDefault == null || isolateDefault.evidence === evidence)
     val canAttemptCancel get() = !busy && stage?.phase in setOf(ReplicaSwitchPhase.FREEZING,
         ReplicaSwitchPhase.FROZEN, ReplicaSwitchPhase.ARCHIVE_VERIFIED, ReplicaSwitchPhase.COMMITTING)
 }
@@ -98,7 +99,7 @@ internal class ReplicaRecoveryViewModel internal constructor(private val actions
         !cleared && !blocked && value.stamp === revision && ReplicaDifferencePreview.isLive(value.preview)
     }
     fun show() {
-        synchronized(monitor) { if (!cleared) mutable.value = mutable.value.copy(visible = true, approved = false) }
+        synchronized(monitor) { if (!cleared) mutable.value = mutable.value.copy(visible = true, approved = false, isolateDefault = null) }
         inspect()
     }
     fun dismiss() {
@@ -129,16 +130,21 @@ internal class ReplicaRecoveryViewModel internal constructor(private val actions
             is ReplicaRecoveryContinuation.Destination -> outcome(next.outcome)
         } }
     }
-    fun approve(value: Boolean) = synchronized(monitor) {
+    fun approve(value: Boolean, displayed: ReplicaRecoveryConfirmationEvidence? = state.value.evidence) = synchronized(monitor) {
         val current = mutable.value
-        if (!blocked && !cleared && operation == null && current.evidence != null)
+        if (!blocked && !cleared && operation == null && displayed != null && current.evidence === displayed)
             mutable.value = current.copy(approved = value)
     }
-    fun confirm() {
-        if (!state.value.canConfirm) return
+    fun isolateDefault(value: Boolean, displayed: ReplicaRecoveryConfirmationEvidence?) = synchronized(monitor) {
+        val current = mutable.value
+        if (!blocked && !cleared && operation == null && displayed != null && current.evidence === displayed)
+            mutable.value = current.copy(isolateDefault = if (value && displayed.pendingAccountDefault != null) ReplicaDefaultIsolationConsent(displayed) else null)
+    }
+    fun confirm(displayed: ReplicaRecoveryConfirmationEvidence? = state.value.evidence) {
+        if (!state.value.canConfirm || state.value.evidence !== displayed) return
         perform(mutates = true) { original ->
-            check(original.approved) { "SYNC_RECOVERY_CONFIRMATION_REQUIRED" }
-            outcome(actions.confirm(requireNotNull(original.evidence)))
+            check(original.canConfirm && original.evidence === displayed) { "SYNC_RECOVERY_CONFIRMATION_REQUIRED" }
+            outcome(actions.confirm(requireNotNull(original.evidence), original.isolateDefault))
         }
     }
     fun cancel() {
@@ -157,7 +163,7 @@ internal class ReplicaRecoveryViewModel internal constructor(private val actions
         val row = if (table == null) review.differences.singleOrNull { it.key == key } else null
         val local = if (table != null) review.unconfirmedLocalRecords.singleOrNull { it.key == key && it.table == table } else null
         require(row != null || local != null)
-        original.copy(approved = false, detail = ReplicaRecoveryDetail(key,
+        original.copy(approved = false, isolateDefault = null, detail = ReplicaRecoveryDetail(key,
             (row?.before ?: local?.rawValues)?.let { ReplicaRecoveryValue(it.toString()) },
             row?.after?.let { ReplicaRecoveryValue(it.toString()) }, table))
     }
@@ -187,7 +193,7 @@ internal class ReplicaRecoveryViewModel internal constructor(private val actions
             val previous = mutable.value
             if (replacePreview) { ReplicaDifferencePreview.discard(previous.preview); revision = Any() }
             previous.copy(stamp = revision).also {
-                mutable.value = it.copy(busy = true, approved = false, error = null, notice = null,
+                mutable.value = it.copy(busy = true, approved = false, isolateDefault = null, error = null, notice = null,
                     preview = if (replacePreview) null else it.preview, detail = if (replacePreview) null else it.detail)
             }
         }
@@ -227,7 +233,7 @@ internal class ReplicaRecoveryViewModel internal constructor(private val actions
                                     error = if (!valid || !stageMatches) ReplicaRecoveryError.CHANGED else safeError(requireNotNull(problem)),
                                     material = if (valid) (problem as? ReplicaMaterialUnavailable)?.diagnostics else null)
                             mutable.value = view.copy(stamp = revision, visible = mutable.value.visible,
-                                busy = false, stage = control?.stage, approved = false,
+                                busy = false, stage = control?.stage, approved = false, isolateDefault = null,
                                 entryAvailable = valid && control?.entryAvailable == true)
                             entryReload.trySend(Unit)
                         }
@@ -270,7 +276,7 @@ private fun safeError(error: Exception): ReplicaRecoveryError {
     return when (error.message) {
         "SYNC_RECOVERY_LOGIN_ACCOUNT_MISMATCH" -> ReplicaRecoveryError.ACCOUNT
         "SYNC_RECOVERY_NOT_REQUIRED" -> ReplicaRecoveryError.NOT_REQUIRED
-        "SYNC_RECOVERY_REVIEW_REQUIRED" -> ReplicaRecoveryError.REVIEW
+        "SYNC_RECOVERY_REVIEW_REQUIRED", "SYNC_RECOVERY_DEFAULT_CONSENT_REQUIRED" -> ReplicaRecoveryError.REVIEW
         "SYNC_RECOVERY_ENDPOINT_UNAVAILABLE", "SYNC_RECOVERY_NETWORK_UNAVAILABLE" -> ReplicaRecoveryError.NETWORK
         "SYNC_RECOVERY_ENDPOINT_CHANGED", "SYNC_RECOVERY_ENDPOINT_MISMATCH" -> ReplicaRecoveryError.ENDPOINT
         "SYNC_RECOVERY_PREVIEW_CHANGED", "SYNC_ACCOUNT_CHANGED", "SYNC_REPLICA_STAGE_CHANGED",

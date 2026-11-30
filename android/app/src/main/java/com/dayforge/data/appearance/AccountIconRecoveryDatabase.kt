@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dayforge.data.local.LocalIconAccess
+import com.dayforge.data.local.ReplicaArchiveLimits
 import com.dayforge.data.local.ReplicaSqlSchema
 import com.dayforge.data.local.ReplicaRecoveryTiming
 import com.dayforge.data.repository.syncPayloadHash
@@ -19,12 +20,16 @@ internal class IconRecoveryDatabaseProof internal constructor(
     val metadata: AccountIconRecoveryMetadata, val remote: AccountIconRemoteRecovery
 ) {
     val hasUnresolvedTransfers: Boolean get() = remote.transfers.any { it.state != "complete" }
+    // Only a request born on the authenticated source device can use the archive-only disposition.
+    val pendingAccountDefault: AccountPackChange? = metadata.preference?.pending?.also {
+        require(it.context == AccountIconContext(original).binding) { "ICON_RECOVERY_ARCHIVE_SCOPE_CHANGED" }
+    }
     val activationAuthorized: Boolean get() = false
 }
 
 /**
- * Read the eight actual old-namespace tables, including unused packs/retained transfer history.
- * Compare the whole physical schema with this build's private Room5 reference, but NEVER export
+ * Read the nine actual old-namespace tables, including unused packs/retained transfer history.
+ * Compare the whole physical schema with this build's private Room reference, but NEVER export
  * another account's rows or copy the whole database file. All source access is SELECT/PRAGMA only;
  * ANALYZE runs solely in the owned in-memory reference. File and business closures are separate.
  */
@@ -75,7 +80,8 @@ internal class AccountIconRecoveryDatabase(
                 val raw = contents(sql, original.namespace, tables)
                 val rows = raw.getValue("tables").jsonObject
                 fun size(table: String) = rows.getValue(table).jsonArray.size
-                require(size("icon_assets") == catalog.assets.size && size("icon_packs") == catalog.packs.size &&
+                require(size("icon_pack_preferences") == (if (catalog.preference == null) 0 else 1) &&
+                    size("icon_assets") == catalog.assets.size && size("icon_packs") == catalog.packs.size &&
                     size("icon_blob_reservations") == catalog.installations.size &&
                     size("icon_blob_ready") == catalog.installations.count { it.validationProfile != null } &&
                     size("icon_transfers") == receipts.transfers.size && size("icon_catalog_entries") == receipts.entries.size &&
@@ -118,7 +124,7 @@ internal class AccountIconRecoveryDatabase(
             }
         }.also {
             retained += it.toString().toByteArray(Charsets.UTF_8).size
-            require(retained <= PREVIEW_LIMIT) { "ICON_RECOVERY_PREVIEW_TOO_LARGE" }
+            require(retained <= ReplicaArchiveLimits.RAW_ICON_BYTES) { "ICON_RECOVERY_PREVIEW_TOO_LARGE" }
         }
         val schema = sql.query("SELECT type,name,tbl_name,rootpage,sql FROM sqlite_master ORDER BY type,name").use { cursor ->
             buildList { while (cursor.moveToNext()) add(row(cursor)) }
@@ -184,15 +190,14 @@ internal class AccountIconRecoveryDatabase(
             })
         }
         coroutine.ensureActive()
-        require(contents.toString().toByteArray(Charsets.UTF_8).size <= PREVIEW_LIMIT) { "ICON_RECOVERY_PREVIEW_TOO_LARGE" }
+        ReplicaIconV5Comparison.requireWithinBudget(contents, contents.toString().toByteArray(Charsets.UTF_8).size.toLong())
         return contents
     }
 
     companion object {
         private const val ROW_LIMIT = 1_048_576L + 4096
-        private const val PREVIEW_LIMIT = 32 * 1024 * 1024L
         private val TABLE_LIMITS = mapOf("icon_assets" to 1000, "icon_packs" to 32768,
-            "icon_blob_reservations" to 2000, "icon_blob_ready" to 2000, "icon_pack_selection" to 1,
+            "icon_blob_reservations" to 2000, "icon_blob_ready" to 2000, "icon_pack_selection" to 1, "icon_pack_preferences" to 1,
             "icon_transfers" to AccountIconTransfers.MAX_JOBS, "icon_catalog_entries" to 33768, "icon_catalog_state" to 1)
     }
 }

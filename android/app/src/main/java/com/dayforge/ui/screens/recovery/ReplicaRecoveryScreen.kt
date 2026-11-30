@@ -27,7 +27,7 @@ internal val LocalReplicaRecoveryEntry = staticCompositionLocalOf<(() -> Unit)?>
 internal fun ReplicaRecoveryRoot(controller: ReplicaPresentationController, model: ReplicaRecoveryViewModel,
     content: @Composable () -> Unit) {
     val presentation by controller.state.collectAsStateWithLifecycle()
-    val state by model.state.collectAsStateWithLifecycle()
+    val state = model.state.collectAsStateWithLifecycle().value
     val pending = presentation as? ReplicaPresentationState.Pending
     if (state.visible || pending != null) {
         BackHandler {
@@ -39,9 +39,9 @@ internal fun ReplicaRecoveryRoot(controller: ReplicaPresentationController, mode
         MaterialTheme {
             Box(Modifier.fillMaxSize().drawWithContent { if (model.canRender(state)) drawContent() }) {
                 ReplicaRecoveryContent(state, pending?.check, { model.inspect(); controller.retry() }, model::preview, model::prepare,
-                    model::resume, model::approve, model::confirm, model::cancel, model::reauthenticate,
+                    model::resume, { model.approve(it, state.evidence) }, { model.confirm(state.evidence) }, model::cancel, model::reauthenticate,
                     model::detail, model::closeDetail, if (pending == null) model::dismiss else null,
-                    isCurrent = { model.canRender(state) })
+                    isCurrent = { model.canRender(state) }, isolateDefault = { model.isolateDefault(it, state.evidence) })
             }
         }
     } else {
@@ -57,7 +57,8 @@ internal fun ReplicaRecoveryContent(state: ReplicaRecoveryUiState, diagnostic: R
     inspect: () -> Unit, preview: () -> Unit, prepare: () -> Unit, resume: () -> Unit,
     approve: (Boolean) -> Unit, confirm: () -> Unit, cancel: () -> Unit,
     authenticate: (String, String) -> Unit, detail: (ReplicaRecordKey, String?) -> Unit,
-    closeDetail: () -> Unit, dismiss: (() -> Unit)?, isCurrent: () -> Boolean = { true }) {
+    closeDetail: () -> Unit, dismiss: (() -> Unit)?, isCurrent: () -> Boolean = { true },
+    isolateDefault: (Boolean) -> Unit) {
     val run: (() -> Unit) -> Unit = { action -> if (isCurrent()) action() }
     val unsafe = diagnostic?.problem in setOf(ReplicaPresentationProblem.ORPHAN_STAGE, ReplicaPresentationProblem.DAMAGED_STATE)
     var login by remember(state.stamp) { mutableStateOf(false) }
@@ -137,6 +138,16 @@ internal fun ReplicaRecoveryContent(state: ReplicaRecoveryUiState, diagnostic: R
                             if (state.evidence.materials.unresolvedRoles.isNotEmpty()) item {
                                 Text(stringResource(R.string.replica_recovery_roles_unresolved, state.evidence.materials.unresolvedRoles.joinToString()))
                             }
+                            state.evidence.pendingAccountDefault?.let { pending -> item {
+                                val target = pending.pack?.let { stringResource(R.string.replica_recovery_pending_pack_version, it.packId, it.revision) }
+                                    ?: stringResource(R.string.replica_recovery_pending_pack_builtin)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(state.isolateDefault?.evidence === state.evidence, { value -> run { isolateDefault(value) } },
+                                        enabled = !state.busy, modifier = Modifier.testTag("replica-recovery-isolate-default"))
+                                    Text(stringResource(R.string.replica_recovery_pending_pack_consent, target, pending.expectedVersion),
+                                        Modifier.weight(1f))
+                                }
+                            } }
                             item {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Checkbox(state.approved, { value -> run { approve(value) } }, enabled = !state.busy, modifier = Modifier.testTag("replica-recovery-approve"))

@@ -122,6 +122,7 @@ def test_inventory_covers_every_migrated_table_and_separates_retained_identity(
         "entity_revision_snapshots",
         "activity_challenge_event_bindings",
         "appearance_accounts",
+        "account_default_packs",
         "appearance_catalog",
         "account_icon_blobs",
         "account_icon_assets",

@@ -43,7 +43,7 @@ EXPECTED_TABLES = (
         "alembic_version",
     }
 )
-SUPPORTED_PREFLIGHT_HEAD = "000000000009"
+SUPPORTED_PREFLIGHT_HEAD = "000000000010"
 REMAINING_GATES = (
     "confirmed_target_and_stopped_writers",
     "matching_backend_android_artifacts_and_migration_provenance",

@@ -2,7 +2,10 @@ package com.dayforge.data.repository
 
 import androidx.room.withTransaction
 import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.api.dto.RecoveryPackVersion
+import com.dayforge.data.api.dto.ReplicaRecoveryPreviewResponse
 import com.dayforge.data.appearance.AccountIconNamespace
+import com.dayforge.data.appearance.AccountPackChange
 import com.dayforge.data.appearance.AccountIconHttp
 import com.dayforge.data.appearance.ReplicaMaterialAccess
 import com.dayforge.data.appearance.ConfigIconUse
@@ -18,8 +21,13 @@ import java.util.UUID
 /** Fresh evidence for a future explicit confirmation, NOT user consent or COMMIT authority. */
 internal class ReplicaRecoveryConfirmationEvidence internal constructor(val stage: ReplicaSwitchStage,
     val candidate: ValidatedReplicaCandidate, val differences: ReplicaDifferencePreview,
-    val materials: ReplicaMaterialPreflight) {
+    val materials: ReplicaMaterialPreflight, val pendingAccountDefault: AccountPackChange?) {
     val activationAuthorized: Boolean get() = false
+}
+
+/** Transient consent from the extra checkbox for one exact, freshly displayed recovery attempt. */
+internal class ReplicaDefaultIsolationConsent(val evidence: ReplicaRecoveryConfirmationEvidence) {
+    val request = requireNotNull(evidence.pendingAccountDefault)
 }
 
 internal sealed interface ReplicaCompletionOutcome {
@@ -106,26 +114,32 @@ internal class NextReplicaRecoveryWorkflow(private val coordinator: BusinessSync
         if (expected.phase == ReplicaSwitchPhase.COMMITTING) require(commits.fate(expected) == ReplicaCommitFate.OLD) {
             "SYNC_REPLICA_ALREADY_COMMITTED"
         }
-        val fresh = candidate(expected.original, expected.newEpoch, expected.installationId)
-        requireCandidate(expected, fresh)
-        expected.target?.let { require(it == target(fresh, it.schemaHash)) { "SYNC_RECOVERY_PREVIEW_CHANGED" } }
-        val (preview, materials) = verifiedInput(expected) { input, _ ->
-            val material = materialPreflight(fresh, input).also { it.requireAvailable() }
-            differences.capture(fresh) to material
+        val evidence = verifiedInput(expected) { input, _ ->
+            // The material preview includes the full business snapshot from the same server transaction.
+            val response = readMaterialPreview(expected.original, expected.newEpoch, expected.installationId, input)
+            val fresh = candidates.validate(expected.original, expected.installationId, response)
+            requireCandidate(expected, fresh)
+            expected.target?.let { require(it == target(fresh, it.schemaHash)) { "SYNC_RECOVERY_PREVIEW_CHANGED" } }
+            val material = ReplicaMaterialPreflight.checked(response, input.icons.metadata).also { it.requireAvailable() }
+            val preview = differences.capture(fresh)
+            ReplicaRecoveryConfirmationEvidence(expected, fresh, preview, material, input.pendingAccountDefault)
         }
-        require(!preview.hasUnfinishedTimer && preview.unconfirmedLocalRecords.isEmpty()) { "SYNC_RECOVERY_REVIEW_REQUIRED" }
+        require(!evidence.differences.hasUnfinishedTimer && evidence.differences.unconfirmedLocalRecords.isEmpty()) { "SYNC_RECOVERY_REVIEW_REQUIRED" }
         requireCurrent(expected)
-        return ReplicaRecoveryConfirmationEvidence(expected, fresh, preview, materials)
+        return evidence
     }
 
     /** Only an explicit caller action invokes this, never discovery/startup/diagnostic GET.
      * Rebuild all evidence; no DTO, stage name or old displayed preview is COMMIT permission.
      * On SQL failure the durable COMMITTING pointer stays blocked, old data/DDL roll back together.
      */
-    suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence): ReplicaSwitchStage = coordinator.coordinateReplicaRecovery {
+    suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence, isolateDefault: ReplicaDefaultIsolationConsent? = null): ReplicaSwitchStage = coordinator.coordinateReplicaRecovery {
+        require((isolateDefault == null || isolateDefault.evidence === evidence) &&
+            isolateDefault?.request == evidence.pendingAccountDefault) { "SYNC_RECOVERY_DEFAULT_CONSENT_REQUIRED" }
         val fresh = confirmationEvidence(evidence.stage)
         require(fresh.candidate.contentHash == evidence.candidate.contentHash &&
-            fresh.candidate.projection.hash == evidence.candidate.projection.hash) { "SYNC_RECOVERY_PREVIEW_CHANGED" }
+            fresh.candidate.projection.hash == evidence.candidate.projection.hash &&
+            fresh.pendingAccountDefault == isolateDefault?.request) { "SYNC_RECOVERY_PREVIEW_CHANGED" }
         val committing = if (fresh.stage.phase == ReplicaSwitchPhase.COMMITTING) fresh.stage
             else stages.recordCommitting(fresh.stage, target(fresh.candidate))
         commits.commit(committing, fresh.candidate)
@@ -442,7 +456,8 @@ internal class NextReplicaRecoveryWorkflow(private val coordinator: BusinessSync
             require(!input.hasReview) { "SYNC_RECOVERY_REVIEW_REQUIRED" }
             require(NextReplicaSourceClosure.matchesInput(input, stage.fence, stage.inputHash)) { "SYNC_RECOVERY_PREVIEW_CHANGED" }
             stage.archive?.let { saved ->
-                require(NextReplicaSourceClosure.matchesArchiveInput(input, saved.inputHash, saved.entries[1].contentHash)) {
+                require(NextReplicaSourceClosure.matchesArchiveInput(input, saved.inputHash,
+                    saved.entries[1].contentHash, saved.entries[2].contentHash)) {
                     "SYNC_ARCHIVE_INPUT_CHANGED"
                 }
                 archives.verify(receipt(stage, saved)) { requireCurrent(stage) }
@@ -456,10 +471,15 @@ internal class NextReplicaRecoveryWorkflow(private val coordinator: BusinessSync
     private suspend fun candidate(original: LocalSyncAccess, epoch: String, installation: String): ValidatedReplicaCandidate =
         candidates.validate(original, installation, http.recoveryPreview(original, epoch, installation))
 
-    private suspend fun materialPreflight(candidate: ValidatedReplicaCandidate, input: ReplicaArchiveInput): ReplicaMaterialPreflight {
+    private suspend fun readMaterialPreview(original: LocalSyncAccess, epoch: String, installation: String,
+        input: ReplicaArchiveInput): ReplicaRecoveryPreviewResponse {
         val selected = input.icons.metadata.selection.pack
-        val response = http.recoveryPreview(candidate.original, candidate.newEpoch, candidate.deviceProof.installationId,
-            includeMaterials = true, requestedPack = selected?.let { com.dayforge.data.api.dto.RecoveryPackVersion(it.packId, it.revision) })
+        return http.recoveryPreview(original, epoch, installation, includeMaterials = true,
+            requestedPack = selected?.let { RecoveryPackVersion(it.packId, it.revision) })
+    }
+
+    private suspend fun materialPreflight(candidate: ValidatedReplicaCandidate, input: ReplicaArchiveInput): ReplicaMaterialPreflight {
+        val response = readMaterialPreview(candidate.original, candidate.newEpoch, candidate.deviceProof.installationId, input)
         val fresh = candidates.validate(candidate.original, candidate.deviceProof.installationId, response)
         require(fresh.contentHash == candidate.contentHash && fresh.projection.hash == candidate.projection.hash) {
             "SYNC_RECOVERY_PREVIEW_CHANGED"

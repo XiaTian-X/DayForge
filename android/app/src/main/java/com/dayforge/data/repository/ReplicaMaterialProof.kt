@@ -30,6 +30,7 @@ internal class ReplicaMaterialProof private constructor(val recoveryId: String, 
             check(database.original == context.access && files.namespace == context.namespace &&
                 database.metadata == files.metadata) { "ICON_RECOVERY_SCOPE_CHANGED" }
             intent.requireRestored(database.metadata.selection)
+            check(database.metadata.preference == intent.restoredPreference()) { "ICON_RECOVERY_SELECTION_CHANGED" }
             val catalog = database.metadata
             intent.requirePack(catalog.selection.pack?.let { chosen -> catalog.packs.singleOrNull {
                 it.packId == chosen.packId && it.revision == chosen.revision

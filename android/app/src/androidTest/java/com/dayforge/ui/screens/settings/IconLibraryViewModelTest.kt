@@ -128,6 +128,9 @@ class IconLibraryViewModelTest {
         val frozen = model.state.value.source!!.preview
         File(directory, "pack.zip").writeBytes(byteArrayOf(0))
         install(); assertSame(frozen, model.state.value.source!!.preview)
+        main { assertTrue(model.beginPicker()); model.pickerResult(null) }
+        assertTrue(model.state.value.installed)
+        assertSame(frozen, model.state.value.source!!.preview)
         val catalog = model.state.value.catalog!!
         val version = IconPackVersion(id(10), 1)
         assertEquals(setOf(version), catalog.readyVersions)

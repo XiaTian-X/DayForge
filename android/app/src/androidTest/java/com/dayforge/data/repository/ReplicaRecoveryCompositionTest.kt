@@ -6,6 +6,12 @@ import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.*
 import com.dayforge.data.appearance.AccountIconHttp
+import com.dayforge.data.appearance.AccountIconContext
+import com.dayforge.data.appearance.AccountPackDefault
+import com.dayforge.data.appearance.AccountPackPreference
+import com.dayforge.data.appearance.AccountPackPreferenceRow
+import com.dayforge.data.appearance.IconPackVersion
+import com.dayforge.data.appearance.binding
 import com.dayforge.data.local.ReplicaSwitchPhase
 import com.dayforge.data.local.ReplicaSwitchGuard
 import com.dayforge.data.local.replicaStageFixture
@@ -39,6 +45,45 @@ class ReplicaRecoveryCompositionTest : NextReplicaDestinationFixture() {
             NextReplicaCandidateValidator(context, tokens, sessions, preferences), controller, connection)
     }
     private fun emptyCatalog() { materialReply = { materialResponse(it, emptyList()) } }
+
+    @Test fun displayAndConfirmEachReadOneCombinedPreviewAndRejectChangedBusinessWithTheSamePack() = recoveryRunBlocking<Unit> {
+        initialize()
+        val context = icons.capture()
+        val version = IconPackVersion(pack.packId, pack.revision)
+        icons.reservePack(context, pack)
+        store.install(context, asset.assetId, hash, svg)
+        val selection = store.select(context, 0, version)
+        val recovery = repository()
+        val stage = recovery.prepare(recovery.preview())
+        val archived = archive(stage).readBytes()
+
+        fun assertOneCombinedPreviewSince(offset: Int) {
+            val previews = peer.requests.drop(offset).filter { it.path == "/api/v2/sync/rounds/recovery-preview" }
+            assertEquals(1, previews.size)
+            val request = previews.single()
+            assertEquals("GET", request.method)
+            val url = requireNotNull(peer.origin.resolve(request.target))
+            assertEquals(listOf("1"), url.queryParameterValues("include_materials"))
+            assertEquals(listOf(version.packId), url.queryParameterValues("pack_id"))
+            assertEquals(listOf(version.revision.toString()), url.queryParameterValues("pack_revision"))
+        }
+
+        val beforeDisplay = peer.requests.size
+        val evidence = recovery.confirmation(stage)
+        assertOneCombinedPreviewSince(beforeDisplay)
+        assertEquals(selection, evidence.materials.selection)
+
+        // Keep the cursor, icon references and exact material metadata; only the business record changes.
+        changedDestination("Changed after confirmation was displayed", stage.candidateCursor)
+        val beforeConfirm = peer.requests.size
+        assertEquals("SYNC_RECOVERY_PREVIEW_CHANGED", rejected { recovery.confirm(evidence) }.message)
+        assertOneCombinedPreviewSince(beforeConfirm)
+        assertEquals(stage, recovery.pending())
+        assertEquals(stage.fence, db.nextReplicaFenceDao().state())
+        assertEquals(stage.oldEpoch, tokens.syncEpoch.first())
+        assertArrayEquals(archived, archive(stage).readBytes())
+        recovery.cancel(stage)
+    }
 
     @Test fun explicitPreviewArchiveConfirmationAndCompletionUseOnlyCanonicalProductionParticipants() = runBlocking<Unit> {
         initialize(); emptyCatalog(); val repository = repository()
@@ -85,6 +130,78 @@ class ReplicaRecoveryCompositionTest : NextReplicaDestinationFixture() {
         assertEquals(calls, peer.requests.size); assertArrayEquals(retained, archive(stage).readBytes())
         assertEquals(id(3), tokens.syncEpoch.first()); assertEquals(habit.name, db.habitDao().getAllHabitsOnce().single { it.uuid == habit.uuid }.name)
         assertNull(ReplicaPresentationRepository(db, tokens, sessions).inspect().problem)
+    }
+
+    private suspend fun queueOldDefault(): Pair<AccountIconContext, AccountPackPreference> {
+        initialize()
+        emptyCatalog()
+        val context = icons.capture()
+        icons.observeDefault(context, AccountPackDefault(context.binding, 7, null, true))
+        store.selectAccountDefault(context, icons.selection(context).generation, null, 7)
+        val source = icons.preference(context)
+        assertNotNull(source.pending)
+        return context to source
+    }
+
+    @Test fun unsentDefaultRequiresSeparateConsentAndCanOnlyBecomeLocalPolicyOnDestination() = runBlocking<Unit> {
+        val (context, source) = queueOldDefault()
+        val recovery = repository()
+        val stage = recovery.prepare(recovery.preview())
+        val archived = archive(stage).readBytes()
+        val evidence = recovery.confirmation(stage)
+        assertEquals(source.pending, evidence.pendingAccountDefault)
+        assertEquals("SYNC_RECOVERY_DEFAULT_CONSENT_REQUIRED", rejected { recovery.confirm(evidence) }.message)
+        assertEquals(stage, recovery.pending())
+        val result = recovery.confirm(evidence, ReplicaDefaultIsolationConsent(evidence)) as ReplicaCompletionOutcome.Completed
+        assertEquals(ReplicaSwitchPhase.COMPLETED, result.stage.phase)
+        assertEquals(id(99), tokens.syncEpoch.first())
+        val after = icons.preference(icons.capture())
+        assertEquals(AccountPackPreference(following = false, conflict = true), after)
+        assertArrayEquals(archived, archive(result.stage).readBytes())
+        iconDb.openHelper.readableDatabase.query(
+            "SELECT contents FROM icon_pack_preferences WHERE accountId=? AND serverInstanceId=? AND syncEpoch=?",
+            arrayOf(context.namespace.accountId, context.namespace.serverInstanceId, context.namespace.syncEpoch)
+        ).use { row -> assertTrue(row.moveToFirst()); assertEquals(source.encode(), row.getString(0)); assertFalse(row.moveToNext()) }
+        assertTrue(peer.requests.all { it.method == "GET" && !it.path.endsWith("/default-pack") })
+    }
+
+    @Test fun coldConfirmationRejectsOldCheckboxAndCancelRetainsExactOldRequestAndArchive() = runBlocking<Unit> {
+        val (_, source) = queueOldDefault()
+        val first = repository()
+        val stage = first.prepare(first.preview())
+        val archived = archive(stage).readBytes()
+        val previous = ReplicaDefaultIsolationConsent(first.confirmation(stage))
+        coldReopen()
+        val cold = repository()
+        val fresh = (cold.resume(requireNotNull(cold.pending())) as ReplicaRecoveryContinuation.Confirmation).evidence
+        assertEquals(previous.request, fresh.pendingAccountDefault)
+        assertEquals("SYNC_RECOVERY_DEFAULT_CONSENT_REQUIRED", rejected { cold.confirm(fresh, previous) }.message)
+        val cancelled = cold.cancel(stage)
+        assertEquals(ReplicaSwitchPhase.ABORTED, cancelled.phase)
+        assertEquals(id(3), tokens.syncEpoch.first())
+        assertEquals(source, icons.preference(icons.capture()))
+        assertArrayEquals(archived, archive(cancelled).readBytes())
+        assertTrue(peer.requests.all { it.method == "GET" })
+    }
+
+    @Test fun changedFrozenRequestCannotUsePriorIsolationConsent() = runBlocking<Unit> {
+        val (context, source) = queueOldDefault()
+        val recovery = repository()
+        val stage = recovery.prepare(recovery.preview())
+        val evidence = recovery.confirmation(stage)
+        val consent = ReplicaDefaultIsolationConsent(evidence)
+        val archived = archive(stage).readBytes()
+        // A structurally valid but different queued operation under the same account and namespace.
+        val changed = source.copy(remote = requireNotNull(source.remote).copy(version = 8),
+            pending = requireNotNull(source.pending).copy(expectedVersion = 8))
+        val ns = context.namespace
+        iconDb.icons().savePreference(AccountPackPreferenceRow(ns.accountId, ns.serverInstanceId, ns.syncEpoch, changed.encode()))
+        assertEquals("SYNC_RECOVERY_PREVIEW_CHANGED", rejected { recovery.confirm(evidence, consent) }.message)
+        assertEquals(stage, recovery.pending())
+        assertEquals(stage.fence, db.nextReplicaFenceDao().state())
+        assertEquals(id(3), tokens.syncEpoch.first())
+        assertArrayEquals(archived, archive(stage).readBytes())
+        assertTrue(peer.requests.all { it.method == "GET" })
     }
 
     @Test fun coldCommittedResumeFinishesForwardWithFreshMaterialAndNeverReconfirmsOrReplaysOldWork() = runBlocking<Unit> {

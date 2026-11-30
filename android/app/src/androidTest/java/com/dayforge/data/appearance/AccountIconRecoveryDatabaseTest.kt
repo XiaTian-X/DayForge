@@ -120,16 +120,16 @@ class AccountIconRecoveryDatabaseTest {
         assertTrue(app.deleteDatabase(AccountIconDatabase.NAME) || !app.getDatabasePath(AccountIconDatabase.NAME).exists())
     }
 
-    @Test fun freshEmptyReferenceAndAnalyzeAreReadOnlyAndAllEightCollectionsRemainExplicit() = runBlocking<Unit> {
+    @Test fun freshEmptyReferenceAndAnalyzeAreReadOnlyAndAllNineCollectionsRemainExplicit() = runBlocking<Unit> {
         val context = metadata.capture(); database.openHelper.writableDatabase
         val template = ReplicaIconReferenceSchema.read(app)
         assertSame("Only fixed reference metadata is reused", template, ReplicaIconReferenceSchema.read(app))
-        assertEquals(5, template.version)
+        assertEquals(6, template.version)
         val before = image(); val values = preferences.data.first()
         val proof = reader().read(context)
         assertFalse(proof.activationAuthorized); assertFalse(proof.hasUnresolvedTransfers)
-        assertEquals(5, proof.contents.getValue("user_version").jsonPrimitive.int)
-        assertEquals(8, proof.contents.getValue("tables").jsonObject.size)
+        assertEquals(6, proof.contents.getValue("user_version").jsonPrimitive.int)
+        assertEquals(9, proof.contents.getValue("tables").jsonObject.size)
         assertTrue(proof.contents.getValue("tables").jsonObject.values.all { it.jsonArray.isEmpty() })
         assertEquals(64, proof.hash.length); reader().revalidate(proof)
         val reobserved = reader().read(context)
@@ -146,7 +146,7 @@ class AccountIconRecoveryDatabaseTest {
         assertFalse(database.isOpen); assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
         assertEquals("ICON_RECOVERY_DATABASE_NOT_OPEN", rejected { reader().read(context) }.message)
         assertFalse(database.isOpen); assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
-        assertEquals(5, database.openHelper.writableDatabase.version)
+        assertEquals(6, database.openHelper.writableDatabase.version)
         reader().read(context)
         database.close()
         val file = app.getDatabasePath(AccountIconDatabase.NAME); val before = file.readBytes()
@@ -169,6 +169,38 @@ class AccountIconRecoveryDatabaseTest {
         assertEquals(AccountIconSelection(2, null), noPack.metadata.selection)
         assertEquals(1, noPack.contents.getValue("tables").jsonObject.getValue("icon_pack_selection").jsonArray.size)
         rejected { reader().revalidate(proof) }
+    }
+
+    @Test fun queuedAccountDefaultIsArchivedButOnlyTheLocalChoiceCanCrossEpochs() = runBlocking<Unit> {
+        val context = complete()
+        val version = IconPackVersion(id(20), 1)
+        metadata.observeDefault(context, AccountPackDefault(context.binding, 0, null, primaryEditor = true))
+        store.selectAccountDefault(context, metadata.selection(context).generation, version, 0)
+        val pending = reader().read(context)
+        assertFalse(pending.hasUnresolvedTransfers)
+        assertEquals(AccountPackChange(context.binding, 0, version), pending.pendingAccountDefault)
+        assertEquals(version, requireNotNull(pending.metadata.preference?.pending).pack)
+        val intent = ReplicaPackIntent.fromArchive(context.namespace, pending.contents) {}
+        assertEquals(version, intent.version)
+        assertEquals(AccountPackPreference(following = false, conflict = true), intent.restoredPreference())
+
+        val policy = requireNotNull(pending.metadata.preference)
+        val otherDevice = context.binding.copy(deviceId = id(99))
+        val foreign = policy.copy(remote = requireNotNull(policy.remote).copy(context = otherDevice),
+            pending = requireNotNull(policy.pending).copy(context = otherDevice))
+        val row = AccountPackPreferenceRow(context.namespace.accountId, context.namespace.serverInstanceId,
+            context.namespace.syncEpoch, policy.encode())
+        database.icons().savePreference(row.copy(contents = foreign.encode()))
+        assertEquals("ICON_RECOVERY_ARCHIVE_SCOPE_CHANGED", rejected { reader().read(context) }.message)
+        database.icons().savePreference(row)
+        reader().revalidate(pending)
+
+        metadata.observeDefault(context, AccountPackDefault(context.binding, 1, version, primaryEditor = true))
+        rejected { reader().revalidate(pending) }
+        val confirmed = reader().read(context)
+        assertFalse(confirmed.hasUnresolvedTransfers)
+        val followed = ReplicaPackIntent.fromArchive(context.namespace, confirmed.contents) {}
+        assertEquals(AccountPackPreference(following = true), followed.restoredPreference())
     }
 
     @Test fun pendingSendingBlockedAndCompletedLocalReceiptAreNotRelabelledOrReplayed() = runBlocking<Unit> {
@@ -271,7 +303,7 @@ class AccountIconRecoveryDatabaseTest {
             sql(mutation); rejected { reader().read(context) }
             sql("DELETE FROM room_master_table WHERE id<>42"); sql("UPDATE room_master_table SET identity_hash=? WHERE id=42", identity)
         }
-        sql("PRAGMA user_version=4"); rejected { reader().read(context) }; sql("PRAGMA user_version=5")
+        sql("PRAGMA user_version=4"); rejected { reader().read(context) }; sql("PRAGMA user_version=6")
         val changes = listOf(
             "CREATE TRIGGER foreign_trigger AFTER INSERT ON icon_assets BEGIN SELECT 1; END" to "DROP TRIGGER foreign_trigger",
             "CREATE VIEW foreign_view AS SELECT assetId FROM icon_assets" to "DROP VIEW foreign_view"
@@ -306,8 +338,8 @@ class AccountIconRecoveryDatabaseTest {
         val before = rows(); rejected { reader().read(context) }; assertEquals(before, rows())
     }
 
-    @Test fun existingDatabaseMigrationFromFrozenV1IsAdmittedWithActualRoom5Structure() = runBlocking<Unit> {
-        assertEquals(5, database.openHelper.writableDatabase.version)
+    @Test fun existingDatabaseMigrationFromFrozenV1IsAdmittedWithActualRoomStructure() = runBlocking<Unit> {
+        assertEquals(6, database.openHelper.writableDatabase.version)
         database.close(); assertTrue(app.deleteDatabase(AccountIconDatabase.NAME))
         val schema = instrumentation.context.assets.open("com.dayforge.data.appearance.AccountIconDatabase/1.json").bufferedReader().use {
             Json.parseToJsonElement(it.readText()).jsonObject.getValue("database").jsonObject
@@ -326,7 +358,7 @@ class AccountIconRecoveryDatabaseTest {
                 override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = error("Unexpected migration")
             }).build()).use { assertEquals(1, it.writableDatabase.version) }
         database = AccountIconDatabase.open(app); configure()
-        assertEquals(5, database.openHelper.writableDatabase.version)
+        assertEquals(6, database.openHelper.writableDatabase.version)
         val before = image(); reader().read(metadata.capture()); assertArrayEquals(before, image())
     }
 

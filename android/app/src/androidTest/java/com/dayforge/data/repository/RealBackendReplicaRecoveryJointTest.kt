@@ -227,6 +227,22 @@ class RealBackendReplicaRecoveryJointTest {
         val pack = sourceLibrary.packs.single { it.packId == version.packId && it.revision == version.revision }
         val blob = pack.assets.single { it.assetId == id(201) }.light
         icons.select(oldContext, sourceLibrary.selection.generation, version)
+        val pendingDefault = step("publish on the source without consuming the receipt locally") {
+            val selected = icons.library(oldContext)
+            assertTrue(selected.canSetAccountDefault)
+            assertEquals(0L, selected.defaultVersion)
+            val change = AccountPackChange(oldContext.binding, 0, version)
+            icons.withReplicaRuntime { runtime ->
+                runtime.store.selectAccountDefault(oldContext, selected.selection.generation, version, 0)
+                assertEquals(change, runtime.metadata.preference(oldContext).pending)
+            }
+            // The source receives and commits the PUT. Stop before the client's durable receipt step.
+            val reply = requireNotNull(materialHttp.session(oldContext) { it.setDefaultPack(change) })
+            assertEquals(1L, reply.version)
+            assertEquals(version, reply.pack)
+            assertTrue(icons.library(oldContext).defaultPublishPending)
+            change
+        }
         val originalBytes = icons.withReplicaRuntime { it.store.read(oldContext, id(201), blob.sha256) }
         assertEquals(blob.sha256, hash(originalBytes))
         val originalTheme = themes.current().saved
@@ -307,7 +323,8 @@ class RealBackendReplicaRecoveryJointTest {
         }
         step("durable private archive and fresh confirmation evidence") {
             click("replica-recovery-prepare")
-            assertNotNull(model.state.value.evidence); assertFalse(model.state.value.approved)
+            assertEquals(pendingDefault, requireNotNull(model.state.value.evidence).pendingAccountDefault)
+            assertFalse(model.state.value.approved)
         }
         val stage = requireNotNull(tokens.activeReplicaStage())
         val archiveBytes = archive(stage).readBytes()
@@ -316,6 +333,9 @@ class RealBackendReplicaRecoveryJointTest {
             compose.onNodeWithTag("replica-recovery-list").performScrollToNode(hasTestTag("replica-recovery-confirm"))
             compose.onNodeWithTag("replica-recovery-confirm").assertIsNotEnabled()
             compose.onNodeWithTag("replica-recovery-approve").performClick()
+            compose.onNodeWithTag("replica-recovery-confirm").assertIsNotEnabled()
+            compose.onNodeWithTag("replica-recovery-list").performScrollToNode(hasTestTag("replica-recovery-isolate-default"))
+            compose.onNodeWithTag("replica-recovery-isolate-default").performClick()
             click("replica-recovery-confirm")
             assertEquals(ReplicaRecoveryNotice.WAITING, model.state.value.notice)
             assertNotNull(tokens.activeReplicaStage()) // Catalog discovery does not silently loop downloads.
@@ -340,6 +360,10 @@ class RealBackendReplicaRecoveryJointTest {
         assertNotEquals(oldContext.namespace, context.namespace)
         assertEquals(version, icons.library(context).selection.pack)
         assertTrue(icons.library(context).readyVersions.contains(version))
+        val restoredPreference = icons.withReplicaRuntime { it.metadata.preference(context) }
+        assertFalse(restoredPreference.following)
+        assertTrue(restoredPreference.conflict)
+        assertNull(restoredPreference.pending)
         assertTrue(runCatching { icons.library(oldContext) }.isFailure)
         assertArrayEquals(originalBytes, icons.withReplicaRuntime { it.store.read(context, id(201), blob.sha256) })
         val jobs = icons.transferJobs(context)
@@ -385,6 +409,10 @@ class RealBackendReplicaRecoveryJointTest {
                     arrayOf(NEXT_OPERATION, operation.operationId)), accepted.originHash)
             }
             assertArrayEquals(archiveBytes, archive(stage).readBytes())
+            val newDefault = requireNotNull(materialHttp.session(context) { it.defaultPack() })
+            assertNotEquals(pendingDefault.context.syncEpoch, newDefault.context.syncEpoch)
+            assertEquals(0L, newDefault.version)
+            assertNull(newDefault.pack)
         }
     }
 }

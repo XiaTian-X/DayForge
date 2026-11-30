@@ -7,6 +7,8 @@ import android.system.Os
 import android.system.OsConstants
 import com.dayforge.data.appearance.AccountIconNamespace
 import com.dayforge.data.appearance.ReplicaPackIntent
+import com.dayforge.data.appearance.ReplicaIconV5Comparison
+import com.dayforge.data.local.ReplicaArchiveLimits
 import com.dayforge.data.appearance.strictAppearanceJson
 import com.dayforge.data.appearance.ICON_OPEN_CLOEXEC
 import com.dayforge.domain.model.isContractUuid
@@ -66,7 +68,8 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
         ReplicaStorageBudget.requireWithin(input.storage.contents)
         val jsonEntries = listOf("input.json" to input.manifest, "business.json" to input.storage.contents,
             "icons.json" to input.icons.contents).map { (name, value) ->
-            val measured = measure(value, if (name == "business.json") ReplicaStorageBudget.RAW_LIMIT else JSON_LIMIT, checkpoint)
+            val measured = measure(value, jsonLimit(name), checkpoint)
+            if (name == "icons.json") ReplicaIconV5Comparison.requireWithinBudget(value, measured.first)
             val expected = when (name) { "input.json" -> input.hash; "business.json" -> input.storage.hash; else -> input.icons.hash }
             require(measured.second == expected) { "SYNC_ARCHIVE_ENCODING_CHANGED" }
             ReplicaArchiveEntry(name, measured.first, expected) to value
@@ -156,11 +159,7 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
             val caller = currentCoroutineContext()
             directory(receipt.namespace, create = false) { root, verify, _ ->
                 descriptor(File(root, "${receipt.archiveId}.candidate"), OsConstants.O_RDONLY) { fd ->
-                    val bytes = requireNotNull(readback(fd, receipt, verify, { caller.ensureActive() }, captureIcons = true))
-                    val text = strictAppearanceJson(bytes, JSON_LIMIT.toInt(), { caller.ensureActive() }) {
-                        error("SYNC_ARCHIVE_ICON_$it")
-                    }
-                    ReplicaPackIntent.fromArchive(receipt.namespace, Json.parseToJsonElement(text) as JsonObject) { caller.ensureActive() }
+                    requireNotNull(readback(fd, receipt, verify, { caller.ensureActive() }, captureIcons = true))
                 }
             }
         }
@@ -179,6 +178,12 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
         return count to hash(digest.digest())
     }
 
+    private fun jsonLimit(name: String) = when (name) {
+        "business.json" -> ReplicaStorageBudget.RAW_LIMIT
+        "icons.json" -> ReplicaArchiveLimits.RAW_ICON_BYTES
+        else -> ReplicaArchiveLimits.BUSINESS_BYTES
+    }
+
     private fun length(entries: List<ReplicaArchiveEntry>): Long {
         require(entries.size in 3..4610 && entries.map { it.name }.distinct().size == entries.size)
         var total = MAGIC.size.toLong() + 4
@@ -187,7 +192,7 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
                 else entry.name.matches(Regex("icons/([0-9a-f]{64}|\\.install-[0-9a-f-]{36}\\.part)")) ||
                     entry.name.matches(Regex("themes/([0-9a-f-]{36}-[1-9][0-9]{0,9}\\.json|\\.theme-[0-9a-f-]{36}\\.part)"))
             require(valid && entry.name.length <= 160 && entry.contentHash.matches(Regex("[0-9a-f]{64}"))) { "SYNC_ARCHIVE_ENTRY_INVALID" }
-            val limit = if (index == 1) ReplicaStorageBudget.RAW_LIMIT else if (index < 3) JSON_LIMIT
+            val limit = if (index < 3) jsonLimit(entry.name)
                 else if (entry.name.startsWith("icons/")) 2_097_152L else 1_048_576L
             require(entry.byteLength in 0..limit)
             total += 12 + entry.name.length + entry.byteLength
@@ -197,7 +202,7 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
     }
 
     private fun readback(fd: FileDescriptor, receipt: ReplicaArchiveReceipt, verify: () -> Unit,
-        checkpoint: () -> Unit, captureIcons: Boolean = false): ByteArray? {
+        checkpoint: () -> Unit, captureIcons: Boolean = false): ReplicaPackIntent? {
         require(isContractUuid(receipt.archiveId) && receipt.inputHash == receipt.entries.firstOrNull()?.contentHash &&
             receipt.contentHash.matches(Regex("[0-9a-f]{64}")) && receipt.byteLength == length(receipt.entries)) { "SYNC_ARCHIVE_RECEIPT_INVALID" }
         val before = Os.fstat(fd)
@@ -216,7 +221,7 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
         val input = DataInputStream(BufferedInputStream(DigestInputStream(stream, digest), 65_536))
         val magic = ByteArray(MAGIC.size); input.readFully(magic); require(magic.contentEquals(MAGIC)) { "SYNC_ARCHIVE_FORMAT_INVALID" }
         val buffer = ByteArray(65_536)
-        var icons: ByteArray? = null
+        var iconFrame: ByteArray? = null
         for (entry in receipt.entries) {
             checkpoint()
             require(input.readInt() == entry.name.length) { "SYNC_ARCHIVE_ENTRY_INVALID" }
@@ -228,7 +233,8 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
             // bytes read from this same hash/EOF-verified descriptor. Old <=32 MiB entries
             // remain byte-for-byte readable under the original framing and hash contract.
             val checkBusinessBudget = entry.name == "business.json" && entry.byteLength > ReplicaStorageBudget.BUSINESS_LIMIT
-            val captured = if (checkBusinessBudget || captureIcons && entry.name == "icons.json")
+            val checkIcons = entry.name == "icons.json" && (captureIcons || entry.byteLength > ReplicaArchiveLimits.BUSINESS_BYTES)
+            val captured = if (checkBusinessBudget || checkIcons)
                 ByteArray(entry.byteLength.toInt()) else null
             while (remaining > 0) {
                 checkpoint(); val amount = minOf(remaining, buffer.size.toLong()).toInt()
@@ -243,12 +249,18 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
                     error("SYNC_ARCHIVE_BUSINESS_$it")
                 }
                 ReplicaStorageBudget.requireWithin(Json.parseToJsonElement(text).let { it as JsonObject }, entry.byteLength)
-            } else if (captured != null) icons = captured
+            } else if (checkIcons) iconFrame = requireNotNull(captured)
         }
         require(input.readInt() == 0 && input.read() == -1 && hash(digest.digest()) == receipt.contentHash) { "SYNC_ARCHIVE_CONTENT_INVALID" }
         val after = Os.fstat(fd); verify(); checkpoint()
         require(after.st_dev == before.st_dev && after.st_ino == before.st_ino && after.st_size == before.st_size) { "SYNC_ARCHIVE_FILE_CHANGED" }
-        return icons
+        val bytes = iconFrame ?: return null
+        val text = strictAppearanceJson(bytes, ReplicaArchiveLimits.RAW_ICON_BYTES.toInt(), checkpoint) {
+            error("SYNC_ARCHIVE_ICON_$it")
+        }
+        val contents = Json.parseToJsonElement(text) as JsonObject
+        ReplicaIconV5Comparison.requireWithinBudget(contents, bytes.size.toLong())
+        return if (captureIcons) ReplicaPackIntent.fromArchive(receipt.namespace, contents, checkpoint) else null
     }
 
     private suspend fun <T> directory(ns: AccountIconNamespace, create: Boolean,
@@ -299,7 +311,6 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
     companion object {
         private val lease = Mutex()
         private val MAGIC = "DayForge private replica candidate\n1\n".toByteArray(Charsets.US_ASCII)
-        private const val JSON_LIMIT = 32 * 1024 * 1024L
         private const val ARCHIVE_LIMIT = 672 * 1024 * 1024L
         private const val HEX = "0123456789abcdef"
     }

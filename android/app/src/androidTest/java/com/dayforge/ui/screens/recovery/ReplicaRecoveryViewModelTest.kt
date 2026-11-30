@@ -3,6 +3,9 @@ package com.dayforge.ui.screens.recovery
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.appearance.AccountPackChange
+import com.dayforge.data.appearance.IconPackVersion
+import com.dayforge.domain.model.AssetSyncContext
 import com.dayforge.data.local.*
 import com.dayforge.data.repository.*
 import com.dayforge.domain.service.*
@@ -42,11 +45,9 @@ class ReplicaRecoveryViewModelTest {
         every { unchangedRecords } returns 0
         every { assessment } returns mockk { every { reviewCounts } returns emptyMap() }
     }
-    private fun evidence(expectedStage: ReplicaSwitchStage, preview: ReplicaDifferencePreview): ReplicaRecoveryConfirmationEvidence = mockk {
-        every { stage } returns expectedStage
-        every { differences } returns preview
-        every { materials } returns mockk { every { unresolvedRoles } returns emptySet() }
-    }
+    private fun evidence(expectedStage: ReplicaSwitchStage, preview: ReplicaDifferencePreview,
+        pending: AccountPackChange? = null) = ReplicaRecoveryConfirmationEvidence(expectedStage, mockk(), preview,
+        mockk { every { unresolvedRoles } returns emptySet() }, pending)
     private suspend fun open(): ReplicaRecoveryViewModel = withContext(Dispatchers.Main) {
         ReplicaRecoveryViewModel(actions).also { model ->
             val store = ViewModelStore(); store.put("recovery", model); stores += store to model
@@ -61,8 +62,8 @@ class ReplicaRecoveryViewModelTest {
         control.set(ReplicaRecoveryControl(authentication, stage))
         invalidator.authenticationTransition(false)
     }
-    private suspend fun ready(model: ReplicaRecoveryViewModel): ReplicaRecoveryConfirmationEvidence {
-        val preview = preview(); val stage = stage(); val evidence = evidence(stage, preview)
+    private suspend fun ready(model: ReplicaRecoveryViewModel, pending: AccountPackChange? = null): ReplicaRecoveryConfirmationEvidence {
+        val preview = preview(); val stage = stage(); val evidence = evidence(stage, preview, pending)
         coEvery { actions.preview() } returns preview
         coEvery { actions.prepare(preview) } coAnswers { transition(stage); stage }
         coEvery { actions.confirmation(stage) } returns evidence
@@ -76,6 +77,36 @@ class ReplicaRecoveryViewModelTest {
             withContext(Dispatchers.Main) { store.clear() }
             withTimeout(5_000) { job.join() }
         }
+    }
+
+    @Test fun staleCheckboxCannotApproveAColdEvidenceEvenForIdenticalPendingBytes() = runBlocking<Unit> {
+        val model = open()
+        val change = AccountPackChange(AssetSyncContext(recoveryId(2), recoveryId(3), recoveryId(4)), 7,
+            IconPackVersion(recoveryId(18), 2))
+        val prior = ready(model, change)
+        withContext(Dispatchers.Main) { model.approve(true, prior) }
+        assertFalse(model.state.value.canConfirm)
+        withContext(Dispatchers.Main) { model.isolateDefault(true, prior) }
+        assertTrue(model.state.value.canConfirm)
+
+        val frozen = prior.stage
+        val fresh = evidence(frozen, prior.differences, change)
+        coEvery { actions.resume(frozen) } returns ReplicaRecoveryContinuation.Confirmation(fresh)
+        act(model) { model.resume() }
+        coVerify(exactly = 1) { actions.resume(frozen) }
+        assertNull(model.state.value.error)
+        assertSame(fresh, model.state.value.evidence)
+        withContext(Dispatchers.Main) {
+            model.approve(true, fresh)
+            model.isolateDefault(true, prior)
+            model.confirm(prior)
+        }
+        assertFalse(model.state.value.canConfirm)
+        assertNull(model.state.value.isolateDefault)
+        withContext(Dispatchers.Main) { model.isolateDefault(true, fresh) }
+        assertTrue(model.state.value.canConfirm)
+        withContext(Dispatchers.Main) { model.isolateDefault(false, fresh) }
+        assertFalse(model.state.value.canConfirm)
     }
 
     @Test fun coldStageInspectionCannotPreviewPrepareAuthenticateCommitOrResumeAutomatically() = runBlocking<Unit> {

@@ -63,6 +63,7 @@ TABLE_ORDER = (
     "account_icon_blobs",
     "account_icon_assets",
     "account_icon_packs",
+    "account_default_packs",
     "appearance_catalog",
     "api_tokens",
     "households",
@@ -189,7 +190,12 @@ def _identity_key(
         return str(row["public_id"])
     if table == "api_tokens":
         return str(row["token_hash"])
-    if table in {"user_profiles", "user_sync_policies", "appearance_accounts"}:
+    if table in {
+        "user_profiles",
+        "user_sync_policies",
+        "appearance_accounts",
+        "account_default_packs",
+    }:
         return f"user:{primary_keys[('users', row['user_id'])]}"
     if table in {"account_icon_blobs", "account_icon_packs", "appearance_catalog"}:
         owner = primary_keys[("users", row["owner_user_id"])]
@@ -432,6 +438,7 @@ def _validate_appearance(
                 dict(row) for row in connection.execute(text(statement)).mappings()
             ],
             verify_ready=verify if verify_assets is not None else None,
+            include_default_packs="account_default_packs" in metadata.tables,
         )
     except AssetRecoveryError as error:
         raise StorageValidationError(f"invalid appearance metadata: {error}") from error
@@ -490,6 +497,11 @@ def export_archive(
                 if "alembic_version" in metadata.tables
                 else None
             )
+            if (
+                alembic_head == "000000000010"
+                and "account_default_packs" not in collections
+            ):
+                raise StorageValidationError("missing account default pack table")
     finally:
         engine.dispose()
 
@@ -688,6 +700,11 @@ def _import_records(
     verify_assets: Callable[[tuple[ArchiveBlob, ...]], None] | None = None,
 ) -> None:
     _check_head(connection, metadata, manifest)
+    if (
+        manifest["alembic_head"] == "000000000010"
+        and "account_default_packs" not in metadata.tables
+    ):
+        raise StorageValidationError("missing account default pack table")
     expected = {"server_instances"} | (set(TABLE_ORDER) & metadata.tables.keys())
     if collections.keys() != expected:
         raise StorageValidationError(

@@ -13,6 +13,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.R
+import com.dayforge.data.appearance.AccountPackChange
+import com.dayforge.data.appearance.IconPackVersion
+import com.dayforge.domain.model.AssetSyncContext
 import com.dayforge.data.appearance.AccountIconSelection
 import com.dayforge.data.local.ReplicaSwitchPhase
 import com.dayforge.data.repository.*
@@ -35,7 +38,9 @@ class ReplicaRecoveryContentTest {
     @Composable private fun Content() = MaterialTheme {
         ReplicaRecoveryContent(state.value, diagnostic, { inspections++ }, {}, {}, { resumes++ },
             { state.value = state.value.copy(approved = it) }, { confirmations++ }, { cancelled++ },
-            { _, _ -> logins++ }, { _, _ -> }, {}, {}, isCurrent = { current.get() })
+            { _, _ -> logins++ }, { _, _ -> }, {}, {}, isCurrent = { current.get() },
+            isolateDefault = { armed -> state.value = state.value.copy(isolateDefault =
+                if (armed) ReplicaDefaultIsolationConsent(requireNotNull(state.value.evidence)) else null) })
     }
     private fun clickTag(tag: String) {
         compose.onNodeWithTag("replica-recovery-list").performScrollToNode(hasTestTag(tag))
@@ -44,6 +49,7 @@ class ReplicaRecoveryContentTest {
     private fun text(id: Int) = compose.activity.getString(id)
     private fun evidence(): ReplicaRecoveryConfirmationEvidence = mockk {
         every { stage } returns recoveryUiStage(ReplicaSwitchPhase.ARCHIVE_VERIFIED)
+        every { pendingAccountDefault } returns null
         every { materials } returns mockk { every { unresolvedRoles } returns emptySet() }
         every { differences } returns mockk {
             every { differences } returns emptyList(); every { unchangedRecords } returns 0
@@ -62,6 +68,25 @@ class ReplicaRecoveryContentTest {
         val list = compose.onNodeWithTag("replica-recovery-list").fetchSemanticsNode().boundsInRoot
         assertTrue(list.width <= 320 * compose.activity.resources.displayMetrics.density + 1)
     }
+    @Test fun exactPendingPackRequiresSeparateVisibleIsolationConsent() {
+        val proof = evidence()
+        val target = IconPackVersion(recoveryId(18), 2)
+        every { proof.pendingAccountDefault } returns
+            AccountPackChange(AssetSyncContext(recoveryId(2), recoveryId(3), recoveryId(4)), 7, target)
+        state.value = state.value.copy(stage = proof.stage, evidence = proof)
+        compose.setContent { Content() }
+        val row = "replica-recovery-isolate-default"
+        val label = compose.activity.getString(R.string.replica_recovery_pending_pack_consent,
+            compose.activity.getString(R.string.replica_recovery_pending_pack_version, target.packId, target.revision), 7L)
+        compose.onNodeWithTag("replica-recovery-list").performScrollToNode(hasTestTag(row))
+        compose.onNodeWithText(label).assertExists()
+        clickTag("replica-recovery-approve")
+        compose.onNodeWithTag("replica-recovery-confirm").assertIsNotEnabled()
+        clickTag(row)
+        clickTag("replica-recovery-confirm")
+        compose.runOnIdle { assertEquals(1, confirmations) }
+    }
+
     @Test fun postcommitOnlyOffersForwardContinuationAndNeverCancellationOrImplicitConfirmation() {
         state.value = state.value.copy(stage = recoveryUiStage(ReplicaSwitchPhase.DESTINATION_BOUND))
         compose.setContent { Content() }

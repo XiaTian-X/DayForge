@@ -28,6 +28,7 @@ internal class ReplicaArchiveInput internal constructor(val business: ReplicaBus
     val missingAssets = Collections.unmodifiableSet(missingAssets.toSet())
     val hash = syncPayloadHash(manifest.toString())
     val activationAuthorized: Boolean get() = false
+    val pendingAccountDefault = icons.pendingAccountDefault
     val hasReview: Boolean get() = business.hasProjectionReview || business.hasUnfinishedTimer ||
         business.localFacts.hasPendingDrafts || business.localFacts.configuration.hasUnsettledWork ||
         business.localFacts.configuration.requests.hasUnsettledRequests || icons.hasUnresolvedTransfers ||

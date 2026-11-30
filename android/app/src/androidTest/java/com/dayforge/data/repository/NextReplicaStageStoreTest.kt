@@ -19,6 +19,9 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class NextReplicaStageStoreTest : NextCoreRequestFixture() {
+    // AccountIconMemory keeps weak listeners. The test owns this one until the real write is joined.
+    private var cancellationListener: AccountIconMemory.Cache? = null
+
     private fun stages() = NextReplicaStageStore(db, tokens, sessions)
     private suspend fun hash() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().hash }
     private suspend fun begin(): ReplicaSwitchStage { register(); return stages().begin(tokens.replicaStageFixture(hash())) }
@@ -175,19 +178,24 @@ class NextReplicaStageStoreTest : NextCoreRequestFixture() {
     @Test fun cancellationAfterTransformJoinsActualJournalPersistenceBeforeReturningAndLeavesRecoverableStage() = runBlocking<Unit> {
         register(); val input = tokens.replicaStageFixture(hash()); val before = hash(); val armed = AtomicBoolean(true)
         val writing = async(start = CoroutineStart.LAZY) { stages().begin(input) }
-        val cache = object : AccountIconMemory.Cache {
+        cancellationListener = object : AccountIconMemory.Cache {
             override fun authenticationTransition(blocked: Boolean) {
                 // Actual DataStore transform has finished; cancel its caller, not a fake write.
                 if (blocked && armed.compareAndSet(true, false)) writing.cancel()
             }
         }
-        tokens.registerIconCache(cache)
+        tokens.registerIconCache(requireNotNull(cancellationListener))
         try {
-            writing.start(); assertTrue(runCatching { writing.await() }.exceptionOrNull() is CancellationException)
+            writing.start()
+            val failure = runCatching { writing.await() }.exceptionOrNull()
+            assertTrue("Expected cancellation, got ${failure?.javaClass?.simpleName}", failure is CancellationException)
             assertTrue(writing.isCompleted); assertFalse(armed.get()); assertEquals(input, stages().active())
             assertEquals(before, hash()); assertTrue(tokens.replicaSwitchPending()); assertNull(tokens.localCoreWriteAccess())
             stages().cancel(input); assertFalse(tokens.replicaSwitchPending()); assertEquals(before, hash())
-        } finally { writing.cancelAndJoin() }
+        } finally {
+            writing.cancelAndJoin()
+            cancellationListener = null
+        }
     }
 
     @Test fun impossiblePhaseCountersAndHistoryExhaustionDoNotPersistPointersOrEraseRetainedRows() = runBlocking<Unit> {

@@ -1,6 +1,7 @@
 package com.dayforge.data.repository
 
 import android.database.Cursor
+import com.dayforge.data.appearance.ReplicaIconV5Comparison
 import com.dayforge.data.local.entity.NextReplicaFenceEntity
 import kotlinx.serialization.json.*
 
@@ -41,16 +42,31 @@ internal object NextReplicaSourceClosure {
             previousStorage(it, actual) == expectedHash
         }
 
-    fun matchesInput(input: ReplicaArchiveInput, actual: NextReplicaFenceEntity?, expectedHash: String): Boolean =
-        this.input(input, actual) == expectedHash || NextReplicaCompatibilityViews.projected(input.storage).any {
-            manifestHash(input.manifest, previousStorage(it, actual)) == expectedHash
+    fun matchesInput(input: ReplicaArchiveInput, actual: NextReplicaFenceEntity?, expectedHash: String): Boolean {
+        val currentStorage = storage(input.storage, actual)
+        if (manifestHash(input.manifest, currentStorage) == expectedHash) return true
+        val previousIcons = v5IconManifest(input)
+        if (previousIcons != null && manifestHash(previousIcons, currentStorage) == expectedHash) return true
+        return NextReplicaCompatibilityViews.projected(input.storage).any {
+            val oldStorage = previousStorage(it, actual)
+            manifestHash(input.manifest, oldStorage) == expectedHash ||
+                previousIcons != null && manifestHash(previousIcons, oldStorage) == expectedHash
+        }
+    }
+
+    private fun v5IconManifest(input: ReplicaArchiveInput): JsonObject? =
+        ReplicaIconV5Comparison.previousHash(input.icons)?.let { hash ->
+            JsonObject(input.manifest + ("icon_database_hash" to JsonPrimitive(hash)))
         }
 
-    /** Both hashes must describe the SAME complete raw view. Do not mix a v18 archive body
-     * with a current manifest, and do not replace verification of the retained archive file.
+    /** All three saved entry digests must describe the same complete raw view.
+     * The stored archive file still gets verified separately, including its length and EOF.
      */
-    fun matchesArchiveInput(input: ReplicaArchiveInput, inputHash: String, storageHash: String): Boolean =
-        matchesArchiveInput(input.manifest, input.storage, inputHash, storageHash)
+    fun matchesArchiveInput(input: ReplicaArchiveInput, inputHash: String, storageHash: String, iconsHash: String): Boolean {
+        val manifest = if (input.icons.hash == iconsHash) input.manifest else v5IconManifest(input) ?: return false
+        return manifest.getValue("icon_database_hash") == JsonPrimitive(iconsHash) &&
+            matchesArchiveInput(manifest, input.storage, inputHash, storageHash)
+    }
 
     internal fun matchesArchiveInput(manifest: JsonObject, proof: ReplicaStorageProof,
         inputHash: String, storageHash: String): Boolean {
