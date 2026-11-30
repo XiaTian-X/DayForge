@@ -24,6 +24,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
 import com.dayforge.data.appearance.AccountIconDatabase
+import com.dayforge.data.appearance.AccountPackChange
+import com.dayforge.data.appearance.AccountPackDefault
 import com.dayforge.data.appearance.IconPackVersion
 import com.dayforge.data.appearance.IconTransferKind
 import com.dayforge.data.appearance.IconTransferState
@@ -252,6 +254,38 @@ class IconLibraryIntegrationTest {
         compose.onNodeWithTag(pick).assertIsEnabled().performClick()
         compose.waitUntil(5000) { model.state.value.catalog?.selection?.pack == version }
         assertEquals(0, launches.get())
+    }
+
+    @Test fun initialBuiltInChoiceIsLocalUntilThePrimaryExplicitlyPublishesIt() {
+        val context = runBlocking { icons.capture() }
+        val scope = AssetSyncContext(id(2), id(3), id(4))
+        val secondary = AccountPackDefault(scope, 0, null, primaryEditor = false)
+        runBlocking { icons.withReplicaRuntime { it.metadata.observeDefault(context, secondary) } }
+        compose.waitUntil(5000) { model.state.value.catalog?.defaultSupported == true }
+        val accountButton = "icon-library-clear-default"
+        compose.onNodeWithTag(accountButton).assertDoesNotExist()
+        touch("icon-library-clear")
+        compose.waitUntil(5000) { model.state.value.catalog?.followingAccount == false }
+        val local = runBlocking { icons.withReplicaRuntime { it.metadata.preference(context) } }
+        assertEquals(secondary, local.remote)
+        assertNull(local.pending)
+
+        val primary = secondary.copy(primaryEditor = true)
+        runBlocking { icons.withReplicaRuntime { it.metadata.observeDefault(context, primary) } }
+        compose.waitUntil(5000) { model.state.value.catalog?.canSetAccountDefault == true }
+        touch(accountButton)
+        compose.waitUntil(5000) { model.state.value.catalog?.defaultPublishPending == true }
+        val pending = runBlocking { icons.withReplicaRuntime { it.metadata.preference(context) } }
+        assertEquals(AccountPackChange(scope, 0, null), pending.pending)
+        assertEquals(primary, pending.remote)
+        runBlocking { icons.withReplicaRuntime { it.metadata.observeDefault(context, primary.copy(version = 1)) } }
+        compose.waitUntil(5000) { model.state.value.catalog?.defaultVersion == 1L }
+        val saved = requireNotNull(model.state.value.catalog)
+        assertTrue(saved.followingAccount)
+        assertFalse(saved.defaultPublishPending)
+        assertNull(saved.selection.pack)
+        assertNull(saved.accountDefault)
+        compose.onNodeWithTag(accountButton).assertDoesNotExist()
     }
     @Test fun logoutDropsPageDirectoryAndFrozenPixelsWithoutRemovingDurableInstallation() {
         preview(); touch("icon-library-install")

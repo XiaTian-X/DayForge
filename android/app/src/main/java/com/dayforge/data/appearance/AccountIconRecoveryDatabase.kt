@@ -18,7 +18,11 @@ internal class IconRecoveryDatabaseProof internal constructor(
     val original: LocalIconAccess, val contents: JsonObject, val hash: String,
     val metadata: AccountIconRecoveryMetadata, val remote: AccountIconRemoteRecovery
 ) {
-    val hasUnresolvedTransfers: Boolean get() = metadata.preference?.pending != null || remote.transfers.any { it.state != "complete" }
+    val hasUnresolvedTransfers: Boolean get() = remote.transfers.any { it.state != "complete" }
+    // Only a request born on the authenticated source device can use the archive-only disposition.
+    val pendingAccountDefault: AccountPackChange? = metadata.preference?.pending?.also {
+        require(it.context == AccountIconContext(original).binding) { "ICON_RECOVERY_ARCHIVE_SCOPE_CHANGED" }
+    }
     val activationAuthorized: Boolean get() = false
 }
 

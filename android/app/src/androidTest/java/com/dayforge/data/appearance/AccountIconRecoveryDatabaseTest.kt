@@ -177,11 +177,23 @@ class AccountIconRecoveryDatabaseTest {
         metadata.observeDefault(context, AccountPackDefault(context.binding, 0, null, primaryEditor = true))
         store.selectAccountDefault(context, metadata.selection(context).generation, version, 0)
         val pending = reader().read(context)
-        assertTrue(pending.hasUnresolvedTransfers)
+        assertFalse(pending.hasUnresolvedTransfers)
+        assertEquals(AccountPackChange(context.binding, 0, version), pending.pendingAccountDefault)
         assertEquals(version, requireNotNull(pending.metadata.preference?.pending).pack)
         val intent = ReplicaPackIntent.fromArchive(context.namespace, pending.contents) {}
         assertEquals(version, intent.version)
         assertEquals(AccountPackPreference(following = false, conflict = true), intent.restoredPreference())
+
+        val policy = requireNotNull(pending.metadata.preference)
+        val otherDevice = context.binding.copy(deviceId = id(99))
+        val foreign = policy.copy(remote = requireNotNull(policy.remote).copy(context = otherDevice),
+            pending = requireNotNull(policy.pending).copy(context = otherDevice))
+        val row = AccountPackPreferenceRow(context.namespace.accountId, context.namespace.serverInstanceId,
+            context.namespace.syncEpoch, policy.encode())
+        database.icons().savePreference(row.copy(contents = foreign.encode()))
+        assertEquals("ICON_RECOVERY_ARCHIVE_SCOPE_CHANGED", rejected { reader().read(context) }.message)
+        database.icons().savePreference(row)
+        reader().revalidate(pending)
 
         metadata.observeDefault(context, AccountPackDefault(context.binding, 1, version, primaryEditor = true))
         rejected { reader().revalidate(pending) }

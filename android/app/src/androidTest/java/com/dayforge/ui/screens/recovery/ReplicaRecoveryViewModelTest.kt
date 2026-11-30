@@ -3,6 +3,9 @@ package com.dayforge.ui.screens.recovery
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.appearance.AccountPackChange
+import com.dayforge.data.appearance.IconPackVersion
+import com.dayforge.domain.model.AssetSyncContext
 import com.dayforge.data.local.*
 import com.dayforge.data.repository.*
 import com.dayforge.domain.service.*
@@ -44,6 +47,7 @@ class ReplicaRecoveryViewModelTest {
     }
     private fun evidence(expectedStage: ReplicaSwitchStage, preview: ReplicaDifferencePreview): ReplicaRecoveryConfirmationEvidence = mockk {
         every { stage } returns expectedStage
+        every { pendingAccountDefault } returns null
         every { differences } returns preview
         every { materials } returns mockk { every { unresolvedRoles } returns emptySet() }
     }
@@ -76,6 +80,35 @@ class ReplicaRecoveryViewModelTest {
             withContext(Dispatchers.Main) { store.clear() }
             withTimeout(5_000) { job.join() }
         }
+    }
+
+    @Test fun staleCheckboxCannotApproveAColdEvidenceEvenForIdenticalPendingBytes() = runBlocking<Unit> {
+        val model = open()
+        val prior = ready(model)
+        val change = AccountPackChange(AssetSyncContext(recoveryId(2), recoveryId(3), recoveryId(4)), 7,
+            IconPackVersion(recoveryId(18), 2))
+        every { prior.pendingAccountDefault } returns change
+        withContext(Dispatchers.Main) { model.approve(true, prior) }
+        assertFalse(model.state.value.canConfirm)
+        withContext(Dispatchers.Main) { model.isolateDefault(true, prior) }
+        assertTrue(model.state.value.canConfirm)
+
+        val fresh = evidence(prior.stage, prior.differences)
+        every { fresh.pendingAccountDefault } returns change
+        coEvery { actions.resume(prior.stage) } returns ReplicaRecoveryContinuation.Confirmation(fresh)
+        act(model) { model.resume() }
+        assertSame(fresh, model.state.value.evidence)
+        withContext(Dispatchers.Main) {
+            model.approve(true, fresh)
+            model.isolateDefault(true, prior)
+            model.confirm(prior)
+        }
+        assertFalse(model.state.value.canConfirm)
+        assertNull(model.state.value.isolateDefault)
+        withContext(Dispatchers.Main) { model.isolateDefault(true, fresh) }
+        assertTrue(model.state.value.canConfirm)
+        withContext(Dispatchers.Main) { model.isolateDefault(false, fresh) }
+        assertFalse(model.state.value.canConfirm)
     }
 
     @Test fun coldStageInspectionCannotPreviewPrepareAuthenticateCommitOrResumeAutomatically() = runBlocking<Unit> {

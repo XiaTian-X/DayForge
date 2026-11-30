@@ -143,7 +143,8 @@ internal fun IconLibraryContent(
                     catalog.accountDefault !in catalog.readyVersions) Text(stringResource(R.string.icon_library_default_waiting))
                 if (!catalog.followingAccount) TextButton(onClick = onFollowAccount, enabled = enabled,
                     modifier = Modifier.testTag("icon-library-follow")) { Text(stringResource(R.string.icon_library_follow)) }
-                if (catalog.canSetAccountDefault && (catalog.accountDefault != null || catalog.defaultPublishConflict))
+                if (catalog.canSetAccountDefault && (catalog.defaultVersion == 0L ||
+                    catalog.accountDefault != null || catalog.defaultPublishConflict))
                     TextButton(onClick = { onAccountDefault(null) }, enabled = enabled && !catalog.defaultPublishPending,
                         modifier = Modifier.testTag("icon-library-clear-default")) { Text(stringResource(R.string.icon_library_clear_default)) }
             }

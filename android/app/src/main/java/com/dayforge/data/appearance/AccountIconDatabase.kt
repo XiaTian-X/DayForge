@@ -140,6 +140,7 @@ internal abstract class AccountIconDatabase : RoomDatabase() {
 
     companion object {
         const val NAME = "account_icon_database"
+        internal const val PREFERENCE_TABLE_SQL = "CREATE TABLE `icon_pack_preferences` (`accountId` TEXT NOT NULL, `serverInstanceId` TEXT NOT NULL, `syncEpoch` TEXT NOT NULL, `contents` TEXT NOT NULL, PRIMARY KEY(`accountId`, `serverInstanceId`, `syncEpoch`))"
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // Room publishes the new identity after migration; prove the original baseline first.
@@ -234,7 +235,7 @@ internal abstract class AccountIconDatabase : RoomDatabase() {
                 db.query("SELECT 1 FROM sqlite_master WHERE name = 'icon_pack_preferences' COLLATE NOCASE").use {
                     check(!it.moveToFirst()) { "ICON_PREFERENCE_SCHEMA_COLLISION" }
                 }
-                db.execSQL("CREATE TABLE `icon_pack_preferences` (`accountId` TEXT NOT NULL, `serverInstanceId` TEXT NOT NULL, `syncEpoch` TEXT NOT NULL, `contents` TEXT NOT NULL, PRIMARY KEY(`accountId`, `serverInstanceId`, `syncEpoch`))")
+                db.execSQL(PREFERENCE_TABLE_SQL)
             }
         }
         fun open(context: Context): AccountIconDatabase =

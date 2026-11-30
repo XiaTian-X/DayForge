@@ -21,7 +21,7 @@ internal interface ReplicaRecoveryActions {
     suspend fun preview(): ReplicaDifferencePreview
     suspend fun prepare(preview: ReplicaDifferencePreview): ReplicaSwitchStage
     suspend fun confirmation(stage: ReplicaSwitchStage): ReplicaRecoveryConfirmationEvidence
-    suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence): ReplicaCompletionOutcome
+    suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence, isolateDefault: ReplicaDefaultIsolationConsent? = null): ReplicaCompletionOutcome
     suspend fun resume(stage: ReplicaSwitchStage): ReplicaRecoveryContinuation
     suspend fun cancel(stage: ReplicaSwitchStage): ReplicaSwitchStage
 }
@@ -47,7 +47,7 @@ internal class ReplicaRecoveryService @Inject constructor(private val repository
     override suspend fun preview() = repository.preview()
     override suspend fun prepare(preview: ReplicaDifferencePreview) = repository.prepare(preview)
     override suspend fun confirmation(stage: ReplicaSwitchStage) = repository.confirmation(stage)
-    override suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence) = repository.confirm(evidence)
+    override suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence, isolateDefault: ReplicaDefaultIsolationConsent?) = repository.confirm(evidence, isolateDefault)
     override suspend fun resume(stage: ReplicaSwitchStage) = repository.resume(stage)
     override suspend fun cancel(stage: ReplicaSwitchStage) = repository.cancel(stage)
 }

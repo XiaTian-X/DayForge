@@ -1157,10 +1157,10 @@
     <string name="icon_library_account_default">账户默认</string>
     <string name="icon_library_select_default">使用并设为账户默认</string>
     <string name="icon_library_default_pending">账户默认设置待同步。</string>
-    <string name="icon_library_default_conflict">账户默认设置已变化，请重新选择要保留的设置。</string>
+    <string name="icon_library_default_conflict">请核对账户默认设置，选择要使用的图标包。</string>
     <string name="icon_library_default_waiting">正在等待账户默认图标包的文件同步。</string>
     <string name="icon_library_follow">跟随账户默认</string>
-    <string name="icon_library_clear_default">清除账户默认并使用内置图标</string>
+    <string name="icon_library_clear_default">将内置图标设为账户默认</string>
     <string name="icon_library_preview">预览</string>
     <string name="icon_library_select">仅此设备使用</string>
     <string name="icon_library_image_failed">图像不可用</string>
@@ -1261,6 +1261,9 @@
     <string name="replica_recovery_prepare">保存旧副本并冻结</string>
     <string name="replica_recovery_resume">重新核验并继续一次</string>
     <string name="replica_recovery_confirm">确认切换副本</string>
+    <string name="replica_recovery_pending_pack_version">%1$s（修订 %2$d）</string>
+    <string name="replica_recovery_pending_pack_builtin">内置图标</string>
+    <string name="replica_recovery_pending_pack_consent">旧副本上的请求将账户默认设为%1$s，预期版本为 %2$d，提交结果未知。我同意将原请求保留在私有归档，新副本只继承本机选包，不重发此请求。</string>
     <string name="replica_recovery_consent">我已查看新增、改变及缺失的数据，同意将活动副本替换为已核验的服务器数据。旧档案保留在私有空间，不能用于重发旧工作。</string>
     <string name="replica_recovery_cancel">旧数据仍活动时取消</string>
     <string name="replica_recovery_cancel_hint">必须通过实际本地状态证明旧副本仍活动。新数据已提交时会拒绝取消，只能向前继续恢复。旧档案不会删除。</string>

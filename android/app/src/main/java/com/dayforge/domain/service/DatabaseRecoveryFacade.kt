@@ -72,8 +72,8 @@ internal class DatabaseRecoveryFacade @Inject constructor(
     override suspend fun confirmation(stage: ReplicaSwitchStage) = host.withGraph(DatabaseRuntimeHost.Work.CONTROL) {
         it.replicaRecoveryService.confirmation(stage)
     }
-    override suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence) = host.withGraph(DatabaseRuntimeHost.Work.CONTROL) {
-        it.replicaRecoveryService.confirm(evidence)
+    override suspend fun confirm(evidence: ReplicaRecoveryConfirmationEvidence, isolateDefault: ReplicaDefaultIsolationConsent?) = host.withGraph(DatabaseRuntimeHost.Work.CONTROL) {
+        it.replicaRecoveryService.confirm(evidence, isolateDefault)
     }
     override suspend fun resume(stage: ReplicaSwitchStage) = host.withGraph(DatabaseRuntimeHost.Work.CONTROL) {
         it.replicaRecoveryService.resume(stage)

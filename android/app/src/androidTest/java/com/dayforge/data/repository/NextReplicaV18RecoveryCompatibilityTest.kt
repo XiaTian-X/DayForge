@@ -353,7 +353,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
             val manifest = JsonObject(input.manifest + ("business_hash" to JsonPrimitive(legacy.storage.hash)))
             val old = ReplicaArchiveInput(input.business, legacy.storage, input.icons, input.iconFiles, input.themes,
                 input.uses, input.missingAssets, manifest)
-            assertTrue(NextReplicaSourceClosure.matchesArchiveInput(input, old.hash, legacy.storage.hash))
+            assertTrue(NextReplicaSourceClosure.matchesArchiveInput(input, old.hash, legacy.storage.hash, old.icons.hash))
             ReplicaPrivateArchiveStore(directory).create(old, borrowed) {
                 check(tokens.isCurrentSyncAuthority(legacy.stage.original))
             }
