@@ -490,12 +490,32 @@ class CountButtonCommandPhysicalTest {
         compose.onNodeWithText(context.getString(R.string.action_check_in)).assertIsEnabled().performTouchInput { click(center) }
         withTimeout(45_000) { readFault.failedCommand.await() }
         withTimeout(45_000) { counts.busyHabitIds.first { habit.id !in it } }
+        val originalRows = originalBusinessRows()
+        val parent = requireNotNull(habit.parentHabitId)
+        val parentAction = context.getString(R.string.companion_review_child, habit.name)
         compose.onNodeWithContentDescription(context.getString(R.string.content_description_collapse)).performClick()
+        // The persisted preference reaches the screen asynchronously, then the child animates out.
+        withTimeout(15_000) { requireNotNull(nested).expandedParentUuids.first { parent !in it } }
+        compose.waitUntil(15_000) {
+            compose.onAllNodesWithText(habit.name).fetchSemanticsNodes().isEmpty() &&
+                compose.onAllNodesWithText(parentAction).fetchSemanticsNodes().size == 1
+        }
         compose.onNodeWithText(habit.name).assertDoesNotExist()
+        compose.onNodeWithText(parentAction).assertIsDisplayed().performClick()
+        val originalSelection = compose.runOnIdle {
+            requireNotNull(inspected).also {
+                assertEquals(DatabaseObjectSelection.Kind.HABIT, it.kind)
+                assertEquals(habit.id, it.id)
+                assertEquals(habit.uuid, it.uuid)
+                assertTrue(it.publication.belongsTo(epochs.host) && it.publication.isCurrentInMemory())
+                inspected = null
+            }
+        }
         compose.onNodeWithText(context.getString(R.string.companion_problems, 1)).performClick()
         val item = "${habit.name} · ${context.getString(R.string.companion_refresh)} · ${context.getString(R.string.companion_inspect)}"
         compose.onNodeWithText(item).assertIsDisplayed().performClick()
-        compose.runOnIdle { assertEquals(habit.uuid, inspected?.uuid) }
+        compose.runOnIdle { assertSame(originalSelection, inspected) }
+        assertEquals(originalRows, originalBusinessRows())
         assertNative(1, 1)
     }
 
