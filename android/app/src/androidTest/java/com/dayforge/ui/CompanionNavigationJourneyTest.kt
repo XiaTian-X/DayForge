@@ -29,10 +29,17 @@ import com.dayforge.MainActivity
 import com.dayforge.R
 import com.dayforge.data.companion.*
 import com.dayforge.data.local.*
+import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.MetricEntity
 import com.dayforge.data.local.entity.TimeLogEntity
 import com.dayforge.data.model.*
 import com.dayforge.data.repository.CheckHouseholdNativeTrace
+import com.dayforge.data.repository.CountCommandRecords
+import com.dayforge.data.repository.CountCommandOutcome
+import com.dayforge.data.repository.CountCommandStore
+import com.dayforge.data.repository.CountCommandInputs
+import com.dayforge.data.repository.NextRequestSql
+import com.dayforge.data.repository.NextStructureMapper
 import com.dayforge.data.repository.NEXT_OPERATION
 import com.dayforge.data.repository.NEXT_TIMER
 import com.dayforge.domain.model.IconReference
@@ -98,6 +105,7 @@ class CompanionNavigationJourneyTest {
     private var timerId = 0L
     private lateinit var timerHabitUuid: String
     private var countId = 0L
+    private lateinit var originalCountPlan: JsonObject
     private var checkId = 0L
     private var metricId = 0L
     private val timerName = "Journey study"
@@ -151,6 +159,12 @@ class CompanionNavigationJourneyTest {
             assertNull(timerHabit.targetCycles)
             timerHabitUuid = timerHabit.uuid
             countId = habit(countName, HabitType.COUNTING, 3, true)
+            val counter = requireNotNull(graph.habitDao.getHabitById(countId))
+            assertTrue(counter.isCountdown)
+            assertNull(counter.targetCycles)
+            assertEquals(3, counter.targetValue)
+            originalCountPlan = NextStructureMapper.writePlan(counter)
+            assertTrue(graph.habitMetricLinkDao.getLinksByHabitSync(countId).isEmpty())
             assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
             assertEquals(0, graph.metricLogDao.countAll())
         }
@@ -313,6 +327,91 @@ class CompanionNavigationJourneyTest {
             put("original_id", id); put("request_id", request); put("native_sequence", end.sequence)
             put("actual_sqlite_end_returned_ns", end.endAt); put("elapsed_from_down_ns", end.endAt - down)
         }
+    }
+
+    private suspend fun proveCountClosure(counted: CompletionEntity) = epochs.current { graph ->
+        val db = graph.database
+        val habitUuid = requireNotNull(counted.habitUuid)
+        val source = db.withTransaction {
+            val counter = requireNotNull(graph.habitDao.getHabitById(countId))
+            assertEquals(habitUuid, counter.uuid)
+            assertEquals(originalCountPlan, NextStructureMapper.writePlan(counter))
+            assertTrue(graph.habitMetricLinkDao.getLinksByHabitSync(countId).isEmpty())
+            val linked = graph.habitMetricLinkDao.getLinkedMetricSnapshots(checkId).filter { it.promptOnComplete }
+            assertEquals(listOf(metricId), linked.map { it.metricId })
+            db.openHelper.writableDatabase.query("SELECT i.intentJson FROM count_command_results r " +
+                "JOIN count_command_intents i ON i.commandId=r.commandId WHERE r.factUuid=?", arrayOf(counted.uuid)).use { c ->
+                assertTrue(c.moveToFirst())
+                val bytes = c.getString(0).toByteArray(Charsets.UTF_8)
+                CountCommandRecords.Intent.decode(bytes, bytes.size) {}.also { assertFalse(c.moveToNext()) }
+            }
+        }
+        assertFalse(preferences.getNeverAskAgain(access.session, habitUuid).first())
+        assertEquals(CountCommandRecords.Action.COUNT_ADD, source.action)
+        assertEquals(CountCommandRecords.Capture.EXECUTION_INPUT, source.capture)
+        val device = requireNotNull(epochs.tokens.localCoreWriteAccess()).capturedDeviceId
+        val expectedNamespace = CountCommandInputs.locator(db, access.session, device)
+        assertEquals(expectedNamespace, source.namespace)
+        assertEquals(access.session.authentication.generation, source.body().getValue("original_auth_generation").jsonPrimitive.content)
+        val input = source.body().getValue("input").jsonObject
+        assertEquals(habitUuid, input.getValue("habit_uuid").jsonPrimitive.content)
+        assertEquals(countId, input.getValue("habit_id").jsonPrimitive.long)
+        assertEquals(counted.uuid, input.getValue("reserved_fact_uuid").jsonPrimitive.content)
+        assertEquals(counted.value, input.getValue("quantity").jsonPrimitive.int)
+        assertEquals(originalCountPlan, input.getValue("plan"))
+        assertEquals(JsonNull, input.getValue("widget_claim"))
+
+        // Resolve the original catalog member under its current dataset and authenticate its complete
+        // immutable outcome, native fact, original outbox and origin. This does not deliver or resume it.
+        val reference = CountCommandStore.Reference(source.commandId, source.inputHash, expectedNamespace.hash, expectedNamespace.dataset)
+        val located = CountCommandStore(db, epochs.tokens, epochs.sessions).resolve(reference)
+        assertEquals(CountCommandStore.LocationScope.CURRENT, located.scope)
+        val actual = located.historical
+        val outcome = requireNotNull(actual.outcome)
+        val status = actual.status
+        val operation = graph.syncOutboxDao.getAll().single { it.entityUuid == counted.uuid }
+        val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, operation.operationId))
+        val stages = native.countStatusEnds.map { end ->
+            val bytes = end.stateJson.toByteArray(Charsets.UTF_8)
+            end to CountCommandRecords.Status.decode(bytes, bytes.size) {}
+        }
+        timings["count_receipt"] = buildJsonObject {
+            put("command_id", source.commandId); put("input_hash", source.inputHash)
+            put("namespace_hash", expectedNamespace.hash); put("dataset_id", expectedNamespace.dataset)
+            put("habit_uuid", habitUuid); put("fact_uuid", counted.uuid); put("request_id", origin.requestId)
+            put("outcome", outcome.kind.name); put("follow_up", outcome.followUp.name)
+            put("delivery", status.delivery.name); put("persisted_reason", status.reason?.let(::JsonPrimitive) ?: JsonNull)
+            put("linked_count_metrics", 0); put("never_ask", false)
+            put("native_status_ends", JsonArray(stages.map { (end, state) -> buildJsonObject {
+                put("sequence", end.sequence); put("ended_ns", end.endAt); put("revision", state.revision)
+                put("execution", state.execution.name); put("delivery", state.delivery.name)
+            } }))
+        }
+        assertEquals(CountCommandOutcome.Kind.APPLIED, outcome.kind)
+        assertEquals(CountCommandOutcome.FollowUp.RECHECK_ORIGINAL_RULES, outcome.followUp)
+        assertEquals(counted.uuid, outcome.primaryFactUuid)
+        assertEquals(listOf(CountCommandOutcome.Effect(CountCommandOutcome.FactKind.COUNT_ADD, counted.uuid, habitUuid, null)), outcome.effects)
+        assertEquals(origin.requestId, outcome.primaryRequestId)
+        assertEquals(operation.id, origin.queueId)
+        assertEquals(NextRequestSql.sourceHash(operation), origin.sourceHash)
+        val recordedOrigin = outcome.origins.single()
+        assertEquals(origin.requestId, recordedOrigin.requestId)
+        assertEquals(operation.operationId, recordedOrigin.operationId)
+        assertEquals(counted.uuid, recordedOrigin.entityUuid)
+        assertEquals(NextRequestSql.immutableOriginHash(origin), recordedOrigin.immutableOriginHash)
+
+        assertEquals(listOf(1L, 2L, 3L), stages.map { it.second.revision })
+        assertEquals(listOf("PREPARED/PENDING_RESOLUTION", "APPLIED/FOLLOW_UP_PENDING", "APPLIED/CLOSED"),
+            stages.map { (_, s) -> "${s.execution}/${s.delivery}" })
+        assertTrue(stages.all { (_, s) -> s.commandId == reference.commandId && s.inputHash == reference.inputHash &&
+            s.child == null && s.parent == null && s.reason == null })
+        assertTrue(stages.zipWithNext().all { (a, b) -> a.first.sequence < b.first.sequence && a.first.endAt < b.first.endAt })
+        assertEquals(listOf(false, true, false), stages.map { it.first.wroteBusinessRows })
+        val business = native.ends.single { it.kind == CheckHouseholdNativeTrace.Kind.COUNT && counted.uuid in it.factUuids }
+        assertEquals(stages[1].first.sequence, business.sequence)
+        assertEquals(listOf(operation.operationId), business.originRequests)
+        assertEquals(stages.last().second, status)
+        assertFalse(status.pending)
     }
 
     private suspend fun assertImportedCharacter() {
@@ -482,6 +581,7 @@ class CompanionNavigationJourneyTest {
         assertTrue(done.durationSeconds >= 60)
         assertCompletedTimerCard()
         observed("timer_stop", "completed_card")
+        screenshot("home_stopped")
         epochs.current { graph -> graph.database.withTransaction {
             val facts = graph.completionDao.getAllCompletionsOnce()
             assertEquals(setOf(counted.uuid, checked.uuid), facts.map { it.uuid }.toSet()); assertEquals(2, facts.size)
@@ -490,10 +590,19 @@ class CompanionNavigationJourneyTest {
             assertEquals(listOf(observation), graph.metricLogDao.getAllLogsForMetric(metricId))
             for (fact in listOf(counted.uuid, checked.uuid, observation.uuid)) {
                 val operation = graph.syncOutboxDao.getAll().single { it.entityUuid == fact }
-                assertNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, operation.operationId))
+                val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, operation.operationId))
+                assertEquals(account, origin.accountId); assertEquals(operation.id, origin.queueId)
                 when (fact) {
                     counted.uuid -> proveEnd("home_count_control", CheckHouseholdNativeTrace.Kind.COUNT, fact, operation.operationId)
                     checked.uuid -> proveEnd("nested_check_control", CheckHouseholdNativeTrace.Kind.CHECK, fact, operation.operationId)
+                    observation.uuid -> {
+                        val committed = native.ends.single { it.kind == CheckHouseholdNativeTrace.Kind.METRICS && it.metricUuids == listOf(fact) }
+                        assertEquals(listOf(operation.operationId), committed.originRequests)
+                        timings["metric_commit"] = buildJsonObject {
+                            put("observation_uuid", fact); put("request_id", operation.operationId)
+                            put("native_sequence", committed.sequence); put("actual_sqlite_end_returned_ns", committed.endAt)
+                        }
+                    }
                 }
             }
             val commands = graph.timeLogDao.getPendingTimerCommands().filter { it.sessionUuid == started.uuid }
@@ -501,25 +610,27 @@ class CompanionNavigationJourneyTest {
             commands.forEach { assertNotNull(graph.database.nextRequestDao().origin(NEXT_TIMER, it.commandId)) }
             proveEnd("timer_start", CheckHouseholdNativeTrace.Kind.TIMER, commands.first().commandId, commands.first().commandId)
             proveEnd("timer_stop", CheckHouseholdNativeTrace.Kind.TIMER, commands.last().commandId, commands.last().commandId)
-            graph.database.openHelper.writableDatabase.query("SELECT r.commandId,s.execution,s.delivery " +
-                "FROM count_command_results r JOIN count_command_status s ON s.commandId=r.commandId WHERE r.factUuid=?",
-                arrayOf(counted.uuid)).use { cursor ->
-                assertTrue(cursor.moveToFirst())
-                assertEquals("APPLIED", cursor.getString(1)); assertEquals("DELIVERED", cursor.getString(2))
-                timings["count_receipt"] = buildJsonObject {
-                    put("command_id", cursor.getString(0)); put("fact_uuid", counted.uuid); put("delivery", cursor.getString(2))
-                }
-                assertFalse(cursor.moveToNext())
-            }
             val receipt = requireNotNull(graph.database.timerMetricStopDao().get(started.uuid))
+            val allocated = graph.timeLogDao.getDayAllocations(started.uuid).sumOf { it.durationMillis }
+            val activeTimer = graph.timeLogDao.getActiveTimeLog()
+            timings["timer_receipt"] = buildJsonObject {
+                put("session_uuid", receipt.sessionUuid); put("habit_uuid", receipt.habitUuid)
+                put("stop_command_id", receipt.stopCommandId); put("stop_sequence", receipt.stopSequence)
+                put("origin", receipt.origin); put("goal_stage", receipt.goalStage); put("metric_stage", receipt.metricStage)
+                put("duration_seconds", done.durationSeconds); put("active_millis", done.timerActiveElapsedMillis)
+                put("allocated_millis", allocated); put("active_timer_remaining", activeTimer != null)
+            }
             assertEquals(commands.last().commandId, receipt.stopCommandId)
             assertEquals(commands.last().sequence, receipt.stopSequence)
-            assertEquals("SCREEN", receipt.origin); assertEquals("inactive", receipt.metricStage)
-            assertEquals(done.timerActiveElapsedMillis, graph.timeLogDao.getDayAllocations(started.uuid).sumOf { it.durationMillis })
-            assertNull(graph.timeLogDao.getActiveTimeLog())
+            assertEquals(started.uuid, receipt.sessionUuid); assertEquals(timerHabitUuid, receipt.habitUuid)
+            assertEquals(account, receipt.accountId); assertEquals(done.endTime, receipt.stoppedAt)
+            assertEquals("SCREEN", receipt.origin); assertEquals("none", receipt.goalStage)
+            assertEquals("inactive", receipt.metricStage); assertNull(receipt.submission)
+            assertEquals(done.timerActiveElapsedMillis, allocated)
+            assertNull(activeTimer)
         } }
+        proveCountClosure(counted)
         assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
-        screenshot("home_stopped")
         complete = true
     }
 

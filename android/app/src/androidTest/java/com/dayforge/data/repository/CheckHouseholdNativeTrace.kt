@@ -20,6 +20,7 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
         val beginAt: Long, val acquiredAt: Long, val endAt: Long,
         val factUuids: List<String>, val metricUuids: List<String>,
         val originRequests: List<String>, val acceptedRequests: List<String>, val timerCommands: List<String>)
+    data class CountStatusEnd(val sequence: Long, val endAt: Long, val stateJson: String, val wroteBusinessRows: Boolean)
     private class Tx(val sequence: Long, val native: SupportSQLiteDatabase, val beginAt: Long) {
         var acquiredAt = 0L
         val successful = arrayListOf(false)
@@ -27,12 +28,14 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
         val factUuids = arrayListOf<String>(); val metricUuids = arrayListOf<String>()
         val originRequests = arrayListOf<String>(); val acceptedRequests = arrayListOf<String>()
         val timerCommands = arrayListOf<String>()
+        val countStates = arrayListOf<String>()
         var forbiddenCommands = 0
     }
     private val sequence = AtomicLong()
     private val current = ThreadLocal<Tx?>()
     @Volatile private var armed = false
     val ends = CopyOnWriteArrayList<End>()
+    val countStatusEnds = CopyOnWriteArrayList<CountStatusEnd>()
     val observationFailures = CopyOnWriteArrayList<String>()
 
     fun arm() { check(!armed && ends.isEmpty()); armed = true }
@@ -79,7 +82,30 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
             "count_command_intents", "count_command_results" -> tx.forbiddenCommands++
         }
     }
+    /** CountCommandNativeRows writes a complete status image with bound execSQL. Keep the original
+     * bound value only after that call succeeds. Decode it off the measured path in the journey. */
+    private fun observeCountStatus(sql: String, args: Array<out Any?>) {
+        if (!observeCompanionJourney || !armed) return
+        val tx = current.get() ?: return
+        val columns = when {
+            sql.startsWith("insert into count_command_status ") -> sql.substringAfter('(').substringBefore(')')
+            sql.startsWith("update count_command_status set ") -> sql.substringAfter(" set ").substringBefore(" where ")
+            else -> return
+        }
+        val bindings = columns.split(',').map { it.trim().substringBefore('=') }
+        val body = args.getOrNull(bindings.indexOf("statejson")) as? String
+        if (body == null || body.length > 4_096 || tx.countStates.size >= 8) failure("count_status_binding")
+        else tx.countStates += body
+    }
     private fun completed(tx: Tx, endAt: Long) {
+        if (tx.countStates.isNotEmpty()) {
+            val business = tx.factUuids.isNotEmpty() || tx.metricUuids.isNotEmpty() || tx.timerCommands.isNotEmpty() ||
+                tx.originRequests.isNotEmpty() || tx.acceptedRequests.isNotEmpty()
+            tx.countStates.forEach { state ->
+                if (countStatusEnds.size < 16) countStatusEnds.add(CountStatusEnd(tx.sequence, endAt, state, business))
+                else failure("count_status_capacity")
+            }
+        }
         if (!observeCompanionJourney && tx.forbiddenCommands != 0) failure("CHECK_borrowed_typed_command")
         val kind = when {
             observeCompanionJourney && tx.timerCommands.size == 1 && tx.originRequests == tx.timerCommands &&
@@ -146,6 +172,7 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
                             val text = sql.trim().lowercase(Locale.ROOT).replace("`", "").replace("\"", "")
                             val table = INSERT.find(text)?.groupValues?.get(1)
                             val index = table?.let { identityPosition(sql, it) }
+                            observeCountStatus(text, bindArgs)
                             executed(sql, index?.let { bindArgs.getOrNull(it - 1) })
                         }
                     }
