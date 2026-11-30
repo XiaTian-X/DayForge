@@ -357,6 +357,10 @@ class CompanionCountComparisonTest {
         var firstBubble: CountJourneyWindows.Snapshot? = null
         val busyAt = mutableMapOf<String, Long>()
         val savedAt = mutableMapOf<String, Long>()
+        val localReceiptAt = mutableMapOf<String, Long>()
+        val receiptTags = habits.associateBy { "companion-count-local-${it.uuid}" }
+        val localReceipt = app.getString(R.string.companion_count_saved_reading)
+        val allowsLocalReceipt = mode == CompanionMode.COMPACT || mode == CompanionMode.FULL
         stage = "two_original_taps"
         val states = async(Dispatchers.Main.immediate) {
             withTimeout(45_000) {
@@ -368,6 +372,18 @@ class CompanionCountComparisonTest {
                     for (habit in habits) when (frame.status(habit)) {
                         processing -> busyAt.putIfAbsent(habit.uuid, now())
                         saved -> savedAt.putIfAbsent(habit.uuid, now())
+                    }
+                    // Inspect the same acquired frame, after the original observations.
+                    // The card must contain the real localized text, as well as its source tag.
+                    for (node in frame.nodes) {
+                        val tag = node.tag ?: continue
+                        val habit = receiptTags[tag] ?: continue
+                        check(allowsLocalReceipt) { "Local receipt appeared in ${arm} mode" }
+                        if (habit.uuid in localReceiptAt || !node.fullyVisible) continue
+                        val named = "${habit.name} · $localReceipt"
+                        if (node.text.any { it == localReceipt || it == named }) {
+                            localReceiptAt[habit.uuid] = now()
+                        }
                     }
                 }
             }
@@ -432,6 +448,9 @@ class CompanionCountComparisonTest {
             val result = savedAt.getValue(habit.uuid)
             val touch = inputs[index].started
             assertTrue(touch <= admitted && admitted < commit && commit <= result)
+            val receiptAt = localReceiptAt[habit.uuid]
+            if (receiptAt != null) assertTrue("Early receipt must follow its own native commit", receiptAt >= commit)
+            val firstSaved = minOf(result, receiptAt ?: result)
             buildJsonObject {
                 put("habit", habit.uuid); put("initial_facts", 4); put("new_facts", 1)
                 put("touch_ns", touch); put("admission_observed_ns", admitted)
@@ -440,6 +459,9 @@ class CompanionCountComparisonTest {
                 put("touch_to_first_observed_feedback_ns", (busyAt[habit.uuid] ?: result) - touch)
                 put("touch_to_commit_ns", commit - touch); put("commit_to_saved_semantics_ns", result - commit)
                 put("touch_to_saved_semantics_ns", result - touch)
+                put("local_receipt_semantics_observed_ns", receiptAt?.let(::JsonPrimitive) ?: JsonNull)
+                put("commit_to_first_saved_feedback_ns", firstSaved - commit)
+                put("touch_to_first_saved_feedback_ns", firstSaved - touch)
             }
         })
         stage = "terminal_oracles_returned"
