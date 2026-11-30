@@ -118,7 +118,8 @@ class MetricDetailScreenTest {
         val expected = "${label(labelRes)}: $lowerText$range kg"
         compose.onNodeWithText(expected).performScrollTo().assertIsDisplayed()
         runBlocking { assertTrue(storage.database.metricLogDao().getAllLogsForMetric(id).isEmpty()) }
-        submitValue()
+        val inputLabel = if (direction == "range") R.string.metric_input_target_range_format else R.string.metric_input_target_format
+        submitValue(expectedTarget = context.getString(inputLabel, "$lowerText$range", "kg"))
         compose.onNodeWithText(expected).performScrollTo().assertIsDisplayed()
         runBlocking {
             val stored = requireNotNull(storage.database.metricDao().getMetricById(id))
@@ -139,8 +140,11 @@ class MetricDetailScreenTest {
     @Test fun rangeTargetIsVisibleBeforeAndAfterFirstRecord() =
         assertTargetBeforeAndAfterRecording("range", R.string.metric_target_range, 70.0)
 
-    private fun submitValue() {
+    private fun submitValue(expectedTarget: String? = null) {
         compose.onNodeWithText(label(R.string.metric_record_value)).performScrollTo().performClick()
+        if (expectedTarget != null) {
+            compose.onNode(hasText(expectedTarget) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        }
         compose.onNodeWithText(label(R.string.metric_input_enter_value)).performTextInput("12.5")
         compose.onNodeWithText(label(R.string.metric_input_note_optional)).performTextInput("device entry")
         compose.onNode(hasText(label(R.string.metric_record_value)) and hasAnyAncestor(isDialog()) and hasClickAction()).performClick()
@@ -183,6 +187,30 @@ class MetricDetailScreenTest {
             assertNull(storage.database.metricDao().getMetricById(id))
             assertTrue(storage.database.metricLogDao().getAllLogsForMetric(id).isEmpty())
             assertTrue(storage.database.syncOutboxDao().getAll().any { it.recordType == "metric" && it.action == "delete" })
+        }
+    }
+
+    @Test fun repeatedDeleteAndRecordCallbacksCreateOnlyOneBusinessOperation() {
+        val id = showMetric()
+        compose.runOnIdle {
+            val model = requireNotNull(viewModel)
+            model.toggleValueInput()
+            repeat(20) { model.recordValue(12.5, "single submission") }
+            assertTrue(model.uiState.value.isRecording)
+        }
+        compose.waitUntil(5_000) { viewModel?.uiState?.value?.isRecording == false }
+        runBlocking { assertEquals(1, storage.database.metricLogDao().getAllLogsForMetric(id).size) }
+        compose.runOnIdle {
+            val model = requireNotNull(viewModel)
+            repeat(20) { model.deleteMetric() }
+            assertTrue(model.uiState.value.isMutating)
+        }
+        compose.waitUntil(5_000) { deleted == 1 }
+        runBlocking {
+            assertNull(storage.database.metricDao().getMetricById(id))
+            assertEquals(1, storage.database.syncOutboxDao().getAll().count {
+                it.recordType == "metric" && it.action == "delete"
+            })
         }
     }
 

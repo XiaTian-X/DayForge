@@ -356,7 +356,7 @@ def serve(directory: Path) -> None:
         stopping = True
 
     # Owned CLI lifetime, including the gap after serve() returns. Restoring
-    # defaults here lets a delayed wrapper relay interrupt successful teardown.
+    # defaults here lets a delayed signal interrupt successful teardown.
     for kind in (signal.SIGTERM, signal.SIGINT):
         signal.signal(kind, request_stop)
     with recovery_servers(directory) as ready:

@@ -297,31 +297,54 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun deleteAckFailuresRollbackShadowReceiptAndQueueIncludingFinalCommit() = runBlocking<Unit> {
+        val native = NextCoreRequestNativeFault()
+        native.installOnNextOpen()
+        storage.isolatedBuilder = { context ->
+            com.dayforge.data.local.HabitDatabaseProvider.build(context, storage.queryCallback, nativeFactory = native)
+        }
+        storage.reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
         val seed = editMetric("Published"); val (store, delivered) = success(seed)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivered))
-        val old = db.syncOutboxDao().getState("metric", metric.uuid)!!
+        val seedReceipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, seed.operationId))
+        val old = requireNotNull(db.syncOutboxDao().getState("metric", metric.uuid))
         val row = remove("metric", metric.uuid)
         val (http, _) = channel { tombstone(it, Json.parseToJsonElement(old.payloadJson!!).jsonObject) }
-        val delivery = sender(http).sendOperation(access(), row.operationId)!!
-        val sql = db.openHelper.writableDatabase
-        for (fault in listOf("BEFORE INSERT ON next_acceptances BEGIN SELECT RAISE(ABORT,'receipt'); END",
-            "BEFORE INSERT ON next_acceptances BEGIN SELECT RAISE(IGNORE); END",
-            "AFTER DELETE ON sync_outbox BEGIN UPDATE next_acceptances SET resultHash='broken' WHERE requestId='${row.operationId}'; END")) {
-            sql.execSQL("CREATE TRIGGER ordinary_fault $fault")
-            assertNotNull(rejected { sender(http).acceptOperation(delivery) })
-            sql.execSQL("DROP TRIGGER ordinary_fault")
-            assertUnaccepted(row); assertEquals(old, db.syncOutboxDao().getState("metric", metric.uuid))
+        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val frozenWire = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
+        val requests = servers.sumOf { it.requests.size }
+        val target = NextCoreRequestNativeFault.Targets(requestId = row.operationId, queueId = row.id)
+        suspend fun assertRolledBack() {
+            assertUnaccepted(row)
+            assertEquals(old, db.syncOutboxDao().getState("metric", metric.uuid))
+            assertEquals(seedReceipt, db.nextRequestDao().acceptance(NEXT_OPERATION, seed.operationId))
+            assertArrayEquals(frozenWire, transmission(NEXT_OPERATION, row.operationId).wireBytes)
+            assertEquals(requests, servers.sumOf { it.requests.size })
         }
-        sql.execSQL("CREATE TABLE ordinary_commit_parent(id INTEGER PRIMARY KEY)")
-        sql.execSQL("CREATE TABLE ordinary_commit_child(id INTEGER REFERENCES ordinary_commit_parent(id) DEFERRABLE INITIALLY DEFERRED)")
-        sql.execSQL("CREATE TRIGGER ordinary_commit AFTER INSERT ON next_acceptances BEGIN INSERT INTO ordinary_commit_child VALUES(1); END")
-        assertNotNull(rejected { sender(http).acceptOperation(delivery) })
+        for (fault in listOf(NextCoreRequestNativeFault.Kind.RECEIPT_ABORT,
+            NextCoreRequestNativeFault.Kind.RECEIPT_IGNORE, NextCoreRequestNativeFault.Kind.QUEUE_RECEIPT_HASH)) {
+            native.arm(fault, target)
+            native.requireTriggered(rejected { sender(http).acceptOperation(delivery) })
+            native.requireWarmRollback()
+            assertRolledBack()
+        }
+        native.arm(NextCoreRequestNativeFault.Kind.ACCEPTANCE_END, target)
+        val failure = rejected { sender(http).acceptOperation(delivery) }
+        native.requireTriggered(failure)
+        assertTrue(failure is android.database.sqlite.SQLiteConstraintException)
         storage.reopen()
-        assertUnaccepted(row); assertEquals(old, db.syncOutboxDao().getState("metric", metric.uuid)); assertEquals(0, count("ordinary_commit_child"))
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER ordinary_commit")
+        assertTrue(db.openHelper.writableDatabase.isOpen)
+        native.requireColdFaultAbsent()
+        assertRolledBack()
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
-        storage.reopen(); assertTrue(db.syncOutboxDao().getState("metric", metric.uuid)!!.deleted)
+        storage.reopen()
+        assertTrue(requireNotNull(db.syncOutboxDao().getState("metric", metric.uuid)).deleted)
         assertNull(db.metricDao().getMetricByUuid(metric.uuid))
+        assertNull(db.syncOutboxDao().getById(row.id))
+        assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
+        assertEquals(seedReceipt, db.nextRequestDao().acceptance(NEXT_OPERATION, seed.operationId))
+        assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), row.operationId))
+        assertEquals(requests, servers.sumOf { it.requests.size })
     }
 
     @Test fun staleAccountAndCancelledDeleteAcceptanceLeaveOriginalWorkIntact() = runBlocking<Unit> {

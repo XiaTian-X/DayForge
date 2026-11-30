@@ -113,7 +113,7 @@ class ReplicaRecoveryEntryTest : NextCoreRequestFixture() {
             .also { presentation = it }
         withTimeout(10_000) { gate.state.first { it is ReplicaPresentationState.Open } }
         compose.setContent {
-            ReplicaRecoveryRoot(gate, model) { LoginScreen(login, onLoginSuccess = { fail("Entry must not login") }) }
+            ReplicaRecoveryRoot(gate, model) { LoginScreen(login, onLoginSuccess = { error("Entry must not login") }) }
         }
         compose.onNodeWithTag("login-replica-recovery").performScrollTo().performClick()
         withTimeout(10_000) { model.state.first { it.visible && it.checked && !it.busy } }

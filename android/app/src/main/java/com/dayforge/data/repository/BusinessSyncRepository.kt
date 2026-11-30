@@ -7,34 +7,70 @@ import com.dayforge.data.api.EndpointResolver
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.dto.DeviceRegisterRequest
 import com.dayforge.data.api.dto.DeviceResponse
+import com.dayforge.data.local.AuthenticationSession
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.model.SyncProgress
 import com.dayforge.domain.service.AccountSessionCoordinator
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import com.dayforge.data.local.LocalDataSession
 
 internal data class BusinessSyncCompletion(val session: LocalDataSession?, val sequence: Long)
+internal class StaleLoginSyncException : IllegalStateException("SYNC_ACCOUNT_CHANGED")
 
 /** Shared manual/background entry. Server metadata still defaults to v4 until coordinated release. */
 @Singleton
-class BusinessSyncRepository @Inject internal constructor(
+class BusinessSyncRepository private constructor(
+    private val fixed: EpochBusinessSyncRepository?,
+    private val host: com.dayforge.data.local.DatabaseRuntimeHost?,
+    coordination: com.dayforge.data.local.DatabaseSyncCoordination
+) {
+    internal constructor(legacy: IncrementalSyncRepository, endpoints: EndpointResolver, database: HabitDatabase,
+        tokens: TokenManager, sessions: AccountSessionCoordinator, http: NextSyncHttp, next: NextSyncRuntime,
+        coordination: com.dayforge.data.local.DatabaseSyncCoordination = com.dayforge.data.local.DatabaseSyncCoordination()) :
+        this(EpochBusinessSyncRepository(legacy, endpoints, database, tokens, sessions, http, next, coordination), null, coordination)
+    @Inject internal constructor(host: com.dayforge.data.local.DatabaseRuntimeHost,
+        coordination: com.dayforge.data.local.DatabaseSyncCoordination) : this(null, host, coordination)
+    internal val completions = coordination.completed.asStateFlow()
+    private suspend fun <T> operation(block: suspend (EpochBusinessSyncRepository) -> T): T =
+        if (fixed != null) block(fixed) else requireNotNull(host).withGraph { graph ->
+            block(requireNotNull(graph.businessSyncRepository.fixed))
+        }
+    internal fun problemChanges() = fixed?.problemChanges() ?: requireNotNull(host).hints {
+        requireNotNull(it.businessSyncRepository.fixed).problemChanges()
+    }
+    internal suspend fun readProblems() = operation { it.readProblems() }
+    internal suspend fun readRecoveryPreview(root: NextRecoveryKey) = operation { it.readRecoveryPreview(root) }
+    internal suspend fun <T> coordinateReplicaRecovery(block: suspend () -> T): T = operation { it.coordinateReplicaRecovery(block) }
+    internal suspend fun prepareRecoveryConfirmation(preview: NextRecoveryDependencyPreview, selected: Set<NextRecoveryKey>) =
+        operation { it.prepareRecoveryConfirmation(preview, selected) }
+    internal suspend fun confirmRecovery(ticket: NextRecoveryConfirmation) = operation { it.confirmRecovery(ticket) }
+    suspend fun makeCurrentDevicePrimary(): DeviceResponse = operation { it.makeCurrentDevicePrimary() }
+    suspend fun setCurrentDeviceStructuralEditing(enabled: Boolean): DeviceResponse = operation { it.setCurrentDeviceStructuralEditing(enabled) }
+    suspend fun sync(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null): Unit =
+        operation { it.sync(progress, afterSync) }
+    internal suspend fun syncForAuthentication(expected: AuthenticationSession, progress: (SyncProgress) -> Unit): Unit =
+        operation { it.sync(progress, expectedAuthentication = expected) }
+    suspend fun retrySync(progress: (SyncProgress) -> Unit = {}): Unit = operation { it.retrySync(progress) }
+}
+
+/** Original protocol implementation, scoped to one eagerly constructed physical graph. */
+internal class EpochBusinessSyncRepository(
     private val legacy: IncrementalSyncRepository,
     private val endpoints: EndpointResolver,
     private val database: HabitDatabase,
     private val tokens: TokenManager,
     private val sessions: AccountSessionCoordinator,
     private val http: NextSyncHttp,
-    private val next: NextSyncRuntime
+    private val next: NextSyncRuntime,
+    coordination: com.dayforge.data.local.DatabaseSyncCoordination = com.dayforge.data.local.DatabaseSyncCoordination()
 ) {
-    private val mutex = Mutex()
+    private val mutex = coordination.business
     private val replica = ReplicaPresentationRepository(database, tokens, sessions)
-    private val completed = MutableStateFlow(BusinessSyncCompletion(null, 0))
+    private val completed = coordination.completed
     internal val completions = completed.asStateFlow()
     internal fun problemChanges() = next.problemChanges()
     internal suspend fun readProblems() = next.readProblems()
@@ -103,18 +139,21 @@ class BusinessSyncRepository @Inject internal constructor(
         }
     }
 
-    suspend fun sync(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null): Unit =
-        synchronize(progress, afterSync, retryRejected = false)
+    suspend fun sync(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null,
+        expectedAuthentication: AuthenticationSession? = null): Unit =
+        synchronize(progress, afterSync, retryRejected = false, expectedAuthentication = expectedAuthentication)
 
     /** A user retry shares discovery/account capture; v5 always retains original requests and rejection proofs. */
     suspend fun retrySync(progress: (SyncProgress) -> Unit = {}): Unit =
         synchronize(progress, null, retryRejected = true)
 
     private suspend fun synchronize(progress: (SyncProgress) -> Unit, afterSync: (suspend () -> Unit)?,
-        retryRejected: Boolean): Unit = mutex.withLock {
+        retryRejected: Boolean, expectedAuthentication: AuthenticationSession? = null): Unit = mutex.withLock {
         replica.requireOrdinaryAccess()
         val (original, originalCore, originalSync) = sessions.exclusive {
-            Triple(tokens.authenticationSnapshot()?.session, tokens.localCoreWriteAccess(), tokens.localSyncAccess())
+            val authentication = tokens.authenticationSnapshot()?.session
+            if (expectedAuthentication != null && authentication != expectedAuthentication) throw StaleLoginSyncException()
+            Triple(authentication, tokens.localCoreWriteAccess(), tokens.localSyncAccess())
         }
         val identity = endpoints.resolve()
         when (identity?.protocolVersion) {

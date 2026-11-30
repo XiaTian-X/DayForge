@@ -331,7 +331,7 @@ class DashboardViewModelMetricTest {
                 metricId = metricId,
                 date = now - 1_000,
                 value = 71.3,
-                unit = metric.unit
+                unit = "lb"
             )
         )
 
@@ -343,6 +343,8 @@ class DashboardViewModelMetricTest {
         assertFalse(overview.logs.any { it.id == oldLogId })
         assertEquals(71.3, overview.latestValue ?: Double.NaN, 0.0)
         assertEquals(now - 1_000, overview.latestLogDate)
+        assertEquals("lb", overview.latestUnit)
+        assertEquals("kg", overview.metric.unit)
     }
 
     @Test
@@ -369,7 +371,7 @@ class DashboardViewModelMetricTest {
                 metricId = visibleMetricId,
                 date = 2_000L,
                 value = 71.3,
-                unit = visibleMetric.unit
+                unit = ""
             )
         )
 
@@ -377,6 +379,8 @@ class DashboardViewModelMetricTest {
             it[habitId]?.singleOrNull()?.latestValue == 71.3
         }
         assertEquals(71.3, updated.getValue(habitId).single().latestValue ?: Double.NaN, 0.0)
+        assertEquals("", updated.getValue(habitId).single().latestUnit)
+        assertEquals(visibleMetric.unit, updated.getValue(habitId).single().unit)
     }
 
     @Test
