@@ -261,6 +261,12 @@ internal class CountJourneyWindows(private val directory: File, private val insp
         check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
         return WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() && it.isShown }?.let(::snapshot)
     }
+    /** Inspect a specific owned activity even when the other half of a system split has focus. */
+    fun snapshotOf(window: Window): Snapshot? {
+        check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+        check(window.context.applicationInfo.uid == android.os.Process.myUid())
+        return snapshot(window.decorView)
+    }
     private suspend fun current(window: Int): Snapshot? = withContext(Dispatchers.Main.immediate) {
         WindowInspector.getGlobalWindowViews().firstOrNull { System.identityHashCode(it) == window }?.let(::snapshot)
     }
