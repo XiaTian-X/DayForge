@@ -324,14 +324,23 @@ internal fun CompanionProblems() {
     var open by remember(visit) { mutableStateOf(false) }
     Box(Modifier.companionBounds()) {
         TextButton(onClick = { open = true }) { Text(stringResource(R.string.companion_problems, problems.size)) }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            for (entry in problems) {
-                if (entry.canRefresh) DropdownMenuItem(
-                    text = { Text(stringResource(R.string.companion_refresh_progress, entry.name)) },
-                    onClick = { open = false; entry.refresh() })
-                DropdownMenuItem(
-                text = { Text("${entry.name} · ${factText(entry)} · ${stringResource(R.string.companion_inspect)}") },
-                onClick = { open = false; entry.inspect() })
+        // A focusable popup owns a new AndroidComposeView. Keep the originating page's
+        // language, available width and text scale for the named action in that window.
+        val pageContext = LocalContext.current
+        val pageConfig = LocalConfiguration.current
+        val pageDensity = LocalDensity.current
+        val bounds = if (pageConfig.screenWidthDp > 0) Modifier.widthIn(max = pageConfig.screenWidthDp.dp) else Modifier
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = bounds) {
+            CompositionLocalProvider(LocalContext provides pageContext, LocalConfiguration provides pageConfig,
+                LocalDensity provides pageDensity) {
+                for (entry in problems) {
+                    if (entry.canRefresh) DropdownMenuItem(
+                        text = { Text(stringResource(R.string.companion_refresh_progress, entry.name)) },
+                        onClick = { open = false; entry.refresh() })
+                    DropdownMenuItem(
+                        text = { Text("${entry.name} · ${factText(entry)} · ${stringResource(R.string.companion_inspect)}") },
+                        onClick = { open = false; entry.inspect() })
+                }
             }
         }
     }
