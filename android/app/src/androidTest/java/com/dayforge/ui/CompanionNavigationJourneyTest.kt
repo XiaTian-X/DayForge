@@ -1,6 +1,7 @@
 package com.dayforge.ui
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.content.res.Resources
 import android.graphics.Bitmap
@@ -18,9 +19,9 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import androidx.room.withTransaction
-import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
@@ -56,6 +57,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.runners.model.MultipleFailureException
 
 /** One real Activity, navigation stack, foreground timer service and account-owned SQLite database.
  * Widget refresh and network scheduling are isolated so local facts/outbox remain independently inspectable.
@@ -90,7 +92,7 @@ class CompanionNavigationJourneyTest {
     private var ownerDirectory: File? = null
     private var originalPreferences: Pair<Boolean, String>? = null
     private var originalBattery: Boolean? = null
-    private var activity: ActivityScenario<MainActivity>? = null
+    private var activity: MainActivity? = null
     private lateinit var uiResources: Resources
     private var windows: CountJourneyWindows? = null
     private var timerId = 0L
@@ -166,10 +168,13 @@ class CompanionNavigationJourneyTest {
         assertNull(library.catalog(access).selection)
         windows = CountJourneyWindows(output, inspectTags = true)
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
-        activity = ActivityScenario.launch(MainActivity::class.java)
-        requireNotNull(activity).onActivity {
-            uiResources = it.resources
-            requireNotNull(windows).observeInput(it.window) { false }
+        val launcher = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        val owner = instrumentation.startActivitySync(launcher) as MainActivity
+        activity = owner
+        withContext(Dispatchers.Main.immediate) {
+            uiResources = owner.resources
+            requireNotNull(windows).observeInput(owner.window) { false }
         }
         native.arm()
     }
@@ -197,7 +202,11 @@ class CompanionNavigationJourneyTest {
         click(tab)
         waitFor(tab and isSelected()).assertIsDisplayed()
     }
-    private fun back() = requireNotNull(activity).onActivity { it.onBackPressedDispatcher.onBackPressed() }
+    private fun back() = instrumentation.runOnMainSync {
+        val owner = requireNotNull(activity)
+        assertEquals(Lifecycle.State.RESUMED, owner.lifecycle.currentState)
+        owner.onBackPressedDispatcher.onBackPressed()
+    }
     private fun row(name: String) {
         waitFor(hasScrollToIndexAction()).performScrollToNode(hasText(name))
     }
@@ -312,6 +321,54 @@ class CompanionNavigationJourneyTest {
 
     private suspend fun timer(): TimeLogEntity? = epochs.current { it.timeLogDao.getActiveTimeLogForHabit(timerId) }
 
+    private suspend fun backgroundAndResume(sessionUuid: String) {
+        val owner = requireNotNull(activity)
+        val stopped = CompletableDeferred<Long>()
+        val resumed = CompletableDeferred<Long>()
+        val observer = LifecycleEventObserver { _, event ->
+            when {
+                event == Lifecycle.Event.ON_STOP -> stopped.complete(SystemClock.elapsedRealtimeNanos())
+                event == Lifecycle.Event.ON_RESUME && stopped.isCompleted -> resumed.complete(SystemClock.elapsedRealtimeNanos())
+                event == Lifecycle.Event.ON_DESTROY -> resumed.completeExceptionally(AssertionError("The original draft Activity was destroyed"))
+                else -> Unit
+            }
+        }
+        try {
+            val task = withContext(Dispatchers.Main.immediate) {
+                assertEquals(Lifecycle.State.RESUMED, owner.lifecycle.currentState)
+                owner.lifecycle.addObserver(observer)
+                assertTrue(owner.moveTaskToBack(true))
+                owner.taskId
+            }
+            val stopAt = withTimeout(12_000) { stopped.await() }
+            assertEquals(sessionUuid, requireNotNull(timer()).uuid)
+            val requestedAt = SystemClock.elapsedRealtimeNanos()
+            val resumeAt = withTimeout(12_000) {
+                val launch = "am start -W --activity-reorder-to-front --activity-single-top " +
+                    "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n ${app.packageName}/com.dayforge.MainActivity"
+                runInterruptible(Dispatchers.IO) {
+                    val descriptor = instrumentation.uiAutomation.executeShellCommand(launch)
+                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { result ->
+                        check("Status: ok" in result.readText()) { "Launcher failed to return the task to the foreground" }
+                    }
+                }
+                resumed.await()
+            }
+            assertTrue(stopAt <= requestedAt && requestedAt <= resumeAt)
+            withContext(Dispatchers.Main.immediate) {
+                assertEquals(task, owner.taskId)
+                assertEquals(Lifecycle.State.RESUMED, owner.lifecycle.currentState)
+            }
+            assertEquals(sessionUuid, requireNotNull(timer()).uuid)
+            timings["metric_draft_activity"] = buildJsonObject {
+                put("task_id", task); put("original_on_stop_ns", stopAt)
+                put("return_requested_ns", requestedAt); put("original_on_resume_ns", resumeAt)
+            }
+        } finally {
+            withContext(Dispatchers.Main.immediate) { owner.lifecycle.removeObserver(observer) }
+        }
+    }
+
     @Test(timeout = 150_000) fun originalControlsKeepOneAccountAndOneTimerAcrossTheCompanionJourney() = runBlocking<Unit> {
         prepare()
         settings()
@@ -348,14 +405,8 @@ class CompanionNavigationJourneyTest {
         waitFor(input).performTextReplacement("12")
         val submittedInput = input and hasText("12")
         waitFor(submittedInput).assertExists()
-        requireNotNull(activity).onActivity { assertTrue(it.moveTaskToBack(true)) }
-        compose.waitUntil(12_000) { requireNotNull(activity).state == Lifecycle.State.CREATED }
-        assertEquals(started.uuid, requireNotNull(timer()).uuid)
-        val resume = instrumentation.uiAutomation.executeShellCommand(
-            "am start -W --activity-reorder-to-front --activity-single-top -n ${app.packageName}/com.dayforge.MainActivity")
-        ParcelFileDescriptor.AutoCloseInputStream(resume).bufferedReader().use { result -> check("Status: ok" in result.readText()) }
-        compose.waitUntil(12_000) { requireNotNull(activity).state == Lifecycle.State.RESUMED }
-        waitFor(submittedInput).assertExists()
+        backgroundAndResume(started.uuid)
+        waitFor(submittedInput).assertIsDisplayed()
         click(text(R.string.post_checkin_record))
         val observation = awaitResult { epochs.current { it.metricLogDao.getAllLogsForMetric(metricId).singleOrNull() } }
         assertEquals(12.0, observation.value, 0.0)
@@ -442,7 +493,7 @@ class CompanionNavigationJourneyTest {
         complete = true
     }
 
-    @After fun cleanup() = runBlocking<Unit> {
+    private fun writeEvidence() {
         if (::output.isInitialized) File(output, "journey.json").writeText(buildJsonObject {
             put("format", "companion-original-controls/v1"); put("completed", complete); put("last_input", lastStep)
             put("monotonic_clock", "elapsedRealtimeNanos"); put("timings", JsonObject(timings.toMap()))
@@ -456,11 +507,21 @@ class CompanionNavigationJourneyTest {
                 put("origin_requests", JsonArray(end.originRequests.map(::JsonPrimitive)))
             } }))
         }.toString())
-        var lifecycle: Job? = null
-        activity?.onActivity { lifecycle = it.lifecycleScope.coroutineContext[Job] }
-        activity?.close()
-        withTimeout(5_000) { lifecycle?.join() }
-        windows?.close()
+    }
+
+    private suspend fun finishActivity() {
+        activity?.let { owner ->
+            val lifecycle = withContext(Dispatchers.Main.immediate) {
+                val job = requireNotNull(owner.lifecycleScope.coroutineContext[Job])
+                if (!owner.isDestroyed && !owner.isFinishing) owner.finish()
+                job
+            }
+            withTimeout(5_000) { lifecycle.join() }
+            withContext(Dispatchers.Main.immediate) { assertEquals(Lifecycle.State.DESTROYED, owner.lifecycle.currentState) }
+        }
+    }
+
+    private suspend fun stopTimerService() {
         app.stopService(Intent(app, TimerService::class.java))
         withTimeout(15_000) {
             do {
@@ -469,6 +530,9 @@ class CompanionNavigationJourneyTest {
                 if (active) delay(150)
             } while (active)
         }
+    }
+
+    private suspend fun restorePreferences() {
         originalPreferences?.let { (flag, filter) ->
             val expanded = preferences.expandedParentUuids.first()
             if (goalUuid in expanded) preferences.setExpandedParentUuids(expanded - goalUuid)
@@ -478,7 +542,20 @@ class CompanionNavigationJourneyTest {
                 originalBattery?.let { previous -> it[key] = previous } ?: it.remove(key)
             }
         }
-        if (::themes.isInitialized) withTimeout(5_000) { themes.close() }
-        ownerDirectory?.let { directory -> assertTrue(directory.deleteRecursively()) }
+    }
+
+    @After fun cleanup() = runBlocking<Unit> {
+        val failures = mutableListOf<Throwable>()
+        suspend fun clean(action: suspend () -> Unit) {
+            try { action() } catch (failure: Throwable) { failures += failure }
+        }
+        clean { writeEvidence() }
+        clean { finishActivity() }
+        clean { windows?.close() }
+        clean { stopTimerService() }
+        clean { restorePreferences() }
+        clean { if (::themes.isInitialized) withTimeout(5_000) { themes.close() } }
+        clean { ownerDirectory?.let { assertTrue(it.deleteRecursively()) } }
+        MultipleFailureException.assertEmpty(failures)
     }
 }
