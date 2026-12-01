@@ -26,6 +26,7 @@ import com.dayforge.domain.service.AccountIconTransferService
 import com.dayforge.domain.service.DeviceCalendar
 import com.dayforge.domain.service.DeviceThemeController
 import com.dayforge.domain.service.IconMaterialOutcome
+import com.dayforge.domain.service.ReplicaPresentationState
 import com.dayforge.reminder.HabitReminderController
 import com.dayforge.reminder.ReminderDetailRequest
 import com.dayforge.reminder.reminderScope
@@ -361,12 +362,13 @@ class LegacySessionGenerationEntrypointTest {
                 val labels = mutableMapOf<String, String>()
                 requireNotNull(activity).onActivity { screen ->
                     val replica = screen.replicaPresentation.state.value
-                    val permit = (replica as? com.dayforge.domain.service.ReplicaPresentationState.Open)?.permit
+                    val permit = (replica as? ReplicaPresentationState.Open)?.permit
+                    val problem = (replica as? ReplicaPresentationState.Pending)?.check?.problem
                     val session = epochs.host.sessionPreparation.value
                     val sameLabel = screen.getString(R.string.count_recovery_open) == recoveryLabel
                     timeout.addSuppressed(AssertionError(
                         "session=${session.javaClass.simpleName}, replica=${replica.javaClass.simpleName}, " +
-                            "canRender=${permit?.canRender()}, theme=${themes.state.value.javaClass.simpleName}, " +
+                            "problem=$problem, canRender=${permit?.canRender()}, theme=${themes.state.value.javaClass.simpleName}, " +
                             "activityLabelMatches=$sameLabel"
                     ))
                     labels["login"] = screen.getString(R.string.login_username)
