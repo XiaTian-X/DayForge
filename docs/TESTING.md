@@ -32,6 +32,8 @@ v20→21 在已有 COUNT 主根上迁移，须核对迁移前后 Room identity�
 
 旧习惯级待填标记的升级另跑 `com.dayforge.ui.metrics.LegacyTimerHintUpgradeTest` 完整类，三项各限 150 秒。该类在真机测试包内生成历史 v20 Room 文件，按原版 DataStore 键写入两个习惯的标记，再通过正式 Provider 打开 v21。验收覆盖隔日的具名入口、已有关联历史、无关联历史、明确清除前后原业务行和 outbox、A→B→A 对旧入口和清除动作的拒绝，以及两个新 Stop 各自跳过或录入后的结果。此类需保留独立 XML。旧 APK 覆盖安装的已绑定 COUNT 和逐 Stop 跨 PID 续办另有设备运行记录。[专用恢复门禁](PROCESS_RECOVERY_TESTING.md#计时指标待办跨进程续办)
 
+伙伴包的系统点选可与普通设置回归分开核对。Mi 6 上从真实设置页打开形象 ZIP 和个性 JSON 两个按钮，在 Android 文件选择器内各选对应的测试样包。逐一检查返回后的名称与版本、安装前后的当前搭配、显式应用后重新进入设置的两个确切实例。专用测试 APK 的只读文档根可提供每份文件的真实打开次数，普通已验目标 APK 保持相同字节。实际运行的两组 APK 摘要、外置仪器补丁、原始结果与已知冷启动失败见[系统选择器验收](reviews/2026-11-30-companion-delivery.md#mi-6-系统文件选择器的真实往返)。
+
 当次候选、实际运行范围、结果和待验项目见[伙伴一期验收记录](reviews/2026-11-30-companion-delivery.md)。
 
 ### Mi 6 伙伴四档实屏对照
