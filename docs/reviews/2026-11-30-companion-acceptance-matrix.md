@@ -211,3 +211,9 @@ DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
 | 2 | 2047 | 1617 | 18740.114 秒 | 812 分钟 | 1892 分钟 |
 
 建议合计 40 小时 16 分，高成本情形合计 89 小时 53 分。当前每片上限为 180 分钟。C25 的 b、a、c 分别落在 0、1、2 片，真实 Worker 专用配置要求同一进程内依次执行 a、b、c。正式配置与整片预算仍待决定。本次发现、历史样本与专用配置结果分别保留在独立档案。预算原件 SHA-256 为 `01dcb66736c486c093a21da2b62d026ff768f9b08f117f6746df3335c2a7d762`。
+
+### 拖动中的气泡、阅读时间与计时原控件补验
+
+先跑完整 `CompanionBubbleGestureTest`、`CompanionAccessibleTimeoutTest`、`CompanionInteractionPhysicalTest`、`KanbanCompanionPlacementTest`。后两类近期同机合计 18.146 秒，前两类四个新方法合计预留 120 秒，加半数余量与 3 分钟准备约 7 分钟。拖动用例从屏上已有具名结果开始，核对还按着手指、取消、松手和重新显示几个状态；阅读时间采用测试 Activity 内的 10 秒平台建议，无需修改设备设置。这些结果与真人 TalkBack 朗读分别记录。
+
+原窗业务批包含完整的 `CompanionNavigationJourneyTest`、`CompanionCountComparisonTest`、`CheckHouseholdJourneyTest`、`CollapsedCheckRollbackJourneyTest`、`CompanionRotationWindowTest`、`CompanionSplitWindowTest` 和 `JourneyPointerTest`。既有跨页项 102.213 秒、四档按 178.078 秒、家庭旅程 176.514 秒、折叠回滚 46.580 秒、真实窗口合计 56.374 秒、触点边界 0.029 秒；新增计时用例预留其完整 150 秒，按相同公式约 21 分钟。倒计时用例记录原卡的开始、暂停、继续三个触点，等待同一会话自然到期，并将真实运行时间和保存过程分别记账。普通批上限 2700 秒、冷构建上限 3600 秒、原单项期限均沿用。另行复测完整四档近发布时单独使用设备。
