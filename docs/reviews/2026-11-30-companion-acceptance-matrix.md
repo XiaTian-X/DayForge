@@ -269,3 +269,11 @@ Mi 6 对 `d592c04b` 已通过 13 项原窗联合测试的同一对普通 APK 执
 片 1 的 `SyncV2OutboxTest.failed_outbox_insert_rolls_back_the_business_insert` 在关闭并重新打开数据库时遇到 `COMMAND_PRIMARY_BINDING_CHANGED`。原测试用持久触发器制造 SQLite 错误，计划在重新打开后删除它；主库结构已因此改变。修复候选 `4e9a0bff` 在原生连接上对准同一个习惯 UUID 安装临时触发器，新增和更新两条路径都保留原 SQLite 错误消息。需要验证事务回滚、旧行和队列、真正冷开后触发器消失，以及原 UUID 重试后的唯一对象与预期队列数。
 
 复验整个 `com.dayforge.data.local.SyncV2OutboxTest` 的 16 项。同机普通覆盖历史共 85.814 秒，按 1.5 倍加 180 秒取整，单独预留 6 分钟，构建另计。同时重新核对共用该注入工具的 `SyncConflictDurabilityTest`，其 13 项已列入首片的第四批。两批使用同一组候选 APK，各自保留原回执。
+
+### 普通第 1 片归档后的追加复验
+
+本片 XML 的 8 条遗留 `neverPlan` 调用栈属于 4 个类。除首片矩阵中的两个类外，`CountAddUtf16Test`（1 项）和 `CountCommandFormalLifecycleTest`（3 项）也受到影响。追加一批，在同一 PID 先跑 `CountAddExecutorTest` 9 项和 `CountAddOwnerFallbackTest` 7 项，再跑上述两类。执行共 20 项，其中 16 项是为了重建同一进程中的先后关系。四类同机完整样本合计 822.884 秒，预留 24 分钟，外层上限 2700 秒。实际顺序与逐例 PID 随结果归档。
+
+`ThemeRecoveryViewModelTest` 的损坏主题恢复用例有多个 5 秒等待。原栈只能确定发生了超时。该类用单独的临时主题和偏好文件，不经过本轮已触发保护的物理数据库。同一方法曾在 Mi 6 用时 2.063 秒、2.741 秒通过。本期调整过主题加载的调度及调色板缓存；复验保留原等待，只在超时时记录等待阶段、主题状态与界面忙碌状态。完整 6 项历史合计 11.634 秒，预留 4 分钟，构建另计。
+
+两片合计已有四个 `CountCommandAcceptedDeleteSourceTest` 方法触及 150 秒。更新首片单独估算的 39 分钟计划。18 项以本轮 8 个正常结束样本（717.539 秒）、4 个超时样本的实际占机时间（607.302 秒）及另外 6 个同机历史值（398.669 秒）计，基数 1723.510 秒。按 1.5 倍加 180 秒为 2765.265 秒，超过 2700 秒。为本类在开跑前单独设定 `DAYFORGE_TARGETED_TIMEOUT_SECONDS=3120`，即 52 分钟。另两个完整类分别执行，`CountCommandAcceptedDeleteBoundaryTest` 7 项预留 22 分钟，`CountCommandFormalUndoEndTest` 4 项预留 16 分钟，各用原 2700 秒上限。三个批次均保留原 150 秒单项期限，超时占机值只用于估时。
