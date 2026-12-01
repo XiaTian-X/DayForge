@@ -347,6 +347,44 @@ class LegacySessionGenerationEntrypointTest {
         verify(exactly = 1) { pending.finish() }
     }
 
+    private fun waitForRecoveryPanel(recoveryLabel: String) {
+        var recoveryMatches = 0
+        try {
+            compose.waitUntil(45_000) {
+                recoveryMatches = compose.onAllNodesWithText(recoveryLabel).fetchSemanticsNodes().size
+                recoveryMatches == 1
+            }
+        } catch (timeout: ComposeTimeoutException) {
+            // Preserve the original deadline and exception. Report only screen states/counts.
+            timeout.addSuppressed(AssertionError("Recovery label matches on last poll: $recoveryMatches"))
+            try {
+                val labels = mutableMapOf<String, String>()
+                requireNotNull(activity).onActivity { screen ->
+                    val replica = screen.replicaPresentation.state.value
+                    val permit = (replica as? com.dayforge.domain.service.ReplicaPresentationState.Open)?.permit
+                    val session = epochs.host.sessionPreparation.value
+                    val sameLabel = screen.getString(R.string.count_recovery_open) == recoveryLabel
+                    timeout.addSuppressed(AssertionError(
+                        "session=${session.javaClass.simpleName}, replica=${replica.javaClass.simpleName}, " +
+                            "canRender=${permit?.canRender()}, theme=${themes.state.value.javaClass.simpleName}, " +
+                            "activityLabelMatches=$sameLabel"
+                    ))
+                    labels["login"] = screen.getString(R.string.login_username)
+                    labels["mainTab"] = screen.getString(R.string.dashboard_tab_habits)
+                    labels["replicaGate"] = screen.getString(R.string.replica_display_title)
+                    labels["recovery"] = screen.getString(R.string.count_recovery_open)
+                }
+                val matches = labels.mapValues { (_, text) ->
+                    compose.onAllNodesWithText(text).fetchSemanticsNodes().size
+                }
+                timeout.addSuppressed(AssertionError("Screen label counts: $matches"))
+            } catch (diagnostic: Exception) {
+                timeout.addSuppressed(diagnostic)
+            }
+            throw timeout
+        }
+    }
+
     @Test fun actualActivityShowsPreparationFailureAndExplicitRetryWithoutSubmittingBusiness() = preparedTest {
         val preferencesBefore = preferences.store.data.first()
         val lastSeenDateKey = longPreferencesKey("last_seen_date")
@@ -379,9 +417,7 @@ class LegacySessionGenerationEntrypointTest {
         // Reaching Satisfied can precede NavHost's first business entry. Wait for the
         // real panel/default Hilt model, not merely disappearance of the preparation page.
         val recoveryLabel = app.getString(R.string.count_recovery_open)
-        compose.waitUntil(45_000) {
-            compose.onAllNodesWithText(recoveryLabel).fetchSemanticsNodes().size == 1
-        }
+        waitForRecoveryPanel(recoveryLabel)
         compose.onNodeWithText(recoveryLabel).assertIsDisplayed().performClick()
         compose.onNodeWithText(app.getString(R.string.count_recovery_explanation)).assertIsDisplayed()
         compose.onNodeWithText(app.getString(R.string.count_recovery_close)).performClick()
