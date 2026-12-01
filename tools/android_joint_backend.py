@@ -88,6 +88,9 @@ def _ordinary_backend_for_cases(gate, expected):
         reversed_port = False
         completed = False
         try:
+            if getattr(gate, "capture_companion_owners", False):
+                from tools.companion_full_recovery import record_owner
+                record_owner(log, process)
             while not (directory / "ready.json").exists():
                 if process.poll() is not None:
                     raise ValueError(
@@ -202,6 +205,9 @@ def _recovery_backend_for_cases(gate, expected):
         owned_ports = []
         completed = False
         try:
+            if getattr(gate, "capture_companion_owners", False):
+                from tools.companion_full_recovery import record_owner
+                record_owner(log, process)
             while not (directory / "ready.json").exists():
                 if process.poll() is not None:
                     raise ValueError(
