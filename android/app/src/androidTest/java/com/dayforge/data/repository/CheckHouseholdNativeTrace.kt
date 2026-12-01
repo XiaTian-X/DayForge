@@ -19,7 +19,8 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
     data class End(val kind: Kind, val sequence: Long, val nativeIdentity: Int,
         val beginAt: Long, val acquiredAt: Long, val endAt: Long,
         val factUuids: List<String>, val metricUuids: List<String>,
-        val originRequests: List<String>, val acceptedRequests: List<String>, val timerCommands: List<String>)
+        val originRequests: List<String>, val acceptedRequests: List<String>, val timerCommands: List<String>,
+        val timerEndWallMillis: Long?)
     data class CountStatusEnd(val sequence: Long, val endAt: Long, val stateJson: String, val wroteBusinessRows: Boolean)
     private class Tx(val sequence: Long, val native: SupportSQLiteDatabase, val beginAt: Long) {
         var acquiredAt = 0L
@@ -97,7 +98,7 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
         if (body == null || body.length > 4_096 || tx.countStates.size >= 8) failure("count_status_binding")
         else tx.countStates += body
     }
-    private fun completed(tx: Tx, endAt: Long) {
+    private fun completed(tx: Tx, endAt: Long, timerEndWallMillis: Long?) {
         if (tx.countStates.isNotEmpty()) {
             val business = tx.factUuids.isNotEmpty() || tx.metricUuids.isNotEmpty() || tx.timerCommands.isNotEmpty() ||
                 tx.originRequests.isNotEmpty() || tx.acceptedRequests.isNotEmpty()
@@ -126,7 +127,7 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
             return
         }
         val end = End(kind, tx.sequence, System.identityHashCode(tx.native), tx.beginAt, tx.acquiredAt, endAt,
-            tx.factUuids.toList(), tx.metricUuids.toList(), tx.originRequests.toList(), tx.acceptedRequests.toList(), tx.timerCommands.toList())
+            tx.factUuids.toList(), tx.metricUuids.toList(), tx.originRequests.toList(), tx.acceptedRequests.toList(), tx.timerCommands.toList(), timerEndWallMillis)
         synchronized(ends) { if (ends.size < 128) ends.add(end) else failure("trace_capacity") }
     }
 
@@ -209,7 +210,8 @@ internal class CheckHouseholdNativeTrace(private val observeCompanionJourney: Bo
                             raw.endTransaction()
                             val endedAt = SystemClock.elapsedRealtimeNanos()
                             observe {
-                                if (outer && successful && !tx.rolledBackChild && !raw.inTransaction()) completed(tx, endedAt)
+                                val timerEndWallMillis = if (outer && tx.timerCommands.isNotEmpty()) System.currentTimeMillis() else null
+                                if (outer && successful && !tx.rolledBackChild && !raw.inTransaction()) completed(tx, endedAt, timerEndWallMillis)
                             }
                         } finally {
                             if (outer) current.remove()

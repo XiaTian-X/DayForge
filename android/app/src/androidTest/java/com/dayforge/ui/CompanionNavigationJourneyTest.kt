@@ -1,6 +1,8 @@
 package com.dayforge.ui
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.res.Resources
@@ -102,6 +104,7 @@ class CompanionNavigationJourneyTest {
     private var activity: MainActivity? = null
     private lateinit var uiResources: Resources
     private var windows: CountJourneyWindows? = null
+    private var countdownAlertAt: Long? = null
     private var timerId = 0L
     private lateinit var timerHabitUuid: String
     private var countId = 0L
@@ -124,7 +127,7 @@ class CompanionNavigationJourneyTest {
         return File(root, "companion-navigation/$account").also { check(it.mkdirs()) }
     }
 
-    private suspend fun prepare() {
+    private suspend fun prepare(countdown: Boolean = false) {
         check(app.packageName == "com.dayforge.testbed")
         output = outputDirectory()
         hilt.inject()
@@ -153,8 +156,9 @@ class CompanionNavigationJourneyTest {
             suspend fun habit(name: String, kind: HabitType, target: Int, countdown: Boolean) =
                 graph.habitRepository.createHabit(name, "", kind, 0, "#476476", HabitSchedule.Daily, targetValue = target,
                     isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = create)
-            timerId = habit(timerName, HabitType.TIMER, 1, false)
+            timerId = habit(timerName, HabitType.TIMER, 1, countdown)
             val timerHabit = requireNotNull(graph.habitDao.getHabitById(timerId))
+            assertEquals(countdown, timerHabit.isCountdown)
             assertEquals(1, timerHabit.targetValue)
             assertNull(timerHabit.targetCycles)
             timerHabitUuid = timerHabit.uuid
@@ -414,21 +418,23 @@ class CompanionNavigationJourneyTest {
         assertFalse(status.pending)
     }
 
-    private suspend fun assertImportedCharacter() {
+    private suspend fun assertImportedCharacter(pose: String = "idle", previousPose: String? = null) {
         val node = waitFor(hasTestTag("companion-character"))
         val width = node.captureToImage().width
         val appearance = library.read(access, image)
-        val references = listOf(false, true).map { requireNotNull(appearance.raster("idle", it, width)) }
+        val references = listOf(false, true).map { dark ->
+            requireNotNull(appearance.raster(pose, dark, width)) to previousPose?.let { requireNotNull(appearance.raster(it, dark, width)) }
+        }
         try {
-            compose.waitUntil(10_000) {
+            waitForScreen("Imported character $pose after ${previousPose ?: "initial display"}", 10_000) {
                 val actual = node.captureToImage().toPixelMap()
-                references.any { expected ->
+                references.any { (expected, previous) ->
                     var compared = 0
                     var matches = 0
                     for (y in 2 until minOf(actual.height, expected.height) - 2 step 4)
                         for (x in 2 until minOf(actual.width, expected.width) - 2 step 4) {
                             val argb = expected.getPixel(x, y)
-                            if (android.graphics.Color.alpha(argb) == 255) {
+                            if (android.graphics.Color.alpha(argb) == 255 && previous?.getPixel(x, y) != argb) {
                                 compared++
                                 if (actual[x, y].toArgb() == argb) matches++
                             }
@@ -436,7 +442,7 @@ class CompanionNavigationJourneyTest {
                     compared >= 24 && matches >= compared * 0.90
                 }
             }
-        } finally { references.forEach { it.recycle() } }
+        } finally { references.forEach { (expected, previous) -> expected.recycle(); previous?.recycle() } }
     }
     private fun screenshot(name: String) {
         val frame = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
@@ -634,6 +640,165 @@ class CompanionNavigationJourneyTest {
         complete = true
     }
 
+    // The original card's clickable node is resolved again for each running/paused projection.
+    private fun countdownControl(icon: Int): SemanticsNodeInteraction {
+        val card = hasTestTag("dashboard-habit-$timerHabitUuid")
+        val control = hasContentDescription(label(icon)) and hasClickAction() and isEnabled() and hasAnyAncestor(card)
+        return waitFor(control).performScrollTo().assertIsDisplayed().assertIsEnabled()
+    }
+
+    private suspend fun observeCountdownAction(type: String, sequence: Int, previous: TimeLogEntity? = null): TimeLogEntity {
+        val paused = type == "pause"
+        val icon = when (type) {
+            "start" -> R.string.action_start_timer
+            "pause" -> R.string.action_pause
+            "resume" -> R.string.action_resume
+            else -> error("Unexpected timer control $type")
+        }
+        val stage = "timer_$type"
+        hitBusinessButton(stage, timerName, renderedId = countdownControl(icon).fetchSemanticsNode().id)
+        countdownControl(if (paused) R.string.action_resume else R.string.action_pause)
+        val controlAt = SystemClock.elapsedRealtimeNanos()
+        observed(stage, if (paused) "paused_control" else "running_control")
+        val row = awaitResult { timer()?.takeIf {
+            it.habitId == timerId && it.isPaused == paused && it.timerNextCommandSequence == sequence + 1
+        } }
+        val readAt = SystemClock.elapsedRealtimeNanos()
+        if (previous != null) assertEquals(previous.uuid, row.uuid)
+        assertNull(row.endTime)
+        val command = epochs.current { graph ->
+            assertNull(graph.database.timerMetricStopDao().get(row.uuid))
+            val commands = graph.timeLogDao.getPendingTimerCommands()
+            assertEquals((1..sequence).toList(), commands.map { it.sequence })
+            assertTrue(commands.all { it.sessionUuid == row.uuid })
+            commands.last().also { cmd ->
+                assertEquals(type, cmd.commandType)
+                assertEquals(cmd.occurredAt, row.timerLastCommandAt)
+                val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_TIMER, cmd.commandId))
+                assertEquals(account, origin.accountId); assertEquals(cmd.id, origin.queueId)
+                when (type) {
+                    "start" -> {
+                        assertEquals(timerHabitUuid, cmd.activityUuid)
+                        assertEquals(row.startTime, cmd.occurredAt)
+                        assertEquals(0L, row.timerActiveElapsedMillis)
+                    }
+                    "pause" -> {
+                        assertEquals(cmd.occurredAt, row.pausedAt)
+                        assertEquals(cmd.activeElapsedMillis, row.timerActiveElapsedMillis)
+                        assertNull(row.timerElapsedRealtimeAnchor)
+                    }
+                    "resume" -> {
+                        val prior = requireNotNull(previous)
+                        assertNull(row.pausedAt); assertNotNull(row.timerElapsedRealtimeAnchor)
+                        assertEquals(prior.timerActiveElapsedMillis, row.timerActiveElapsedMillis)
+                        assertEquals(cmd.occurredAt - requireNotNull(prior.pausedAt), row.accumulatedPauseMillis)
+                    }
+                }
+            }
+        }
+        proveEnd(stage, CheckHouseholdNativeTrace.Kind.TIMER, command.commandId, command.commandId)
+        val end = native.ends.single { command.commandId in it.timerCommands }
+        assertTrue(end.endAt <= controlAt && end.endAt <= readAt)
+        timings["${stage}_session"] = buildJsonObject {
+            put("session_uuid", row.uuid); put("habit_uuid", timerHabitUuid); put("command_sequence", sequence)
+            put("occurred_at_epoch_ms", command.occurredAt); put("active_ms_at_transition", row.timerActiveElapsedMillis)
+            put("paused", row.isPaused); put("room_read_ns", readAt); put("visible_control_observed_ns", controlAt)
+        }
+        val pose = if (paused) "timer_pause" else "timer_focus"
+        assertImportedCharacter(pose, if (previous == null) "idle" else if (paused) "timer_focus" else "timer_pause")
+        observed(stage, "verified_${pose}_pixels")
+        screenshot(stage)
+        return row
+    }
+
+    @Test(timeout = 150_000) fun originalCountdownControlsPauseResumeAndExpireOnceInTheSameSession() = runBlocking<Unit> {
+        prepare(countdown = true)
+        timings["scenario"] = JsonPrimitive("original_countdown_controls_and_automatic_expiry")
+        library.apply(access, library.catalog(access).generation, image, speech, CompanionMode.FULL)
+        tab(R.string.dashboard_tab_habits)
+        assertImportedCharacter()
+        row(timerName)
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        fun countdownAlert() = notifications.activeNotifications.singleOrNull {
+            it.packageName == app.packageName && it.id == TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID
+        }
+        val previousAlert = countdownAlert()?.postTime
+        val started = observeCountdownAction("start", 1)
+        val paused = observeCountdownAction("pause", 2, started)
+        val resumed = observeCountdownAction("resume", 3, paused)
+        assertEquals(previousAlert, countdownAlert()?.postTime)
+
+        lastStep = "automatic_countdown_expiry"
+        val targetMs = 60_000L
+        val dueElapsedMs = requireNotNull(resumed.timerElapsedRealtimeAnchor) + targetMs - resumed.timerActiveElapsedMillis
+        timings["active_time_boundary"] = buildJsonObject {
+            put("session_uuid", resumed.uuid); put("target_active_ms", targetMs)
+            put("due_elapsed_realtime_ms", dueElapsedMs); put("total_paused_ms", resumed.accumulatedPauseMillis)
+        }
+        // Sleep only until the persisted active-time deadline. Only TimerService can issue this Stop.
+        delay((dueElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+        val done = awaitResult { epochs.current { it.timeLogDao.getTimeLogByUuid(started.uuid)?.takeIf { log -> log.endTime != null } } }
+        val terminalReadAt = SystemClock.elapsedRealtimeNanos()
+        timings["automatic_terminal_room_read_ns"] = JsonPrimitive(terminalReadAt)
+        val alert = awaitResult { countdownAlert()?.takeIf { it.postTime != previousAlert } }
+        countdownAlertAt = alert.postTime
+        assertEquals(app.getString(R.string.timer_notification_countdown_complete_title),
+            alert.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+        // The ticker builds this alert on the zero branch just before it requests the automatic Stop.
+        // Its OS post time, the capped business end time, and a later UI observation are different events.
+        val alertCreated = alert.notification.`when`
+        assertTrue(alertCreated >= started.startTime)
+        epochs.current { graph -> graph.database.withTransaction {
+            val commands = graph.timeLogDao.getPendingTimerCommands()
+            assertEquals(listOf("start", "pause", "resume", "stop"), commands.map { it.commandType })
+            assertEquals(listOf(1, 2, 3, 4), commands.map { it.sequence })
+            assertEquals(4, commands.map { it.commandId }.distinct().size)
+            assertTrue(commands.all { it.sessionUuid == started.uuid })
+            val stop = commands.last()
+            val receipt = requireNotNull(graph.database.timerMetricStopDao().get(started.uuid))
+            assertEquals("AUTOMATIC", receipt.origin); assertEquals(account, receipt.accountId)
+            assertEquals(timerHabitUuid, receipt.habitUuid); assertEquals(started.uuid, receipt.sessionUuid)
+            assertEquals(stop.commandId, receipt.stopCommandId); assertEquals(stop.sequence, receipt.stopSequence)
+            val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_TIMER, stop.commandId))
+            assertEquals(account, origin.accountId); assertEquals(stop.id, origin.queueId)
+            assertEquals(done.endTime, receipt.stoppedAt); assertEquals(done.endTime, stop.occurredAt)
+            assertEquals(60, done.durationSeconds); assertEquals(targetMs, done.timerActiveElapsedMillis)
+            assertEquals(done.timerActiveElapsedMillis, stop.activeElapsedMillis)
+            assertEquals(listOf(done), graph.timeLogDao.getAllTimeLogsForHabit(timerId))
+            assertNull(graph.timeLogDao.getActiveTimeLog())
+            assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
+            assertEquals(0, graph.metricLogDao.countAll())
+            val segments = graph.timeLogDao.getTimerSegments(started.uuid)
+            assertEquals(listOf(1, 3), segments.map { it.sequence })
+            assertEquals(listOf(commands[0].occurredAt, commands[2].occurredAt), segments.map { it.startedAt })
+            assertEquals(listOf(commands[1].occurredAt, stop.occurredAt), segments.map { it.endedAt })
+            assertEquals(targetMs, segments.sumOf { requireNotNull(it.endedAt) - it.startedAt })
+            assertEquals(targetMs, graph.timeLogDao.getDayAllocations(started.uuid).sumOf { it.durationMillis })
+            val ends = native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.TIMER }
+            assertEquals(commands.map { it.commandId }, ends.map { it.timerCommands.single() })
+            val end = ends.last()
+            assertEquals(listOf(stop.commandId), end.originRequests)
+            val endWall = requireNotNull(end.timerEndWallMillis)
+            assertTrue(dueElapsedMs <= end.beginAt / 1_000_000L && end.beginAt <= end.acquiredAt &&
+                end.acquiredAt <= end.endAt && end.endAt <= terminalReadAt)
+            assertTrue(alertCreated <= endWall)
+            timings["automatic_stop"] = buildJsonObject {
+                put("session_uuid", done.uuid); put("command_id", stop.commandId); put("sequence", stop.sequence)
+                put("origin", receipt.origin); put("command_occurred_at_epoch_ms", stop.occurredAt)
+                put("zero_alert_created_epoch_ms", alertCreated); put("system_alert_posted_epoch_ms", alert.postTime)
+                put("native_begin_ns", end.beginAt); put("native_end_ns", end.endAt); put("native_end_wall_ms", endWall)
+                put("zero_alert_creation_to_commit_wall_ms", endWall - alertCreated)
+                put("start_down_to_terminal_ns", end.endAt - businessInputs.getValue("timer_start"))
+                put("duration_seconds", done.durationSeconds); put("active_ms", done.timerActiveElapsedMillis)
+            }
+        } }
+        assertCompletedTimerCard()
+        timings["completed_card_observed_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
+        screenshot("automatic_countdown_completed")
+        assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
+        complete = true
+    }
+
     private fun writeEvidence() {
         if (::output.isInitialized) File(output, "journey.json").writeText(buildJsonObject {
             put("format", "companion-original-controls/v1"); put("completed", complete); put("last_input", lastStep)
@@ -694,6 +859,11 @@ class CompanionNavigationJourneyTest {
         clean { finishActivity() }
         clean { windows?.close() }
         clean { stopTimerService() }
+        clean { countdownAlertAt?.let { posted ->
+            val manager = app.getSystemService(NotificationManager::class.java)
+            if (manager.activeNotifications.any { it.id == TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID && it.postTime == posted })
+                manager.cancel(TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID)
+        } }
         clean { restorePreferences() }
         clean { if (::themes.isInitialized) withTimeout(5_000) { themes.close() } }
         clean { ownerDirectory?.let { assertTrue(it.deleteRecursively()) } }
