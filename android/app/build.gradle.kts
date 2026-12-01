@@ -266,6 +266,20 @@ val physicalDeviceTestTimeoutSeconds = providers.gradleProperty("dayforge.device
     when (scope) {
         "full" -> 10800L
         "targeted" -> targetedDeviceTestTimeoutSeconds.get()
+        "companion-full" -> {
+            val prefix = "android.testInstrumentationRunnerArguments."
+            require(calibrationMode.get() == "none" && !deviceTestCoverageCalibration.get())
+            require(providers.gradleProperty(prefix + "notClass").orNull == "com.dayforge.widget.RealWidgetRefreshLifecycleTest")
+            require(providers.gradleProperty(prefix + "numShards").orNull == "3")
+            require(providers.gradleProperty(prefix + "log").orNull == "false")
+            require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
+            when (providers.gradleProperty(prefix + "shardIndex").orNull) {
+                "0" -> 46440L
+                "1" -> 49920L
+                "2" -> 48720L
+                else -> error("Companion full verification requires a fixed shard index from 0 to 2")
+            }
+        }
         else -> error("Unknown DayForge device test scope")
     }
 }.orElse(2700L)
