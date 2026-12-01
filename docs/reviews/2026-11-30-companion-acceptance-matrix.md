@@ -231,3 +231,25 @@ Mi 6 对 `d592c04b` 已通过 13 项原窗联合测试的同一对普通 APK 执
 建议合计 40 小时 18 分，高成本情形为 89 小时 54 分。三个 C25 方法仍为 b 在第 0 片、a 在第 1 片、c 在第 2 片。正式普通门禁每片上限 180 分钟，C25 专用配置要求 a、b、c 在同一真实 Worker 进程按序执行。正式三片仍待决定机时与配置。身份原件 SHA-256 为 `953d911acee1ce98bd7aaac2aa59948346a7fd86d6c5db7c32e39bd7ea22da69`，预算原件为 `8f7fe47a1bf77437206a483550aad83f5d398a101e3fea2fedab2ab9a5fbc5c8`。
 
 2026-12-01 用户随后批准专项全量，并授权调整整片预算及配置。按表中的 774 / 832 / 812 分钟执行。普通三片须分别实跑原片扣除一个 C25 方法后的所有身份，C25 的三个原方法归入独立全类。两种配置均留当次原件，所有实际失败、跳过、未执行和覆盖校准结果逐项登记。[专项运行合同](../TESTING.md)
+
+### 首片失败后的完整类复验
+
+冻结版本 `d08e6b90` 在 Mi 6 上的普通片 0 执行了全部 2036 项，856 项通过、1180 项失败、0 项跳过。原 run 为 `22ac81d20a794bcf94f043e7dd190350`，片 0 XML 的 SHA-256 为 `a9785c833de5296cb010b47145692dfd013c35bf8e82c1179a08de87b17e5c5a`。按原始首个异常和堆栈归类，1156 项直接被物理库清理保护拦住，11 项命中前例遗留的 `neverPlan` 回调，另外 13 项单列。其中一个 Widget 用例的异常原因也指向同一清理保护。
+
+修复候选 `b2f5064a` 变更了九份 Android 测试源码。以下 16 个完整类、110 项待真机复验。名称均含 `Test` 后缀，除 `BusinessWidgetIsolationTest` 属于 `com.dayforge.widget` 外均属于 `com.dayforge.data.repository`。
+
+| 验证内容 | 完整类及方法数 | 基础估时 | Mi 6 预留 |
+| --- | --- | ---: | ---: |
+| 计数规划模拟对象在原线程释放，后续四类走真实业务 | `CountAddExecutorTest` 9、`CountAddOwnerFallbackTest` 7、`CountAddResourceBoundaryTest` 12、`CountAddVerifiedPrefixTest` 4、`CountCommandFollowUpCloseTest` 2、`CountCommandMetricResubmissionTest` 3 | 1323.891 秒 | 37 分钟 |
+| 新指标采用合法 UUID，旧数据保留；下一类仍能正常建库 | `CountCommandRetainedEnrollmentTest` 6、`CountCommandRetainedLinkedDeliveryTest` 2、`CountCommandRetainedMaintenanceTest` 1、`CountCommandRetainedNativeBoundaryTest` 7、`CountCommandRetainedPartitionTest` 9、`BusinessWidgetIsolationTest` 4 | 715.060 秒 | 21 分钟 |
+| 普通打卡详情回执与计数指标的冷启动交付 | `CheckDetailActionTest` 3、`CountCommandFormalMetricDeliverySequenceTest` 9 | 351.577 秒 | 12 分钟 |
+| 当前 Room 结构对新协议写入的拦截与原生 SQLite 事务回滚 | `ProtocolNextActivationBarrierTest` 19、`SyncConflictDurabilityTest` 13 | 162.425 秒 | 8 分钟 |
+
+每批单独执行一次 `./tools/verify android-targeted`。沿用 2700 秒整批上限和原方法期限，构建另计。预算取相同 Mi 6 完整类历史 XML 和本次正常进入用例的成功样本，基础估时乘 1.5、加 180 秒后向上取整，合计预留 78 分钟。`LinkedDelivery` 和 `Maintenance` 三项缺少同机成功样本，各预留 150 秒；普通打卡详情三项各按 30 秒估时。建库前即被保护拦住的耗时不参与估算。每批保留源码版本、APK 摘要、真实发现与执行的身份、原始 XML、TestRunner 事件、PID、覆盖输入和退出结果。
+
+- 第一批的两个 mock 来源类须在四个受影响类之前运行。核对相同 instrumentation PID 下的真实开始/结束顺序，并核对原生提交边界、唯一业务行与 outbox、重试及指标交付的原有断言。
+- 第二批须在同一 PID 先完成 `LinkedDelivery`，再观察 `Maintenance` 和 Widget 用例进入业务并达到各自的预期结果。核对实际命中 FINAL_H2 注入、回滚后重新打开数据库，以及 Widget 故障的原异常身份与转发。保留测试进程自带的清理保护。
+- 第三批核对正式 CHECK 保存和撤销回执；冷状态下首次发布保持持久数据原样，真实历史读取建根后再核对 T2 取消与后续交付。
+- 第四批核对五个孤儿数据场景与原测试列出的 12 个写入口。冲突插入、outbox 插入、解决状态更新、死信删除均须触发原生 SQLite 故障，验证事务回滚，持久 DDL 及重新打开数据库后的重试结果。
+
+日历首读的 4 个原失败、计数已接受后删除来源的 2 个超时，以及正式撤销的 1 个超时仍单列。若对后两类做版本对照，同机每个版本分别预留 39 分钟运行整个 `CountCommandAcceptedDeleteSourceTest`（18 项），16 分钟运行整个 `CountCommandFormalUndoEndTest`（4 项），保留原 150 秒限时。上述定向批各自留独立结果，专项全量仍按其冻结版本和原始运行单独验收。
