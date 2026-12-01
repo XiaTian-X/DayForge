@@ -15,6 +15,7 @@ import androidx.work.ListenableWorker.Result
 import androidx.work.WorkerParameters
 import com.dayforge.MainActivity
 import com.dayforge.R
+import com.dayforge.data.appearance.AccountIconHttp
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitSchedule
@@ -22,6 +23,7 @@ import com.dayforge.data.model.HabitType
 import com.dayforge.di.DatabaseModule
 import com.dayforge.di.WidgetEntryPoint
 import com.dayforge.domain.appearance.DeviceThemeMode
+import com.dayforge.domain.service.AccountIconController
 import com.dayforge.domain.service.AccountIconTransferService
 import com.dayforge.domain.service.DeviceCalendar
 import com.dayforge.domain.service.DeviceThemeController
@@ -51,6 +53,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -287,20 +292,44 @@ class LegacySessionGenerationEntrypointTest {
     }
 
     @Test fun foregroundWidgetMaterialAndReminderConcurrentFirstEntriesShareOnePersistentGeneration() = preparedTest {
-        val material = mockk<AccountIconTransferService>()
-        coEvery { material.synchronize() } returns IconMaterialOutcome.INACTIVE
+        // Only the terminal material collaborator is signed out. The four entries still
+        // compete for the original on-disk legacy account and its first preparation.
+        val materialTokens = TokenManager(object : DataStore<Preferences> {
+            override val data = flowOf(emptyPreferences())
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
+                throw AssertionError("Inactive material credentials must not change")
+        })
+        val material = AccountIconTransferService(
+            AccountIconController({ throw AssertionError("Inactive material opened its storage") }, materialTokens),
+            AccountIconHttp(OkHttpClient.Builder().addInterceptor {
+                throw AssertionError("Inactive material attempted HTTP")
+            }.build(), materialTokens, "http://127.0.0.1/".toHttpUrl())
+        )
+        val materialEntries = AtomicInteger()
         val captures = java.util.concurrent.CopyOnWriteArrayList<String>()
         coroutineScope {
             listOf(
                 async(Dispatchers.IO) { epochs.host.withGraph { captures += requireNotNull(generation()) } },
                 async(Dispatchers.IO) { WidgetEntryPoint.withGraph(app) { captures += requireNotNull(generation()) } },
-                async(Dispatchers.IO) { AccountIconWorkerAccess(epochs.host).synchronize { material }; captures += requireNotNull(generation()) },
+                async(Dispatchers.IO) {
+                    val result = AccountIconWorkerAccess(epochs.host).synchronize {
+                        materialEntries.incrementAndGet()
+                        material
+                    }
+                    assertEquals(IconMaterialOutcome.INACTIVE, result)
+                    captures += requireNotNull(generation())
+                },
                 async(Dispatchers.IO) { reminders.rescheduleAll(); captures += requireNotNull(generation()) }
             ).awaitAll()
         }
         assertEquals(4, captures.size); assertEquals(1, captures.toSet().size)
         assertEquals(1, preferences.store.committedChanges.get()); assertEquals(1, epochs.realRoomCreates)
         assertEquals(captures.singleOrNull() ?: captures.first(), generation())
+        assertEquals(1, materialEntries.get())
+        epochs.current { graph ->
+            assertEquals(0, graph.database.completionDao().countAll())
+            assertTrue(graph.database.syncOutboxDao().getAll().isEmpty())
+        }
     }
 
     @Test fun oldRealReminderScopeCannotNavigateAfterMigrationAndNewCaptureUsesCurrentScope() = preparedTest {
