@@ -122,12 +122,14 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
     }
 
     suspend fun get(habitId: Long, uuid: String): TimerMetricStop? = sessions.exclusive {
-        db.withTransaction {
-            val row = dao.get(uuid) ?: return@withTransaction null
-            val stop = requireCurrent(row, permission = false)
-            check(stop.habitId == habitId)
-            stop
-        }
+        getWhileAccountLocked(habitId, uuid)
+    }
+
+    suspend fun getWhileAccountLocked(habitId: Long, uuid: String): TimerMetricStop? = db.withTransaction {
+        val row = dao.get(uuid) ?: return@withTransaction null
+        val stop = requireCurrent(row, permission = false)
+        check(stop.habitId == habitId)
+        stop
     }
 
     suspend fun requireCurrent(row: TimerMetricStopEntity, permission: Boolean,

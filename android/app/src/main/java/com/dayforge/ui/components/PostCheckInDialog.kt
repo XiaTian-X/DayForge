@@ -94,8 +94,10 @@ fun PostCheckInDialog(
     savedSubmission: (() -> com.dayforge.ui.metrics.SavedMetricSubmission?)? = null,
     onContinue: (suspend () -> Unit)? = null,
     countInputDraft: com.dayforge.ui.metrics.CountMetricInputDraft? = null,
-    allowNeverAsk: Boolean = true
+    allowNeverAsk: Boolean = true,
+    sourcePublication: com.dayforge.data.local.DatabaseEpochPublication? = null
 ) {
+    val visit = com.dayforge.ui.companion.currentCompanionVisit()
     val showContent = presentation?.showContent != false
     val submissionPhase = submissionProgress?.let { progress ->
         key(progress) { progress.collectAsState().value }
@@ -173,6 +175,20 @@ fun PostCheckInDialog(
             )
         },
         text = {
+            val session = visit?.editorSession
+            if (showContent && !savedPhase && linkedMetrics.isNotEmpty() && sourcePublication != null && session != null) {
+                // Read the dialog's window; its underlying Activity window loses focus while the editor is open.
+                val view = androidx.compose.ui.platform.LocalView.current
+                val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                DisposableEffect(visit, sourcePublication, view, owner) {
+                    val editor = com.dayforge.domain.service.ForegroundMetricEditors.register(session) {
+                        view.isAttachedToWindow && view.hasWindowFocus() &&
+                            owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                            sourcePublication.isCurrentInMemory() && visit.ownsEditor()
+                    }
+                    onDispose { editor.close() }
+                }
+            }
             if (!showContent) {
                 Text(requireNotNull(presentation).waitingText)
             } else Column(

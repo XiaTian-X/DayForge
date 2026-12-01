@@ -67,7 +67,8 @@ internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId:
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val explicit = state?.mode in setOf(CompanionMode.FULL, CompanionMode.COMPACT)
     val visit = remember(model, page, visitId, state) {
-        if (state == null || !explicit) null else CompanionVisit(belongsHere = { isCurrent() && state.live() }) {
+        if (state == null || !explicit) null else CompanionVisit(belongsHere = { isCurrent() && state.live() },
+            editorSession = state.access?.session) {
             state.live() && isCurrent() && owner.lifecycle.currentState == Lifecycle.State.RESUMED && view.hasWindowFocus()
         }
     }

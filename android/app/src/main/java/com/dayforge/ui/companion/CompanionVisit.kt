@@ -56,7 +56,8 @@ internal class CompanionCountGroup(val uuid: String, val round: String?, private
 
 /** A page visit owns ephemeral feedback. It never owns a write, acknowledgement or a retry. */
 internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptimeMillis,
-    private val belongsHere: () -> Boolean = { true }, private val live: () -> Boolean) {
+    private val belongsHere: () -> Boolean = { true },
+    internal val editorSession: com.dayforge.data.local.LocalDataSession? = null, private val live: () -> Boolean) {
     var enabled by mutableStateOf(true)
         private set
     var current by mutableStateOf<CompanionAttempt?>(null)
@@ -77,6 +78,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
     }
 
     fun mayDraw(): Boolean = enabled && belongsHere() && live()
+    fun ownsEditor(): Boolean = enabled && belongsHere()
 
     fun accepts(attempt: CompanionAttempt): Boolean =
         enabled && attempt.generation == generation && live() && attempt.selection.publication.isCurrentInMemory()

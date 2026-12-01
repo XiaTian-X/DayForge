@@ -70,6 +70,8 @@ class NextTimerWriter @Inject constructor(
     internal suspend fun pendingMetricStopsWhileAccountLocked(habitId: Long) = stopStore.outstandingWhileAccountLocked(habitId)
     internal suspend fun pageStopCatalog() = stopStore.pageCatalog()
     internal suspend fun metricStop(habitId: Long, uuid: String) = stopStore.get(habitId, uuid)
+    internal suspend fun metricStopWhileAccountLocked(habitId: Long, uuid: String) =
+        stopStore.getWhileAccountLocked(habitId, uuid)
     internal suspend fun reviewLegacyStopGoal(stop: TimerMetricStop) = stopStore.reviewLegacyGoal(stop)
     internal suspend fun applyReviewedLegacyStopGoal(stop: TimerMetricStop, complete: Boolean) =
         stopStore.applyReviewedLegacyGoal(stop, complete)

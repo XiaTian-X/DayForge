@@ -631,6 +631,7 @@ fun NestedScreen(
             }
             PostCheckInDialog(
                 habitName = state.habitName,
+                sourcePublication = renderedPostCheckInFrame?.publication,
                 linkedMetrics = state.linkedMetrics,
                 allowNeverAsk = state.timerStop?.supportsNeverAsk != false,
                 countInputDraft = state.countInputDraft,

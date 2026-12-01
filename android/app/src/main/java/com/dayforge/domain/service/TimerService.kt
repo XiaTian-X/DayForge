@@ -952,20 +952,26 @@ class TimerService : Service() {
             if (stoppedHabitId != 0L) {
                 if (habit?.targetCycles != null && progress != null) {
                     if (progress >= habit.targetCycles && (actionAuthority != null || stopLegacy != null)) {
-                        startActivity(
-                            GoalCompletionActivity.createIntent(
-                                this@TimerService,
-                                stoppedHabitId,
-                                habit.name,
-                                progress,
-                                habit.targetCycles,
-                                timerOrigin = origin, stopSessionUuid = sessionUuid,
-                                legacyIdentity = if (actionAuthority == null) stopLegacy else null,
-                                timerCompletion = actionAuthority?.let {
-                                    com.dayforge.data.repository.TimerCompletionFollowUpClaim.displayed(habit, it)
-                                }
-                            )
-                        )
+                        val claim = actionAuthority?.let {
+                            com.dayforge.data.repository.TimerCompletionFollowUpClaim.displayed(habit, it)
+                        }
+                        val session = claim?.source?.session() ?: requireNotNull(stopLegacy).session()
+                        val goalIntent = GoalCompletionActivity.createIntent(this@TimerService, stoppedHabitId,
+                            habit.name, progress, habit.targetCycles, timerOrigin = origin, stopSessionUuid = sessionUuid,
+                            legacyIdentity = stopLegacy, timerCompletion = claim)
+                        if (origin == com.dayforge.domain.model.TimerStopOrigin.EXTERNAL) startActivity(goalIntent)
+                        else ForegroundMetricEditors.launchUnlessEditing(session, canReopen = {
+                            // publishCompletion owns the account lock. Verify the original named Stop without reacquiring it.
+                            val pending = try {
+                                timerWriter.metricStopWhileAccountLocked(stoppedHabitId, sessionUuid)
+                            } catch (error: Exception) {
+                                if (error is CancellationException) throw error
+                                Log.w(TAG, "Could not verify the pending Stop for a foreground metric editor", error)
+                                null
+                            }
+                            pending != null && pending.goalPending && pending.ownerSession == session &&
+                                pending.goal == claim && pending.legacy == stopLegacy && pending.origin == origin.name
+                        }) { startActivity(goalIntent) }
                     }
                 }
             }
