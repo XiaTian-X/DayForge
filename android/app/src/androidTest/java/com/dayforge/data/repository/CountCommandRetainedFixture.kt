@@ -30,7 +30,7 @@ abstract class CountCommandRetainedFixture : CountCommandMigrationFixture() {
     internal fun repository(database: HabitDatabase) = MetricRepository(database, database.metricDao(), database.metricLogDao(), database.habitDao(),
         database.habitMetricLinkDao(), nextObjectEditor = NextObjectEditor(database, tokens, sessions, mockk<AccountIconController>()))
     internal suspend fun metric(database: HabitDatabase): MetricEntity {
-        val value = MetricEntity(name = "Retained value", unit = "kg", iconResId = 0, colorHex = "#123456", uuid = "legacy-metric")
+        val value = MetricEntity(name = "Retained value", unit = "kg", iconResId = 0, colorHex = "#123456", uuid = id(96))
         return value.copy(id = database.metricDao().insert(value))
     }
     internal suspend fun image(database: HabitDatabase): JsonObject = database.withTransaction { snapshot(database.openHelper.writableDatabase).contents }
