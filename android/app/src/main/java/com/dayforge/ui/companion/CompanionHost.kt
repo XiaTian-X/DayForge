@@ -161,6 +161,19 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             visit.dismiss(attempt)
         }
     }
+    // A placement menu, active drag or narrow viewport can hide this event's bubble.
+    // Choose the optional line on first use and retain it for the life of this result.
+    val savedLine = if (full && attempt != null && (phase == CompanionPhase.SAVED || phase == CompanionPhase.COUNT_SAVED)) {
+        val language = LocalConfiguration.current.locales[0].language
+        val context = LocalContext.current
+        val milestone = attempt.targetProgress != null || attempt.weekShown == true
+        remember(attempt, phase, state.personality, language, milestone) {
+            lazy(LazyThreadSafetyMode.NONE) {
+                state.personality?.line(attempt.activity.savedLine, language, milestone)
+                    ?: if (attempt.weekShown == true) com.dayforge.widget.motivation.MotivationMessages.getMessage(context, 7) else null
+            }
+        }
+    } else null
     BackHandler(enabled = moving) { moving = false }
     Box(Modifier.fillMaxSize().testTag("companion-viewport").drawWithContent { if (state.live() && visit.mayDraw()) drawContent() }
         .onGloballyPositioned { viewport = it.boundsInRoot(); places.setViewport(viewport) }) {
@@ -217,16 +230,8 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             val pose = if (offCardSave) visit.timerPose ?: "idle" else phase?.pose ?: visit.timerPose ?: "idle"
             CompanionArt(pose, state.appearance, 64.dp, artModifier)
         }
-        if (!moving && attempt != null && !offCardSave && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
+        if (!moving && !places.isDragging && attempt != null && !offCardSave && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
             (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED)) {
-            val language = LocalConfiguration.current.locales[0].language
-            val milestone = attempt.targetProgress != null || attempt.weekShown == true
-            val context = LocalContext.current
-            val phrase = if (phase == CompanionPhase.SAVED || phase == CompanionPhase.COUNT_SAVED)
-                remember(attempt, phase, state.personality, language, milestone) {
-                    state.personality?.line(attempt.activity.savedLine, language, milestone)
-                        ?: if (attempt.weekShown == true) com.dayforge.widget.motivation.MotivationMessages.getMessage(context, 7) else null
-                } else null
             val fact = factText(attempt)
             val stage = when (phase) {
                 CompanionPhase.WRITING -> if (longWrite) "writing" else "received"
@@ -242,7 +247,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                 "gentle" -> stringResource(R.string.trial_gentle)
                 else -> null
             }
-            val aside = if (!full || summary > 1 || week != null && attempt.weekShown == null) null else tone ?: phrase ?: when (phase) {
+            val aside = if (!full || summary > 1 || week != null && attempt.weekShown == null) null else tone ?: savedLine?.value ?: when (phase) {
                 CompanionPhase.WRITING -> stringResource(R.string.companion_working)
                 CompanionPhase.COUNT_SAVED -> stringResource(R.string.companion_count_saved)
                 CompanionPhase.SAVED -> stringResource(if (attempt.activity == CompanionActivity.TIMER)

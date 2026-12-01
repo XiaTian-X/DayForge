@@ -25,6 +25,7 @@ internal class CompanionPlaces {
     private var dock by mutableStateOf<CardDock?>(null)
     private var useHeader by mutableStateOf(false)
     private var dragging by mutableStateOf<Offset?>(null)
+    val isDragging: Boolean get() = dragging != null
 
     fun setViewport(bounds: Rect) {
         if (viewport == bounds) return
