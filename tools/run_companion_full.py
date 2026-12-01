@@ -195,6 +195,7 @@ def preflight(gate, worker, reference, trees):
         "build", ["./gradlew", "--no-daemon", *BUILD_TASKS], gate.build_timeout_seconds
     )
     gate.check_warnings()
+    plan["ordinary_build_log_sha256"] = digest(gate.run / "build.log")
     pins = archive_ordinary_apks(gate)
     plan["ordinary_apk_sha256"] = pins
     for path, label in (

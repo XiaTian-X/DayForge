@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
+from tools import companion_full_warnings
 from tools.android_joint_backend import (
     JOINT_CLASS,
     JOINT_MATERIAL_CLASS,
@@ -886,6 +887,16 @@ def finalize(
         report["cleanup"] = verify_cleanup(root, session_id, cleanup)
     except EVIDENCE_ERRORS as error:
         issues.append(f"Cleanup: {error}")
+
+    try:
+        warnings = companion_full_warnings.audit(root)
+        report["compiler_resource_warnings"] = warnings
+        require(
+            warnings["passed"],
+            "Missing terminal evidence or compiler/resource warning budget exceeded",
+        )
+    except companion_full_warnings.ERRORS as error:
+        issues.append(f"Gradle warnings: {error}")
 
     states = Counter(row["state"] for unit in report["units"] for row in unit["cases"])
     report["summary"] = {

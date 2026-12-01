@@ -1,6 +1,7 @@
 """Host-only synthetic artifacts exercise evidence accounting; no Android or Gradle execution."""
 
 import json
+import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools import companion_full_results as audit
+from tools import companion_full_warnings as warnings
 from tools.android_joint_backend import JOINT_CLASS
 from tools.check_android_coverage import CANARIES
 from tools.run_android_tests import (
@@ -86,6 +88,35 @@ class CompanionFullResultsTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         repo = Path(directory.name).resolve()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", repo, *args], text=True
+            ).strip()
+
+        write(repo / warnings.CHECKER, Path(warnings.rules.__file__).read_text())
+        write(
+            repo / warnings.BUDGET,
+            {
+                "version": 1,
+                "warnings": [
+                    {"kind": "kotlin", "message": "fixture warning", "max_count": 1}
+                ],
+            },
+        )
+        git("init", "-q")
+        git("add", "--", str(warnings.CHECKER), str(warnings.BUDGET))
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "frozen rules",
+        )
         self.gate = FakeGate(repo)
         self.root = self.gate.run
         worktree = repo / "worker"
@@ -105,8 +136,8 @@ class CompanionFullResultsTest(unittest.TestCase):
         self.plan = {
             "format": 1,
             "session_id": "00000000-0000-4000-8000-000000000001",
-            "source_commit": "a" * 40,
-            "android_tree": "3" * 40,
+            "source_commit": git("rev-parse", "HEAD"),
+            "android_tree": git("rev-parse", "HEAD:android"),
             "serial": self.gate.serial,
             "shard_seconds": [46440, 49920, 48720],
             "ordinary_method_ms": 150000,
@@ -114,7 +145,8 @@ class CompanionFullResultsTest(unittest.TestCase):
             "worker_run_id": self.worker.name,
         }
         self.plan["source_trees"] = {
-            "android": "3" * 40,
+            "android": self.plan["android_tree"],
+            "tools": git("rev-parse", "HEAD:tools"),
             "contracts": "contracts",
             "docs/designs/examples": "examples",
         }
@@ -132,7 +164,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             {
                 "run_id": self.root.name,
                 "session_id": "00000000-0000-4000-8000-000000000001",
-                "android_tree": "3" * 40,
+                "android_tree": self.plan["android_tree"],
                 "packages": records,
             },
         )
@@ -154,10 +186,23 @@ class CompanionFullResultsTest(unittest.TestCase):
             ]:
                 write(self.root / name, discovery(sorted(rows)))
                 self.plan[field][name] = digest(self.root / name)
+        write(self.root / "build.log", "BUILD SUCCESSFUL in 9s\n")
+        write(
+            self.root / "compiler.log", "MI 6\n" + (self.root / "build.log").read_text()
+        )
+        self.plan["ordinary_build_log_sha256"] = digest(self.root / "build.log")
         write(self.root / "special-plan.json", self.plan)
         xml(self.worker / "results/TEST-phone.xml", audit.C25_METHODS)
         write(self.worker / "worker-whole-discovery.log", discovery(sorted(self.whole)))
+        for log in ("build.log", "connected.log"):
+            write(self.worker / log, "BUILD SUCCESSFUL in 8s\n")
         self.worker_proof = {
+            "session_id": self.plan["session_id"],
+            "run_id": self.worker.name,
+            "android_tree": self.plan["android_tree"],
+            "artifacts_sha256": {
+                k: digest(self.worker / k) for k in ("build.log", "connected.log")
+            },
             "source": {"trees": self.plan["source_trees"]},
             "passed": True,
             "process_ids": [19],
@@ -236,7 +281,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "run_id": root.name,
             "shard_index": i,
             "session_id": "00000000-0000-4000-8000-000000000001",
-            "android_tree": "3" * 40,
+            "android_tree": self.plan["android_tree"],
             "serial": self.gate.serial,
             "expected": ids,
             "apk_sha256": self.hashes,
@@ -346,7 +391,7 @@ class CompanionFullResultsTest(unittest.TestCase):
         return audit.finalize(
             self.gate,
             session_id="00000000-0000-4000-8000-000000000001",
-            android_tree="3" * 40,
+            android_tree=self.plan["android_tree"],
             full_discovery=self.whole,
             partitions=self.parts,
             ordinary_receipts=receipts,
@@ -414,3 +459,70 @@ class CompanionFullResultsTest(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertTrue(report["units"][2]["issues"])
         self.assertIn("Cleanup:", " ".join(report["issues"]))
+
+    def worker_log(self, name, body):
+        write(self.worker / name, body)
+        self.worker_proof["artifacts_sha256"][name] = digest(self.worker / name)
+        write(self.worker / "c25.json", self.worker_proof)
+
+    def test_exact_allowance_applies_independently_to_each_invocation(self):
+        for name in ("build.log", "connected.log"):
+            self.worker_log(
+                name, "w: File.kt:1:2 fixture warning\nBUILD SUCCESSFUL in 6s\n"
+            )
+        report = self.run_audit()
+        self.assertTrue(report["passed"], report["issues"])
+        result = report["compiler_resource_warnings"]
+        self.assertTrue(result["passed"])
+        self.assertEqual(7, len(result["invocations"]))
+        self.assertEqual(
+            [0, 1, 1, 0, 0, 0, 0], [r["warning_count"] for r in result["invocations"]]
+        )
+
+    def test_all_green_xml_with_over_budget_worker_log_blocks_certificate(self):
+        self.worker_log(
+            "build.log",
+            "w: File.kt:1:2 fixture warning\n" * 2 + "BUILD SUCCESSFUL in 6s\n",
+        )
+        report = self.run_audit()
+        row = report["compiler_resource_warnings"]["invocations"][1]
+        self.assertEqual(
+            ("OVER_BUDGET", 2, 1),
+            (row["status"], row["growth"][0]["observed"], row["growth"][0]["allowed"]),
+        )
+        self.assertFalse(report["passed"])
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_unsealed_missing_or_hash_mismatched_log_is_never_a_budget_pass(self):
+        (self.worker / "build.log").unlink()
+        self.worker_log("connected.log", "> Task :app:connectedDeviceTestAndroidTest\n")
+        (self.root / "shard-1.log").write_text("BUILD SUCCESSFUL in 1s\n")
+        report = self.run_audit()
+        rows = {
+            r["invocation"]: r
+            for r in report["compiler_resource_warnings"]["invocations"]
+        }
+        for key in ("worker-build", "worker-connected", "shard-1"):
+            self.assertEqual("UNPROVEN", rows[key]["status"])
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_historical_build_pin_is_explicit_and_only_available_to_the_replay(self):
+        original = self.plan.pop("ordinary_build_log_sha256")
+        write(self.root / "special-plan.json", self.plan)
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertFalse(
+            warnings.audit(self.root, legacy_build_sha256="f" * 64)["passed"]
+        )
+        self.assertTrue(
+            warnings.audit(self.root, legacy_build_sha256=original)["passed"]
+        )
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_local_override_cannot_increase_the_frozen_warning_budget(self):
+        write(self.gate.repo / warnings.BUDGET, {"version": 1, "warnings": []})
+        report = self.run_audit()
+        self.assertTrue(
+            any("differs from session freeze" in issue for issue in report["issues"])
+        )
+        self.assertFalse((self.root / "companion-full-complete.json").exists())

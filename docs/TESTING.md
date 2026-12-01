@@ -16,6 +16,14 @@
 python3 -B -m tools.run_companion_full --worker-checkout "$WORKER_CHECKOUT" --budget-reference "$COMPANION_BUDGET_RUN"
 ```
 
+专项分别核对七次 Gradle 调用的 Kotlin、Java 和 Android 资源警告。普通构建、三片真机执行、Worker 构建与执行、覆盖率报告各自使用该次源码冻结的预算。原日志缺失、与回执摘要不符、无 Gradle 终态或超出预算，均会阻止签发专项证书。并列的用例结果保留原状态。
+
+可在宿主上对普通 run 目录执行只读复核。命令将各次结果和原日志摘要输出到标准输出。旧版计划未封存普通构建日志的摘要时，在命令末尾加 `--legacy-build-sha256` 及已独立归档的该次摘要。
+
+```sh
+python3 -B -m tools.companion_full_warnings "$COMPANION_RUN_DIRECTORY"
+```
+
 - 先核实完整类及方法身份、预期命令耗时、设备性能、冷构建和准备/清理余量。已有数据时以同机同配置近期观测为依据，常规按历史耗时 1.5 倍加至少 3 分钟估算。预计到达总限时，按完整类拆批；单一完整类需要更大总限时须在开始前明确设置。
 - 定向批次可在启动前设置 `DAYFORGE_TARGETED_TIMEOUT_SECONDS`（2700–10800 秒）。冷构建单列 `DAYFORGE_BUILD_TIMEOUT_SECONDS`（1200–3600 秒）。脚本在开始前固定预算，保留原 `targeted-budget.json` 与 `build-budget.json`。CI 外层截止、原单项限制和取消/失败反例仍然适用。
 - 等待优先使用进程事件。按预计剩余时间调整检查间隔，接近截止或进入明确故障时再缩短。记录进程启动、阶段变化、失败、超时风险和实际退出；持续保留日志，避免重复全量扫描。中断后先查进程与正式终态。无可用终态的批次登记为未完成。
