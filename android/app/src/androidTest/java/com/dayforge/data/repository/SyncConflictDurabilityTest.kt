@@ -1,6 +1,6 @@
 package com.dayforge.data.repository
 
-import android.database.sqlite.SQLiteException
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.local.entity.HabitEntity
 import java.io.IOException
@@ -15,6 +15,8 @@ import org.junit.runner.RunWith
 /** Conflict expectations come from the sync contract, with actual merger and disk state. */
 @RunWith(AndroidJUnit4::class)
 class SyncConflictDurabilityTest : SyncPersistenceFixture() {
+    private val fault = SyncConflictNativeFault()
+    override val nativeFactory: SupportSQLiteOpenHelper.Factory get() = fault
     private val unrelatedUuid = UUID.randomUUID().toString()
     private val canonical = buildJsonObject { put("node_kind", "goal"); put("title", "Server title") }
 
@@ -64,17 +66,6 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         reopen()
         onPush = { acknowledge(it) }
         return habit
-    }
-
-    private fun assertSqlFailure(error: Throwable?) {
-        val causes = generateSequence(error) { it.cause }.toList()
-        assertTrue("Expected injected SQLite failure, got $error",
-            causes.any { it is SQLiteException && it.message.orEmpty().contains("injected failure") })
-    }
-
-    private fun trigger(name: String, event: String, table: String) {
-        database.openHelper.writableDatabase.execSQL(
-            "CREATE TRIGGER $name BEFORE $event ON $table BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
     }
 
     private fun resolution(id: Long): Pair<String, String?> = database.openHelper.readableDatabase
@@ -187,8 +178,8 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
     @Test fun failed_conflict_insert_rolls_back_server_merge_shadow_and_queue_removal() = runBlocking {
         val habit = prepareConflict()
         val originalState = database.syncOutboxDao().getState("plan_node", habit.uuid)
-        trigger("reject_conflict", "INSERT", "sync_conflicts")
-        assertSqlFailure(runCatching { repository.sync() }.exceptionOrNull())
+        fault.arm(SyncConflictNativeFault.Operation.CONFLICT_INSERT, habit.uuid)
+        fault.requireRejected(runCatching { repository.sync() }.exceptionOrNull())
         reopen()
         assertEquals("Newest local edit", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
         assertEquals(originalState, database.syncOutboxDao().getState("plan_node", habit.uuid))
@@ -199,7 +190,7 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         assertNull(pending.last().attemptedAt)
         assertEquals(0L, tokens.syncCursor.first())
         assertNull(database.habitDao().getHabitByUuid(unrelatedUuid))
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_conflict")
+        fault.requireReleasedByReopen()
         requireAttention()
         reopen()
         assertEquals(pushes[0], pushes[1])
@@ -211,14 +202,14 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         val habit = preserveConflict()
         val conflict = database.syncConflictDao().getUnresolved().single()
         val shadow = database.syncOutboxDao().getState("plan_node", habit.uuid)
-        trigger("reject_resolution", "INSERT", "sync_outbox")
-        assertSqlFailure(runCatching { repository.resolveConflictUseLocal(conflict.id) }.exceptionOrNull())
+        fault.arm(SyncConflictNativeFault.Operation.OUTBOX_INSERT, conflict.localEntityUuid)
+        fault.requireRejected(runCatching { repository.resolveConflictUseLocal(conflict.id) }.exceptionOrNull())
         reopen()
         assertEquals(conflict, database.syncConflictDao().getUnresolved().single())
         assertEquals(shadow, database.syncOutboxDao().getState("plan_node", habit.uuid))
         assertEquals("Server title", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
         assertEquals(0, database.syncOutboxDao().count())
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_resolution")
+        fault.requireReleasedByReopen()
         repository.resolveConflictUseLocal(conflict.id)
         reopen()
         assertEquals(1, database.syncOutboxDao().count())
@@ -228,12 +219,12 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
     @Test fun failed_resolution_status_update_keeps_the_conflict_actionable() = runBlocking {
         preserveConflict()
         val conflict = database.syncConflictDao().getUnresolved().single()
-        trigger("reject_resolution_status", "UPDATE", "sync_conflicts")
-        assertSqlFailure(runCatching { repository.resolveConflictUseServer(conflict.id) }.exceptionOrNull())
+        fault.arm(SyncConflictNativeFault.Operation.RESOLUTION_UPDATE, conflict.id)
+        fault.requireRejected(runCatching { repository.resolveConflictUseServer(conflict.id) }.exceptionOrNull())
         reopen()
         assertEquals(conflict, database.syncConflictDao().getUnresolved().single())
         assertTrue(repository.hasPendingChanges())
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_resolution_status")
+        fault.requireReleasedByReopen()
         repository.resolveConflictUseServer(conflict.id)
         reopen()
         assertFalse(repository.hasPendingChanges())
@@ -321,15 +312,15 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
     @Test fun discard_failed_delete_persists_recovery_intent_and_keeps_rejection() = runBlocking {
         rejectGoal()
         val dead = repository.getDeadLetters().single()
-        trigger("reject_discard", "DELETE", "sync_outbox")
-        assertSqlFailure(runCatching { repository.discardDeadLetter(dead.id) }.exceptionOrNull())
+        fault.arm(SyncConflictNativeFault.Operation.DEAD_LETTER_DELETE, dead.id)
+        fault.requireRejected(runCatching { repository.discardDeadLetter(dead.id) }.exceptionOrNull())
         reopen()
         assertFalse(tokens.isSyncBootstrapped.first())
         assertEquals(listOf(dead), repository.getDeadLetters())
         val bootstrapCalls = paths.count { it.endsWith("/bootstrap") }
         requireAttention()
         assertEquals(bootstrapCalls, paths.count { it.endsWith("/bootstrap") })
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_discard")
+        fault.requireReleasedByReopen()
         repository.discardDeadLetter(dead.id)
         reopen()
         assertEquals(0, repository.getDeadLetters().size)
