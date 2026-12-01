@@ -7,7 +7,7 @@ import re
 import tempfile
 import uuid
 
-from tools.run_android_tests import COVERAGE_INPUT, RESULTS, TARGET, TEST_PACKAGE, digest
+from tools.run_android_tests import COVERAGE_INPUT, RESULTS, TARGET, TEST_PACKAGE, digest, discover
 from tools.run_command_process_gates import Host
 
 
@@ -153,6 +153,71 @@ def _recover(gate, index):
                 gate.rotate(relative, archived.name)
     record = {**binding, "terminated_groups": groups, "released_reverse_ports": ports,
               "execution_started": has_execution, "target_absent": True, "artifact_sha256": pins()}
+    _write(terminal, record)
+    return record
+
+
+def verify_sealed_shard_backend(gate, index):
+    """A native capture precedes backend shutdown. Do not infer the latter from the former."""
+    try:
+        return _settled_backend(gate, index)
+    except RecoveryUnsafe:
+        raise
+    except Exception as error:
+        raise RecoveryUnsafe(f"Cannot settle sealed shard {index} backend: {error}") from error
+
+
+def _settled_backend(gate, index):
+    from tools.android_joint_backend import (
+        JOINT_CLASS, JOINT_MATERIAL_CLASS, JOINT_RECOVERY_401_CLASS, JOINT_RECOVERY_CLASS, JOINT_SCHEDULER_CLASS,
+    )
+    from tools.companion_full_results import EVIDENCE_ERRORS, backend_proof
+
+    root = gate.run
+    _require(type(index) is int and 0 <= index <= 2, "Invalid sealed shard index")
+    name = f"shard-{index}"
+    fixture = root / (name + "-backend")
+    _require(fixture.is_dir() and fixture.resolve() == fixture, "Missing original allocated backend directory")
+    binding = _binding(root)
+    capture_path = root / (name + "-capture.json")
+    capture = _read(capture_path)
+    _require(capture["run_id"] == binding["run_id"] and capture["session_id"] == binding["session_id"]
+             and capture["shard_index"] == index, "Native capture from another session or shard")
+    proof = root / f"ordinary-partition-{index}.log"
+    _require(digest(proof) == capture["discovery_sha256"], "Native capture no longer binds the original discovery")
+    methods = discover(proof.read_text())
+    try:
+        pins = backend_proof(root, index, methods)
+        return {**binding, "shard_index": index, "status": "backend_complete", "proof": pins}
+    except EVIDENCE_ERRORS as problem:
+        incomplete = str(problem)
+
+    classes = {cls for cls, _ in methods}
+    logs = [root / (name + ".log")]
+    if classes & {JOINT_CLASS, JOINT_MATERIAL_CLASS, JOINT_RECOVERY_401_CLASS, JOINT_SCHEDULER_CLASS}:
+        logs.append(fixture / "joint-backend-process.log")
+    if JOINT_RECOVERY_CLASS in classes:
+        logs.append(fixture / "recovery-backend-process.log")
+    # Every launched Gradle/peer owner must be accounted for, even an unexpected peer.
+    for label in ("joint-backend-process.log", "recovery-backend-process.log"):
+        if (fixture / label).exists() and fixture / label not in logs:
+            logs.append(fixture / label)
+    groups = {}
+    for log in logs:
+        pid = _ended(root, log)
+        _require(pid is not None, "Missing original owner for sealed native capture: " + log.name)
+        groups[str(log.relative_to(root))] = pid
+    record = {**binding, "shard_index": index, "status": "backend_incomplete",
+              "native_capture_sha256": digest(capture_path), "terminated_groups": groups,
+              "backend_problem": incomplete}
+    terminal = fixture / "interrupted-backend.json"
+    if terminal.exists():
+        previous = _read(terminal)
+        _require(all(previous[k] == v for k, v in record.items()) and previous["target_absent"] is True,
+                 "Changed interrupted backend evidence")
+        return previous
+    ports = _device_idle(gate, fixture)
+    record.update(target_absent=True, released_reverse_ports=ports)
     _write(terminal, record)
     return record
 

@@ -121,3 +121,43 @@ class InterruptedShardTest(unittest.TestCase):
         with self.assertRaisesRegex(recover.RecoveryUnsafe, "remains"):
             recover.final_cleanup(self.gate, clean)
         self.assertEqual(1, len(calls))
+
+    def sealed_native(self, *, needs_joint=True):
+        from tools.android_joint_backend import JOINT_CLASS
+        from tools.tests.test_android_shards import discovery
+        from tools.run_android_tests import digest
+
+        log = self.gate.run / "ordinary-partition-1.log"
+        log.write_text(discovery([(JOINT_CLASS if needs_joint else "com.dayforge.Other", "originalMethod")]))
+        self.put(self.gate.run / "shard-1-capture.json", {
+            "run_id": self.gate.run.name, "session_id": self.session,
+            "shard_index": 1, "discovery_sha256": digest(log)})
+
+    def test_sealed_native_xml_cannot_hide_an_active_backend_or_a_missing_owner(self):
+        self.sealed_native()
+        self.ended()
+        log = self.fixture / "joint-backend-process.log"
+        log.touch()
+        with self.assertRaisesRegex(recover.RecoveryUnsafe, "joint-backend-process.log.owner"):
+            recover.verify_sealed_shard_backend(self.gate, 1)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        try:
+            recover.record_owner(log, child)
+            with self.assertRaisesRegex(recover.RecoveryUnsafe, "still exists"):
+                recover.verify_sealed_shard_backend(self.gate, 1)
+            self.host.pids.assert_not_called()
+        finally:
+            child.terminate()
+            child.wait(timeout=5)
+        record = recover.verify_sealed_shard_backend(self.gate, 1)
+        self.assertEqual("backend_incomplete", record["status"])
+        self.assertTrue(record["target_absent"])
+        self.assertFalse((self.fixture / "backend-capture.json").exists())
+        self.assertEqual(record, recover.verify_sealed_shard_backend(self.gate, 1))
+        self.host.pids.assert_called_once()
+
+    def test_sealed_native_with_complete_original_backend_reopens_offline(self):
+        self.sealed_native(needs_joint=False)
+        self.put(self.fixture / "backend-capture.json", {"completed": True, "proof": {}})
+        self.assertEqual("backend_complete", recover.verify_sealed_shard_backend(self.gate, 1)["status"])
+        self.host.pids.assert_not_called()
