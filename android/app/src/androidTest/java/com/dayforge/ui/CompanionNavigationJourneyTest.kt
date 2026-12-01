@@ -34,6 +34,8 @@ import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.MetricEntity
 import com.dayforge.data.local.entity.TimeLogEntity
+import com.dayforge.data.local.entity.TimerCommandEntity
+import com.dayforge.data.local.entity.TimerSegmentEntity
 import com.dayforge.data.model.*
 import com.dayforge.data.repository.CheckHouseholdNativeTrace
 import com.dayforge.data.repository.CountCommandRecords
@@ -44,6 +46,7 @@ import com.dayforge.data.repository.NextRequestSql
 import com.dayforge.data.repository.NextStructureMapper
 import com.dayforge.data.repository.NEXT_OPERATION
 import com.dayforge.data.repository.NEXT_TIMER
+import com.dayforge.data.repository.TimerTransition
 import com.dayforge.domain.model.IconReference
 import com.dayforge.domain.model.ObjectAppearance
 import com.dayforge.domain.service.DeviceThemeController
@@ -56,6 +59,8 @@ import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import io.mockk.mockk
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.coroutines.*
@@ -647,7 +652,12 @@ class CompanionNavigationJourneyTest {
         return waitFor(control).performScrollTo().assertIsDisplayed().assertIsEnabled()
     }
 
-    private suspend fun observeCountdownAction(type: String, sequence: Int, previous: TimeLogEntity? = null): TimeLogEntity {
+    private suspend fun observeCountdownAction(
+        type: String,
+        sequence: Int,
+        previous: TimeLogEntity? = null,
+        priorCommands: List<TimerCommandEntity> = emptyList()
+    ): TimeLogEntity {
         val paused = type == "pause"
         val icon = when (type) {
             "start" -> R.string.action_start_timer
@@ -668,7 +678,8 @@ class CompanionNavigationJourneyTest {
         assertNull(row.endTime)
         val command = epochs.current { graph ->
             assertNull(graph.database.timerMetricStopDao().get(row.uuid))
-            val commands = graph.timeLogDao.getPendingTimerCommands()
+            val (commands, otherSessions) = graph.timeLogDao.getPendingTimerCommands().partition { it.sessionUuid == row.uuid }
+            assertEquals(priorCommands, otherSessions)
             assertEquals((1..sequence).toList(), commands.map { it.sequence })
             assertTrue(commands.all { it.sessionUuid == row.uuid })
             commands.last().also { cmd ->
@@ -799,13 +810,64 @@ class CompanionNavigationJourneyTest {
         complete = true
     }
 
+    private suspend fun seedTimerDayBelowTarget(): List<TimerCommandEntity> = epochs.current { graph ->
+        // One complete historical minute straddles midnight. Neither day is qualified yet.
+        // Even if the live button is pressed one millisecond before midnight, that Stop
+        // will take at least one of its two business days over the one-minute target.
+        val zone = ZoneId.systemDefault()
+        val now = Instant.now()
+        val today = now.atZone(zone).toLocalDate()
+        val recentBoundary = today.atStartOfDay(zone).toInstant()
+        val boundary = if (now.toEpochMilli() >= recentBoundary.toEpochMilli() + 60_000L) recentBoundary
+            else today.minusDays(1).atStartOfDay(zone).toInstant()
+        val start = boundary.toEpochMilli() - 1L
+        val end = start + 60_000L
+        val session = UUID.randomUUID().toString()
+        val writer = graph.nextTimerWriter
+        val date = Instant.ofEpochMilli(start).atZone(zone).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli()
+        val id = writer.write(timerId, requireNotNull(writer.capture(timerId))) {
+            writer.applyTransition(TimerTransition.Start(
+                TimeLogEntity(habitId = timerId, uuid = session, startTime = start, endTime = null,
+                    durationSeconds = 0, date = date, timerTimezone = zone.id, timerControlGeneration = 1,
+                    timerNextCommandSequence = 2, timerLastCommandAt = start),
+                TimerCommandEntity(sessionUuid = session, sequence = 1, commandType = "start", occurredAt = start,
+                    expectedControlGeneration = 0, activityUuid = timerHabitUuid, timezone = zone.id),
+                TimerSegmentEntity(sessionUuid = session, sequence = 1, startedAt = start)))
+        }
+        writer.write(timerId, requireNotNull(writer.capture(timerId))) {
+            writer.applyTransition(TimerTransition.Stop(id, end, 60, 0, 3, 60_000,
+                TimerCommandEntity(sessionUuid = session, sequence = 2, commandType = "stop", occurredAt = end,
+                    expectedControlGeneration = 1, activeElapsedMillis = 60_000), false))
+        }
+        assertEquals(listOf(1L, 59_999L), graph.timeLogDao.getDayAllocations(session).map { it.durationMillis }.sorted())
+        val habit = requireNotNull(graph.habitDao.getHabitById(timerId))
+        assertEquals(0, graph.timerHistoryReader.readProjection(habit).qualifiedDayCount)
+        graph.timeLogDao.getPendingTimerCommands().also { before ->
+            assertEquals(listOf("start", "stop"), before.map { it.commandType })
+            assertTrue(before.all { it.sessionUuid == session })
+        }
+    }
+
+    private suspend fun assertGoalFallback(session: LocalDataSession, expectedLookups: Int) {
+        var lookups = 0
+        var launches = 0
+        com.dayforge.domain.service.ForegroundMetricEditors.launchUnlessEditing(session, canReopen = {
+            lookups++
+            false
+        }) { launches++ }
+        assertEquals(expectedLookups, lookups)
+        assertEquals(1, launches)
+    }
+
     @Test(timeout = 150_000) fun editingTheCheckMetricKeepsItsWindowWhenAnotherCountdownReachesItsGoal() = runBlocking<Unit> {
         prepare(countdown = true)
         timings["scenario"] = JsonPrimitive("check_editor_and_automatic_timer_goal")
-        library.apply(access, library.catalog(access).generation, image, speech, CompanionMode.FULL)
-        val timeMetric = epochs.current { graph ->
+        epochs.current { graph ->
             val edit = graph.habitRepository.getHabitForEditing(timerId)
             graph.habitRepository.updateHabit(requireNotNull(edit.value).copy(targetCycles = 1), editAuthority = edit.authority)
+        }
+        val priorCommands = seedTimerDayBelowTarget()
+        val timeMetric = epochs.current { graph ->
             val id = graph.metricRepository.createMetric(MetricEntity(name = "Timer quality", unit = "points",
                 iconResId = 0, colorHex = "#476476",
                 appearance = ObjectAppearance(IconReference.Role("metric.custom"), "#476476", "object")),
@@ -814,23 +876,17 @@ class CompanionNavigationJourneyTest {
             id
         }
 
-        tab(R.string.tab_nested)
-        val childButton = expandGoal()
-        hitBusinessButton("nested_check_control", checkName, renderedId = childButton)
-        val fact = awaitResult { epochs.current { it.completionDao.getByHabitOnce(checkId).singleOrNull() } }
-        click(hasText(label(R.string.followup_fill_metric, checkName)) and hasClickAction())
-        val field = hasSetTextAction() and hasText("$metricName (pages)")
-        waitFor(field).performClick()
-        waitFor(field).performTextReplacement("12")
-        waitFor(field).assertIsFocused()
-        fun focusedEditorWindow() = requireNotNull(windows).focusedSnapshot()?.takeIf { frame ->
-            frame.focused && frame.nodes.any { it.editable == "12" }
-        }?.window
-        val editorWindow = awaitResult { withContext(Dispatchers.Main.immediate) { focusedEditorWindow() } }
-        val session = UUID.randomUUID().toString()
+        library.apply(access, library.catalog(access).generation, image, speech, CompanionMode.FULL)
+        tab(R.string.dashboard_tab_habits)
+        assertImportedCharacter()
+        row(timerName)
         val notifications = app.getSystemService(NotificationManager::class.java)
-        fun countdownAlert() = notifications.activeNotifications.singleOrNull { it.id == TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID }
+        fun countdownAlert() = notifications.activeNotifications.singleOrNull {
+            it.packageName == app.packageName && it.id == TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID
+        }
         val priorAlert = countdownAlert()?.postTime
+        val started = observeCountdownAction("start", 1, priorCommands = priorCommands)
+        val session = started.uuid
         val monitor = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
         val openedGoals = mutableSetOf<com.dayforge.widget.checkin.GoalCompletionActivity>()
         val observer = androidx.test.runner.lifecycle.ActivityLifecycleCallback { candidate, _ ->
@@ -839,26 +895,34 @@ class CompanionNavigationJourneyTest {
                 openedGoals += candidate
             }
         }
-        instrumentation.runOnMainSync { monitor.addLifecycleCallback(observer) }
+        val goalLaunch = instrumentation.addMonitor(
+            com.dayforge.widget.checkin.GoalCompletionActivity::class.java.name, null, false)
         try {
-            // Prepare one legitimate already-due START. The recovered service owns the first and only STOP.
-            val began = System.currentTimeMillis() - 61_000
-            val instant = java.time.Instant.ofEpochMilli(began)
-            val zone = java.time.ZoneId.of(if (instant.atZone(java.time.ZoneOffset.UTC).hour in setOf(0, 23)) "Asia/Shanghai" else "UTC")
-            epochs.current { graph ->
-                val writer = graph.nextTimerWriter
-                writer.write(timerId, requireNotNull(writer.capture(timerId))) {
-                    graph.timeLogDao.insertSyncedTimer(TimeLogEntity(habitId = timerId, uuid = session,
-                        startTime = began, endTime = null, durationSeconds = 0, timerNextCommandSequence = 2,
-                        timerControlGeneration = 1, timerLastCommandAt = began, timerTimezone = zone.id,
-                        date = instant.atZone(zone).toLocalDate().atStartOfDay(zone).toInstant().toEpochMilli()),
-                        com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 1,
-                            commandType = "start", occurredAt = began, expectedControlGeneration = 0,
-                            activityUuid = timerHabitUuid, timezone = zone.id),
-                        com.dayforge.data.local.entity.TimerSegmentEntity(sessionUuid = session, sequence = 1, startedAt = began))
-                }
-            }
-            app.startService(Intent(app, TimerService::class.java))
+            instrumentation.runOnMainSync { monitor.addLifecycleCallback(observer) }
+            tab(R.string.tab_nested)
+            val childButton = expandGoal()
+            hitBusinessButton("nested_check_control", checkName, renderedId = childButton)
+            val fact = awaitResult { epochs.current { it.completionDao.getByHabitOnce(checkId).singleOrNull() } }
+            click(hasText(label(R.string.followup_fill_metric, checkName)) and hasClickAction())
+            val field = hasSetTextAction() and hasText("$metricName (pages)")
+            waitFor(field).performClick()
+            waitFor(field).performTextReplacement("12")
+            waitFor(field).assertIsFocused()
+            fun focusedEditorWindow() = requireNotNull(windows).focusedSnapshot()?.takeIf { frame ->
+                frame.focused && frame.nodes.any { it.editable == "12" }
+            }?.window
+            val editorWindow = awaitResult { withContext(Dispatchers.Main.immediate) { focusedEditorWindow() } }
+            // An editor can defer only a recoverable decision belonging to this login.
+            assertGoalFallback(access.session, expectedLookups = 1)
+            val otherLogin = access.session.copy(authentication = access.session.authentication.copy(
+                generation = UUID.randomUUID().toString()))
+            assertGoalFallback(otherLogin, expectedLookups = 0)
+            assertEquals(session, timer()?.uuid)
+            assertNull(epochs.current { it.database.timerMetricStopDao().get(session) })
+            screenshot("check_editor_before_timer_goal")
+            val due = requireNotNull(started.timerElapsedRealtimeAnchor) + 60_000L - started.timerActiveElapsedMillis
+            timings["due_elapsed_realtime_ms"] = JsonPrimitive(due)
+            delay((due - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
             val pending = awaitResult { epochs.current { it.database.timerMetricStopDao().get(session) } }
             awaitTimerServiceStopped()
             instrumentation.waitForIdleSync()
@@ -866,23 +930,41 @@ class CompanionNavigationJourneyTest {
             assertEquals("pending", pending.goalStage)
             assertEquals(timerHabitUuid, pending.habitUuid)
             assertEquals(account, pending.accountId)
-            val alert = awaitResult { countdownAlert()?.takeIf { it.postTime != priorAlert && it.postTime >= began } }
+            val stopEnd = native.ends.single { pending.stopCommandId in it.timerCommands }
+            assertEquals(listOf(pending.stopCommandId), stopEnd.originRequests)
+            assertTrue(stopEnd.beginAt / 1_000_000L >= due)
+            timings["automatic_stop_sqlite_begin_ns"] = JsonPrimitive(stopEnd.beginAt)
+            timings["automatic_stop_sqlite_end_ns"] = JsonPrimitive(stopEnd.endAt)
+            timings["automatic_stop_command"] = JsonPrimitive(pending.stopCommandId)
+            val alert = awaitResult { countdownAlert()?.takeIf { it.postTime != priorAlert && it.postTime >= started.startTime } }
             countdownAlertAt = alert.postTime
             instrumentation.runOnMainSync {
+                assertEquals("The service attempted to open B over A", 0, goalLaunch.hits)
                 assertTrue("The original goal opened before A finished editing", openedGoals.isEmpty())
-                assertEquals(editorWindow, focusedEditorWindow())
+                val currentWindow = requireNotNull(focusedEditorWindow())
+                assertEquals(editorWindow, currentWindow)
+                timings["editor_window_after_stop"] = JsonPrimitive(currentWindow)
+                timings["goal_launches_while_editing"] = JsonPrimitive(goalLaunch.hits)
             }
             waitFor(field).assertIsFocused().assertTextContains("12")
+            screenshot("check_editor_after_timer_goal")
             waitFor(field).performTextReplacement("13")
             click(text(R.string.post_checkin_record))
             val saved = awaitResult { epochs.current { it.metricLogDao.getAllLogsForMetric(metricId).singleOrNull() } }
             assertEquals(13.0, saved.value, 0.0)
+            timings["check_metric_recorded_value"] = JsonPrimitive(saved.value)
+            awaitResult { withContext(Dispatchers.Main.immediate) { activity?.takeIf { it.window.decorView.hasWindowFocus() } } }
+            assertGoalFallback(access.session, expectedLookups = 0)
 
             click(hasText(label(R.string.followup_timer_goal, timerName), substring = true))
             waitFor(text(R.string.action_confirm_complete) and hasClickAction()).assertIsDisplayed()
             instrumentation.runOnMainSync {
+                assertEquals(1, goalLaunch.hits)
+                timings["goal_launches_after_named_action"] = JsonPrimitive(goalLaunch.hits)
                 val goal = openedGoals.single()
                 val claim = requireNotNull(com.dayforge.data.repository.TimerCompletionFollowUpClaim.read(goal.intent))
+                assertEquals(Json.decodeFromString<com.dayforge.data.repository.TimerCompletionFollowUpClaim>(
+                    requireNotNull(pending.goalClaim)), claim)
                 assertEquals(session, claim.source.sessionUuid)
                 assertEquals(timerHabitUuid, claim.source.habitUuid)
                 assertEquals(pending.stopSequence, claim.source.nextSequence)
@@ -903,9 +985,13 @@ class CompanionNavigationJourneyTest {
                 assertEquals(listOf(fact), graph.completionDao.getByHabitOnce(checkId))
                 assertEquals(listOf(saved), graph.metricLogDao.getAllLogsForMetric(metricId))
                 assertTrue(graph.metricLogDao.getAllLogsForMetric(timeMetric).isEmpty())
-                val log = graph.timeLogDao.getAllTimeLogsForHabit(timerId).single()
-                assertEquals(session, log.uuid); assertEquals(60_000L, log.timerActiveElapsedMillis)
-                val commands = graph.timeLogDao.getPendingTimerCommands()
+                val priorSession = priorCommands.first().sessionUuid
+                val logs = graph.timeLogDao.getAllTimeLogsForHabit(timerId)
+                assertEquals(setOf(priorSession, session), logs.map { it.uuid }.toSet())
+                assertEquals(2, logs.size)
+                assertEquals(60_000L, logs.single { it.uuid == session }.timerActiveElapsedMillis)
+                val (commands, otherSessions) = graph.timeLogDao.getPendingTimerCommands().partition { it.sessionUuid == session }
+                assertEquals(priorCommands, otherSessions)
                 assertEquals(listOf("start", "stop"), commands.map { it.commandType })
                 assertEquals(pending.stopCommandId, commands.last().commandId)
                 commands.forEach { command ->
@@ -917,13 +1003,18 @@ class CompanionNavigationJourneyTest {
                     assertNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, operation.operationId))
                 }
             } }
+            timings["history_session_spanning_midnight"] = JsonPrimitive(priorCommands.first().sessionUuid)
             timings["original_editor_window"] = JsonPrimitive(editorWindow)
             timings["stop_session"] = JsonPrimitive(session)
             complete = true
         } finally {
-            instrumentation.runOnMainSync {
-                monitor.removeLifecycleCallback(observer)
-                openedGoals.filter { !it.isDestroyed && !it.isFinishing }.forEach { it.finish() }
+            try {
+                instrumentation.runOnMainSync {
+                    monitor.removeLifecycleCallback(observer)
+                    openedGoals.filter { !it.isDestroyed && !it.isFinishing }.forEach { it.finish() }
+                }
+            } finally {
+                instrumentation.removeMonitor(goalLaunch)
             }
         }
     }
