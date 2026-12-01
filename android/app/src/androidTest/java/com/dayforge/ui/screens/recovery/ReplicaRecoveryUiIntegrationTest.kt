@@ -64,7 +64,7 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         val oldTheme = com.dayforge.data.appearance.DeviceThemeStore(dataStore, themes).read()
         val calls = peer.requests.size
         withContext(Dispatchers.Main) { viewModel.show() }; settle()
-        compose.setContent { ReplicaRecoveryRoot(gate, viewModel) { Text("Ordinary business") } }
+        compose.setContent { ReplicaRecoveryRoot(gate, viewModel) { _ -> Text("Ordinary business") } }
         assertEquals(calls, peer.requests.size) // Opening/inspection alone never sends HTTP.
         click("replica-recovery-preview")
         assertNotNull(viewModel.state.value.preview); assertNull(tokens.activeReplicaStage())

@@ -99,9 +99,9 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
 
         setContent {
-            ReplicaRecoveryRoot(replicaPresentation, recoveryModel) {
+            ReplicaRecoveryRoot(replicaPresentation, recoveryModel) { presentation ->
                 SessionPreparationRoot(this@MainActivity, preparationModel, recoveryModel::show) {
-                    ReplicaPresentationGate(replicaPresentation) { permit ->
+                    ReplicaPresentationGate(presentation, replicaPresentation::retry) { permit ->
                         val themeState by themeController.state.collectAsState()
 
                         // Calculate WindowSizeClass - auto-updates on resize/rotation
