@@ -246,3 +246,79 @@ Mi 6 对 `d592c04b` 已通过 13 项原窗联合测试的同一对普通 APK 执
 建议合计 40 小时 18 分，高成本情形为 89 小时 54 分。三个 C25 方法仍为 b 在第 0 片、a 在第 1 片、c 在第 2 片。正式普通门禁每片上限 180 分钟，C25 专用配置要求 a、b、c 在同一真实 Worker 进程按序执行。正式三片仍待决定机时与配置。身份原件 SHA-256 为 `953d911acee1ce98bd7aaac2aa59948346a7fd86d6c5db7c32e39bd7ea22da69`，预算原件为 `8f7fe47a1bf77437206a483550aad83f5d398a101e3fea2fedab2ab9a5fbc5c8`。
 
 2026-12-01 用户随后批准专项全量，并授权调整整片预算及配置。按表中的 774 / 832 / 812 分钟执行。普通三片须分别实跑原片扣除一个 C25 方法后的所有身份，C25 的三个原方法归入独立全类。两种配置均留当次原件，所有实际失败、跳过、未执行和覆盖校准结果逐项登记。[专项运行合同](../TESTING.md)
+
+### 首片失败后的完整类复验
+
+冻结版本 `d08e6b90` 在 Mi 6 上的普通片 0 执行了全部 2036 项，856 项通过、1180 项失败、0 项跳过。原 run 为 `22ac81d20a794bcf94f043e7dd190350`，片 0 XML 的 SHA-256 为 `a9785c833de5296cb010b47145692dfd013c35bf8e82c1179a08de87b17e5c5a`。按原始首个异常和堆栈归类，1156 项直接被物理库清理保护拦住，11 项命中前例遗留的 `neverPlan` 回调，另外 13 项单列。其中一个 Widget 用例的异常原因也指向同一清理保护。
+
+修复候选 `b2f5064a` 变更了九份 Android 测试源码。以下 16 个完整类、110 项待真机复验。名称均含 `Test` 后缀，除 `BusinessWidgetIsolationTest` 属于 `com.dayforge.widget` 外均属于 `com.dayforge.data.repository`。
+
+| 验证内容 | 完整类及方法数 | 基础估时 | Mi 6 预留 |
+| --- | --- | ---: | ---: |
+| 计数规划模拟对象在原线程释放，后续四类走真实业务 | `CountAddExecutorTest` 9、`CountAddOwnerFallbackTest` 7、`CountAddResourceBoundaryTest` 12、`CountAddVerifiedPrefixTest` 4、`CountCommandFollowUpCloseTest` 2、`CountCommandMetricResubmissionTest` 3 | 1323.891 秒 | 37 分钟 |
+| 新指标采用合法 UUID，旧数据保留；下一类仍能正常建库 | `CountCommandRetainedEnrollmentTest` 6、`CountCommandRetainedLinkedDeliveryTest` 2、`CountCommandRetainedMaintenanceTest` 1、`CountCommandRetainedNativeBoundaryTest` 7、`CountCommandRetainedPartitionTest` 9、`BusinessWidgetIsolationTest` 4 | 715.060 秒 | 21 分钟 |
+| 普通打卡详情回执与计数指标的冷启动交付 | `CheckDetailActionTest` 3、`CountCommandFormalMetricDeliverySequenceTest` 9 | 351.577 秒 | 12 分钟 |
+| 当前 Room 结构对新协议写入的拦截与原生 SQLite 事务回滚 | `ProtocolNextActivationBarrierTest` 19、`SyncConflictDurabilityTest` 13 | 162.425 秒 | 8 分钟 |
+
+每批单独执行一次 `./tools/verify android-targeted`。沿用 2700 秒整批上限和原方法期限，构建另计。预算取相同 Mi 6 完整类历史 XML 和本次正常进入用例的成功样本，基础估时乘 1.5、加 180 秒后向上取整，合计预留 78 分钟。`LinkedDelivery` 和 `Maintenance` 三项缺少同机成功样本，各预留 150 秒；普通打卡详情三项各按 30 秒估时。建库前即被保护拦住的耗时不参与估算。每批保留源码版本、APK 摘要、真实发现与执行的身份、原始 XML、TestRunner 事件、PID、覆盖输入和退出结果。
+
+- 第一批的两个 mock 来源类须在四个受影响类之前运行。核对相同 instrumentation PID 下的真实开始/结束顺序，并核对原生提交边界、唯一业务行与 outbox、重试及指标交付的原有断言。
+- 第二批须在同一 PID 先完成 `LinkedDelivery`，再观察 `Maintenance` 和 Widget 用例进入业务并达到各自的预期结果。核对实际命中 FINAL_H2 注入、回滚后重新打开数据库，以及 Widget 故障的原异常身份与转发。保留测试进程自带的清理保护。
+- 第三批核对正式 CHECK 保存和撤销回执；冷状态下首次发布保持持久数据原样，真实历史读取建根后再核对 T2 取消与后续交付。
+- 第四批核对五个孤儿数据场景与原测试列出的 12 个写入口。冲突插入、outbox 插入、解决状态更新、死信删除均须触发原生 SQLite 故障，验证事务回滚，持久 DDL 及重新打开数据库后的重试结果。
+
+日历首读的 4 个原失败、计数已接受后删除来源的 2 个超时，以及正式撤销的 1 个超时仍单列。三个超时在已证实的跨例 mock 残留之后发生。先用干净候选进程各执行一个完整类，同机分别预留 39 分钟运行 `CountCommandAcceptedDeleteSourceTest`（18 项），16 分钟运行 `CountCommandFormalUndoEndTest`（4 项），保留原 150 秒限时。如在同一阶段再次超时，再以对应旧版本按同一条件对照。
+
+在首片前 413 项中截取同一进程确实开始并正常结束、两次计时均大于零的成功样本，共有 330 项能精确匹配 Mi 6 的同配置历史方法。限历史至少 5 秒时，持久计数相关的 16 个方法中，本轮对历史耗时之比的中位数为 1.05，其余非计数类 45 个方法为 1.02。持久计数中历史超过一分钟的仅有一项，本轮从 63.296 秒增至 95.522 秒。历史包含多个版本，执行先后及设备负载不同；排查先从实际超时的阶段入手。配对记录随原 run 归档为 `supplemental-triage/shard-0-precontamination-paired-timings-v1.json`，SHA-256 为 `408f1e8e7e31039e19b3630b47dbce6b77bcfd68286a9b0efe3a08685d409dca`。上述定向批各自留独立结果，专项全量仍按其冻结版本和原始运行单独验收。
+
+### 旧会话显式重试后的恢复入口
+
+普通片 1 的第 290 项 `LegacySessionGenerationEntrypointTest.actualActivityShowsPreparationFailureAndExplicitRetryWithoutSubmittingBusiness` 超时。同一 PID 28855 的原始 TestRunner 栈定位到冻结源码第 382 行。测试已点击重试、等到会话准备完成、核对只提交了一次有效代次，并确认准备页已消失。随后在 45 秒内没有观察到恰好一个“未完成的本地操作”入口。原件缺少当时的界面节点数和所在页面，恢复入口之后的业务空库断言也尚未执行。日志摘要为 `0229fff9e25fbeb32b484c2147fc1dc710ba298c7f7faeed4dc570b763e373fd`。
+
+在相同的普通应用及测试 APK 上，已认证账户的另一条主界面旅程能显示这个入口。run `72670b8720db49f6a2118b6e7c407f29` 中真实 `MainActivity` 的 `home_stopped.png` 在首页顶部清楚显示“未完成的本地操作”，截图摘要为 `718776687b2d86003232ea98575cb277c93e53d05772bb6dc658c1fc42baa299`。旧会话经历准备失败后再显式重试的入口可达性仍需单独复验。
+
+同一台 Mi 6 曾在三个普通定向批次完成这个方法，分别用时 9.467、9.235、9.186 秒。原测试与入口面板的源码在本期实施前后相同，主导航的组合布局有变。重新执行整个 12 项类时，保留原 45 秒等待与 150 秒单项期限。如再次超时，收集最后一次节点数、会话与副本的显示状态、显示许可、主题状态及两种上下文的入口文字是否一致，并仅统计预先选定的页面标签命中数。根据实测可区分等待准备、停留于其它界面及同名入口数异常。原完整类历史已匹配 10 项共 94.497 秒；另两项各按 90 秒预留，预计 10 分钟，构建另计。该组单独计入片 1 跟进。
+
+### 同步出站队列回滚后的重新打开
+
+片 1 的 `SyncV2OutboxTest.failed_outbox_insert_rolls_back_the_business_insert` 在关闭并重新打开数据库时遇到 `COMMAND_PRIMARY_BINDING_CHANGED`。原测试用持久触发器制造 SQLite 错误，计划在重新打开后删除它；主库结构已因此改变。修复候选 `4e9a0bff` 在原生连接上对准同一个习惯 UUID 安装临时触发器，新增和更新两条路径都保留原 SQLite 错误消息。需要验证事务回滚、旧行和队列、真正冷开后触发器消失，以及原 UUID 重试后的唯一对象与预期队列数。
+
+复验整个 `com.dayforge.data.local.SyncV2OutboxTest` 的 16 项。同机普通覆盖历史共 85.814 秒，按 1.5 倍加 180 秒取整，单独预留 6 分钟，构建另计。同时重新核对共用该注入工具的 `SyncConflictDurabilityTest`，其 13 项已列入首片的第四批。两批使用同一组候选 APK，各自保留原回执。
+
+### 普通第 1 片归档后的追加复验
+
+本片 XML 的 8 条遗留 `neverPlan` 调用栈属于 4 个类。除首片矩阵中的两个类外，`CountAddUtf16Test`（1 项）和 `CountCommandFormalLifecycleTest`（3 项）也受到影响。追加一批，在同一 PID 先跑 `CountAddExecutorTest` 9 项和 `CountAddOwnerFallbackTest` 7 项，再跑上述两类。执行共 20 项，其中 16 项是为了重建同一进程中的先后关系。四类同机完整样本合计 822.884 秒，预留 24 分钟，外层上限 2700 秒。实际顺序与逐例 PID 随结果归档。
+
+`ThemeRecoveryViewModelTest` 的损坏主题恢复用例有多个 5 秒等待。原栈只能确定发生了超时。该类用单独的临时主题和偏好文件，不经过本轮已触发保护的物理数据库。同一方法曾在 Mi 6 用时 2.063 秒、2.741 秒通过。本期调整过主题加载的调度及调色板缓存；复验保留原等待，只在超时时记录等待阶段、主题状态与界面忙碌状态。完整 6 项历史合计 11.634 秒，预留 4 分钟，构建另计。
+
+两片合计已有四个 `CountCommandAcceptedDeleteSourceTest` 方法触及 150 秒。更新首片单独估算的 39 分钟计划。18 项以本轮 8 个正常结束样本（717.539 秒）、4 个超时样本的实际占机时间（607.302 秒）及另外 6 个同机历史值（398.669 秒）计，基数 1723.510 秒。按 1.5 倍加 180 秒为 2765.265 秒，超过 2700 秒。为本类在开跑前单独设定 `DAYFORGE_TARGETED_TIMEOUT_SECONDS=3120`，即 52 分钟。另两个完整类分别执行，`CountCommandAcceptedDeleteBoundaryTest` 7 项预留 22 分钟，`CountCommandFormalUndoEndTest` 4 项预留 16 分钟，各用原 2700 秒上限。三个批次均保留原 150 秒单项期限，超时占机值只用于估时。
+
+### 旧会话损坏模式的全新数据库夹具
+
+普通片 2 中，`LegacySessionGenerationHostTest.coldMalformedSqlModeKeepsControlButNeverPreparesBusiness` 在原生故障注入前检查新建库仍为 v20，遇到当前 v21 后失败。该方法要验证损坏的旧会话数据在当前库中的处理。候选 `25a4ba1b` 分别核对已离开建库事务和当前 Room schema、身份，再进入原有的原生拒绝、DDL 恢复、控制入口可达及业务拒绝断言。历史 v20 升级另按其原测试进行。原方法三份同机成功样本分别为 5.784、5.661、9.138 秒；当前完整类 16 项按同机 126.340 秒样本预留 7 分钟，原 2700 秒上限及单项期限沿用。
+
+### 保留中的旧操作和 v2 数据升级
+
+片 2 第 343 项在业务阶段达到 150 秒上限。同一 PID 1735 的第 344 项在准备时命中清理保护，异常链保留了上一项的超时。第 343 项已完成的 7 次存储预算核算累计 94.488 秒，预期的拒绝与后续冷重开待复验。同机较早的 v21 候选 `06c24b60` 完成过本方法，10 次核算合计 1.896 秒。重新执行 `RetainedReplicaObligationTest` 和 `RetainedSessionAckJourneyTest` 两个完整类（1＋2 项），要求同一 PID 按此前后顺序完成。用已核同机完整类样本及截断耗时预留 11 分钟，沿用各阶段的原时限和 45 分钟整批上限。
+
+片 2 第 346 项 `RoomUpgradeCompatibilityTest.committedSchemaAndEveryStoredTableSurviveOpenAndReopen` 在第一次经生产 Provider 取得可写库时遇到 `SQLITE_BUSY`。原始堆栈位于 `SyncSchemaCallback.installSyncObjects`；无法据此识别锁持有者。其后的 v18 版本与身份断言本次尚未执行，当前生产迁移终点已到 v21。复验以独立生成并关闭的 v2 文件为起点，由已取得进程清理许可的物理库规则导入。两次实际打开都核对当前 Room 版本、已提交身份及六个新增 DDL 对象，逐列对照 13 个旧表，并验证 v20、v19、v18 的严格投影及各自的历史 Room 身份。历史 DDL 逐字比较覆盖原用例选定的对象，沿用其对可演进表和内部恢复对象的范围。原 FK、完整性、DAO、回滚、失效通知和关闭后拒绝读写的断言沿用。完整类 4 项中，三个已正常结束的方法合计约 19 秒；增加双次原生验证的方法暂取其完整 150 秒，按原公式预留 8 分钟，构建另计。
+
+### 修复候选的首个 29 项实测
+
+候选 `21c4b90c` 的 run `7bbe35354ce94dd292cb47ccd23fbf6d` 在 Mi 6 通过 8 项、失败 21 项、零跳过，XML 用时 172.998 秒。全部 29 项在 PID 7594，两个关联交付方法均通过。第 9 项维护测试第一次进入实质业务，在真实冷重开后，收集器因 `READER_OR_OWNER_PRESENT` 在准入阶段推迟，报告各扫描、删除计数均为零，测试当即失败。后面 18 项的首条异常为清理保护，另外两项 Widget 用例实际收到该保护异常。原 XML 摘要为 `1a5b5708d58fd669398fd76e381ec959c85b429c68c63a9595b239205b351992`，43 个物理原件存于该 run 的 `post-fix-verification/physical-originals/`。
+
+下一次复验这 29 项时，维护测试仅允许上述精确的零工作报告，按生产调度使用 1 秒间隔再申请真实准入，仍须在原 150 秒及 1024 次内完成。仅删除孤立节点、保留旧根和原行、冷开后原指标仍可解析等终态断言全部执行后才算通过。此次用例结算前的三份同进程结果（关联交付、维护、后案）按各自实测状态分别报告。
+
+**重新构建后的原窗体验。** `21c4b90c` 只改 Android 测试源码，生产源树仍为 `917c01693c71afc0751006dfd4c4c36579eb2938`。干净构建在首次安装前固定的普通应用与测试 APK 摘要分别为 `1355341fb708a631c1af96ac623becb02f75a4799b29999eb17cb640d35dd7de` 和 `f8a3b7383d1523fc6d41baa0b867dcc32477cfdb9332b10f98fefa9cf876b6a2`。与最初实测应用相比，证书、Manifest、资源和 assets 相同，19 份 DEX 中有 11 份解压内容不同。可见 Compose 的稳定性标记有不同的字节码，JaCoCo 类标识也有变化。新包使用自己的覆盖输入和设备结果。比较清单见该次 run 的 `post-fix-verification/app-build-comparison.json`。
+
+在这对实际 APK 上重新执行此前 `72670b8720db49f6a2118b6e7c407f29` 的七个完整类，共 13 项，覆盖首页三种习惯、跨页、普通打卡家庭旅程、子项收起后回滚、旋转、分屏及触点。上次 XML 用时 609.856 秒，本次预留 19 分钟，构建另计。新 run 的原窗截图、旅程 JSON 和逐文件摘要与对应用户操作一起留档。计数四档的近发布计时仍以相应的无覆盖配置单独报告。
+
+**计数模拟对象的同进程复验。** `21c4b90c` 的 run `04300a0a8ed34d8db4e931149fe7abff` 通过 6 个完整类的 37/37 项，零错误、失败或跳过。PID 8239 的 TestRunner 顺序为 `CountAddExecutorTest`（1–9）、`CountAddOwnerFallbackTest`（10–16）、`CountAddResourceBoundaryTest`（17–28）、`CountAddVerifiedPrefixTest`（29–32）、`CountCommandFollowUpCloseTest`（33–34）、`CountCommandMetricResubmissionTest`（35–37）。两个来源类均先于四个后案类，八组前后关系全部成立，后案完成了原本的真实事务及交付断言。XML 用时 1404.640 秒，摘要为 `65c0558b36e8457c27cad130b3ff78ff5c811791ef3d6b3569ade1a88d995b0d`。来自片 1 的另外两个后案完整类在追加的 20 项批次中单独复验。
+
+**新包的产品旅程已实跑。** 同一普通应用和测试 APK 在 run `ce71c17780374396ba5a370c42c31edb` 完成 13/13 项，零失败或跳过。XML 用时 620.072 秒，摘要为 `e481c0f8cc1470d9bef627b6abf6c340e2882f18983b49f935a507ce8259923b`。10 个本次场景目录的 74 个产物均与当次 UTP 拷贝记录和逐文件摘要相符，包括 46 张 PNG。手动停止从原窗按下到 SQLite 提交为 2.224 秒，到首页完成卡首次被测试观察到为 6.729 秒。自然倒计时达到 60 秒活动期限后 3.281 秒提交，记录的活动时间为 60000 毫秒。收起父项后找到失败子项并进入原详情的完整用例通过，用例总耗时 22.470 秒。
+
+同批完整档的两笔计数在触摸后 88.840 / 149.980 毫秒首次被观察到反馈。首次触摸后 336.899 毫秒，第二项操作已获准。两笔本机事务分别在 6.107 / 9.624 秒提交，提交后 71.345 / 111.592 毫秒观察到首个已存反馈。这是普通覆盖构建的单轮原位观察；近发布无覆盖测量和使用者对等待的判断各有自己的证据。
+
+**普通打卡详情与计数指标交付。** run `d61dc66c4cfe45eda3b2402ee84b7e77` 的 2 个完整类、12/12 项在 PID 11942 通过。包括激活回执到达后立即撤销、首次冷发布不改写数据、指标偏好工作取消与后续 T2 提交或回滚。XML 用时 351.962 秒，摘要为 `1a7de2cba68148d6884c64b54ebc62a9339e254885306be3334e4fd6ee70285d`。
+
+**协议拦截与 SQLite 回滚。** 同一对 APK 的 run `eb8bd409cbb64f86888ab826412747de` 通过 32/32 项。PID 12561 完成 `ProtocolNextActivationBarrierTest` 的 19 项与 `SyncConflictDurabilityTest` 的 13 项，保留冷重开、原业务行和出站队列等原断言。XML 用时 226.244 秒，摘要为 `c4292b53ba158e98fed343335d469d7d005475719e15a8b337cb252365e5aab6`。
