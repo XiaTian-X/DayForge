@@ -189,6 +189,16 @@ class CompanionLibraryTest {
         val entry = library.install(original, draft)
         val location = CompanionPosition(.21f, .74f)
         library.savePosition(original, "dashboard", location)
+        val index = File(parent, "companion-library-v1/${original.owner}/catalog.json")
+        val oldPosition = org.json.JSONObject(index.readText()).getJSONObject("positions").getJSONObject("dashboard")
+        assertEquals(setOf("x", "y"), oldPosition.keys().asSequence().toSet())
+        assertEquals(location, reopen().position(original, "dashboard"))
+        val header = CompanionPosition(.33f, .12f, header = true)
+        library.savePosition(original, "habits", header)
+        assertEquals(header, reopen().position(original, "habits"))
+        val generic = org.json.JSONObject(index.readText()).getJSONObject("positions").getJSONObject("habits")
+        assertEquals(setOf("x", "y", "header"), generic.keys().asSequence().toSet())
+        assertTrue(generic.getBoolean("header"))
         assertEquals(0L, library.catalog(original).generation)
         var live = true
         onOpen = { live = false }
@@ -202,6 +212,7 @@ class CompanionLibraryTest {
             assertNull(draft.line("check_saved", "zh"))
             assertTrue(library.catalog(current).entries.isEmpty())
             assertNull(library.position(current, "dashboard"))
+            assertNull(library.position(current, "habits"))
             rejected { library.read(current, entry) }
             rejected { library.install(current, draft) }
         }
@@ -209,6 +220,7 @@ class CompanionLibraryTest {
         rejected { library.preview(original, personality, uri) { true } }
         assertEquals(opened, opens[uri])
         assertEquals(location, library.position(again, "dashboard"))
+        assertEquals(header, library.position(again, "habits"))
         assertNull(library.position(again, "goals"))
         assertEquals(listOf(entry), library.catalog(again).entries)
         rejected { library.preview(again, appearance, uri) { true } }

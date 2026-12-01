@@ -87,6 +87,8 @@ fun KanbanColumn(
 
                         // KANBAN-09: HabitCard unchanged, all existing parameters passed
                         HabitCard(
+                            sourceEpoch = habitWithStats.sourceEpoch,
+                            columnTitle = title,
                             habit = habit,
                             cardColorStyle = cardColorStyle,
                             onClick = { onHabitClick(habit.id) },

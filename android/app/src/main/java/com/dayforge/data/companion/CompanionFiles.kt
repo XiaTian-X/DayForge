@@ -23,7 +23,7 @@ internal data class CompanionEntry(
     val digest: String, val instance: String, internal val owner: String
 )
 @Serializable
-internal data class CompanionPosition(val x: Float, val y: Float) {
+internal data class CompanionPosition(val x: Float, val y: Float, val header: Boolean = false) {
     init { require(x in 0f..1f && y in 0f..1f) }
 }
 internal data class CompanionSelection(

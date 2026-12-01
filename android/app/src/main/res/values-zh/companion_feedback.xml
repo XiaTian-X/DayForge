@@ -11,6 +11,10 @@
     <string name="companion_resting">计时已暂停</string>
     <string name="companion_abandoned">本段计时已放弃</string>
     <string name="companion_move">移动伙伴</string>
+    <string name="companion_dock_header">停靠在页眉</string>
+    <string name="companion_dock_card">停靠在%1$s</string>
+    <string name="companion_card_column">%1$s · %2$s</string>
+    <string name="companion_dock_duplicate">停靠在%1$s（第 %2$d 处）</string>
     <string name="companion_place">点空白处摆放</string>
     <string name="companion_left">停靠在左侧</string>
     <string name="companion_right">停靠在右侧</string>

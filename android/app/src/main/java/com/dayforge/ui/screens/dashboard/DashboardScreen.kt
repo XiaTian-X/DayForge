@@ -444,6 +444,7 @@ fun DashboardScreen(
                         val habit = habitWithStats.habit
 
                         HabitCard(
+                            sourceEpoch = habitWithStats.sourceEpoch,
                             habit = habit,
                             modifier = Modifier.testTag("dashboard-habit-${habit.uuid}"),
                             cardColorStyle = cardColorStyle,

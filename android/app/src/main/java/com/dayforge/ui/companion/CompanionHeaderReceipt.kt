@@ -38,7 +38,7 @@ internal fun Modifier.onVisibleReceiptDraw(onDrawn: () -> Unit): Modifier {
 
 @Composable
 internal fun CompanionReceiptTopBar(actions: @Composable () -> Unit) {
-    Column {
+    Column(Modifier.fillMaxWidth().companionHeaderEdge()) {
         actions()
         val visit = currentCompanionVisit() ?: return@Column
         val places = LocalCompanionPlaces.current ?: return@Column

@@ -2,6 +2,8 @@ package com.dayforge.ui.companion
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitDragOrCancellation
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -15,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -37,6 +40,9 @@ import com.dayforge.R
 import com.dayforge.data.companion.*
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -70,6 +76,8 @@ internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId:
     val interactive = page == "habits" || page == "goals"
     val show = state != null && state.live() && isCurrent() && foreground && !ime
     val places = remember(visit) { CompanionPlaces() }
+    val placementScope = rememberCoroutineScope()
+    val writes = remember(model) { PagePositionWrites(placementScope) }
     CompositionLocalProvider(LocalCompanionEntry provides (visitId as? androidx.navigation.NavBackStackEntry),
         LocalLegacyCountCompanion provides (state?.legacyAllowed == true && show && page == "habits"),
         LocalCompanionPresentation provides visit,
@@ -78,20 +86,36 @@ internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId:
         Box(modifier) {
             content()
             if (show && interactive && visit != null)
-                CompanionOverlay(model, state, page, visit, places)
+                CompanionOverlay(model, state, page, visit, places, writes)
+        }
+    }
+}
+
+/** Keep explicit choices ordered across visits, including a quick return to the same page. */
+private class PagePositionWrites(private val scope: CoroutineScope) {
+    private var last: Job? = null
+
+    suspend fun settle() = last?.join()
+
+    fun save(library: CompanionLibrary, access: CompanionLibraryAccess, page: String, position: CompanionPosition) {
+        val previous = last
+        last = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            previous?.join()
+            try { library.savePosition(access, page, position) }
+            catch (error: Exception) { if (error is CancellationException) throw error }
         }
     }
 }
 
 @Composable
 private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDisplay, page: String,
-    visit: CompanionVisit, places: CompanionPlaces) {
+    visit: CompanionVisit, places: CompanionPlaces, writes: PagePositionWrites) {
     val access = state.access ?: return
-    val scope = rememberCoroutineScope()
-    var position by remember(access, page) { mutableStateOf(CompanionPosition(.5f, 0f)) }
+    var position by remember(access, page) { mutableStateOf(CompanionPosition(.5f, 0f, header = true)) }
     var placed by remember(access, page) { mutableStateOf(false) }
     LaunchedEffect(access, page) {
         try {
+            writes.settle()
             val saved = model.library.position(access, page)
             if (!placed && saved != null) position = saved
         } catch (error: Exception) { if (error is CancellationException) throw error }
@@ -106,24 +130,24 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     val height = (viewport.height - side).coerceAtLeast(0f)
     val desired = viewport.topLeft + Offset(position.x * width, position.y * height)
     val avatarSize = Size(side, side)
-    val resting = places.resting(viewport, avatarSize, desired, snap)
-    fun drop(point: Offset, allowCard: Boolean) {
-        if (!visit.mayDraw()) { places.cancelDrag(); return }
-        moving = false
-        val bounds = viewport
-        val free = places.drop(point, bounds, avatarSize, snap, allowCard) ?: return
-        // Persist against the very same measured area that admitted this drop.
-        val horizontalRange = bounds.width - avatarSize.width
-        val verticalRange = bounds.height - avatarSize.height
+    val resting = places.resting(viewport, avatarSize, desired, snap, preferHeader = position.header)
+    fun rememberPosition(point: Offset, header: Boolean) {
         val next = CompanionPosition(
-            if (horizontalRange > 0f) ((free.x - bounds.left) / horizontalRange).coerceIn(0f, 1f) else 0f,
-            if (verticalRange > 0f) ((free.y - bounds.top) / verticalRange).coerceIn(0f, 1f) else 0f
+            if (width > 0f) ((point.x - viewport.left) / width).coerceIn(0f, 1f) else 0f,
+            if (height > 0f) ((point.y - viewport.top) / height).coerceIn(0f, 1f) else 0f,
+            header = header
         )
         placed = true
         position = next
-        scope.launch {
-            try { model.library.savePosition(access, page, next) }
-            catch (error: Exception) { if (error is CancellationException) throw error }
+        writes.save(model.library, access, page, next)
+    }
+    fun drop(point: Offset, allowSnap: Boolean) {
+        if (!visit.mayDraw() || model.display.value !== state) { places.cancelDrag(); return }
+        moving = false
+        when (val result = places.drop(point, viewport, avatarSize, snap, allowSnap)) {
+            is CompanionPlaces.Drop.Free -> rememberPosition(result.point, header = false)
+            is CompanionPlaces.Drop.Header -> rememberPosition(result.point, header = true)
+            CompanionPlaces.Drop.Card, null -> Unit
         }
     }
     var artCoordinates by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
@@ -185,16 +209,42 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             Box(Modifier.matchParentSize().pointerInput(visit, viewport, side) {
                 detectTapGestures { drop(viewport.topLeft + it - Offset(side / 2, side / 2), true) }
             })
-            Surface(Modifier.align(Alignment.BottomCenter), tonalElevation = 4.dp, shape = RoundedCornerShape(12.dp)) {
+            Surface(Modifier.align(Alignment.BottomCenter).zIndex(1f), tonalElevation = 4.dp, shape = RoundedCornerShape(12.dp)) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.companion_place))
-                    Row {
+                    val choices = places.choices(viewport, avatarSize)
+                    if (choices.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        choices.forEach { choice ->
+                            key(choice.target) {
+                                val label = if (choice.target is CompanionHeaderEdge) stringResource(R.string.companion_dock_header) else {
+                                    val name = requireNotNull(choice.name)
+                                    val destination = choice.column?.let { stringResource(R.string.companion_card_column, name, it) } ?: name
+                                    val matches = choices.filter { it.name == name && it.column == choice.column }
+                                    if (matches.size > 1) stringResource(R.string.companion_dock_duplicate, destination, matches.indexOf(choice) + 1)
+                                    else stringResource(R.string.companion_dock_card, destination)
+                                }
+                                TextButton(onClick = {
+                                    if (moving && visit.mayDraw() && state === model.display.value &&
+                                        places.choose(choice, viewport, avatarSize)) {
+                                        moving = false
+                                        places.chosenHeaderPoint(viewport, avatarSize)?.let { rememberPosition(it, header = true) }
+                                    }
+                                }, modifier = Modifier.widthIn(max = 280.dp)) { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                            }
+                        }
+                    }
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
                         TextButton({ drop(Offset(viewport.left, resting?.y ?: desired.y), false) }) { Text(leftLabel) }
                         TextButton({ drop(Offset(viewport.right - side, resting?.y ?: desired.y), false) }) { Text(rightLabel) }
                         TextButton({ moving = false }) { Text(stringResource(R.string.action_cancel)) }
                     }
                 }
             }
+        }
+        places.snapGuide(viewport, avatarSize, snap)?.let { guide ->
+            val local = guide - viewport.topLeft
+            Box(Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
+                .width(64.dp).height(2.dp).background(MaterialTheme.colorScheme.primary))
         }
         val offCardSave = attempt?.hasSavedReceipt == true && summary <= 1 &&
             (attempt.receiptPlace == CompanionReceiptPlace.HEADER || !places.hasVisibleCard(attempt.selection.uuid))

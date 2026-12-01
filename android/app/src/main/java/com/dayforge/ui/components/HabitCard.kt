@@ -75,7 +75,9 @@ fun HabitCard(
     slotProgress: String? = null,
     actionsEnabled: Boolean = true,
     countSummary: com.dayforge.domain.model.CountSummary? = countHistory?.summary,
-    countDisplay: com.dayforge.domain.model.CountDisplayProjection? = null
+    countDisplay: com.dayforge.domain.model.CountDisplayProjection? = null,
+    columnTitle: String? = null,
+    sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
 ) {
     require(countHistory == null || countSummary == countHistory.summary) { "COUNT_DISPLAY_INPUT_CHANGED" }
     require(countDisplay == null || countSummary == null) { "COUNT_DISPLAY_INPUT_CHANGED" }
@@ -98,7 +100,7 @@ fun HabitCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .companionBounds(cardUuid = habit.uuid)
+            .companionBounds(cardUuid = habit.uuid, name = habit.name, column = columnTitle, publication = sourceEpoch)
             .graphicsLayer { alpha = if (habit.isActive && isCheckInAllowed) 1f else 0.5f },
         onClick = onClick,
         colors = CardDefaults.cardColors(

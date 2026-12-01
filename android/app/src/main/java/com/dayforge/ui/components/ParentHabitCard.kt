@@ -111,7 +111,8 @@ fun ParentHabitCard(
     onMetricClick: (Long) -> Unit = {},
     onRecordMetrics: (Long) -> Unit = {},
     cardColorStyle: CardColorStyle = CardColorStyle.DEFAULT,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
 ) {
     Column(
         modifier = modifier
@@ -132,7 +133,8 @@ fun ParentHabitCard(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .companionBounds(cardUuid = parentHabit.uuid).companionBounds().graphicsLayer { alpha = if (parentHabit.isActive && isCheckInAllowed) 1f else 0.5f },
+                .companionBounds(cardUuid = parentHabit.uuid, name = parentHabit.name, publication = sourceEpoch)
+                .companionBounds().graphicsLayer { alpha = if (parentHabit.isActive && isCheckInAllowed) 1f else 0.5f },
             onClick = onClick,
             colors = CardDefaults.cardColors(
                 containerColor = resolvedColors.backgroundColor

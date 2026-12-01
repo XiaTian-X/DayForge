@@ -466,6 +466,20 @@ class CountButtonCommandPhysicalTest {
         root.performTouchInput { click(target - offset) }
         compose.onNodeWithText(context.getString(R.string.companion_place)).assertDoesNotExist()
         assertNative(0, 0)
+        val model = requireNotNull(display)
+        val access = requireNotNull(model.display.value?.access)
+        val beforeShortcut = model.library.position(access, "habits")
+        character.performClick()
+        compose.onNodeWithText(context.getString(R.string.companion_dock_card, habit.name))
+            .performScrollTo().performClick()
+        compose.onNodeWithText(context.getString(R.string.companion_place)).assertDoesNotExist()
+        assertFalse(character.fetchSemanticsNode().boundsInRoot.overlaps(button.fetchSemanticsNode().boundsInRoot))
+        assertEquals(beforeShortcut, model.library.position(access, "habits"))
+        character.performClick()
+        compose.onNodeWithText(context.getString(R.string.companion_dock_header)).performScrollTo().performClick()
+        withTimeout(5_000) { while (model.library.position(access, "habits")?.header != true) delay(10) }
+        assertFalse(character.fetchSemanticsNode().boundsInRoot.overlaps(button.fetchSemanticsNode().boundsInRoot))
+        assertNative(0, 0)
         val original = pressAndSave()
         lateinit var cover: android.app.AlertDialog
         requireNotNull(activity).onActivity { screen ->

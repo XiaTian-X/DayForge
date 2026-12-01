@@ -1,6 +1,9 @@
 package com.dayforge.ui.companion
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
@@ -220,14 +223,25 @@ class CompanionInteractionPhysicalTest {
         var originalTop by androidx.compose.runtime.mutableIntStateOf(160)
         var otherTop by androidx.compose.runtime.mutableIntStateOf(270)
         var pageVisit by androidx.compose.runtime.mutableIntStateOf(0)
+        var showHeader by androidx.compose.runtime.mutableStateOf(false)
+        var hideSecond by androidx.compose.runtime.mutableStateOf(false)
+        var coverOriginal by androidx.compose.runtime.mutableStateOf(false)
+        var epochLive = true
+        val source = DatabaseEpochPublication(Any(), { epochLive }, { it(); true }, { it() })
         compose.setContent {
             MaterialTheme {
                 CompanionHost(model, "habits", pageVisit, { true }, Modifier.fillMaxSize()) {
                     Box(Modifier.fillMaxSize().testTag("placement-page")) {
                         Box(Modifier.offset(x = 16.dp, y = originalTop.dp).size(180.dp, 55.dp)
-                            .companionBounds(first.uuid).testTag("original-card"))
-                        Box(Modifier.offset(x = 16.dp, y = otherTop.dp).size(180.dp, 55.dp)
-                            .companionBounds(first.uuid).testTag("duplicate-card"))
+                            .companionBounds(first.uuid, "Reading", "All", source).testTag("original-card"))
+                        if (!hideSecond) Box(Modifier.offset(x = 16.dp, y = otherTop.dp).size(180.dp, 55.dp)
+                            .companionBounds(first.uuid, "Reading", "Daily", source).testTag("duplicate-card"))
+                        if (coverOriginal) Box(Modifier.fillMaxWidth().offset(y = (originalTop - 62).dp)
+                            .height(62.dp).companionBounds())
+                        if (showHeader) Box(Modifier.fillMaxWidth().height(90.dp)
+                            .companionHeaderEdge().testTag("actual-header")) {
+                            Box(Modifier.size(48.dp).companionBounds().testTag("protected-header-action"))
+                        }
                     }
                 }
             }
@@ -267,7 +281,69 @@ class CompanionInteractionPhysicalTest {
         val restored = bounds(avatar).center
         assertEquals(free.x, restored.x, 1.5f)
         assertEquals(free.y, restored.y, 1.5f)
-        compose.runOnIdle { assertEquals(1, saved.size) }
+        compose.runOnIdle { assertEquals(1, saved.size); showHeader = true }
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val headerLabel = context.getString(R.string.companion_dock_header)
+        fun cardLabel(column: String) = context.getString(R.string.companion_dock_card,
+            context.getString(R.string.companion_card_column, "Reading", column))
+        fun menu() = compose.onNodeWithTag(avatar, useUnmergedTree = true).performClick()
+        fun pick(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        menu()
+        pick(cardLabel("All"))
+        assertOnOriginal()
+        menu()
+        pick(cardLabel("Daily"))
+        assertEquals(bounds("duplicate-card").top, bounds(avatar).bottom, 1.5f)
+        menu()
+        pick(headerLabel)
+        fun assertHeader() {
+            val actual = bounds(avatar)
+            assertEquals(bounds("actual-header").bottom, actual.bottom, 1.5f)
+            assertFalse(actual.overlaps(bounds("protected-header-action")))
+        }
+        assertHeader()
+        compose.runOnIdle { assertEquals(2, saved.size); assertTrue(saved.last().header); pageVisit++ }
+        assertHeader()
+
+        // Capture the accessible action from the rendered menu. A recycled copy or revoked
+        // publication must not redirect its old action to the remaining card with the same UUID.
+        menu()
+        lateinit var oldChoice: () -> Boolean
+        compose.onNodeWithText(cardLabel("Daily")).performSemanticsAction(SemanticsActions.OnClick) { oldChoice = it }
+        compose.runOnIdle { hideSecond = true }
+        compose.onNodeWithText(cardLabel("Daily")).assertDoesNotExist()
+        compose.runOnIdle { oldChoice() }
+        compose.onNodeWithText(headerLabel).assertExists()
+        assertHeader()
+        compose.onNodeWithText(cardLabel("All")).performSemanticsAction(SemanticsActions.OnClick) { oldChoice = it }
+        compose.runOnIdle { coverOriginal = true }
+        compose.onNodeWithText(cardLabel("All")).assertDoesNotExist()
+        compose.runOnIdle { oldChoice() }
+        assertHeader()
+        compose.runOnIdle { coverOriginal = false }
+        compose.onNodeWithText(cardLabel("All")).performSemanticsAction(SemanticsActions.OnClick) { oldChoice = it }
+        compose.runOnIdle { epochLive = false; oldChoice() }
+        assertHeader()
+        compose.onNodeWithText(context.getString(R.string.action_cancel)).performScrollTo().performClick()
+
+        // Tap-to-place just inside the actual header band snaps vertically, retaining the
+        // requested horizontal position. Below the band a free drop persists a new coordinate.
+        val edge = bounds("actual-header")
+        val x = edge.right - height * .8f
+        place(Offset(x, edge.bottom - height / 2 + height / 10))
+        assertHeader()
+        assertEquals(x, bounds(avatar).center.x, 1.5f)
+        compose.runOnIdle { assertEquals(3, saved.size); assertTrue(saved.last().header); pageVisit++ }
+        compose.waitUntil(5_000) {
+            val node = compose.onAllNodesWithTag(avatar, useUnmergedTree = true).fetchSemanticsNodes().singleOrNull()
+            node != null && kotlin.math.abs(node.boundsInRoot.center.x - x) <= 1.5f
+        }
+        assertHeader()
+        assertEquals(x, bounds(avatar).center.x, 1.5f)
+        place(Offset(x, edge.bottom + height / 2))
+        assertEquals(edge.bottom + height / 2, bounds(avatar).center.y, 1.5f)
+        compose.runOnIdle { assertEquals(4, saved.size); assertFalse(saved.last().header) }
     }
 
     @Test fun anotherHabitRoundOrHiddenVisitCannotContributeToTheNextCount() {

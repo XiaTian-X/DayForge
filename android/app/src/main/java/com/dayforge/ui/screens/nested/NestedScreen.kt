@@ -358,6 +358,7 @@ fun NestedScreen(
 
                         // Use ParentHabitCard directly (staggered grid supports dynamic height)
                         ParentHabitCard(
+                            sourceEpoch = parentWithChildren.sourceEpoch,
                             parentHabit = parentWithChildren.habit,
                             cardColorStyle = cardColorStyle,
                             children = parentWithChildren.children,
@@ -438,6 +439,7 @@ fun NestedScreen(
                         val isExpanded = expandedParentUuids.contains(parentWithChildren.habit.uuid)
 
                         ParentHabitCard(
+                            sourceEpoch = parentWithChildren.sourceEpoch,
                             parentHabit = parentWithChildren.habit,
                             cardColorStyle = cardColorStyle,
                             children = parentWithChildren.children,
