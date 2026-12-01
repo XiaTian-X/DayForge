@@ -1,0 +1,416 @@
+"""Host-only synthetic artifacts exercise evidence accounting; no Android or Gradle execution."""
+
+import json
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+from tools import companion_full_results as audit
+from tools.android_joint_backend import JOINT_CLASS
+from tools.check_android_coverage import CANARIES
+from tools.run_android_tests import (
+    COVERAGE_INPUT,
+    COVERAGE_REPORT,
+    TARGET,
+    TEST_PACKAGE,
+    Gate,
+    digest,
+)
+from tools.tests.test_android_shards import discovery
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value if isinstance(value, str) else json.dumps(value))
+
+
+def xml(path, cases, failed=None):
+    root = ET.Element(
+        "testsuite",
+        tests=str(len(cases)),
+        failures=str(int(failed is not None)),
+        errors="0",
+        skipped="0",
+    )
+    for cls, method in sorted(cases):
+        node = ET.SubElement(root, "testcase", classname=cls, name=method, time="0.05")
+        if (cls, method) == failed:
+            ET.SubElement(
+                node, "failure", type="AssertionError"
+            ).text = "original assertion"
+    write(path, ET.tostring(root, encoding="unicode"))
+
+
+class FakeGate:
+    rotate = Gate.rotate
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.build = repo / "android/app/build"
+        self.run = self.build / "reports/dayforge-device" / ("1" * 32)
+        self.run.mkdir(parents=True)
+        self.serial = "phone"
+        self.seen_inputs = []
+
+    def apks(self):
+        return [self.run / f"ordinary-apks/{p}.apk" for p in (TARGET, TEST_PACKAGE)]
+
+    def execute(self, name, argv, timeout):
+        assert argv == audit.COVERAGE_COMMAND and timeout == 300
+        self.seen_inputs = [
+            p.read_bytes() for p in sorted((self.build / COVERAGE_INPUT).glob("*.ec"))
+        ]
+        coverage = ET.Element("report")
+        package = ET.SubElement(coverage, "package")
+        for cls in CANARIES:
+            ET.SubElement(
+                ET.SubElement(package, "class", name=cls),
+                "counter",
+                type="LINE",
+                covered="1",
+            )
+        write(
+            self.build / COVERAGE_REPORT / "report.xml",
+            ET.tostring(coverage, encoding="unicode"),
+        )
+        write(
+            self.run / (name + ".log"),
+            "> Task :app:createDeviceTestCoverageReport\nBUILD SUCCESSFUL in 3s\n",
+        )
+
+
+class CompanionFullResultsTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        repo = Path(directory.name).resolve()
+        self.gate = FakeGate(repo)
+        self.root = self.gate.run
+        worktree = repo / "worker"
+        self.worker = (
+            worktree / "android/app/build/reports/dayforge-device" / ("2" * 32)
+        )
+        methods = sorted(audit.C25_METHODS)
+        self.parts = {
+            i: {
+                (JOINT_CLASS if i == 0 else "Ordinary", f"one{i}"),
+                ("Ordinary", f"two{i}"),
+                methods[i],
+            }
+            for i in range(3)
+        }
+        self.whole = set.union(*self.parts.values())
+        self.plan = {
+            "format": 1,
+            "session_id": "00000000-0000-4000-8000-000000000001",
+            "source_commit": "a" * 40,
+            "android_tree": "3" * 40,
+            "serial": self.gate.serial,
+            "shard_seconds": [46440, 49920, 48720],
+            "ordinary_method_ms": 150000,
+            "worker_checkout": str(worktree),
+            "worker_run_id": self.worker.name,
+        }
+        self.plan["source_trees"] = {
+            "android": "3" * 40,
+            "contracts": "contracts",
+            "docs/designs/examples": "examples",
+        }
+        write(self.root / "session.json", self.plan)
+        records = {}
+        for package, path in zip((TARGET, TEST_PACKAGE), self.gate.apks()):
+            write(path, package)
+            records[package] = {
+                "path": str(path.relative_to(self.root)),
+                "sha256": digest(path),
+                "certificate_sha256": "a" * 64,
+            }
+        write(
+            self.root / "ordinary-apks/manifest.json",
+            {
+                "run_id": self.root.name,
+                "session_id": "00000000-0000-4000-8000-000000000001",
+                "android_tree": "3" * 40,
+                "packages": records,
+            },
+        )
+        self.hashes = [digest(p) for p in self.gate.apks()]
+        self.plan["ordinary_apk_sha256"] = self.hashes
+        write(self.root / "discovery.log", discovery(sorted(self.whole)))
+        self.plan["discovery_sha256"] = {
+            "discovery.log": digest(self.root / "discovery.log")
+        }
+        self.plan["ordinary_discovery_sha256"] = {}
+        for i, cases in self.parts.items():
+            for name, rows, field in [
+                (f"partition-{i}.log", cases, "discovery_sha256"),
+                (
+                    f"ordinary-partition-{i}.log",
+                    cases - audit.C25_METHODS,
+                    "ordinary_discovery_sha256",
+                ),
+            ]:
+                write(self.root / name, discovery(sorted(rows)))
+                self.plan[field][name] = digest(self.root / name)
+        write(self.root / "special-plan.json", self.plan)
+        xml(self.worker / "results/TEST-phone.xml", audit.C25_METHODS)
+        write(self.worker / "worker-whole-discovery.log", discovery(sorted(self.whole)))
+        self.worker_proof = {
+            "source": {"trees": self.plan["source_trees"]},
+            "passed": True,
+            "process_ids": [19],
+            "exit_code": 0,
+            "cleanup_completed": True,
+            "whole_suite_matches": True,
+            "worker_whole_discovery_sha256": digest(
+                self.worker / "worker-whole-discovery.log"
+            ),
+        }
+        write(self.worker / "c25.json", self.worker_proof)
+        # The separate Worker module tests authentic live PID/order evidence; only its return boundary is mocked here.
+        self.worker_validator = self.enterContext(
+            patch(
+                "tools.companion_full_worker.validate_worker",
+                return_value=self.worker_proof,
+            )
+        )
+        for name in [
+            "final-stop-testbed",
+            "final-packages-tests",
+            "final-packages-testbed",
+            "final-absent-" + TARGET,
+            "final-absent-" + TEST_PACKAGE,
+        ]:
+            write(self.root / (name + ".log"), "")
+        write(
+            self.root / "final-cleanup.json",
+            {
+                "format": 1,
+                "run_id": self.root.name,
+                "session_id": "00000000-0000-4000-8000-000000000001",
+                "prefix": "final",
+                "cleanup_completed": True,
+                "logs_sha256": {
+                    p.name: audit.pin(self.root, p, allow_empty=True)["sha256"]
+                    for p in self.root.glob("final-*.log")
+                },
+            },
+        )
+        for i in self.parts:
+            self.shard(i)
+
+    def shard(self, i, *, fail=False):
+        root = self.root
+        prefix = f"shard-{i}"
+        expected = self.parts[i] - audit.C25_METHODS
+        ids = [list(x) for x in sorted(expected)]
+        name = prefix + "-results"
+        xmlfile = root / name / "TEST-phone.xml"
+        xml(xmlfile, expected, min(expected) if fail else None)
+        ec = root / (prefix + "-coverage") / "phone.ec"
+        write(ec, f"original EC {i}")
+        write(
+            root / (prefix + ".log"),
+            f"MI 6 Tests 1/2 completed.\nFinished 2 tests on MI 6 - 15\nBUILD {'FAILED' if fail else 'SUCCESSFUL'} in 1m\n",
+        )
+        flags = {
+            "numShards": "3",
+            "shardIndex": str(i),
+            "notClass": audit.C25,
+            "timeout_msec": "150000",
+            "log": "false",
+        }
+        command = [
+            "./gradlew",
+            "--no-daemon",
+            "connectedDeviceTestAndroidTest",
+            "-Pdayforge.deviceTestScope=companion-full",
+            *[
+                f"-Pandroid.testInstrumentationRunnerArguments.{k}={v}"
+                for k, v in flags.items()
+            ],
+        ]
+        started = {
+            "run_id": root.name,
+            "shard_index": i,
+            "session_id": "00000000-0000-4000-8000-000000000001",
+            "android_tree": "3" * 40,
+            "serial": self.gate.serial,
+            "expected": ids,
+            "apk_sha256": self.hashes,
+            "command": command,
+            "command_timeout_seconds": self.plan["shard_seconds"][i],
+            "gradle_timeout_seconds": self.plan["shard_seconds"][i],
+            "case_timeout_msec": 150000,
+            "discovery_sha256": self.plan["ordinary_discovery_sha256"][
+                f"ordinary-partition-{i}.log"
+            ],
+            "original_discovery_sha256": self.plan["discovery_sha256"][
+                f"partition-{i}.log"
+            ],
+        }
+        write(root / (prefix + "-started.json"), started)
+        args = {
+            **flags,
+            "coverage": "true",
+            "coverageFile": f"/data/data/{TARGET}/coverage.ec",
+        }
+        utp = [
+            f'app_package: "{TARGET}"',
+            f'test_package: "{TEST_PACKAGE}"',
+            'test_runner_class: "com.dayforge.HiltTestRunner"',
+        ]
+        utp.extend(f'args_map {{ key: "{k}" value: "{v}" }}' for k, v in args.items())
+        write(root / name / "phone/utp.0.log", "\n".join(utp))
+        write(root / name / "phone/test-result.textproto", '  id: "phone"\n')
+        sample = {"progress": "MI 6 Tests 1/2 completed.", "pid": "102", "packages": {}}
+        for pkg, h in zip((TARGET, TEST_PACKAGE), self.hashes):
+            path = f"/data/app/{pkg}/base.apk"
+            sample["packages"][pkg] = {"path": path, "sha256": h}
+            write(root / f"{prefix}-installed-{pkg}-path.log", "package:" + path)
+            write(root / f"{prefix}-installed-{pkg}-sha.log", h + "  " + path)
+        for side in ("before", "after"):
+            write(root / f"{prefix}-active-{side}.log", "102")
+        write(root / (prefix + "-installed.json"), sample)
+        receipt = {
+            **started,
+            "actual": ids,
+            "missing": [],
+            "unexpected": [],
+            "status": "assertion_failed" if fail else "passed",
+            "issues": [],
+            "gradle_exit_code": int(fail),
+            "gradle_log_sha256": digest(root / (prefix + ".log")),
+            "xml_sha256": {str(xmlfile.relative_to(root)): digest(xmlfile)},
+            "coverage_sha256": {str(ec.relative_to(root)): digest(ec)},
+            "installed_sample": sample,
+        }
+        receipt.update(
+            {
+                "gradle_error": "Assertion failed" if fail else None,
+                "elapsed_seconds": 60.0,
+            }
+        )
+        write(
+            root / (prefix + "-gradle-exit.json"),
+            {
+                k: receipt[k]
+                for k in (
+                    "run_id",
+                    "shard_index",
+                    "gradle_exit_code",
+                    "gradle_error",
+                    "elapsed_seconds",
+                    "command_timeout_seconds",
+                )
+            },
+        )
+        raw = [
+            root / (prefix + s)
+            for s in (
+                ".log",
+                "-started.json",
+                "-installed.json",
+                "-gradle-exit.json",
+                "-active-before.log",
+                "-active-after.log",
+            )
+        ]
+        raw.extend(root.glob(prefix + "-installed-*.log"))
+        receipt["raw_sha256"] = {p.name: digest(p) for p in raw}
+        write(root / (prefix + "-capture.json"), receipt)
+        proof = {}
+        if i == 0:
+            proof["joint_backend"] = {
+                "valid": True,
+                "active_timer_count": 0,
+                "protocol_version": 5,
+            }
+            write(
+                root / (prefix + "-backend/joint-backend/complete.json"),
+                proof["joint_backend"],
+            )
+        write(
+            root / (prefix + "-backend/backend-capture.json"),
+            {"completed": True, "proof": proof},
+        )
+
+    def run_audit(self):
+        receipts = [
+            json.loads(p.read_text())
+            for p in sorted(self.root.glob("shard-*-capture.json"))
+        ]
+        calibrated = audit.calibrate(self.gate, receipts, self.hashes)
+        return audit.finalize(
+            self.gate,
+            session_id="00000000-0000-4000-8000-000000000001",
+            android_tree="3" * 40,
+            full_discovery=self.whole,
+            partitions=self.parts,
+            ordinary_receipts=receipts,
+            worker_run=self.worker,
+            coverage=calibrated,
+            cleanup=True,
+        )
+
+    def test_joint_green_requires_real_partitions_and_only_special_certificate(self):
+        report = self.run_audit()
+        self.assertTrue(
+            report["passed"], [report["issues"], [u["issues"] for u in report["units"]]]
+        )
+        self.assertEqual(report["summary"]["states"], {"PASS": 9})
+        self.assertEqual(
+            self.gate.seen_inputs, [f"original EC {i}".encode() for i in range(3)]
+        )
+        self.assertTrue((self.root / "companion-full-complete.json").is_file())
+        self.assertFalse((self.root / "complete.json").exists())
+        self.assertFalse(report["is_p1_admission"])
+        self.assertEqual(self.run_audit(), report)
+
+    def test_original_red_is_retained_and_all_three_original_ec_still_calibrate(self):
+        self.shard(1, fail=True)
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["summary"]["states"], {"PASS": 8, "FAIL": 1})
+        case = next(c for c in report["units"][1]["cases"] if c["state"] == "FAIL")
+        self.assertTrue(case["failure_sha256"])
+        self.assertEqual(report["units"][1]["connected_exit_code"], 1)
+        self.assertTrue((self.root / "calibrated-coverage-report/report.xml").is_file())
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_incomplete_shard_cannot_borrow_another_result_or_ec(self):
+        (self.root / "shard-1-results/TEST-phone.xml").unlink()
+        (self.root / "shard-1-coverage/phone.ec").write_bytes(
+            (self.root / "shard-0-coverage/phone.ec").read_bytes()
+        )
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["summary"]["states"], {"NOT_REPORTED": 2, "PASS": 7})
+        self.assertFalse(self.gate.seen_inputs)
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_all_green_xml_cannot_hide_backend_error_wrong_worker_universe_or_pid(self):
+        write(
+            self.root / "shard-0-backend/backend-error.json",
+            {"error": "server terminal rejected"},
+        )
+        write(self.root / "shard-1-active-after.log", "103")
+        self.worker_proof["whole_suite_matches"] = False
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["summary"]["states"], {"PASS": 9})
+        for i in (0, 1, 3):
+            self.assertTrue(report["units"][i]["issues"])
+
+    def test_shard_claiming_an_unfiltered_utp_or_omitting_one_cleanup_remains_red(self):
+        path = self.root / "shard-2-results/phone/utp.0.log"
+        path.write_text(path.read_text().replace('"notClass"', '"class"'))
+        (self.root / ("final-absent-" + TARGET + ".log")).write_text(
+            "package:" + TARGET
+        )
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["units"][2]["issues"])
+        self.assertIn("Cleanup:", " ".join(report["issues"]))
