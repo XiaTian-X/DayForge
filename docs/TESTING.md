@@ -10,7 +10,7 @@
 
 **打卡伙伴 Mi 6 专项全量。** 2026-12-01 用户授权在该候选上调整正式分片的整片机时与真实 Worker 配置。专用 `companion-full` 的第 0、1、2 片分别预留 774、832、812 分钟，共 40 小时 18 分。另计两份构建、真实 Worker、校准及收尾，宿主总上限 43 小时 33 分。运行前在两个干净工作树冻结相同代码、合约及内嵌样包。先在 Mi 6 用普通覆盖 APK 获得原整套与三片身份，再对普通片的实际过滤发现逐项核对。唯一转交的 `RealWidgetRefreshLifecycleTest` 使用同源 debug-real、coverage-off、真实 WorkerFactory，在一个进程中按 a→b→c 执行三个原方法。每片的原始 XML、失败或缺失、真实进程与已安装 APK、覆盖输入和隔离后端证明单独归档。三个普通 EC 仍须经过原 AGP 覆盖率报告与校准。在所有证据通过后才签发专项证书；既有普通全量仍有自己的配置与结果。
 
-从普通工作树运行以下入口。指定授权 Mi 6 的 `ANDROID_SERIAL`、JDK 17 与 Android SDK，另设 `DAYFORGE_BUILD_TIMEOUT_SECONDS=3600`。预算参考取同一目录下经过设备发现与估时的 32 位 run ID；Worker 工作树用于独立输出该配置的 APK。启动时会输出两处证据目录。中断恢复可显式追加 `--resume` 与该次普通 run ID，先复核已执行单元的原件和设备再接续。
+从普通工作树运行以下入口。指定授权 Mi 6 的 `ANDROID_SERIAL`、JDK 17 与 Android SDK，另设 `DAYFORGE_BUILD_TIMEOUT_SECONDS=3600`。预算参考取同一目录下经过设备发现与估时的 32 位 run ID。每片分别核对原预测秒数为正、向上取整分钟一致、预测在本片已批准的上限以内。更新估时或增加用例时沿用原始物理发现与真实样本，片间各用自己的余量。Worker 工作树用于独立输出该配置的 APK。启动时会输出两处证据目录。中断恢复可显式追加 `--resume` 与该次普通 run ID，先复核已执行单元的原件和设备再接续。
 
 ```sh
 python3 -B -m tools.run_companion_full --worker-checkout "$WORKER_CHECKOUT" --budget-reference "$COMPANION_BUDGET_RUN"

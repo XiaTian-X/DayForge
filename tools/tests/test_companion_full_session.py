@@ -46,7 +46,12 @@ class CompanionFullSessionTest(unittest.TestCase):
             report = {
                 "identities_sha256": digest(path),
                 "shards": {
-                    str(i): {"documented_and_recent": {"minutes_ceil": seconds // 60}}
+                    str(i): {
+                        "documented_and_recent": {
+                            "seconds_ceil": seconds,
+                            "minutes_ceil": seconds // 60,
+                        }
+                    }
                     for i, seconds in enumerate(SHARD_SECONDS)
                 },
             }
@@ -56,10 +61,28 @@ class CompanionFullSessionTest(unittest.TestCase):
                 {tuple(x) for x in cases},
                 planned_partitions(repo, original.run.name)[0],
             )
-            report["shards"]["0"]["documented_and_recent"]["minutes_ceil"] += 1
+            # A faster shard cannot donate its unused minutes to another shard.
+            report["shards"]["1"]["documented_and_recent"] = {"seconds_ceil": 61, "minutes_ceil": 2}
             budget.write_text(json.dumps(report))
-            with self.assertRaisesRegex(Exception, "approved shard capacity"):
-                planned_partitions(repo, original.run.name)
+            self.assertEqual(planned_partitions(repo, original.run.name)[1][1], {tuple(cases[1])})
+            cap = SHARD_SECONDS[0]
+            for seconds, minutes in (
+                (cap + 1, cap // 60 + 1),
+                (cap + 1, cap // 60),
+                (cap, cap // 60 + 1),
+                (61, 1),
+                (0, 0),
+                (True, 1),
+                (1, True),
+            ):
+                with self.subTest(seconds=seconds, minutes=minutes):
+                    report["shards"]["0"]["documented_and_recent"] = {
+                        "seconds_ceil": seconds,
+                        "minutes_ceil": minutes,
+                    }
+                    budget.write_text(json.dumps(report))
+                    with self.assertRaisesRegex(Exception, "approved shard capacity"):
+                        planned_partitions(repo, original.run.name)
             path.write_text(path.read_text() + " ")
             with self.assertRaisesRegex(Exception, "matching physical discovery"):
                 planned_partitions(repo, original.run.name)

@@ -112,14 +112,17 @@ def planned_partitions(repo, reference):
         and sum(map(len, shards.values())) == len(whole),
         "Invalid planning partition",
     )
-    minutes = [
-        estimate["shards"][str(i)]["documented_and_recent"]["minutes_ceil"]
-        for i in range(3)
-    ]
-    require(
-        [m * 60 for m in minutes] == SHARD_SECONDS,
-        "Discovery differs from the approved shard capacity",
-    )
+    for i, capacity in enumerate(SHARD_SECONDS):
+        forecast = estimate["shards"][str(i)]["documented_and_recent"]
+        seconds = forecast.get("seconds_ceil")
+        minutes = forecast.get("minutes_ceil")
+        require(
+            type(seconds) is int
+            and 0 < seconds <= capacity
+            and type(minutes) is int
+            and minutes == (seconds + 59) // 60,
+            f"Invalid estimate or exceeded approved shard capacity for partition {i}",
+        )
     return (
         whole,
         shards,
