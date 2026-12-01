@@ -261,3 +261,9 @@ Mi 6 对 `d592c04b` 已通过 13 项原窗联合测试的同一对普通 APK 执
 普通片 1 的第 290 项 `LegacySessionGenerationEntrypointTest.actualActivityShowsPreparationFailureAndExplicitRetryWithoutSubmittingBusiness` 超时。同一 PID 28855 的原始 TestRunner 栈定位到冻结源码第 382 行。测试已点击重试、等到会话准备完成、核对只提交了一次有效代次，并确认准备页已消失。随后在 45 秒内没有观察到恰好一个“未完成的本地操作”入口。原件缺少当时的界面节点数和所在页面，恢复入口之后的业务空库断言也尚未执行。日志摘要为 `0229fff9e25fbeb32b484c2147fc1dc710ba298c7f7faeed4dc570b763e373fd`。
 
 同一台 Mi 6 曾在三个普通定向批次完成这个方法，分别用时 9.467、9.235、9.186 秒。原测试与入口面板的源码在本期实施前后相同，主导航的组合布局有变。重新执行整个 12 项类时，保留原 45 秒等待与 150 秒单项期限。如再次超时，收集最后一次节点数、会话与副本的显示状态、显示许可、主题状态及两种上下文的入口文字是否一致，并仅统计预先选定的页面标签命中数。根据实测可区分等待准备、停留于其它界面及同名入口数异常。原完整类历史已匹配 10 项共 94.497 秒；另两项各按 90 秒预留，预计 10 分钟，构建另计。该组单独计入片 1 跟进。
+
+### 同步出站队列回滚后的重新打开
+
+片 1 的 `SyncV2OutboxTest.failed_outbox_insert_rolls_back_the_business_insert` 在关闭并重新打开数据库时遇到 `COMMAND_PRIMARY_BINDING_CHANGED`。原测试用持久触发器制造 SQLite 错误，计划在重新打开后删除它；主库结构已因此改变。修复候选 `4e9a0bff` 在原生连接上对准同一个习惯 UUID 安装临时触发器，新增和更新两条路径都保留原 SQLite 错误消息。需要验证事务回滚、旧行和队列、真正冷开后触发器消失，以及原 UUID 重试后的唯一对象与预期队列数。
+
+复验整个 `com.dayforge.data.local.SyncV2OutboxTest` 的 16 项。同机普通覆盖历史共 85.814 秒，按 1.5 倍加 180 秒取整，单独预留 6 分钟，构建另计。同时重新核对共用该注入工具的 `SyncConflictDurabilityTest`，其 13 项已列入首片的第四批。两批使用同一组候选 APK，各自保留原回执。
