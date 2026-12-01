@@ -320,7 +320,10 @@ def has_receipt(gate, index):
 
 
 def run_shards(gate, plan, ordinary):
-    from tools.companion_full_recovery import recover_unsealed_shard
+    from tools.companion_full_recovery import (
+        recover_unsealed_shard,
+        verify_sealed_shard_backend,
+    )
     from tools.companion_full_shards import run_ordinary_shard
 
     receipts = []
@@ -334,6 +337,7 @@ def run_shards(gate, plan, ordinary):
         )
         pins = plan["ordinary_apk_sha256"]
         if has_receipt(gate, index):
+            verify_sealed_shard_backend(gate, index)
             receipts.append(run_ordinary_shard(gate, index, ordinary, pins, []))
             continue
         fixture = copy.copy(gate)
@@ -387,7 +391,7 @@ def run_shards(gate, plan, ordinary):
 
 
 def perform(gate, worker, trees, reference, resuming):
-    from tools.companion_full_recovery import final_cleanup
+    from tools.companion_full_recovery import RecoveryUnsafe, final_cleanup
     from tools.companion_full_results import calibrate, finalize
     from tools.companion_full_worker import run_worker, validate_worker
 
@@ -401,6 +405,11 @@ def perform(gate, worker, trees, reference, resuming):
         "partitions": {i: p[0] for i, p in parts.items()},
     }
     state(gate, "real-worker", directory=worker.run.name)
+    replaying_partial_worker = (
+        resuming
+        and any(worker.run.iterdir())
+        and not (worker.run / "c25.json").exists()
+    )
     try:
         if (worker.run / "c25.json").exists():
             validate_worker(worker.run, **args)
@@ -413,6 +422,10 @@ def perform(gate, worker, trees, reference, resuming):
         KeyError,
         subprocess.SubprocessError,
     ) as error:
+        if replaying_partial_worker:
+            raise RecoveryUnsafe(
+                "Original Worker attempt has no proven terminal or cleanup"
+            ) from error
         save(
             gate.run / "worker-error.json",
             {"type": type(error).__name__, "error": str(error)},
