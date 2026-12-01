@@ -217,3 +217,15 @@ DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
 先跑完整 `CompanionBubbleGestureTest`、`CompanionAccessibleTimeoutTest`、`CompanionInteractionPhysicalTest`、`KanbanCompanionPlacementTest`。后两类近期同机合计 18.146 秒，前两类四个新方法合计预留 120 秒，加半数余量与 3 分钟准备约 7 分钟。拖动用例从屏上已有具名结果开始，核对还按着手指、取消、松手和重新显示几个状态；阅读时间采用测试 Activity 内的 10 秒平台建议，无需修改设备设置。这些结果与真人 TalkBack 朗读分别记录。
 
 原窗业务批包含完整的 `CompanionNavigationJourneyTest`、`CompanionCountComparisonTest`、`CheckHouseholdJourneyTest`、`CollapsedCheckRollbackJourneyTest`、`CompanionRotationWindowTest`、`CompanionSplitWindowTest` 和 `JourneyPointerTest`。既有跨页项 102.213 秒、四档按 178.078 秒、家庭旅程 176.514 秒、折叠回滚 46.580 秒、真实窗口合计 56.374 秒、触点边界 0.029 秒；新增计时用例预留其完整 150 秒，按相同公式约 21 分钟。倒计时用例记录原卡的开始、暂停、继续三个触点，等待同一会话自然到期，并将真实运行时间和保存过程分别记账。普通批上限 2700 秒、冷构建上限 3600 秒、原单项期限均沿用。另行复测完整四档近发布时单独使用设备。
+
+### 拖放修正候选的正式分片预算
+
+Mi 6 对 `d592c04b` 已通过 13 项原窗联合测试的同一对普通 APK 执行整套和三片 log-only 发现。run `56e9a51dda9545c7b9fd1c425873e942` 共 6045 个方法、872 个类，分片方法不重叠且完整覆盖整套，四次发现的实际执行数为零。结合 21 份近期普通定向报告，4829 个方法有匹配的同机耗时，合计 58337.525 秒。
+
+| 片 | 方法 / 类 | 有同机样本的方法 | 该部分实测秒数 | 建议预留 | 高成本情形 |
+|---|---:|---:|---:|---:|---:|
+| 0 | 2037 / 692 | 1645 | 18987.581 | 774 分钟 | 1780 分钟 |
+| 1 | 1960 / 677 | 1566 | 20621.490 | 832 分钟 | 1723 分钟 |
+| 2 | 2048 / 709 | 1618 | 18728.454 | 812 分钟 | 1891 分钟 |
+
+建议合计 40 小时 18 分，高成本情形为 89 小时 54 分。三个 C25 方法仍为 b 在第 0 片、a 在第 1 片、c 在第 2 片。正式普通门禁每片上限 180 分钟，C25 专用配置要求 a、b、c 在同一真实 Worker 进程按序执行。正式三片仍待决定机时与配置。身份原件 SHA-256 为 `953d911acee1ce98bd7aaac2aa59948346a7fd86d6c5db7c32e39bd7ea22da69`，预算原件为 `8f7fe47a1bf77437206a483550aad83f5d398a101e3fea2fedab2ab9a5fbc5c8`。
