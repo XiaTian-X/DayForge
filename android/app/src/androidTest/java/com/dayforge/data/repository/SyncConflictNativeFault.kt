@@ -9,11 +9,14 @@ import org.junit.Assert.*
 /** The production controlled helper remains outside this native test connection. Only the
  * selected row/operation fails; the connection-local trigger disappears on the original reopen. */
 internal class SyncConflictNativeFault : SupportSQLiteOpenHelper.Factory {
-    enum class Operation(val event: String, val table: String, val rowKey: String) {
+    enum class Operation(val event: String, val table: String, val rowKey: String, private val originalError: String? = null) {
         CONFLICT_INSERT("INSERT", "sync_conflicts", "NEW.localEntityUuid"),
         OUTBOX_INSERT("INSERT", "sync_outbox", "NEW.entityUuid"),
         RESOLUTION_UPDATE("UPDATE OF status", "sync_conflicts", "OLD.id"),
-        DEAD_LETTER_DELETE("DELETE", "sync_outbox", "OLD.id")
+        DEAD_LETTER_DELETE("DELETE", "sync_outbox", "OLD.id"),
+        BUSINESS_OUTBOX_INSERT("INSERT", "sync_outbox", "NEW.entityUuid", "test outbox failure");
+
+        val errorMessage: String get() = originalError ?: "injected failure: $name"
     }
 
     private data class Armed(val raw: SupportSQLiteDatabase, val operation: Operation, val mainVersion: Long)
@@ -52,7 +55,7 @@ internal class SyncConflictNativeFault : SupportSQLiteOpenHelper.Factory {
             }
             raw.execSQL("CREATE TEMP TRIGGER sync_conflict_native_fault BEFORE ${operation.event} " +
                 "ON main.${operation.table} WHEN ${operation.rowKey} = $literal " +
-                "BEGIN SELECT RAISE(ABORT, 'injected failure: ${operation.name}'); END")
+                "BEGIN SELECT RAISE(ABORT, '${operation.errorMessage}'); END")
             assertEquals(1L, scalar(raw, "SELECT COUNT(*) FROM temp.sqlite_master WHERE name='sync_conflict_native_fault'"))
             assertEquals(before, scalar(raw, "PRAGMA main.schema_version"))
             before
@@ -63,7 +66,7 @@ internal class SyncConflictNativeFault : SupportSQLiteOpenHelper.Factory {
     fun requireRejected(failure: Throwable?) {
         val attempt = requireNotNull(armed)
         assertTrue("Expected native ${attempt.operation} rejection, got $failure", generateSequence(failure) { it.cause }
-            .any { it is SQLiteConstraintException && it.message.orEmpty().contains("injected failure: ${attempt.operation.name}") })
+            .any { it is SQLiteConstraintException && it.message.orEmpty().contains(attempt.operation.errorMessage) })
         onWriter(attempt.raw) { assertEquals(attempt.mainVersion, scalar(attempt.raw, "PRAGMA main.schema_version")) }
     }
 
