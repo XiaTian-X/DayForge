@@ -403,9 +403,19 @@ class CountButtonCommandPhysicalTest {
 
     private suspend fun choose(mode: CompanionMode) {
         val model = requireNotNull(display)
-        val access = requireNotNull(model.display.value?.access)
-        model.library.apply(access, model.library.catalog(access).generation, null, null, mode)
-        withTimeout(15_000) { model.display.first { it?.mode == mode } }
+        val displayed = requireNotNull(model.display.value?.access)
+        // Settings edits belong to the authenticated graph. Applying one retires the old display.
+        val source = epochs.host.snapshot { requireNotNull(epochs.tokens.localFactAccess()).session }
+        assertEquals(displayed.session, source.value)
+        val editor = model.library.capture(source.value, source.publication::isCurrentInMemory)
+        val generation = model.library.catalog(editor).generation
+        val selection = model.library.apply(editor, generation, null, null, mode)
+        assertEquals(generation + 1, selection.generation)
+        assertEquals(mode, selection.mode)
+        assertEquals(selection, model.library.selection(editor))
+        val stale = assertThrows(IllegalStateException::class.java) { displayed.checkLive() }
+        assertEquals("COMPANION_ACCESS_CHANGED", stale.message)
+        withTimeout(15_000) { model.display.first { it?.mode == mode && it.access?.session == source.value && it.live() } }
         compose.waitForIdle()
     }
 
