@@ -53,17 +53,20 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
 import org.junit.runner.RunWith
+
+@Target(AnnotationTarget.FUNCTION)
+@Retention(AnnotationRetention.RUNTIME)
+private annotation class UsePlatformWidgetFrames
 
 /** Real Android service lifecycle, foreground notifications, Room and outbox transactions. */
 @HiltAndroidTest
-@OptIn(androidx.compose.ui.test.ExperimentalTestApi::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @RunWith(AndroidJUnit4::class)
 class TimerServicePersistenceTest {
     // These synthetic accounts keep the original commands pending for inspection. Capture the
@@ -85,9 +88,10 @@ class TimerServicePersistenceTest {
         }
     }
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
-    // Replica availability can change on a worker. Queue Compose work for the Android main thread.
-    private val effects = StandardTestDispatcher()
-    @get:Rule(order = 3) val compose = createEmptyComposeRule(effectContext = effects)
+    private val compose by lazy { createEmptyComposeRule() }
+    @get:Rule(order = 3) val windowFrames = TestRule { test, description ->
+        if (description.getAnnotation(UsePlatformWidgetFrames::class.java) != null) test else compose.apply(test, description)
+    }
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = ApplicationProvider.getApplicationContext()
     private lateinit var database: HabitDatabase
@@ -137,8 +141,6 @@ class TimerServicePersistenceTest {
             stopService()
             if (::tokens.isInitialized) sessions.exclusive { tokens.clearTokens() }
             if (::activity.isInitialized) activity.close()
-            instrumentation.waitForIdleSync()
-            instrumentation.runOnMainSync { effects.scheduler.runCurrent() }
         } finally {
             releaseGraph.complete(Unit)
             withTimeout(5_000) { pinnedGraph?.await() }
@@ -161,10 +163,7 @@ class TimerServicePersistenceTest {
     }
 
     private suspend fun awaitState(predicate: suspend () -> Boolean) = withTimeout(15_000) {
-        while (!predicate()) {
-            instrumentation.runOnMainSync { effects.scheduler.runCurrent() }
-            delay(50)
-        }
+        while (!predicate()) delay(50)
     }
 
     private suspend fun awaitCommands(count: Int) = awaitState {
@@ -490,8 +489,7 @@ class TimerServicePersistenceTest {
                 com.dayforge.ui.companion.CompanionCardStatus(selection.uuid)
             }
         } }
-        compose.waitUntil(5_000) { subscribed.isCompleted }
-        subscribed.await()
+        withTimeout(5_000) { subscribed.await() }
         compose.runOnIdle { assertNull(visit.current) }
         send(TimerService.ACTION_DISCARD, legacy = claim)
         awaitCommands(2)
@@ -767,6 +765,7 @@ class TimerServicePersistenceTest {
         assertEquals(listOf(metricLog), database.metricLogDao().getAllLogsForMetric(metricId))
     }
 
+    @UsePlatformWidgetFrames
     @Test fun actualWidgetActivityStartsPausesResumesAndDiscardsOriginalSessionWithoutFallback() = runBlocking {
         typed(false)
         suspend fun claim() = com.dayforge.widget.timer.WidgetTimerAction.from(requireNotNull(timerWriter.widgetSnapshot(
@@ -791,11 +790,12 @@ class TimerServicePersistenceTest {
         launch("resume", claim())
         awaitCommands(3)
         val beforeStop = database.timeLogDao().getPendingTimerCommands()
-        launch("stop", claim())
-        compose.waitUntil(5000) { compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.action_discard))).fetchSemanticsNodes().isNotEmpty() }
-        assertEquals(beforeStop, database.timeLogDao().getPendingTimerCommands())
-        assertNull(metricCoordinator.postCheckInState.value)
-        compose.onNodeWithText(context.getString(R.string.action_discard)).performClick()
+        val stop = claim()
+        launch("stop", stop)
+        discardFromOriginalWidgetWindow(instrumentation, stop.authority) {
+            assertEquals(beforeStop, database.timeLogDao().getPendingTimerCommands())
+            assertNull(metricCoordinator.postCheckInState.value)
+        }
         awaitCommands(4)
         awaitServiceStopped()
         assertNull(database.timeLogDao().getActiveTimeLog())
