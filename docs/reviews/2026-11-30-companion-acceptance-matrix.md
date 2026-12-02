@@ -77,11 +77,15 @@ Mi 6 普通运行 `a69f3dfda41d4f929cc9fa0e7863e09c` 的两个协调器用例已
 
 两种顺序使用一个完整测试类，各保留原窗口画面、系统触摸和最终业务证据。两项均以原 150 秒用例时限预估，按 1.5 倍加 3 分钟给设备预留 11 分钟。普通定向整批上限 2,700 秒，干净构建上限 3,600 秒。专用仪器与普通三片分别登记。
 
-从含本节与[双目标窗口测试补丁](../testing/companion-two-goal-window.patch)的交付修订建立单独的干净工作树。在该树根目录应用补丁，用原定向入口运行整个类。此补丁可在 `095dab84` 的 Android 源上重放，SHA-256 为 `326911ccd14ff23a6e1c40625662fde6f993f14ddb5d384fae9c4bada106c670`。使用项目锁定的 JDK 与 SDK，`ANDROID_SERIAL` 取已授权的 Mi 6。
+修订的专项在首页真实窗口读取具名的目标、菜单、邀请与指标字段，在已认证数据库中核对对应的习惯、轮次、完成事实、原指标和请求来源。对 A 的旧决定不能处理 B 的负例，由两个独立的生产协调器用例验证，原正式第 0 片分别通过，用时 75.716、63.065 秒。较早的窗口测试另行注入了两个按实例保存状态的协调器，在两个方向都已看见“其他待处理目标（1）”后误读空值。两份原失败与修订专项分别归档。[早期窗口测试补丁](https://github.com/XiaTian-X/DayForge/blob/7c074e11/docs/testing/companion-two-goal-window.patch)
+
+从交付工作树取得[修订后的双目标窗口补丁](../testing/companion-two-goal-window.patch)，SHA-256 为 `ab818c8ed05473db0f335bde99b63f4908ba82d1d030b025cc59e664c7ea6010`。在独立的 `55572153` 工作树应用后，Android 树应为 `0d5a43ac19413b523c289279e0474a8170f4f9c8`。使用项目锁定的 JDK 与 SDK，`ANDROID_SERIAL` 取已授权的 Mi 6。
 
 ```sh
-git apply --check docs/testing/companion-two-goal-window.patch
-git apply --index docs/testing/companion-two-goal-window.patch
+patch_file="$PWD/docs/testing/companion-two-goal-window.patch"
+cd "$fixture_checkout"
+git apply --check "$patch_file"
+git apply --index "$patch_file"
 git commit -m "Prepare isolated companion two-goal window tests"
 DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 DAYFORGE_TARGETED_TIMEOUT_SECONDS=2700 \
   ./tools/verify android-targeted com.dayforge.ui.CompanionTwoGoalWindowTest

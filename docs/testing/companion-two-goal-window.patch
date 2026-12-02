@@ -39,10 +39,10 @@ index 31746eb8fda627144f2a67851c75180334c2165d..52bd5d994ef36121255c8ebe4324d93e
          SyncV2Change(0, type, uuid, "upsert", 1, JsonObject(body + mapOf("public_id" to JsonPrimitive(uuid),
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e16aa78ea
+index 0000000000000000000000000000000000000000..39000a9838b1eda0c35380572b7989aa1588f39c
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,386 @@
 +package com.dayforge.ui
 +
 +import android.content.ComponentName
@@ -59,6 +59,8 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +import com.dayforge.R
 +import com.dayforge.data.companion.CompanionLibrary
 +import com.dayforge.data.companion.CompanionMode
++import com.dayforge.data.local.DatabaseEpochPublication
++import com.dayforge.data.local.LocalDataSession
 +import com.dayforge.data.local.DataStoreProvider
 +import com.dayforge.data.local.PhysicalDatabaseEpochFixture
 +import com.dayforge.data.local.PreferencesManager
@@ -75,10 +77,7 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +import com.dayforge.data.repository.roundOperationIntent
 +import com.dayforge.domain.model.ChallengeRoundHead
 +import com.dayforge.domain.service.DeviceThemeController
-+import com.dayforge.domain.service.HabitLifecycleCoordinator
 +import com.dayforge.sync.AutoSyncCoordinator
-+import com.dayforge.ui.metrics.LinkedMetricCoordinator
-+import com.dayforge.ui.metrics.LinkedMetricPromptState
 +import com.dayforge.widget.IsolatedWidgetRefreshRule
 +import dagger.hilt.android.testing.BindValue
 +import dagger.hilt.android.testing.HiltAndroidRule
@@ -118,8 +117,6 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +    @Inject internal lateinit var library: CompanionLibrary
 +    @Inject lateinit var preferences: PreferencesManager
 +    @Inject lateinit var themes: DeviceThemeController
-+    @Inject lateinit var goals: HabitLifecycleCoordinator
-+    @Inject lateinit var metrics: LinkedMetricCoordinator
 +
 +    private val instrumentation = InstrumentationRegistry.getInstrumentation()
 +    private val app get() = instrumentation.targetContext
@@ -128,6 +125,8 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +    private lateinit var input: GoalPairWindowInput
 +    private var activity: MainActivity? = null
 +    private var peer: CheckHouseholdServer? = null
++    private lateinit var originalSession: LocalDataSession
++    private lateinit var publication: DatabaseEpochPublication
 +    private lateinit var historical: List<CompletionEntity>
 +    private var originalEndpoints: Pair<String?, String?>? = null
 +    private var previousFilter: String? = null
@@ -162,7 +161,9 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +        previousBattery = DataStoreProvider.get(app).data.first()[booleanPreferencesKey("battery_guidance_shown")]
 +        preferences.setBatteryGuidanceShown()
 +        preferences.setFilterMode("time_window")
-+        val access = library.capture(requireNotNull(epochs.tokens.localFactAccess()).session) { true }
++        originalSession = requireNotNull(epochs.tokens.localFactAccess()).session
++        assertEquals(account, originalSession.authentication.userId)
++        val access = library.capture(originalSession) { true }
 +        libraryDirectory = File(File(app.noBackupFilesDir, "companion-library-v1"), access.owner).also { check(!it.exists()) }
 +        library.apply(access, library.catalog(access).generation, null, null, CompanionMode.FULL)
 +        val subjects = epochs.current { graph ->
@@ -181,6 +182,8 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +                Subject(habit, metric, round)
 +            }
 +        }
++        assertEquals(2, subjects.map { it.habit.name }.distinct().size)
++        assertEquals(2, subjects.map { metricLabel(it) }.distinct().size)
 +        input = GoalPairWindowInput(CountJourneyWindows(directory, inspectTags = true), ::record)
 +        val intent = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
 +            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
@@ -223,6 +226,13 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +            assertEquals(2, queue.count { it.recordType == "completion" })
 +            subjects.mapIndexed { index, subject ->
 +                val fact = facts.single { it.habitUuid == subject.habit.uuid }
++                assertEquals(subject.habit.id, fact.habitId)
++                assertEquals(fact, all.single { it.habitId == subject.habit.id && it.recordedLocalDate == fact.recordedLocalDate })
++                val link = graph.habitMetricLinkDao.getVisibleLinksForHabit(subject.habit.id).filter { it.promptOnComplete }.single()
++                assertTrue(link.isActive)
++                assertEquals(subject.habit.uuid, link.habitUuid)
++                assertEquals(subject.metric.uuid, link.metricUuid)
++                assertEquals(subject.metric.id, link.metricId)
 +                val op = queue.single { it.entityUuid == fact.uuid }
 +                assertEquals("completion", op.recordType); assertEquals(subject.habit.uuid, op.referenceUuid)
 +                val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, op.operationId))
@@ -238,18 +248,40 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +        }
 +    }
 +
-+    private fun confirmForm(form: LinkedMetricPromptState, source: Source) {
-+        val claim = requireNotNull(form.factPrompt).source
-+        assertEquals(source.subject.habit.id, form.habitId); assertEquals(source.subject.habit.name, form.habitName)
-+        assertEquals(source.subject.habit.uuid, claim.habitUuid); assertEquals(source.fact, claim.completionUuid)
-+        assertEquals(source.subject.round, claim.roundHead); assertEquals(account, claim.accountId)
-+        assertEquals(source.subject.metric.id, form.linkedMetrics.single().metricId)
++    private fun metricLabel(subject: Subject) = "${subject.metric.name} (${subject.metric.unit})"
++
++    private suspend fun requireOriginalAccess() {
++        assertTrue(publication.isCurrentInMemory())
++        assertEquals(originalSession, requireNotNull(epochs.tokens.localFactAccess()).session)
++    }
++
++    private fun field(screen: CountJourneyWindows.Snapshot, subject: Subject): CountJourneyWindows.Node? =
++        screen.nodes.singleOrNull { node ->
++            node.editable != null && node.fullyVisible && screen.nodes.any { child ->
++                child.id in node.descendants && metricLabel(subject) in child.text
++            }
++        }
++
++    private suspend fun noteForm(screen: CountJourneyWindows.Snapshot, source: Source, other: Subject) {
++        requireOriginalAccess()
++        assertTrue(screen.focused)
++        assertTrue(screen.text(text(R.string.post_checkin_message, source.subject.habit.name)))
++        val original = requireNotNull(field(screen, source.subject))
++        assertFalse(screen.text(metricLabel(other)))
++        record(buildJsonObject {
++            put("stage", "linked_form_source"); put("window", screen.window); put("field", original.id)
++            put("evidence", "focused_named_form_and_persisted_check_origin")
++            put("habit", source.subject.habit.uuid); put("round", source.subject.round.roundUuid)
++            put("fact", source.fact); put("request", source.request); put("metric", source.subject.metric.uuid)
++        })
 +    }
 +
 +    private suspend fun exercise(reverse: Boolean) {
 +        val subjects = launch(reverse)
 +        val (ended, kept) = subjects
 +        val home = picture("ready") { s -> subjects.all { card(s, it, R.string.action_check_in) != null } }
++        publication = epochs.current { epochs.host.currentPublication() }
++        requireOriginalAccess()
 +        val original = subjects.map { requireNotNull(card(home, it, R.string.action_check_in)) }
 +        assertNotEquals(original[0].id, original[1].id)
 +        native.arm()
@@ -264,8 +296,9 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +        fun goalLabel(s: Subject) = text(R.string.dialog_goal_complete_message, s.habit.name, 3, 3)
 +        at("two_goals")
 +        val goal = picture(stage) { it.window != home.window && it.text(goalLabel(ended)) && input.control(it, originalMenu) != null }
-+        val before = requireNotNull(goals.goalFrames.value)
-+        assertTrue(before.publication.isCurrentInMemory()); assertEquals(ended.habit.uuid, before.value.habitUuid); assertEquals(kept.habit.name, before.value.otherGoals.single().habitName)
++        requireOriginalAccess()
++        assertTrue(goal.focused)
++        assertFalse(goal.text(goalLabel(kept)))
 +        val (filled, skipped) = submitted(subjects)
 +        for (s in listOf(filled, skipped)) record(buildJsonObject {
 +            val touch = inputs.getValue(s.subject.habit.uuid)
@@ -280,12 +313,14 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +        picture("other_goal_menu") { it.window != goal.window && input.control(it, kept.habit.name) != null }
 +        input.choosePopup("choose_other_goal", goal.window, kept.habit.name)
 +        val keep = picture("other_goal_selected") { it.text(goalLabel(kept)) && input.control(it, text(R.string.action_continue_checkin)) != null }
-+        assertEquals(kept.habit.uuid, goals.goalFrames.value?.value?.habitUuid)
-+        assertEquals(ended.habit.name, goals.goalFrames.value?.value?.otherGoals?.single()?.habitName)
++        requireOriginalAccess()
++        assertFalse(keep.text(goalLabel(ended)))
++        assertNotNull(input.control(keep, originalMenu))
 +        input.click("continue_other", keep, text(R.string.action_continue_checkin))
 +        val first = picture("original_goal_retained") { it.text(goalLabel(ended)) && !it.text(originalMenu) &&
 +            input.control(it, text(R.string.action_confirm_complete)) != null }
-+        assertEquals(ended.habit.uuid, goals.goalFrames.value?.value?.habitUuid)
++        requireOriginalAccess()
++        assertFalse(first.text(goalLabel(kept)))
 +        input.click("finish_original", first, text(R.string.action_confirm_complete))
 +
 +        val menu = text(R.string.followup_metric_count, 2)
@@ -294,21 +329,16 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +        val filtered = picture("filtered_with_two_invitations") { it.window == home.window && cardRoot(it, kept) != null &&
 +            cardRoot(it, ended) == null && input.control(it, menu) != null }
 +        assertEquals("time_window", preferences.filterMode.first())
-+        assertNull(goals.goalFrames.value)
-+        assertNull(metrics.postCheckInState.value)
-+        assertEquals(2, metrics.invitations.value.size)
-+        val pending = metrics.invitations.value.associateBy { it.habitName }
-+        assertEquals(setOf(ended.habit.name, kept.habit.name), pending.keys)
-+        confirmForm(pending.getValue(ended.habit.name).prompt, filled)
-+        confirmForm(pending.getValue(kept.habit.name).prompt, skipped)
++        requireOriginalAccess()
++        assertTrue(filtered.focused)
++        assertFalse(subjects.any { filtered.text(goalLabel(it)) || filtered.text(text(R.string.post_checkin_message, it.habit.name)) })
 +        input.click("open_invitations", filtered, menu)
 +        picture("both_named_invitations") { it.window != home.window && input.control(it, fill) != null && input.control(it, skip) != null }
 +        input.choosePopup("open_ended_habit_metric", home.window, fill)
 +        fun prompt(s: Subject) = text(R.string.post_checkin_message, s.habit.name)
-+        val form = picture("ended_habit_metric_form") { it.text(prompt(ended)) && it.nodes.any { n -> n.editable != null && n.fullyVisible } }
-+        confirmForm(requireNotNull(metrics.postCheckInState.value), filled)
-+        val field = form.nodes.single { n -> n.editable != null && n.fullyVisible && form.nodes.any { child ->
-+            child.id in n.descendants && "${ended.metric.name} (${ended.metric.unit})" in child.text } }
++        val form = picture("ended_habit_metric_form") { it.text(prompt(ended)) && field(it, ended) != null }
++        noteForm(form, filled, kept)
++        val field = requireNotNull(field(form, ended))
 +        input.tap("focus_ended_metric_field", form, field)
 +        instrumentation.sendStringSync("7")
 +        input.waitFor { it.window == form.window && it.nodes.any { n -> n.id == field.id && n.editable == "7" } }
@@ -318,12 +348,15 @@ index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e
 +        val last = picture("only_continued_invitation") { it.window == home.window && cardRoot(it, ended) == null &&
 +            cardRoot(it, kept) != null && input.control(it, skip) != null && input.control(it, fill) == null }
 +        input.click("open_continued_metric", last, skip)
-+        val remaining = picture("continued_habit_metric_form") { it.text(prompt(kept)) && input.control(it, text(R.string.post_checkin_skip)) != null }
-+        confirmForm(requireNotNull(metrics.postCheckInState.value), skipped)
++        val remaining = picture("continued_habit_metric_form") { it.text(prompt(kept)) && field(it, kept) != null &&
++            input.control(it, text(R.string.post_checkin_skip)) != null }
++        noteForm(remaining, skipped, ended)
 +        input.click("explicit_skip", remaining, text(R.string.post_checkin_skip))
-+        picture("resolved") { it.window == home.window && cardRoot(it, kept) != null && cardRoot(it, ended) == null &&
++        val resolved = picture("resolved") { it.window == home.window && cardRoot(it, kept) != null && cardRoot(it, ended) == null &&
 +            input.control(it, skip) == null && input.control(it, fill) == null && input.control(it, menu) == null }
-+        assertTrue(metrics.invitations.value.isEmpty()); assertNull(metrics.postCheckInState.value)
++        requireOriginalAccess()
++        assertTrue(resolved.focused)
++        assertFalse(subjects.any { resolved.text(goalLabel(it)) || resolved.text(prompt(it)) })
 +        assertEquals(listOf(filled, skipped), submitted(subjects))
 +        epochs.current { graph -> graph.database.withTransaction {
 +            val stopped = requireNotNull(graph.habitDao.getHabitById(ended.habit.id))
