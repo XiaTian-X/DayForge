@@ -1,14 +1,133 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtFrames.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtFrames.kt
+new file mode 100644
+index 00000000..30974577
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtFrames.kt
+@@ -0,0 +1,114 @@
++package com.dayforge.ui
++
++import android.graphics.Bitmap
++import android.graphics.Color
++import android.os.Process
++import android.view.View
++import android.view.ViewGroup
++import android.view.Window
++import android.view.inspector.WindowInspector
++import androidx.compose.runtime.CompositionLocalMap
++import androidx.compose.ui.ExperimentalComposeUiApi
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.geometry.Rect
++import androidx.compose.ui.geometry.Size
++import androidx.compose.ui.platform.ViewRootForTest
++import androidx.compose.ui.semantics.SemanticsNode
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.semantics.getOrNull
++import androidx.compose.ui.window.DialogWindowProvider
++import com.dayforge.ui.companion.CompanionHeaderEdge
++import com.dayforge.ui.companion.LocalCompanionPlaces
++import com.dayforge.ui.companion.LocalCompanionPresentation
++import kotlinx.serialization.json.*
++
++/** Observation only. No installed Hilt state, placement or frame is mutated by these reads. */
++@androidx.annotation.RequiresApi(31)
++internal object CompanionColdArtFrames {
++    fun rect(b: Rect) = JsonArray(listOf(b.left, b.top, b.right, b.bottom).map(::JsonPrimitive))
++
++    fun focusedWindow(home: Window, expected: Int): Window? {
++        val view = WindowInspector.getGlobalWindowViews().singleOrNull {
++            it.isShown && it.hasWindowFocus() && it.context.applicationInfo.uid == Process.myUid() &&
++                System.identityHashCode(it) == expected
++        } ?: return null
++        if (home.decorView === view) return home
++        fun find(v: View): Window? {
++            if (v is DialogWindowProvider) return v.window
++            if (v is ViewGroup) for (i in 0 until v.childCount) find(v.getChildAt(i))?.let { return it }
++            return null
++        }
++        return find(view)?.takeIf { it.decorView === view }
++    }
++
++    @OptIn(ExperimentalComposeUiApi::class)
++    fun geometry(window: Window, tree: CountJourneyWindows.Snapshot, habit: String): JsonObject = buildJsonObject {
++        val decor = window.decorView
++        put("window_id", tree.window); put("window_focused", decor.hasWindowFocus())
++        put("decor_width", decor.width); put("decor_height", decor.height)
++        val screen = IntArray(2).also(decor::getLocationOnScreen)
++        val local = IntArray(2).also(decor::getLocationInWindow)
++        put("decor_screen_xy", JsonArray(screen.map(::JsonPrimitive))); put("decor_window_xy", JsonArray(local.map(::JsonPrimitive)))
++        val character = tree.nodes.filter { it.tag == "companion-character" }
++        put("character_nodes", character.size); put("fully_visible_character_nodes", character.count { it.fullyVisible })
++        put("character_screen_bounds", JsonArray(character.map { rect(it.bounds) }))
++        put("viewport_nodes", tree.nodes.count { it.tag == "companion-viewport" })
++        put("safe_default_header", "unknown")
++        // LayoutInfo is public. Its Compose layout-node implementation exposes the current
++        // CompositionLocalMap in this frozen Android build. Keep it optional: absence is
++        // explicitly unknown, and can never certify pixels or the functionality verdict.
++        try {
++            var card: SemanticsNode? = null
++            var viewport: SemanticsNode? = null
++            fun gather(n: SemanticsNode) {
++                when (n.config.getOrNull(SemanticsProperties.TestTag)) {
++                    "dashboard-habit-$habit" -> card = n
++                    "companion-viewport" -> viewport = n
++                }
++                n.children.forEach(::gather)
++            }
++            fun visit(v: View) {
++                if (v is ViewRootForTest) gather(v.semanticsOwner.unmergedRootSemanticsNode)
++                if (v is ViewGroup) for (i in 0 until v.childCount) visit(v.getChildAt(i))
++            }
++            visit(decor)
++            val node = viewport ?: card ?: return@buildJsonObject
++            val info = node.layoutInfo
++            val map = info.javaClass.getMethod("getCompositionLocalMap").invoke(info) as CompositionLocalMap
++            val visit = map[LocalCompanionPresentation]
++            put("current_phase", visit?.current?.phase?.name?.let(::JsonPrimitive) ?: JsonNull)
++            put("timer_pose", visit?.timerPose?.let(::JsonPrimitive) ?: JsonNull)
++            put("visit_may_draw", visit?.mayDraw()?.let(::JsonPrimitive) ?: JsonNull)
++            val places = map[LocalCompanionPlaces] ?: return@buildJsonObject
++            val vp = viewport?.boundsInRoot?.takeIf { !it.isEmpty } ?: return@buildJsonObject
++            val scale = decor.resources.displayMetrics.density
++            val side = 64f * scale
++            // Both queries are read-only in every tested target. Edge availability and a
++            // possible free position do not claim which point the running app actually used.
++            val size = Size(side, side)
++            val hasSafeHeader = places.choices(vp, size).any { it.target is CompanionHeaderEdge }
++            val free = places.fit(vp, size, Offset(vp.center.x - side / 2, vp.top), null)
++            put("viewport_in_compose_root", rect(vp)); put("protected_count", places.occupied.size)
++            put("protected_bounds_in_compose_root", JsonArray(places.occupied.values.take(64).map(::rect)))
++            put("safe_default_header", if (hasSafeHeader) "available" else "no_safe_header_choice")
++            put("possible_free_bounds_in_root", free?.let { rect(Rect(it, size)) } ?: JsonNull)
++        } catch (e: Exception) { put("geometry_read_error", e.javaClass.simpleName) }
++    }
++
++    data class Score(val matches: Int, val compared: Int, val examples: List<String>)
++
++    fun compare(image: Bitmap, reference: Bitmap): Score {
++        if (image.width != reference.width || image.height != reference.height) return Score(0,0,emptyList())
++        var yes=0; var total=0
++        val examples=mutableListOf<String>()
++        for (y in 2 until image.height-2 step 4) for (x in 2 until image.width-2 step 4) {
++            val expected=reference.getPixel(x,y)
++            if (Color.alpha(expected) != 255) continue
++            val actual=image.getPixel(x,y)
++            total++
++            if (actual==expected) yes++
++            if (examples.size<8) examples += "$x,$y:${Integer.toHexString(actual)}/${Integer.toHexString(expected)}"
++        }
++        return Score(yes,total,examples)
++    }
++}
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt
 new file mode 100644
-index 00000000..1bfc95a0
+index 00000000..7cbffc54
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,397 @@
 +package com.dayforge.ui
 +
 +import android.Manifest
 +import android.graphics.Bitmap
-+import android.graphics.Color
 +import android.graphics.Rect
 +import android.os.Build
 +import android.os.Handler
@@ -60,6 +179,24 @@ index 00000000..1bfc95a0
 +    private val watchFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (!focused) lostFocus += now() }
 +    private val pages = "Cold art pages"
 +    private fun now() = SystemClock.elapsedRealtimeNanos()
++    private fun stage(name: String) { values["stage"] = JsonPrimitive(name); save() }
++    private suspend fun captureStage(name: String, windowId: Int) {
++        val window = withContext(Dispatchers.Main.immediate) {
++            requireNotNull(CompanionColdArtFrames.focusedWindow(owner.window, windowId))
++        }
++        val details = withContext(Dispatchers.Main.immediate) {
++            val tree = requireNotNull(windows.snapshotOf(window))
++            check(tree.window == windowId && tree.focused)
++            CompanionColdArtFrames.geometry(window, tree, checkUuid)
++        }
++        values["${name}_geometry"] = details
++        val bitmap = pixels(window)
++        try { writeImage("$name.png", bitmap) } finally { bitmap.recycle() }
++        check(withContext(Dispatchers.Main.immediate) {
++            CompanionColdArtFrames.focusedWindow(owner.window,windowId) === window
++        })
++        save()
++    }
 +    private fun save() {
 +        val pending = File(folder, "journey.next")
 +        pending.writeText(JsonObject(values).toString())
@@ -113,10 +250,6 @@ index 00000000..1bfc95a0
 +    private fun writeImage(file: String, bitmap: Bitmap) {
 +        File(folder, file).outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
 +    }
-+    private suspend fun screenshot(file: String) {
-+        val bitmap = pixels(owner.window)
-+        try { writeImage(file, bitmap) } finally { bitmap.recycle() }
-+    }
 +
 +    private fun ensureNoEarlyForm(tree: CountJourneyWindows.Snapshot) {
 +        val message = owner.getString(R.string.post_checkin_message, checkName)
@@ -140,48 +273,73 @@ index 00000000..1bfc95a0
 +        }
 +    }
 +
-+    private data class Match(val bitmap: Bitmap, val yes: Int, val total: Int, val observed: Long)
 +    private suspend fun verifyPixels(first: Frame) {
-+        val character = until {
-+            ownFocused()?.let { ensureNoEarlyForm(it) }
-+            home()?.takeIf { it.id == first.id && it.activityId == first.activityId }?.tree?.nodes?.singleOrNull {
-+                it.tag == "companion-character" && it.fullyVisible
-+            }
-+        }
-+        val width = character.bounds.width.roundToInt()
++        stage("locating_fully_visible_original_character")
++        var samples = 0
++        var visibleSamples = 0
++        var currentWidth = -1
++        var best: Pair<CompanionColdArtFrames.Score, Int>? = null
 +        val refs = mutableListOf<Bitmap>()
-+        try {
-+            for (dark in listOf(false, true)) refs += requireNotNull(sample.raster("idle", dark, width))
-+            val found = until {
-+                ownFocused()?.let { ensureNoEarlyForm(it) }
++        val observed = try {
++            until {
++                samples++
 +                val frame = home()?.takeIf { it.id == first.id && it.activityId == first.activityId } ?: return@until null
-+                val node = frame.tree.nodes.singleOrNull { it.tag == "companion-character" && it.fullyVisible } ?: return@until null
++                val nodes = frame.tree.nodes.filter { it.tag == "companion-character" }
++                values["last_character_nodes"] = JsonPrimitive(nodes.size)
++                values["last_fully_visible_character_nodes"] = JsonPrimitive(nodes.count { it.fullyVisible })
++                val node = nodes.singleOrNull { it.fullyVisible } ?: return@until null
++                visibleSamples++
++                val width = node.bounds.width.roundToInt()
++                if (width != currentWidth) {
++                    currentWidth = width
++                    refs.forEach(Bitmap::recycle); refs.clear()
++                    for (dark in listOf(false, true)) refs += requireNotNull(sample.raster("idle", dark, width))
++                }
++                values["stage"] = JsonPrimitive("matching_imported_idle_pixels")
 +                val image = pixels(owner.window, node.bounds)
-+                val observed = now()
-+                var keep = false
++                val at = now()
 +                try {
-+                    if (home()?.tree?.nodes?.singleOrNull { it.id == node.id }?.bounds != node.bounds) return@until null
-+                    for (ref in refs) {
-+                        if (image.width != ref.width || image.height != ref.height) continue
-+                        var yes = 0; var total = 0
-+                        for (y in 2 until image.height - 2 step 4) for (x in 2 until image.width - 2 step 4) {
-+                            val color = ref.getPixel(x, y)
-+                            if (Color.alpha(color) == 255) { total++; if (image.getPixel(x, y) == color) yes++ }
-+                        }
-+                        if (total >= 24 && yes * 10 >= total * 9) {
-+                            keep = true
-+                            return@until Match(image, yes, total, observed)
-+                        }
++                    val stable = home()?.tree?.nodes?.singleOrNull { it.id == node.id && it.fullyVisible }?.bounds == node.bounds
++                    if (!stable) return@until null
++                    val scores = refs.map { CompanionColdArtFrames.compare(image,it) }
++                    val qualifying = scores.indices.filter { i ->
++                        scores[i].compared >= 24 && scores[i].matches * 10 >= scores[i].compared * 9
 +                    }
-+                    null
-+                } finally { if (!keep) image.recycle() }
++                    val i = (qualifying.ifEmpty { scores.indices.toList() }).maxByOrNull { scores[it].matches } ?: return@until null
++                    val score = scores[i]
++                    if (best == null || score.matches > requireNotNull(best).first.matches) {
++                        best = score to i
++                        values["best_pixel_observation"] = buildJsonObject {
++                            put("crop_screen_bounds", CompanionColdArtFrames.rect(node.bounds))
++                            put("actual_width", image.width); put("actual_height", image.height)
++                            put("reference_width", refs[i].width); put("reference_height", refs[i].height)
++                            put("matches", score.matches); put("compared", score.compared); put("dark_reference", i == 1)
++                            put("actual_expected_argb_samples", JsonArray(score.examples.map(::JsonPrimitive)))
++                        }
++                        writeImage("best_candidate_crop.png", image)
++                        writeImage("best_candidate_reference.png", refs[i])
++                    }
++                    if (score.compared < 24 || score.matches * 10 < score.compared * 9) return@until null
++                    writeImage("imported_idle.png", image)
++                    writeImage("imported_idle_reference.png", refs[i])
++                    values["matched_pixels"] = JsonPrimitive(score.matches); values["compared_pixels"] = JsonPrimitive(score.compared)
++                    values["pixel_window_id"] = JsonPrimitive(frame.id)
++                    values["pixel_activity_id"] = JsonPrimitive(frame.activityId)
++                    values["pixel_draw_geometry"] = withContext(Dispatchers.Main.immediate) {
++                        CompanionColdArtFrames.geometry(owner.window, frame.tree, checkUuid)
++                    }
++                    values["pixel_observed_ns"] = JsonPrimitive(at)
++                    values["screenshot_after"] = JsonPrimitive("imported_idle.png")
++                    true
++                } finally { image.recycle() }
 +            }
-+            try { writeImage("imported_idle.png", found.bitmap) } finally { found.bitmap.recycle() }
-+            values["pixel_window_id"] = JsonPrimitive(first.id)
-+            values["pixel_observed_ns"] = JsonPrimitive(found.observed)
-+            values["matched_pixels"] = JsonPrimitive(found.yes); values["compared_pixels"] = JsonPrimitive(found.total)
-+            values["screenshot_after"] = JsonPrimitive("imported_idle.png")
-+        } finally { refs.forEach(Bitmap::recycle) }
++        } finally {
++            refs.forEach(Bitmap::recycle)
++            values["pixel_window_samples"] = JsonPrimitive(samples)
++            values["pixel_fully_visible_samples"] = JsonPrimitive(visibleSamples)
++        }
++        check(observed)
++        save()
 +    }
 +
 +    @Suppress("DEPRECATION")
@@ -241,6 +399,7 @@ index 00000000..1bfc95a0
 +                values["launch_requested_ns"] = JsonPrimitive(now())
 +            })
 +            scenario.onActivity { owner = it }
++            stage("waiting_for_original_check")
 +            val (frame, button) = until {
 +                val f = home() ?: return@until null
 +                val card = originalCard(f.tree) ?: return@until null
@@ -255,7 +414,8 @@ index 00000000..1bfc95a0
 +                check(it === owner && it.window.decorView.hasWindowFocus())
 +                it.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(watchFocus)
 +            }
-+            screenshot("original_button.png"); values["screenshot_before"] = JsonPrimitive("original_button.png")
++            captureStage("original_button", frame.id); values["screenshot_before"] = JsonPrimitive("original_button.png")
++            stage("tapping_original_check")
 +            val factId = tapAndProve(button)
 +            val proof = originalCheckReceipt()
 +            values["receipt"] = proof
@@ -267,11 +427,14 @@ index 00000000..1bfc95a0
 +            values["committed_fact_uuid"] = JsonPrimitive(factId)
 +            assertEquals(block, companionDecoder.holdsLock(key))
 +            save()
++            stage("waiting_for_named_invitation")
 +            namedAction(frame.id)
 +            values["named_invitation_observed_ns"] = JsonPrimitive(now())
 +            values["named_invitation_habit"] = JsonPrimitive(checkUuid)
++            captureStage("original_invitation", frame.id)
++            assertEquals(block, companionDecoder.holdsLock(key))
 +            unlock()
-+            verifyPixels(frame)
++            stage("opening_named_invitation")
 +            val entry = namedAction(frame.id)
 +            val entryTouch = windows.tap(entry)
 +            val events = windows.dispatches(entryTouch)
@@ -282,6 +445,7 @@ index 00000000..1bfc95a0
 +            val beforeEntry = lostFocus.filter { it < events.first().enteredAt }
 +            values["focus_losses_before_named_touch_ns"] = JsonArray(beforeEntry.map(::JsonPrimitive))
 +            assertTrue("The original window lost focus before the optional named action: $beforeEntry", beforeEntry.isEmpty())
++            stage("waiting_for_explicit_metric_editor")
 +            val opened = until {
 +                ownFocused()?.takeIf {
 +                    it.focused && it.text(owner.getString(R.string.post_checkin_message, checkName)) && metricField(it) != null
@@ -289,6 +453,29 @@ index 00000000..1bfc95a0
 +            }
 +            values["explicit_editor_window_id"] = JsonPrimitive(opened.window)
 +            values["explicit_editor_observed_ns"] = JsonPrimitive(now())
++            values["explicit_editor_editable"] = JsonPrimitive(requireNotNull(metricField(opened)).enabled)
++            values["explicit_editor_metric"] = JsonPrimitive("$pages (pages)")
++            values["explicit_editor_source_habit"] = JsonPrimitive(checkUuid)
++            assertNotEquals(frame.id, opened.window)
++            captureStage("explicit_metric_form", opened.window)
++            stage("skipping_original_optional_metric")
++            val skip = until { ownFocused()?.takeIf { it.window == opened.window && metricField(it) != null }
++                ?.button(owner.getString(R.string.post_checkin_skip))?.takeIf { it.enabled && it.fullyVisible } }
++            val skipEvents = windows.dispatches(windows.tap(skip))
++            assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), skipEvents.map { it.action })
++            assertTrue(skipEvents.all { it.window == opened.window && it.handled && skip.bounds.contains(androidx.compose.ui.geometry.Offset(it.rawX, it.rawY)) })
++            values["skip_down_ns"] = JsonPrimitive(skipEvents.first().enteredAt)
++            values["skip_up_ns"] = JsonPrimitive(skipEvents.last().enteredAt)
++            stage("returning_to_original_home")
++            val restored = until { home()?.takeIf {
++                it.id == frame.id && it.activityId == frame.activityId && originalCard(it.tree) != null &&
++                    !it.tree.text(owner.getString(R.string.followup_fill_metric, checkName)) && metricField(it.tree) == null
++            } }
++            values["restored_home_observed_ns"] = JsonPrimitive(now())
++            values["restored_window_id"] = JsonPrimitive(restored.id)
++            values["restored_activity_id"] = JsonPrimitive(restored.activityId)
++            captureStage("restored_home", restored.id)
++            stage("verifying_original_check_after_skip")
 +            epochs.current { g ->
 +                val facts = g.completionDao.getAllCompletionsOnce()
 +                val fact = facts.single()
@@ -302,10 +489,19 @@ index 00000000..1bfc95a0
 +                values["verified_post_load_new_outbox"] = JsonPrimitive(fresh.size)
 +                values["verified_metric_rows"] = JsonPrimitive(logs)
 +            }
++            values["post_skip_unique_business_verified"] = JsonPrimitive(true)
++            save()
++            verifyPixels(frame)
++            values["stage"] = JsonPrimitive("completed")
 +            values["completed"] = JsonPrimitive(true)
 +            save()
 +        } catch (failure: Throwable) {
 +            try {
++                if (::owner.isInitialized) try {
++                    withContext(NonCancellable) { withTimeout(3_000) {
++                        ownFocused()?.let { captureStage("failed_original_window", it.window) }
++                    } }
++                } catch (diagnostic: Throwable) { failure.addSuppressed(diagnostic) }
 +                unlock()
 +                values["observed_focus_losses_ns"] = JsonArray(lostFocus.map(::JsonPrimitive))
 +                values["error"] = JsonPrimitive("${failure.javaClass.name}: ${failure.message?.take(280)}")

@@ -29,22 +29,22 @@
 |---|---|
 | 图像尚在等待时，首页能使用 | 活动启动前记录单调时钟，临时占用正式解析／解码入口，记录原卡按钮首次观察到已显示、已启用的时刻和其原窗口实际接收的 DOWN / UP。 |
 | 打卡照常保存且表单留给用户决定 | 用同一习惯核对真实 SQLite 提交、唯一打卡事实及原请求。图片仍在等待时应有具名“填写”入口。若出现未点开的可编辑表单，保存实际窗口和字段，保留原失败结果。 |
-| 资源就绪后能接着操作 | 释放解析／解码入口，在同一账户及首页核对选定形象的像素和具名入口。用户实际点“填写”后才出现对应字段，准备表单本身不会写入指标。 |
+| 资源就绪后能接着操作 | 释放解析／解码入口，在同一账户及首页保留具名入口。实际点“填写”后才可编辑，明确跳过后回到原首页，核对自选形象像素、同一打卡及零指标写入。记录邀请出现时有无安全页眉与角色节点。 |
 
 分别记录启动至观察到按钮、原窗口收下触摸至事务 END 的时长。人为阻塞用于证明可操作性；自然加载时间需由另外的不加锁样本测量。每笔只为该次观测上界。专用仪器和原目标应用分别固定摘要，专项与普通分片各自保留证据。
 
-### 在两个应用版本上复用同一份冷加载仪器
+### 在不同应用版本上复用同一份冷加载仪器
 
-在独立的 `6196d1a233897ca9f92e2f0a329539bd03883271` 工作树里应用[专用测试补丁](../testing/companion-cold-art-v2.patch)。从含本文件的交付仓根目录执行下列命令，`fixture_checkout` 指向该独立工作树。使用 JDK 17 和项目锁定的 Android SDK。补丁只修改两份测试源，仪器自带修订 2 的猫形象样包。
+在独立的 `6196d1a233897ca9f92e2f0a329539bd03883271` 工作树里应用[专用测试补丁](../testing/companion-cold-art.patch)。从含本文件的交付仓根目录执行下列命令，`fixture_checkout` 指向该独立工作树。使用 JDK 17 和项目锁定的 Android SDK。补丁只修改三份 Android 测试源，仪器自带修订 2 的猫形象样包。此版在旧应用和两个修订应用中都用共有的停靠与避让接口取得诊断信息。
 
 ```sh
-patch_file="$PWD/docs/testing/companion-cold-art-v2.patch"
+patch_file="$PWD/docs/testing/companion-cold-art.patch"
 git -C "$fixture_checkout" apply --check "$patch_file"
 git -C "$fixture_checkout" apply "$patch_file"
 (cd "$fixture_checkout" && DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-build)
 ```
 
-固定这次产出的 `android/app/build/outputs/apk/androidTest/deviceTest/app-deviceTest-androidTest.apk`。基线和候选各自提供从原始工作树构建的普通覆盖 `deviceTest/app-deviceTest.apk`。在两次独立安装之间仅更换目标应用。三份 APK 须使用同一测试证书，目标保留 Room v21 及该夹具使用的形象包接口。夹具要求 API 31 或更高，本次指定 Mi 6、API 35。
+固定这次产出的 `android/app/build/outputs/apk/androidTest/deviceTest/app-deviceTest-androidTest.apk`。基线和候选各自提供从原始工作树构建的普通覆盖 `deviceTest/app-deviceTest.apk`。每次独立安装都复用同一份仪器。做三版本对照时依次使用基线、旧修订及最终候选各自的目标应用。所有 APK 须使用同一测试证书，目标保留 Room v21 及该夹具使用的形象包接口。夹具要求 API 31 或更高，本次指定 Mi 6、API 35。
 
 验证宿主独占指定设备后，分别安装并核对目标应用和仪器的实装摘要。每个版本生成新的小写 UUID 作为 `nonce`。用同一组参数加 `-e log true` 发现完整类的两个方法，结束发现进程，再执行实际命令。每个方法限时 150 秒，每版整组预留 420 秒。
 
@@ -57,7 +57,7 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w -r \
   com.dayforge.testbed.test/com.dayforge.HiltTestRunner
 ```
 
-卸载前从输出目录的 `companion-cold-art/<nonce>/{blocked,normal}/` 分别保存本次 `journey.json`、原窗输入和截图，保留 instrumentation 逐项结果及实际 PID 的 TestRunner 日志。成功时应能对上同一笔触摸、提交、具名邀请、自选图像素，以及主动点击后才取得焦点的指标编辑框。失败时保存当时获得焦点的窗口与已提交笔数。收尾核对两只隔离包和相应进程已清理。该专用类与候选普通固定分片分别计数。
+卸载前从输出目录的 `companion-cold-art/<nonce>/{blocked,normal}/` 分别保存本次 `journey.json`、原窗输入和截图，保留 instrumentation 逐项结果及实际 PID 的 TestRunner 日志。成功时核对首次触摸及提交、具名邀请、主动点击后取得焦点的正确编辑框，再核对跳过后返回的原首页和自选图像素。分开记录安全页眉、候选空白、实际角色节点和不透明采样像素。失败时保存最后完成的阶段、焦点窗口、画面及已提交笔数。收尾核对两只隔离包和相应进程已清理。该专用类与候选普通固定分片分别计数。
 
 修订后的普通仪器增加三个档位与访问断言，预计全套为 6,049 项，仍以最终 Mi 6 原生发现为准。双包五个完整类先执行，含包库新增用例共预计 26 项。这样能尽早取得专用仪器复测所需的同源应用。随后执行产品主路径 14 项、停靠与包库 39 项，以及首页、目标页和指标分派四个完整类 49 项。后者已有 48 项同机样本合计 467.564 秒，给新的指标用例预留 150 秒，含准备及余量约 19 分钟。
 
