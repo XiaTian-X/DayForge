@@ -18,6 +18,7 @@ import com.dayforge.data.local.DatabaseRuntimeHost
 import com.dayforge.data.local.DatabaseEpochGraphFactory
 import com.dayforge.data.local.DatabaseEpochGraph
 import com.dayforge.data.local.PhysicalDatabaseMainProof
+import com.dayforge.data.local.shutdownTestHost
 import androidx.room.withTransaction
 import com.dayforge.data.repository.*
 import com.dayforge.domain.service.CountActionGate
@@ -120,7 +121,7 @@ class CountCommandAcceptedDeleteConsumerTest {
             val job = withContext(Dispatchers.Main.immediate) { requireNotNull(vm.viewModelScope.coroutineContext[Job]).also { models.clear() } }
             withTimeout(5_000) { job.join() }
         } }
-        finishOwned { consumerHost?.takeIf { it !== epochs.host }?.let { it.shutdownWhenIdle(); assertTrue(it.lifecycleEnded) } }
+        finishOwned { consumerHost?.takeIf { it !== epochs.host }?.let { shutdownTestHost(it); assertTrue(it.lifecycleEnded) } }
         finishOwned { peer?.close() }
         failure?.let { throw it }
     }
