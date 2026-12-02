@@ -841,7 +841,9 @@ class CompanionNavigationJourneyTest {
         }
         assertEquals(listOf(1L, 59_999L), graph.timeLogDao.getDayAllocations(session).map { it.durationMillis }.sorted())
         val habit = requireNotNull(graph.habitDao.getHabitById(timerId))
-        assertEquals(0, graph.timerHistoryReader.readProjection(habit).qualifiedDayCount)
+        val projection = graph.timerHistoryReader.readProjection(habit)
+        assertEquals(0, projection.qualifiedDayCount)
+        assertFalse(projection.hasFailed)
         graph.timeLogDao.getPendingTimerCommands().also { before ->
             assertEquals(listOf("start", "stop"), before.map { it.commandType })
             assertTrue(before.all { it.sessionUuid == session })
@@ -864,7 +866,10 @@ class CompanionNavigationJourneyTest {
         timings["scenario"] = JsonPrimitive("check_editor_and_automatic_timer_goal")
         epochs.current { graph ->
             val edit = graph.habitRepository.getHabitForEditing(timerId)
-            graph.habitRepository.updateHabit(requireNotNull(edit.value).copy(targetCycles = 1), editAuthority = edit.authority)
+            // The seeded partial day deliberately misses its target. This timer must remain
+            // actionable today so the real expiry can reach its first qualified day.
+            val goal = requireNotNull(edit.value).copy(targetCycles = 1, failMode = FailMode.LOOSE)
+            graph.habitRepository.updateHabit(goal, editAuthority = edit.authority)
         }
         val priorCommands = seedTimerDayBelowTarget()
         val timeMetric = epochs.current { graph ->
