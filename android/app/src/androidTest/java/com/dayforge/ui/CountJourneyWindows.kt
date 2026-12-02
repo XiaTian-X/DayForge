@@ -395,6 +395,14 @@ internal class CountJourneyWindows(private val directory: File, private val insp
         return null
     }
 
+    fun focusedOwnedWindow(activities: Collection<android.app.Activity>): Window? {
+        check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+        val root = WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() && it.isShown &&
+            it.isAttachedToWindow && it.context.applicationInfo.uid == android.os.Process.myUid() } ?: return null
+        return (activities.firstOrNull { it.window.decorView === root }?.window ?: dialogOf(root))
+            ?.takeIf { it.decorView === root && it.context.applicationInfo.uid == android.os.Process.myUid() }
+    }
+
     @Suppress("DEPRECATION")
     private fun systemAllowsTouch(windows: List<AccessibilityWindowInfo>, point: Offset): Boolean = try {
         fun contains(window: AccessibilityWindowInfo): Boolean {

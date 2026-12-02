@@ -461,6 +461,56 @@ class CompanionNavigationJourneyTest {
         result
     }
 
+    private suspend fun awaitOriginalMainFocus(stage: String) {
+        val owner = requireNotNull(activity)
+        try {
+            // Closing a Compose dialog after an asynchronous Room write needs a test frame.
+            compose.waitUntil(15_000) {
+                compose.runOnUiThread { owner.lifecycle.currentState == Lifecycle.State.RESUMED && owner.window.decorView.hasWindowFocus() }
+            }
+        } catch (failure: ComposeTimeoutException) {
+            try {
+                recordFocusFailure(stage, owner)
+            } catch (diagnostic: Exception) {
+                failure.addSuppressed(diagnostic)
+            }
+            throw failure
+        }
+        timings["${stage}_main_window"] = JsonPrimitive(System.identityHashCode(owner.window.decorView))
+    }
+
+    private suspend fun recordFocusFailure(stage: String, owner: MainActivity) = withContext(Dispatchers.Main.immediate) {
+        val observer = requireNotNull(windows)
+        val resumed = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+            .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+        val window = observer.focusedOwnedWindow(resumed + owner)
+        val state = window?.let(observer::snapshotOf)
+        timings["${stage}_timeout"] = buildJsonObject {
+            put("activity_state", owner.lifecycle.currentState.name)
+            put("main_window", System.identityHashCode(owner.window.decorView))
+            put("main_has_focus", owner.window.decorView.hasWindowFocus())
+            put("focused_owned_window", window?.decorView?.let { JsonPrimitive(System.identityHashCode(it)) } ?: JsonNull)
+            put("named_timer_goal", state?.button(label(R.string.followup_timer_goal, timerName))?.fullyVisible == true)
+            put("named_timer_metric", state?.button(label(R.string.followup_fill_metric, timerName))?.fullyVisible == true)
+            put("saved_pending", state?.text(label(R.string.metric_submission_saved_pending)) == true)
+            put("continue_enabled", state?.button(label(R.string.metric_submission_continue))?.enabled == true)
+            put("editable_values", JsonArray(state?.nodes.orEmpty().mapNotNull { it.editable?.let(::JsonPrimitive) }))
+        }
+        if (window != null) {
+            val root = window.decorView
+            val bitmap = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+            val result = CompletableDeferred<Int>()
+            android.view.PixelCopy.request(window, bitmap, { result.complete(it) }, android.os.Handler(android.os.Looper.getMainLooper()))
+            val status = withTimeoutOrNull(1_500) { result.await() }
+            timings["${stage}_pixel_copy"] = status?.let(::JsonPrimitive) ?: JsonNull
+            if (status != null) try {
+                if (status == android.view.PixelCopy.SUCCESS) File(output, "${stage}_focused_window.png").outputStream().use {
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+            } finally { bitmap.recycle() }
+        }
+    }
+
     private suspend fun timer(): TimeLogEntity? = epochs.current { it.timeLogDao.getActiveTimeLogForHabit(timerId) }
 
     private suspend fun backgroundAndResume(sessionUuid: String) {
@@ -958,7 +1008,7 @@ class CompanionNavigationJourneyTest {
             val saved = awaitResult { epochs.current { it.metricLogDao.getAllLogsForMetric(metricId).singleOrNull() } }
             assertEquals(13.0, saved.value, 0.0)
             timings["check_metric_recorded_value"] = JsonPrimitive(saved.value)
-            awaitResult { withContext(Dispatchers.Main.immediate) { activity?.takeIf { it.window.decorView.hasWindowFocus() } } }
+            awaitOriginalMainFocus("after_check_metric_save")
             assertGoalFallback(access.session, expectedLookups = 0)
 
             click(hasText(label(R.string.followup_timer_goal, timerName), substring = true))
@@ -975,9 +1025,7 @@ class CompanionNavigationJourneyTest {
                 assertEquals(pending.stopSequence, claim.source.nextSequence)
             }
             click(text(R.string.action_confirm_complete))
-            awaitResult { withContext(Dispatchers.Main.immediate) { activity?.takeIf {
-                it.lifecycle.currentState == Lifecycle.State.RESUMED && it.window.decorView.hasWindowFocus()
-            } } }
+            awaitOriginalMainFocus("after_timer_goal_decision")
             click(hasText(label(R.string.followup_fill_metric, timerName), substring = true))
             waitFor(hasSetTextAction() and hasText("Timer quality (points)")).assertIsDisplayed()
             click(text(R.string.post_checkin_skip))
