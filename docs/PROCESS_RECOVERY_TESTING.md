@@ -117,3 +117,27 @@ python3 -m tools.run_bound_count_upgrade \
 独立宿主总预算 600 秒，含四次安装和已安装包摘要核对。准备和恢复阶段各沿用 150 秒设备上限、180 秒宿主上限，构建单独预留。恢复进程先从实际 v20 文件核实原主根 MAC 与锚点、ACCOUNT_BOUND、原命令引用及 APPLIED/FOLLOW_UP_PENDING，再按 20→21 原迁移打开。空 Stop 表的精确 v20 投影须保留原 schema、rootpage、所有原生行与完整摘要。原场景随后复核原 Intent、Outcome、同一事实及出箱原请求，第二次恢复也须保持一份结果和原待交付命令。宿主将两阶段 PID、原始输出、两组包摘要和结论写入证据目录；通过标记为 `PASSED_BOUND_V20_UPGRADE`。
 
 该宿主结束后保留最后核验的 v21 应用和仪器包。串行验收若约定将干净设备交给下一批，由外层在同一设备验证锁下核对当前实装的两个摘要与这次升级清单，再收尾这两个隔离包。分别保存包名精确匹配结果和进程查询结果。升级业务与最终卸载各有独立凭据。
+
+## 打卡伙伴关闭后的冷重启
+
+从含本节宿主与[专用仪器补丁](testing/companion-switch-restart.patch)的交付修订创建干净的独立工作树。在该树根目录准备仪器，使用项目的 JDK 17 和 Android SDK。
+
+```sh
+git apply --check docs/testing/companion-switch-restart.patch
+git apply --index docs/testing/companion-switch-restart.patch
+git commit -m "Prepare isolated companion switch restart instrumentation"
+PROBE_COMMIT=$(git rev-parse HEAD)
+```
+
+以已经在普通真机定向中执行过的应用 APK 为目标，三个阶段共用一次安装。宿主从专用修订构建测试 APK，核对两包签名、应用摘要、仪器声明和实装版本。执行前指定已授权 Mi 6 的 `ANDROID_SERIAL`，机上两个隔离包应已由上一批完成清理。
+
+```sh
+python3 -m tools.run_companion_switch_restart \
+    --application-commit "$APP_COMMIT" --target-apk "$ORDINARY_APP_APK" \
+    --target-sha256 "$ORDINARY_APP_SHA256" --ordinary-run "$ORDINARY_RUN" \
+    --commit "$PROBE_COMMIT"
+```
+
+`ORDINARY_RUN` 是与应用摘要匹配、含原 XML 的普通定向报告目录。`APP_COMMIT` 和 `PROBE_COMMIT` 使用完整提交号。专用仪器的生产源码须与目标应用的生产源码相同。构建上限 3,600 秒，三个设备阶段各最多 150 秒。按三次启动各预留完整 150 秒、安装与进程交接另留 150 秒，整段设备预算为 600 秒。
+
+第一进程在合法旧会话中实际打开和关闭设备开关。第二进程先验证原开关和首页计数，再由一个具备完整绑定、尚无伙伴选择的账户首次关闭伙伴。第三进程核对该账户的关闭记录与首页，并在另一未选用伙伴的账户验证设备旧开关仍能显示熊猫。各阶段必须属于同一个运行标识，进程号各不相同。阶段间保留应用数据、偏好、账户包库和 Keystore。收尾分别核对两只隔离包已卸载及相应进程已经退出。[两条关闭路径的验收要求](reviews/2026-11-30-companion-acceptance-matrix.md#两种关闭操作各自跨进程生效)
