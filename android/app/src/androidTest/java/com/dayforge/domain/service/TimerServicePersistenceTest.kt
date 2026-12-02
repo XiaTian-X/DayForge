@@ -26,8 +26,12 @@ import com.dayforge.data.model.HabitType
 import com.dayforge.data.api.dto.SyncV2Change
 import com.dayforge.data.repository.SyncV2Merger
 import kotlinx.serialization.json.Json
+import com.dayforge.sync.AutoSyncCoordinator
+import dagger.hilt.android.testing.BindValue
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import io.mockk.mockk
+import io.mockk.every
 import java.util.UUID
 import javax.inject.Inject
 import com.dayforge.data.local.TokenManager
@@ -60,6 +64,9 @@ import org.junit.runner.RunWith
 @HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
 class TimerServicePersistenceTest {
+    // These synthetic accounts keep the original commands pending for inspection. Capture the
+    // service's scheduling signal here; its network retry would otherwise outlive the fixture.
+    @BindValue @JvmField val syncWake: AutoSyncCoordinator = mockk(relaxUnitFun = true)
     @get:Rule(order = 0) val widgetRefresh = com.dayforge.widget.IsolatedWidgetRefreshRule()
     @get:Rule(order = 1) val epochs = com.dayforge.data.local.PhysicalDatabaseEpochFixture().apply {
         queryCallback = object : androidx.room.RoomDatabase.QueryCallback {
@@ -796,12 +803,21 @@ class TimerServicePersistenceTest {
     }
 
     @Test fun widgetSwitchConfirmationCannotAdoptChangedIncumbentAndFreshConfirmationSwitchesExactlyOnce() = runBlocking {
+        // START, PAUSE and even a heartbeat can request the same no-argument wake. Record only
+        // START handoffs so an unrelated tick cannot satisfy the successful switch assertion.
+        val startWakes = AtomicInteger()
+        every { syncWake.enqueueNow() } answers {
+            val caller = Throwable().stackTrace.firstOrNull { it.className == TimerService::class.java.name }
+            if (caller?.methodName == "handleStart") startWakes.incrementAndGet()
+            Unit
+        }
         typed(false)
         val secondId = habits.createHabit("Second widget timer", "", HabitType.TIMER, 0, "#123456", HabitSchedule.Daily,
             targetValue = 1, isCountdown = true, completionPolicy = "recurring",
             appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#123456", "theme"), creationAuthority = creator.capture())
         send(TimerService.ACTION_START, authority = timerWriter.capture(habitId))
         awaitCommands(1)
+        awaitState { startWakes.get() == 1 }
         val first = requireNotNull(database.timeLogDao().getActiveTimeLog())
         suspend fun switchClaim() = com.dayforge.widget.timer.WidgetTimerAction.from(requireNotNull(timerWriter.widgetSnapshot(
             requireNotNull(database.habitDao().getHabitById(secondId)))))
@@ -822,6 +838,7 @@ class TimerServicePersistenceTest {
         assertEquals(first.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
         assertTrue(database.timeLogDao().getActiveTimeLog()!!.isPaused)
         assertEquals(2, database.timeLogDao().getPendingTimerCommands().size)
+        assertEquals(1, startWakes.get())
         val fresh = switchClaim()
         ActivityScenario.launch<com.dayforge.widget.timer.TimerConfirmationActivity>(fresh.intent(context, "start", confirmation = true)).use { scenario ->
             awaitDialog()
@@ -829,6 +846,7 @@ class TimerServicePersistenceTest {
             awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
         }
         awaitCommands(4)
+        awaitState { startWakes.get() == 2 }
         assertEquals(secondId, database.timeLogDao().getActiveTimeLog()!!.habitId)
         assertNull(database.timeLogDao().getById(first.id))
         assertEquals(listOf("start", "pause", "cancel", "start"), database.timeLogDao().getPendingTimerCommands().map { it.commandType })
