@@ -232,7 +232,7 @@ class CompanionFullShardsTest(unittest.TestCase):
             "java.lang.AssertionError",
             first["case_failures"][0]["outcomes"][0]["exception"],
         )
-        for i, budget in enumerate((46440, 49920, 48720)):
+        for i, budget in enumerate((51300, 53100, 47100)):
             result = first if i == 0 else self.run_one(i, ordinary)
             self.assertEqual(
                 "assertion_failed" if i == 0 else "passed", result["status"]

@@ -21,6 +21,7 @@ from tools.android_joint_backend import (
 from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_profile_ledger import decode_json, valid_hash, xml_outcomes
 from tools.companion_full_recovery import RecoveryUnsafe, validate_final_cleanup
+from tools.companion_full_shards import BUDGETS
 from tools.run_android_tests import (
     COVERAGE_INPUT,
     COVERAGE_REPORT,
@@ -785,7 +786,7 @@ def finalize(
             "Frozen session/source/device/APKs differ",
         )
         require(
-            plan["shard_seconds"] == [46440, 49920, 48720]
+            plan["shard_seconds"] == list(BUDGETS)
             and plan["ordinary_method_ms"] == 150000,
             "Unapproved ordinary shard budgets/deadline",
         )

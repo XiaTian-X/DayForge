@@ -225,9 +225,9 @@ class CiCapacityTest(unittest.TestCase):
             require(providers.gradleProperty(prefix + "log").orNull == "false")
             require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
             when (providers.gradleProperty(prefix + "shardIndex").orNull) {
-                "0" -> 46440L
-                "1" -> 49920L
-                "2" -> 48720L
+                "0" -> 51300L
+                "1" -> 53100L
+                "2" -> 47100L
                 else -> error("Companion full verification requires a fixed shard index from 0 to 2")
             }
         }'''
@@ -278,7 +278,7 @@ class CiCapacityTest(unittest.TestCase):
             gradle.replace("timeout.set(physicalDeviceTestTimeoutSeconds.map { Duration.ofSeconds(it) })", ""),
             gradle.replace('= "150000"', '= "180000"'),
             gradle.replace('"companion-full" ->', '"all-runs" ->'),
-            gradle.replace("46440L", "90000L"),
+            gradle.replace("51300L", "90000L"),
             gradle.replace('== "150000"', '== "300000"'),
             gradle + "\ntimeout.set(Duration.ofSeconds(900))\n",
         ):

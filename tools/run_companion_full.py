@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 
 from tools.android_joint_backend import backend_for_cases
+from tools.companion_full_shards import BUDGETS
 from tools.run_android_tests import (
     COMPONENT,
     COVERAGE_INPUT,
@@ -32,7 +33,7 @@ from tools.run_android_tests import (
 )
 from tools.run_command_process_gates import require, save
 
-SHARD_SECONDS = [46440, 49920, 48720]
+SHARD_SECONDS = list(BUDGETS)
 BUILD_TASKS = [
     "lintDebug",
     "assembleDebug",

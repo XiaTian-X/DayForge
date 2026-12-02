@@ -335,6 +335,8 @@ DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
 
 ## 正式三片的实际容量与专用配置
 
+**12 月 3 日修订候选的整片预留。** 第 0、1、2 片分别为 855、885、785 分钟。依据是 `dfd3fccf` 和 `f81ef793` 在 Mi 6 上按方法归档的原始 XML、同机已通过的定向样本和既有长用例预约。数据库清理保护处的快速失败和断连后的未报告项都没有给出该方法完整业务的时长。仅凭最近一次正常完成及原预约，预计为 745、848、781 分钟。另有 41 项缺少正常完成时长，实际失败前已花的时间超过旧预约。只修正这 41 项并沿用原余量口径，三片为 842、879、781 分钟。进一步保留各方法最近一次实际执行业务的失败耗时下界后，为 854、885、781 分钟。最终普通/Worker 配置必须重新在 Mi 6 发现、分配并核对身份，届时以实际方法和原时限重算。下表为早期候选建立原预留时使用的样本。
+
 现有入口为 `DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android`。它在同一 run 内以普通覆盖配置顺序执行固定索引 0、1、2，硬限各 10800 秒，最后核对完整发现并集、无重复、三份覆盖输入、JaCoCo 校准和清理，再产生 `complete.json`。`android-shards 1 2` 仅用于失败修复后的未跑片补充并生成 `partial.json`。设定 `DAYFORGE_TARGETED_TIMEOUT_SECONDS` 只影响定向模式。[固定分片合同](../TESTING.md#显式固定分片补充验证) · [实际入口](../../tools/run_android_tests.py)
 
 容量取自主工作树 `android/app/build/reports/dayforge-device/` 的 457 份成功普通 Mi 6/Android 15 `targeted.json`。逐一核对覆盖输入记录、`targeted-results/TEST-MI 6 - 15-_app-.xml` 的 SHA-256、设备属性、完整类发现/执行身份、无失败/错误/跳过。每个完整类取 XML `timestamp` 最近的一次，逐项累加 testcase 秒数；排除 `prior-results`、其它设备和校准。用普通真机发现 `9f3df883f46440d5b74dded06ecee6eb/identities.json` 的既有片号定位，仅计入当前源码能同名匹配的方法。历史分片仅供估时，最终归属从候选 APK 的真实 runner 获取。
