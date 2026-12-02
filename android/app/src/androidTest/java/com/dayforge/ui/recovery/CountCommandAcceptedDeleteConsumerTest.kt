@@ -102,7 +102,9 @@ class CountCommandAcceptedDeleteConsumerTest {
         server.assertOriginalCountAndAcceptedDeletion()
         // End the original real lifecycle after all commands joined, then open the SAME file
         // through a distinct production Host/factory. No clear/reset/re-sign/provider replacement.
-        epochs.host.shutdownWhenIdle(); assertTrue(epochs.host.lifecycleEnded); assertFalse(old.isOpen)
+        shutdownTestHost(epochs.host)
+        assertTrue(epochs.host.lifecycleEnded)
+        assertFalse(old.isOpen)
         consumerHost = DatabaseRuntimeHost(factory, epochs.tokens)
         val fresh = current { it.database }
         assertNotSame(old, fresh); assertTrue(fresh.isOpen)
