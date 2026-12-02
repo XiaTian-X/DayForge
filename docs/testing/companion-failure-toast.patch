@@ -1,9 +1,9 @@
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..0cc8807ee7017a10e29958193cd5cfb83070c11b
+index 0000000000000000000000000000000000000000..de4c9edf4d14e81e1c62e5e6f59da89ea835d35c
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,393 @@
 +package com.dayforge.ui
 +
 +import android.database.Cursor
@@ -48,6 +48,14 @@ index 0000000000000000000000000000000000000000..0cc8807ee7017a10e29958193cd5cfb8
 +    private data class Arm(val source: Source, val mode: Mode)
 +    private data class Fact(val source: Source, val rowId: Long, val uuid: String)
 +    private val arm = AtomicReference<Arm?>()
++    private val injected = AtomicReference<SQLiteException?>()
++    val injectedFailure: SQLiteException? get() = injected.get()
++
++    private fun throwFault(message: String): Nothing {
++        val error = SQLiteException(message)
++        check(injected.compareAndSet(null, error)) { "A second failure would not be the original command" }
++        throw error
++    }
 +    private val freshFact = ThreadLocal<Fact?>()
 +    private val pending = ThreadLocal<Receipt?>()
 +    private val held = AtomicBoolean(false)
@@ -158,7 +166,7 @@ index 0000000000000000000000000000000000000000..0cc8807ee7017a10e29958193cd5cfb8
 +        check(committed.complete(witness))
 +        waitForRelease()
 +        check(delivered.complete(witness))
-+        throw SQLiteException("INJECTED_LOST_ORIGINAL_CHECK_END_RETURN")
++        throwFault("INJECTED_LOST_ORIGINAL_CHECK_END_RETURN")
 +    }
 +
 +    private fun appliedCount(db: SupportSQLiteDatabase, fact: Fact, receipt: Receipt): AppliedCount {
@@ -234,7 +242,7 @@ index 0000000000000000000000000000000000000000..0cc8807ee7017a10e29958193cd5cfb8
 +            r.sourceHash,r.endedNs,SystemClock.elapsedRealtimeNanos(),callerFrames,
 +            frames.filter { it.className.startsWith("com.dayforge.") }.take(20).map { it.toString() })
 +        check(countProgressFailure.complete(proof) && failedCount.complete(count.commandId))
-+        throw SQLiteException("INJECTED_ORIGINAL_SAVED_COUNT_PROGRESS_READ")
++        throwFault("INJECTED_ORIGINAL_SAVED_COUNT_PROGRESS_READ")
 +    }
 +
 +    // Room's compatibility-mode performSuspending calls inTransaction() synchronously before it
@@ -391,10 +399,10 @@ index 0000000000000000000000000000000000000000..0cc8807ee7017a10e29958193cd5cfb8
 +}
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce2b2d0637d3072851ba1ffccf87b55d3cc6b3f8
+index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e0361fe91322
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,556 @@
 +package com.dayforge.ui
 +
 +import android.os.Process
@@ -502,7 +510,7 @@ index 0000000000000000000000000000000000000000..ce2b2d0637d3072851ba1ffccf87b55d
 +    private val proof = mutableMapOf<String, JsonElement>()
 +    private var stage = "initial"
 +    private var capture: CompanionToastCapture? = null
-+    private val resourceIds = mutableMapOf<String, JsonElement>()
++    private val resourceIds = java.util.concurrent.ConcurrentHashMap<String, JsonElement>()
 +
 +    /** Each target supplies its own resources. A new release may reorder integer IDs. */
 +    private fun text(name: String, vararg args: Any): String {
@@ -511,8 +519,18 @@ index 0000000000000000000000000000000000000000..ce2b2d0637d3072851ba1ffccf87b55d
 +        val id = res.getIdentifier(name, "string", pkg)
 +        check(id != 0 && res.getResourcePackageName(id) == pkg && res.getResourceTypeName(id) == "string" &&
 +            res.getResourceEntryName(id) == name) { "Unresolved original target string $pkg:string/$name" }
-+        resourceIds[name] = buildJsonObject { put("id", id); put("qualified_name", res.getResourceName(id)) }
-+        return res.getString(id, *args)
++        val valid = when (name) {
++            "companion_problems" -> args.size == 1 && args[0] is Int
++            "companion_refresh_progress", "metric_error_record_failed" -> args.size == 1 && args[0] is String
++            else -> args.isEmpty()
++        }
++        require(valid) { "Wrong arguments for the original target string $name" }
++        val rendered = if (args.isEmpty()) res.getString(id) else res.getString(id, *args)
++        resourceIds[name] = buildJsonObject {
++            put("id", id); put("qualified_name", res.getResourceName(id))
++            put("argument_count", args.size); put("rendered", rendered)
++        }
++        return rendered
 +    }
 +    private fun present(label: String) = compose.onAllNodesWithText(label)
 +        .fetchSemanticsNodes(atLeastOneRootRequired = false).size
@@ -553,6 +571,13 @@ index 0000000000000000000000000000000000000000..ce2b2d0637d3072851ba1ffccf87b55d
 +
 +    private fun persist(completed: Boolean, failure: Throwable?) {
 +        capture?.let { proof["toast"] = it.snapshot() }
++        raw.injectedFailure?.let { fault ->
++            proof["injected_exception"] = buildJsonObject {
++                put("type", fault.javaClass.name); put("message", fault.message.orEmpty())
++                put("identity", System.identityHashCode(fault))
++                put("original_failure_resource", text("metric_error_record_failed", fault.message.orEmpty()))
++            }
++        }
 +        proof["target_string_resources"] = JsonObject(resourceIds.toMap())
 +        val payload = buildJsonObject {
 +            put("run", run); put("method", method); put("pid", Process.myPid())
@@ -571,11 +596,14 @@ index 0000000000000000000000000000000000000000..ce2b2d0637d3072851ba1ffccf87b55d
 +            stage = "open"
 +            open(child, mode, type)
 +            stage = "framework_positive_control"
-+            val texts = setOf("metric_error_record_failed", "record_saved_refresh_failed",
++            val texts = setOf("record_saved_refresh_failed",
 +                "database_view_expired", "companion_verify", "companion_not_recorded",
 +                "companion_refresh", "companion_no_change").map { text(it) }.toSet()
 +            val originalGeneration = generation
-+            CompanionToastCapture.observe(owner, { generation == originalGeneration && tab.intValue == sourceTab }, texts) {
++            CompanionToastCapture.observe(owner, { generation == originalGeneration && tab.intValue == sourceTab }, texts,
++                failureText = { raw.injectedFailure?.let { fault ->
++                    fault to text("metric_error_record_failed", fault.message.orEmpty())
++                } }) {
 +                capture = it
 +                proof["positive"] = it.positiveControl("framework-positive")
 +                stage = "original_business_action"
@@ -788,10 +816,10 @@ index 0000000000000000000000000000000000000000..ce2b2d0637d3072851ba1ffccf87b55d
 +    /** The VM's original action has relinquished its busy slot. endAction posts another
 +     * original Main turn. A submitted object has its own, independently observed callback. */
 +    private suspend fun publications(cap: CompanionToastCapture): List<String> {
-+        cap.endAction("business")
 +        fun actual() = cap.snapshot().getValue("events").jsonArray.map { it.jsonObject }
 +            .filter { it["action"]?.jsonPrimitive?.content == "business" }
 +        try {
++            cap.endAction("business")
 +            if (actual().isNotEmpty()) withTimeout(12_000) {
 +                while (actual().any { it["shown_ns"] == JsonNull }) delay(30)
 +            }
@@ -933,10 +961,10 @@ index 0000000000000000000000000000000000000000..ce2b2d0637d3072851ba1ffccf87b55d
 +}
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..5cffad80920ad71fa68ee4545f55a749e7f0ac8a
+index 0000000000000000000000000000000000000000..a73519d135bc08021a9ae8e763f8a93e552798af
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,328 @@
 +package com.dayforge.ui
 +
 +import android.app.Activity
@@ -971,7 +999,8 @@ index 0000000000000000000000000000000000000000..5cffad80920ad71fa68ee4545f55a749
 +internal class CompanionToastCapture private constructor(
 +    private val owner: Activity,
 +    private val isOriginalVisit: () -> Boolean,
-+    allowedTexts: Set<String>
++    allowedTexts: Set<String>,
++    private val failureText: () -> Pair<Exception, String>?
 +) {
 +    private val target = InstrumentationRegistry.getInstrumentation().targetContext
 +    private val app = owner.application
@@ -991,7 +1020,8 @@ index 0000000000000000000000000000000000000000..5cffad80920ad71fa68ee4545f55a749
 +        var ended: Long? = null, var endVisit: Boolean? = null)
 +
 +    private class Event(val action: String?, val text: String, val duration: Int, val toast: Toast,
-+        val created: Long, val visit: Boolean, val positive: Boolean) {
++        val created: Long, val visit: Boolean, val positive: Boolean, val resourceClass: String,
++        val nativeFault: Exception?, val expectedFullText: String?) {
 +        var callback: Toast.Callback? = null
 +        var shown: Long? = null
 +        var hidden: Long? = null
@@ -1053,10 +1083,26 @@ index 0000000000000000000000000000000000000000..5cffad80920ad71fa68ee4545f55a749
 +
 +    private fun created(toast: Toast, actual: CharSequence, duration: Int) {
 +        val at = now()
-+        val text = synchronized(monitor) {
-+            if (closed) null else marker?.takeIf { TextUtils.equals(it, actual) }
-+                ?: vocabulary.firstOrNull { TextUtils.equals(it, actual) }
-+        } ?: return
++        val control = synchronized(monitor) { marker?.takeIf { TextUtils.equals(it, actual) } }
++        val business = synchronized(monitor) {
++            if (closed) null else (current ?: actions.lastOrNull()).takeIf { it?.label == "business" }
++        }
++        if (control == null && business == null) return
++        val known = vocabulary.firstOrNull { TextUtils.equals(it, actual) }
++        val fault = if (business != null) failureText() else null
++        val formatted = fault?.takeIf { TextUtils.equals(it.second, actual) }
++        // An unrelated toast from the same app is outside the action. If this exact VM
++        // failure publisher creates unexpected text, keep the original object and mark the
++        // observation unresolved; that object must never become evidence for no Toast.
++        val fromCompletion = business != null && (control == null && known == null && formatted == null) &&
++            Thread.currentThread().stackTrace.any { frame ->
++                listOf("com.dayforge.ui.screens.dashboard.DashboardViewModel",
++                    "com.dayforge.ui.screens.nested.NestedViewModel").any { vm ->
++                    frame.className.startsWith(vm + "\$launchCompletion\$") ||
++                        (frame.className == vm && frame.methodName == "showCompletionError")
++                }
++            }
++        if (control == null && known == null && formatted == null && !fromCompletion) return
 +        if (Looper.myLooper() != Looper.getMainLooper()) {
 +            issue("allowlisted_creation_outside_main")
 +            return
@@ -1067,8 +1113,17 @@ index 0000000000000000000000000000000000000000..5cffad80920ad71fa68ee4545f55a749
 +        }
 +        val visit = isOriginalVisit()
 +        val event = synchronized(monitor) {
-+            Event(current?.label, text, duration, toast, at, visit, text == marker).also { events += it }
++            val kind = when {
++                control != null -> "framework_positive"
++                formatted != null -> "original_failure_resource_and_exception"
++                known != null -> "exact_target_string"
++                else -> "unrecognized_original_vm_failure"
++            }
++            Event(current?.label ?: business?.label, actual.toString(), duration, toast, at, visit, control != null, kind,
++                formatted?.first, formatted?.second).also { events += it }
 +        }
++        if (fromCompletion) issue("unrecognized_original_vm_failure")
++        if (business?.ended != null) issue("original_publication_after_business_boundary")
 +        val registered = object : Toast.Callback() {
 +            override fun onToastShown() = callback(event, true)
 +            override fun onToastHidden() = callback(event, false)
@@ -1166,6 +1221,11 @@ index 0000000000000000000000000000000000000000..5cffad80920ad71fa68ee4545f55a749
 +    private fun state(v: Boolean?): JsonElement = v?.let(::JsonPrimitive) ?: JsonNull
 +    private fun eventJson(e: Event) = buildJsonObject {
 +        put("action", e.action?.let(::JsonPrimitive) ?: JsonNull); put("text", e.text); put("duration", e.duration)
++        put("resource_match", e.resourceClass)
++        if (e.nativeFault != null) {
++            put("exception_type", e.nativeFault.javaClass.name); put("exception_message", e.nativeFault.message.orEmpty())
++            put("exception_identity", System.identityHashCode(e.nativeFault)); put("expected_full_text", requireNotNull(e.expectedFullText))
++        }
 +        put("positive_control", e.positive); put("actual_toast_identity", System.identityHashCode(e.toast))
 +        put("actor_uid", Process.myUid()); put("activity_identity", System.identityHashCode(owner))
 +        put("created_ns", e.created); put("visit_valid", e.visit)
@@ -1208,8 +1268,9 @@ index 0000000000000000000000000000000000000000..5cffad80920ad71fa68ee4545f55a749
 +        private var active: CompanionToastCapture? = null
 +
 +        suspend fun <T> observe(owner: Activity, isOriginalVisit: () -> Boolean = { true },
-+            allowedTexts: Set<String> = emptySet(), body: suspend (CompanionToastCapture) -> T): T {
-+            val capture = CompanionToastCapture(owner, isOriginalVisit, allowedTexts)
++            allowedTexts: Set<String> = emptySet(), failureText: () -> Pair<Exception, String>? = { null },
++            body: suspend (CompanionToastCapture) -> T): T {
++            val capture = CompanionToastCapture(owner, isOriginalVisit, allowedTexts, failureText)
 +            var primary: Throwable? = null
 +            try {
 +                withContext(Dispatchers.Main.immediate) { capture.install() }
