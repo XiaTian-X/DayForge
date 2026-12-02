@@ -1,0 +1,549 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/data/repository/CheckHouseholdServer.kt b/android/app/src/androidTest/java/com/dayforge/data/repository/CheckHouseholdServer.kt
+index 31746eb8fda627144f2a67851c75180334c2165d..52bd5d994ef36121255c8ebe4324d93e67294bf5 100644
+--- a/android/app/src/androidTest/java/com/dayforge/data/repository/CheckHouseholdServer.kt
++++ b/android/app/src/androidTest/java/com/dayforge/data/repository/CheckHouseholdServer.kt
+@@ -20,7 +20,8 @@ import org.junit.Assert.*
+ /** Fixed two-CHECK, goal-continuation, optional two-metric real HTTP peer. It never supplies a database or an ACK receipt.
+  * The one optional wait delays a fully validated real response outside the server monitor;
+  * timestamps describe server receipt/readiness/release-to-transport, not client receipt. */
+-internal class CheckHouseholdServer(private val withMetrics: Boolean) : AutoCloseable {
++internal class CheckHouseholdServer(private val withMetrics: Boolean, private val twoGoals: Boolean = false) : AutoCloseable {
++    init { require(!twoGoals || withMetrics) }
+     val zone: ZoneId = ZoneId.systemDefault()
+     val today: LocalDate = LocalDate.now(zone)
+     private val now = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
+@@ -31,19 +32,19 @@ internal class CheckHouseholdServer(private val withMetrics: Boolean) : AutoClos
+     private val results = linkedMapOf<String, NextSyncOperationResult>()
+     private val caps = listOf("sync.read", "structure.write", "facts.append", "timer.control")
+     fun id(n: Int) = "ac630000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
+-    val selected = HabitEntity(uuid = id(10), name = "Household CHECK A", habitType = HabitType.CHECK_IN,
++    val selected = HabitEntity(uuid = id(10), name = if (twoGoals) "Check A" else "Household CHECK A", habitType = HabitType.CHECK_IN,
+         iconResId = 0, colorHex = "#123456", schedule = HabitSchedule.Daily, targetValue = 1,
+-        targetCycles = 3, failMode = FailMode.STRICT, parentHabitId = null,
++        targetCycles = 3, failMode = FailMode.STRICT, parentHabitId = null, bestTime = if (twoGoals) 720L else null,
+         createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(), completionPolicy = "recurring",
+         appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#123456", "object"),
+-        planMetadata = PlanStructureMetadata(born.toString(), 0, null, null, zone.id, null, null, null))
+-    val checks = listOf(selected, selected.copy(uuid = id(11), name = "Household CHECK B", parentHabitId = null, targetCycles = null))
++        planMetadata = PlanStructureMetadata(born.toString(), 0, null, null, zone.id, null, if (twoGoals) "12:00:00" else null, null))
++    val checks = listOf(selected, selected.copy(uuid = id(11), name = if (twoGoals) "Check B" else "Household CHECK B", parentHabitId = null, targetCycles = if (twoGoals) 3 else null))
+     val metrics = (0..1).map { index -> MetricEntity(uuid = id(30 + index), name = "Household metric ${index + 1}",
+         unit = if (index == 0) "kg" else "cm", decimalPlaces = 3, iconResId = 0, colorHex = "#123456",
+         createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(),
+         appearance = ObjectAppearance(IconReference.Role("metric.custom"), "#123456", "object")) }
+     private val links = metrics.mapIndexed { index, metric -> HabitMetricLinkEntity(habitId = 0,
+-        habitUuid = selected.uuid, metricId = 0, metricUuid = metric.uuid, promptOnComplete = true,
++        habitUuid = (if (twoGoals) checks[index] else selected).uuid, metricId = 0, metricUuid = metric.uuid, promptOnComplete = true,
+         uuid = id(40 + index), createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli()) }
+     private fun canonical(type: String, uuid: String, body: JsonObject, created: String = now) =
+         SyncV2Change(0, type, uuid, "upsert", 1, JsonObject(body + mapOf("public_id" to JsonPrimitive(uuid),
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..88d8d43aece498e4356b4c6f0999e45e16aa78ea
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt
+@@ -0,0 +1,353 @@
++package com.dayforge.ui
++
++import android.content.ComponentName
++import android.content.Intent
++import android.os.SystemClock
++import androidx.datastore.preferences.core.booleanPreferencesKey
++import androidx.datastore.preferences.core.edit
++import androidx.lifecycle.lifecycleScope
++import androidx.room.withTransaction
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SdkSuppress
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.MainActivity
++import com.dayforge.R
++import com.dayforge.data.companion.CompanionLibrary
++import com.dayforge.data.companion.CompanionMode
++import com.dayforge.data.local.DataStoreProvider
++import com.dayforge.data.local.PhysicalDatabaseEpochFixture
++import com.dayforge.data.local.PreferencesManager
++import com.dayforge.data.local.entity.HabitEntity
++import com.dayforge.data.local.entity.MetricEntity
++import com.dayforge.data.local.entity.CompletionEntity
++import com.dayforge.data.repository.CheckHouseholdServer
++import com.dayforge.domain.model.initialChallengeRoundHead
++import com.dayforge.domain.service.SyncManager
++import com.dayforge.data.model.FailMode
++import com.dayforge.data.repository.CheckHouseholdNativeTrace
++import com.dayforge.data.repository.NEXT_OPERATION
++import com.dayforge.data.repository.NextStructureMapper
++import com.dayforge.data.repository.roundOperationIntent
++import com.dayforge.domain.model.ChallengeRoundHead
++import com.dayforge.domain.service.DeviceThemeController
++import com.dayforge.domain.service.HabitLifecycleCoordinator
++import com.dayforge.sync.AutoSyncCoordinator
++import com.dayforge.ui.metrics.LinkedMetricCoordinator
++import com.dayforge.ui.metrics.LinkedMetricPromptState
++import com.dayforge.widget.IsolatedWidgetRefreshRule
++import dagger.hilt.android.testing.BindValue
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import io.mockk.mockk
++import java.io.File
++import java.util.UUID
++import javax.inject.Inject
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeout
++import kotlinx.serialization.json.*
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.Timeout
++import org.junit.runner.RunWith
++import org.junit.runners.model.MultipleFailureException
++
++/** Standalone Mi 6 original-window verification. Every business action enters through the
++ * on-screen control; the graph is used for fixture creation and independent read-only oracles. */
++@HiltAndroidTest
++@SdkSuppress(minSdkVersion = 29)
++@RunWith(AndroidJUnit4::class)
++class CompanionTwoGoalWindowTest {
++    private val native = CheckHouseholdNativeTrace(observeCompanionJourney = true)
++    @get:Rule(order = 0) val timeout = Timeout.seconds(150)
++    @get:Rule(order = 1) val widgets = IsolatedWidgetRefreshRule()
++    @get:Rule(order = 2) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = native }
++    @get:Rule(order = 3) val hilt = HiltAndroidRule(this)
++    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
++    @Inject lateinit var sync: SyncManager
++    @Inject internal lateinit var library: CompanionLibrary
++    @Inject lateinit var preferences: PreferencesManager
++    @Inject lateinit var themes: DeviceThemeController
++    @Inject lateinit var goals: HabitLifecycleCoordinator
++    @Inject lateinit var metrics: LinkedMetricCoordinator
++
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val app get() = instrumentation.targetContext
++    private val account = UUID.randomUUID().toString()
++    private lateinit var directory: File
++    private lateinit var input: GoalPairWindowInput
++    private var activity: MainActivity? = null
++    private var peer: CheckHouseholdServer? = null
++    private lateinit var historical: List<CompletionEntity>
++    private var originalEndpoints: Pair<String?, String?>? = null
++    private var previousFilter: String? = null
++    private var previousBattery: Boolean? = null
++    private var libraryDirectory: File? = null
++    private var stage = "setup"
++
++    private data class Subject(val habit: HabitEntity, val metric: MetricEntity, val round: ChallengeRoundHead)
++    private data class Source(val subject: Subject, val fact: String, val request: String, val end: Long)
++    private fun text(res: Int, vararg values: Any) = requireNotNull(activity).getString(res, *values)
++    private fun record(row: JsonObject) { File(directory, "journey.ndjson").appendText(row.toString() + "\n") }
++    private fun at(name: String) { stage = name; record(buildJsonObject { put("stage", name); put("time_ns", SystemClock.elapsedRealtimeNanos()) }) }
++
++    @Test fun aThenBConfirmAAndRecordItsMetric() = runBlocking<Unit> { exercise(false) }
++    @Test fun bThenAConfirmBAndRecordItsMetric() = runBlocking<Unit> { exercise(true) }
++
++    @Suppress("DEPRECATION")
++    private suspend fun launch(reverse: Boolean): List<Subject> {
++        check(app.packageName == "com.dayforge.testbed")
++        val out = File(requireNotNull(InstrumentationRegistry.getArguments().getString("additionalTestOutputDir"))).canonicalFile
++        check(app.externalMediaDirs.filterNotNull().any { File(it, "additional_test_output").canonicalFile == out })
++        directory = File(out, "companion-two-goal/" + (if (reverse) "ba-" else "ab-") + UUID.randomUUID())
++        check(directory.mkdirs())
++        hilt.inject()
++        themes.current()
++        val server = CheckHouseholdServer(withMetrics = true, twoGoals = true).also { peer = it }
++        originalEndpoints = preferences.serverUrl.first() to preferences.remoteServerUrl.first()
++        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
++        epochs.connect(); epochs.login(account)
++        sync.sync().getOrThrow() // Original bootstrap supplies two distinct, authenticated challenge heads.
++        previousFilter = preferences.filterMode.first()
++        previousBattery = DataStoreProvider.get(app).data.first()[booleanPreferencesKey("battery_guidance_shown")]
++        preferences.setBatteryGuidanceShown()
++        preferences.setFilterMode("time_window")
++        val access = library.capture(requireNotNull(epochs.tokens.localFactAccess()).session) { true }
++        libraryDirectory = File(File(app.noBackupFilesDir, "companion-library-v1"), access.owner).also { check(!it.exists()) }
++        library.apply(access, library.catalog(access).generation, null, null, CompanionMode.FULL)
++        val subjects = epochs.current { graph ->
++            assertEquals(1, graph.database.nextSyncStateDao().rows().single().challengeContract)
++            assertTrue(graph.syncOutboxDao.getAll().isEmpty())
++            historical = graph.completionDao.getAllCompletionsOnce()
++            assertEquals(4, historical.size)
++            server.checks.zip(server.metrics).map { (seed, linked) ->
++                val habit = requireNotNull(graph.habitDao.getHabitByUuid(seed.uuid))
++                val metric = requireNotNull(graph.metricDao.getMetricByUuid(linked.uuid))
++                val round = requireNotNull(graph.habitRepository.getCheckProjection(habit).roundHead)
++                assertEquals(initialChallengeRoundHead(habit.uuid), round)
++                assertEquals(2, historical.count { it.habitUuid == habit.uuid })
++                assertEquals(720L, requireNotNull(habit.bestTime))
++                assertTrue(graph.metricLogDao.getAllLogsForMetric(metric.id).isEmpty())
++                Subject(habit, metric, round)
++            }
++        }
++        input = GoalPairWindowInput(CountJourneyWindows(directory, inspectTags = true), ::record)
++        val intent = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
++        val owner = instrumentation.startActivitySync(intent) as MainActivity
++        activity = owner
++        withContext(Dispatchers.Main.immediate) { input.windows.observeInput(owner.window) { false } }
++        return if (reverse) subjects.reversed() else subjects
++    }
++
++    private suspend fun picture(label: String, predicate: (CountJourneyWindows.Snapshot) -> Boolean): CountJourneyWindows.Snapshot {
++        val seen = input.windows.seen(label, SystemClock.elapsedRealtimeNanos(), predicate)
++        record(buildJsonObject {
++            put("stage", label); put("window", seen.snapshot.window); put("png", seen.image)
++            put("capture_started_ns", seen.captureStarted); put("capture_returned_ns", seen.observedAt)
++        })
++        return seen.snapshot
++    }
++
++    private fun cardRoot(screen: CountJourneyWindows.Snapshot, subject: Subject) =
++        screen.nodes.singleOrNull { it.tag == "dashboard-habit-${subject.habit.uuid}" }
++
++    private fun card(screen: CountJourneyWindows.Snapshot, subject: Subject, label: Int): CountJourneyWindows.Node? {
++        val root = cardRoot(screen, subject) ?: return null
++        if (screen.nodes.none { it.id in root.descendants && subject.habit.name in it.text && it.fullyVisible }) return null
++        return input.control(screen, text(label), root)
++    }
++
++    private suspend fun submitted(subjects: List<Subject>): List<Source> = epochs.current { graph ->
++        graph.database.withTransaction {
++            val ends = native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.CHECK }.sortedBy { it.endAt }
++            assertEquals(2, ends.size)
++            assertEquals(1, ends.map { it.nativeIdentity }.distinct().size)
++            assertTrue(ends[0].endAt < ends[1].endAt)
++            val queue = graph.syncOutboxDao.getAll()
++            val all = graph.completionDao.getAllCompletionsOnce()
++            val priorIds = historical.mapTo(hashSetOf()) { it.uuid }
++            assertEquals(historical.toSet(), all.filter { it.uuid in priorIds }.toSet())
++            val facts = all.filter { it.uuid !in priorIds }
++            assertEquals(2, facts.size)
++            assertEquals(2, queue.count { it.recordType == "completion" })
++            subjects.mapIndexed { index, subject ->
++                val fact = facts.single { it.habitUuid == subject.habit.uuid }
++                val op = queue.single { it.entityUuid == fact.uuid }
++                assertEquals("completion", op.recordType); assertEquals(subject.habit.uuid, op.referenceUuid)
++                val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, op.operationId))
++                assertEquals(account, origin.accountId); assertEquals(op.id, origin.queueId)
++                val original = requireNotNull(roundOperationIntent(origin.intentJson))
++                assertEquals(subject.round, original.context.head); assertEquals(fact.uuid, original.operation.entityUuid)
++                assertEquals("activity_event", original.operation.entityType)
++                assertEquals(subject.habit.uuid, original.operation.payload.getValue("activity_uuid").jsonPrimitive.content)
++                val end = ends[index]
++                assertEquals(listOf(fact.uuid), end.factUuids); assertEquals(listOf(op.operationId), end.originRequests)
++                Source(subject, fact.uuid, op.operationId, end.endAt)
++            }
++        }
++    }
++
++    private fun confirmForm(form: LinkedMetricPromptState, source: Source) {
++        val claim = requireNotNull(form.factPrompt).source
++        assertEquals(source.subject.habit.id, form.habitId); assertEquals(source.subject.habit.name, form.habitName)
++        assertEquals(source.subject.habit.uuid, claim.habitUuid); assertEquals(source.fact, claim.completionUuid)
++        assertEquals(source.subject.round, claim.roundHead); assertEquals(account, claim.accountId)
++        assertEquals(source.subject.metric.id, form.linkedMetrics.single().metricId)
++    }
++
++    private suspend fun exercise(reverse: Boolean) {
++        val subjects = launch(reverse)
++        val (ended, kept) = subjects
++        val home = picture("ready") { s -> subjects.all { card(s, it, R.string.action_check_in) != null } }
++        val original = subjects.map { requireNotNull(card(home, it, R.string.action_check_in)) }
++        assertNotEquals(original[0].id, original[1].id)
++        native.arm()
++        val inputs = linkedMapOf<String, CountJourneyWindows.Input>()
++        for (subject in subjects) {
++            at("check_" + subject.habit.name.last().lowercase())
++            val live = input.waitFor { it.window == home.window && card(it, subject, R.string.action_check_in) != null }
++            inputs[subject.habit.uuid] = input.tap(stage, live, requireNotNull(card(live, subject, R.string.action_check_in))) { card(it, subject, R.string.action_check_in) }
++        }
++
++        val originalMenu = text(R.string.followup_other_goals, 1)
++        fun goalLabel(s: Subject) = text(R.string.dialog_goal_complete_message, s.habit.name, 3, 3)
++        at("two_goals")
++        val goal = picture(stage) { it.window != home.window && it.text(goalLabel(ended)) && input.control(it, originalMenu) != null }
++        val before = requireNotNull(goals.goalFrames.value)
++        assertTrue(before.publication.isCurrentInMemory()); assertEquals(ended.habit.uuid, before.value.habitUuid); assertEquals(kept.habit.name, before.value.otherGoals.single().habitName)
++        val (filled, skipped) = submitted(subjects)
++        for (s in listOf(filled, skipped)) record(buildJsonObject {
++            val touch = inputs.getValue(s.subject.habit.uuid)
++            assertTrue(touch.started < s.end)
++            put("card_tag", "dashboard-habit-${s.subject.habit.uuid}")
++            put("touch_started_ns", touch.started); put("up_returned_ns", touch.upReturned)
++            put("stage", "native_check"); put("habit", s.subject.habit.uuid); put("name", s.subject.habit.name)
++            put("round", s.subject.round.roundUuid); put("generation", s.subject.round.generation)
++            put("fact", s.fact); put("request", s.request); put("native_end_ns", s.end)
++        })
++        input.click("open_other_goals", goal, originalMenu)
++        picture("other_goal_menu") { it.window != goal.window && input.control(it, kept.habit.name) != null }
++        input.choosePopup("choose_other_goal", goal.window, kept.habit.name)
++        val keep = picture("other_goal_selected") { it.text(goalLabel(kept)) && input.control(it, text(R.string.action_continue_checkin)) != null }
++        assertEquals(kept.habit.uuid, goals.goalFrames.value?.value?.habitUuid)
++        assertEquals(ended.habit.name, goals.goalFrames.value?.value?.otherGoals?.single()?.habitName)
++        input.click("continue_other", keep, text(R.string.action_continue_checkin))
++        val first = picture("original_goal_retained") { it.text(goalLabel(ended)) && !it.text(originalMenu) &&
++            input.control(it, text(R.string.action_confirm_complete)) != null }
++        assertEquals(ended.habit.uuid, goals.goalFrames.value?.value?.habitUuid)
++        input.click("finish_original", first, text(R.string.action_confirm_complete))
++
++        val menu = text(R.string.followup_metric_count, 2)
++        val fill = text(R.string.followup_fill_metric, ended.habit.name)
++        val skip = text(R.string.followup_fill_metric, kept.habit.name)
++        val filtered = picture("filtered_with_two_invitations") { it.window == home.window && cardRoot(it, kept) != null &&
++            cardRoot(it, ended) == null && input.control(it, menu) != null }
++        assertEquals("time_window", preferences.filterMode.first())
++        assertNull(goals.goalFrames.value)
++        assertNull(metrics.postCheckInState.value)
++        assertEquals(2, metrics.invitations.value.size)
++        val pending = metrics.invitations.value.associateBy { it.habitName }
++        assertEquals(setOf(ended.habit.name, kept.habit.name), pending.keys)
++        confirmForm(pending.getValue(ended.habit.name).prompt, filled)
++        confirmForm(pending.getValue(kept.habit.name).prompt, skipped)
++        input.click("open_invitations", filtered, menu)
++        picture("both_named_invitations") { it.window != home.window && input.control(it, fill) != null && input.control(it, skip) != null }
++        input.choosePopup("open_ended_habit_metric", home.window, fill)
++        fun prompt(s: Subject) = text(R.string.post_checkin_message, s.habit.name)
++        val form = picture("ended_habit_metric_form") { it.text(prompt(ended)) && it.nodes.any { n -> n.editable != null && n.fullyVisible } }
++        confirmForm(requireNotNull(metrics.postCheckInState.value), filled)
++        val field = form.nodes.single { n -> n.editable != null && n.fullyVisible && form.nodes.any { child ->
++            child.id in n.descendants && "${ended.metric.name} (${ended.metric.unit})" in child.text } }
++        input.tap("focus_ended_metric_field", form, field)
++        instrumentation.sendStringSync("7")
++        input.waitFor { it.window == form.window && it.nodes.any { n -> n.id == field.id && n.editable == "7" } }
++        input.windows.dismissImeIfVisible { record(buildJsonObject { put("stage", "metric_ime"); put("observation", it) }) }
++        val save = input.waitFor { it.window == form.window && it.text(prompt(ended)) && input.control(it, text(R.string.post_checkin_record)) != null }
++        input.click("record_ended_metric", save, text(R.string.post_checkin_record))
++        val last = picture("only_continued_invitation") { it.window == home.window && cardRoot(it, ended) == null &&
++            cardRoot(it, kept) != null && input.control(it, skip) != null && input.control(it, fill) == null }
++        input.click("open_continued_metric", last, skip)
++        val remaining = picture("continued_habit_metric_form") { it.text(prompt(kept)) && input.control(it, text(R.string.post_checkin_skip)) != null }
++        confirmForm(requireNotNull(metrics.postCheckInState.value), skipped)
++        input.click("explicit_skip", remaining, text(R.string.post_checkin_skip))
++        picture("resolved") { it.window == home.window && cardRoot(it, kept) != null && cardRoot(it, ended) == null &&
++            input.control(it, skip) == null && input.control(it, fill) == null && input.control(it, menu) == null }
++        assertTrue(metrics.invitations.value.isEmpty()); assertNull(metrics.postCheckInState.value)
++        assertEquals(listOf(filled, skipped), submitted(subjects))
++        epochs.current { graph -> graph.database.withTransaction {
++            val stopped = requireNotNull(graph.habitDao.getHabitById(ended.habit.id))
++            val active = requireNotNull(graph.habitDao.getHabitById(kept.habit.id))
++            assertFalse(stopped.isActive); assertTrue(active.isActive); assertEquals(FailMode.LOOSE, active.failMode)
++            val observation = graph.metricLogDao.getAllLogsForMetric(ended.metric.id).single()
++            assertEquals(7.0, observation.value, 0.0); assertEquals(1, graph.metricLogDao.countAll())
++            assertTrue(graph.metricLogDao.getAllLogsForMetric(kept.metric.id).isEmpty())
++            val queue = graph.syncOutboxDao.getAll()
++            assertEquals(5, queue.size)
++            val planEnds = native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.PLAN }.sortedBy { it.endAt }
++            assertEquals(2, planEnds.size)
++            for ((index, subject) in listOf(kept, ended).withIndex()) {
++                val plan = queue.single { it.entityUuid == subject.habit.uuid }
++                val proof = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, plan.operationId))
++                assertEquals(account, proof.accountId); assertEquals(plan.id, proof.queueId)
++                val intent = requireNotNull(roundOperationIntent(proof.intentJson))
++                assertEquals(subject.round, intent.context.head)
++                assertEquals("plan_node", intent.operation.entityType); assertEquals(subject.habit.uuid, intent.operation.entityUuid)
++                val desired = if (subject == ended) subject.habit.copy(isActive = false) else subject.habit.copy(failMode = FailMode.LOOSE)
++                assertEquals(NextStructureMapper.writePlan(desired), intent.operation.payload)
++                assertEquals(listOf(plan.operationId), planEnds[index].originRequests)
++                record(buildJsonObject {
++                    put("stage", "goal_decision"); put("action", if (subject == ended) "finish" else "continue")
++                    put("habit", subject.habit.uuid); put("round", subject.round.roundUuid)
++                    put("request", plan.operationId); put("native_end_ns", planEnds[index].endAt)
++                })
++            }
++            val metricOp = queue.single { it.entityUuid == observation.uuid }
++            assertEquals("metric_log", metricOp.recordType); assertEquals(ended.metric.uuid, metricOp.referenceUuid)
++            assertEquals(1, queue.count { it.recordType == "metric_log" })
++            val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, metricOp.operationId))
++            assertEquals(account, origin.accountId); assertEquals(metricOp.id, origin.queueId)
++            val metricIntent = requireNotNull(roundOperationIntent(origin.intentJson))
++            assertNull(metricIntent.context.head); assertEquals("metric_observation", metricIntent.operation.entityType)
++            assertEquals(observation.uuid, metricIntent.operation.entityUuid)
++            assertEquals(ended.metric.uuid, metricIntent.operation.payload.getValue("metric_uuid").jsonPrimitive.content)
++            val end = native.ends.single { it.kind == CheckHouseholdNativeTrace.Kind.METRICS }
++            assertEquals(listOf(observation.uuid), end.metricUuids); assertEquals(listOf(metricOp.operationId), end.originRequests)
++            assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
++            record(buildJsonObject {
++                put("stage", "terminal_native"); put("ended", stopped.uuid); put("continued", active.uuid)
++                put("metric_uuid", ended.metric.uuid); put("observation", observation.uuid); put("value", observation.value)
++                put("metric_request", metricOp.operationId); put("native_end_ns", end.endAt); put("skipped_metric", kept.metric.uuid)
++            })
++        } }
++        at("passed")
++    }
++
++    @After fun release() = runBlocking<Unit> {
++        val failures = mutableListOf<Throwable>()
++        suspend fun clean(block: suspend () -> Unit) { try { block() } catch (e: Throwable) { failures += e } }
++        clean { activity?.let { owner ->
++            val job = withContext(Dispatchers.Main.immediate) {
++                requireNotNull(owner.lifecycleScope.coroutineContext[Job]).also { if (!owner.isFinishing && !owner.isDestroyed) owner.finish() }
++            }
++            withTimeout(5_000) { job.join() }
++        } }
++        clean { if (::input.isInitialized) input.windows.close() }
++        clean { previousFilter?.let { preferences.setFilterMode(it)
++            DataStoreProvider.get(app).edit { prefs ->
++                val key = booleanPreferencesKey("battery_guidance_shown")
++                previousBattery?.let { value -> prefs[key] = value } ?: prefs.remove(key)
++            }
++        } }
++        clean { peer?.close() }
++        clean { originalEndpoints?.let { (server, remote) -> preferences.setServerUrl(server); preferences.setRemoteServerUrl(remote) } }
++        clean { if (::themes.isInitialized) withTimeout(5_000) { themes.close() } }
++        clean { libraryDirectory?.let { check(it.deleteRecursively()) } }
++        MultipleFailureException.assertEmpty(failures)
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/GoalPairWindowInput.kt b/android/app/src/androidTest/java/com/dayforge/ui/GoalPairWindowInput.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a4711fccb179c799924f8d253e6de9088413157
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/GoalPairWindowInput.kt
+@@ -0,0 +1,145 @@
++package com.dayforge.ui
++
++import android.accessibilityservice.AccessibilityServiceInfo
++import android.graphics.Region
++import android.os.Process
++import android.os.SystemClock
++import android.view.MotionEvent
++import android.view.View
++import android.view.WindowManager
++import android.view.accessibility.AccessibilityWindowInfo
++import android.view.inspector.WindowInspector
++import androidx.compose.ui.geometry.Offset
++import androidx.test.platform.app.InstrumentationRegistry
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeout
++import kotlinx.serialization.json.*
++
++/** A real app Activity/Dialog receives witnessed system touch. A Compose menu has its own
++ * WindowManager root, with no Window.Callback. Verify its original anchor and hit-tested surface,
++ * record the system injections, and let the calling journey verify the selected source. */
++internal class GoalPairWindowInput(val windows: CountJourneyWindows, private val event: (JsonObject) -> Unit) {
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val ui get() = instrumentation.uiAutomation
++    private val now get() = SystemClock.elapsedRealtimeNanos()
++
++    suspend fun waitFor(predicate: (CountJourneyWindows.Snapshot) -> Boolean): CountJourneyWindows.Snapshot =
++        withTimeout(15_000) {
++            var screen: CountJourneyWindows.Snapshot?
++            do {
++                screen = withContext(Dispatchers.Main.immediate) { windows.focusedSnapshot()?.takeIf(predicate) }
++                if (screen == null) delay(16)
++            } while (screen == null)
++            requireNotNull(screen)
++        }
++
++    fun control(screen: CountJourneyWindows.Snapshot, label: String, within: CountJourneyWindows.Node? = null): CountJourneyWindows.Node? {
++        val labelled = screen.nodes.filter { (within == null || it.id in within.descendants) && it.text.contains(label) }
++        val buttons = screen.nodes.filter { (within == null || it.id in within.descendants) && it.click && it.enabled && it.fullyVisible &&
++            labelled.any { child -> child.id in it.descendants } }
++        return buttons.singleOrNull { outer -> buttons.none { it !== outer && it.id in outer.descendants } }
++    }
++
++    suspend fun tap(stage: String, screen: CountJourneyWindows.Snapshot, node: CountJourneyWindows.Node,
++        resolve: (CountJourneyWindows.Snapshot) -> CountJourneyWindows.Node? = { live -> live.nodes.singleOrNull { it.id == node.id } }
++    ): CountJourneyWindows.Input {
++        require(screen.window == node.window && node.enabled && node.fullyVisible)
++        val current = waitFor { it.window == screen.window && resolve(it)?.let { fresh ->
++            fresh.id == node.id && fresh.enabled && fresh.fullyVisible } == true }
++        val target = requireNotNull(resolve(current))
++        val input = windows.touch(target.bounds, current.window)
++        val dispatch = windows.dispatches(input)
++        check(dispatch.map { it.action } == listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP) &&
++            dispatch.all { it.window == current.window && it.handled && target.bounds.contains(Offset(it.rawX, it.rawY)) })
++        event(buildJsonObject {
++            put("stage", stage); put("input", "system_touch_with_window_dispatch"); put("window", current.window)
++            put("node", target.id); put("down_requested_ns", input.started); put("up_returned_ns", input.upReturned)
++            put("x", target.bounds.center.x); put("y", target.bounds.center.y)
++        })
++        return input
++    }
++
++    suspend fun click(stage: String, screen: CountJourneyWindows.Snapshot, label: String) =
++        tap(stage, screen, requireNotNull(control(screen, label)) { "Missing or ambiguous original action: $label" }) { control(it, label) }
++
++    private data class Popup(val root: View, val parent: View, val accessibilityId: Int,
++        val node: CountJourneyWindows.Node)
++
++    @Suppress("DEPRECATION")
++    private fun popup(original: Int, label: String): Popup? {
++        val screen = windows.focusedSnapshot() ?: return null
++        val node = control(screen, label) ?: return null
++        val roots = WindowInspector.getGlobalWindowViews()
++        val parent = roots.singleOrNull { System.identityHashCode(it) == original && it.isAttachedToWindow } ?: return null
++        val root = roots.singleOrNull { System.identityHashCode(it) == screen.window && it.isShown &&
++            it.hasWindowFocus() && it.isAttachedToWindow } ?: return null
++        val lp = root.layoutParams as? WindowManager.LayoutParams ?: return null
++        if (root === parent || root.context.applicationInfo.uid != Process.myUid() ||
++            root.context.packageName != instrumentation.targetContext.packageName ||
++            root.display?.displayId != android.view.Display.DEFAULT_DISPLAY ||
++            lp.token == null || lp.token != parent.applicationWindowToken ||
++            lp.type !in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW) return null
++        val nodeInfo = root.createAccessibilityNodeInfo() ?: return null
++        val id = try { nodeInfo.windowId } finally { nodeInfo.recycle() }
++        val point = node.bounds.center
++        val all = ui.windows
++        try {
++            val target = all.singleOrNull { it.id == id && it.isFocused && it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
++            fun hits(w: AccessibilityWindowInfo): Boolean {
++                val bounds = Region()
++                if (android.os.Build.VERSION.SDK_INT >= 30) w.getRegionInScreen(bounds)
++                else android.graphics.Rect().also { w.getBoundsInScreen(it); bounds.set(it) }
++                return bounds.contains(point.x.toInt(), point.y.toInt())
++            }
++            if (!hits(target) || all.any { it.layer > target.layer && hits(it) }) return null
++        } finally {
++            all.forEach { it.recycle() }
++        }
++        return Popup(root, parent, id, node)
++    }
++
++    suspend fun choosePopup(stage: String, parent: Int, label: String) = withTimeout(15_000) {
++        val flag = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
++        val addFlag = ui.serviceInfo.flags and flag == 0
++        try {
++            if (addFlag) ui.serviceInfo = ui.serviceInfo.apply { flags = flags or flag }
++            var target: Popup?
++            do {
++                target = withContext(Dispatchers.Main.immediate) { popup(parent, label) }
++                if (target == null) delay(16)
++            } while (target == null)
++            val original = requireNotNull(target)
++            val verified = withContext(Dispatchers.Main.immediate) { popup(parent, label) }
++            check(verified == original) { "Original focused popup or its named action changed before touch" }
++            val point = original.node.bounds.center
++            val downTime = SystemClock.uptimeMillis()
++            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
++                val motion = journeyFinger(downTime, action, point.x, point.y)
++                val started = now
++                var accepted: Boolean? = null
++                try {
++                    accepted = ui.injectInputEvent(motion, true)
++                    check(accepted) { "System did not accept $label action $action" }
++                } finally {
++                    val returned = now
++                    motion.recycle()
++                    event(buildJsonObject {
++                        put("stage", stage); put("input", "system_touch_to_verified_popup"); put("label", label)
++                        put("anchor", parent); put("popup", System.identityHashCode(original.root))
++                        put("accessibility_window", original.accessibilityId); put("node", original.node.id)
++                        put("x", point.x); put("y", point.y); put("down_time_ms", downTime)
++                        put("bounds", buildJsonArray { original.node.bounds.let { b ->
++                            add(b.left); add(b.top); add(b.right); add(b.bottom)
++                        } })
++                        put("action", action); put("accepted", accepted?.let(::JsonPrimitive) ?: JsonNull)
++                        put("started_ns", started); put("returned_ns", returned)
++                    })
++                }
++            }
++        } finally {
++            if (addFlag) ui.serviceInfo = ui.serviceInfo.apply { flags = flags and flag.inv() }
++        }
++    }
++}
