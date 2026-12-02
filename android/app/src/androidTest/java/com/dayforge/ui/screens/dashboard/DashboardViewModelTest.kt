@@ -224,7 +224,7 @@ class DashboardViewModelTest {
             iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily, targetValue = 1,
             targetCycles = 1, failMode = FailMode.STRICT, selectedMetricIds = setOf(metricId))
         val source = requireNotNull(habitDao.getHabitById(habitId))
-        assertFalse(viewModel.companionMetricInvitations)
+        assertEquals(false, viewModel.companionMetricRouting.invitations())
         val release = kotlinx.coroutines.CompletableDeferred<Unit>()
         val actual = CheckInService(repository, completionDao, timeLogDao)
         coEvery { checkInService.incrementCount(context, habitId) } coAnswers {
