@@ -31,6 +31,8 @@ internal enum class CompanionPhase(val pose: String) {
     val readingCount get() = this == COUNT_ADD_READING || this == COUNT_UNDO_READING
 }
 
+internal val LocalCompanionInput = compositionLocalOf<CompanionVisit?> { null }
+internal val LocalCompanionRouting = compositionLocalOf<com.dayforge.ui.metrics.PageMetricRouting?> { null }
 internal val LocalCompanionPresentation = compositionLocalOf<CompanionVisit?> { null }
 internal val LocalCompanionEntry = compositionLocalOf<androidx.navigation.NavBackStackEntry?> { null }
 
@@ -43,6 +45,18 @@ internal fun isCompanionEntry(): Boolean {
 @Composable
 internal fun currentCompanionVisit(): CompanionVisit? =
     if (isCompanionEntry()) LocalCompanionPresentation.current else null
+
+/** A pending selection may collect the original button receipt, but cannot render a companion. */
+@Composable
+internal fun currentCompanionInput(): CompanionVisit? = if (isCompanionEntry())
+    LocalCompanionInput.current ?: LocalCompanionPresentation.current else null
+
+@Composable
+internal fun currentMetricRouting(): com.dayforge.ui.metrics.PageMetricRouting {
+    if (!isCompanionEntry()) return com.dayforge.ui.metrics.PageMetricRouting.Unavailable
+    return LocalCompanionRouting.current ?: if (LocalCompanionPresentation.current?.enabled == true)
+        com.dayforge.ui.metrics.PageMetricRouting.Invitation else com.dayforge.ui.metrics.PageMetricRouting.Direct
+}
 
 /** Only an accepted addition contributes. The 700 ms starts at admission, even if its save takes longer. */
 internal class CompanionCountGroup(val uuid: String, val round: String?, private val clock: () -> Long) {
@@ -57,7 +71,10 @@ internal class CompanionCountGroup(val uuid: String, val round: String?, private
 /** A page visit owns ephemeral feedback. It never owns a write, acknowledgement or a retry. */
 internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptimeMillis,
     private val belongsHere: () -> Boolean = { true },
-    internal val editorSession: com.dayforge.data.local.LocalDataSession? = null, private val live: () -> Boolean) {
+    editorSession: com.dayforge.data.local.LocalDataSession? = null,
+    private val currentEditorSession: () -> com.dayforge.data.local.LocalDataSession? = { editorSession },
+    private val live: () -> Boolean) {
+    internal val editorSession get() = currentEditorSession()
     var enabled by mutableStateOf(true)
         private set
     var current by mutableStateOf<CompanionAttempt?>(null)

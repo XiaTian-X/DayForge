@@ -8,6 +8,7 @@ import com.dayforge.data.local.PersonalDataDisplayMemory
 import com.dayforge.data.local.TokenManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -17,17 +18,44 @@ internal val LocalLegacyCountCompanion = compositionLocalOf { true }
 
 internal data class CompanionDisplay(val legacyAllowed: Boolean, val live: () -> Boolean,
     val access: CompanionLibraryAccess? = null, val mode: CompanionMode? = null,
-    val appearance: CompanionCandidate? = null, val personality: CompanionCandidate? = null)
+    val appearance: CompanionCandidate? = null, val personality: CompanionCandidate? = null,
+    val modeRead: CompanionModeRead? = null, val readingMode: Boolean = false,
+    val loadingAppearance: Boolean = false, val loadingPersonality: Boolean = false)
+
+/** One account/selection lifetime. Only optional UI waits for the authenticated index read. */
+internal class CompanionModeRead(val revision: Long, private val currentRevision: () -> Long) {
+    private val answer = CompletableDeferred<Boolean?>()
+    @Volatile private var retired = false
+    @Volatile var session: com.dayforge.data.local.LocalDataSession? = null
+        private set
+
+    fun current() = !retired && currentRevision() == revision
+    fun reading() = current() && !answer.isCompleted
+    suspend fun invitations(): Boolean? = if (current()) answer.await().takeIf { current() } else null
+    fun resolve(access: CompanionLibraryAccess?, mode: CompanionMode?) {
+        session = access?.session
+        answer.complete(mode == CompanionMode.FULL || mode == CompanionMode.COMPACT)
+    }
+    fun retire() {
+        retired = true
+        answer.complete(null)
+    }
+}
 
 @HiltViewModel
 internal class CompanionDisplayModel @Inject constructor(private val tokens: TokenManager,
     internal val library: CompanionLibrary) : ViewModel() {
-    private val mutable = MutableStateFlow<CompanionDisplay?>(null)
+    private fun pending(): CompanionDisplay {
+        val read = CompanionModeRead(library.selectionChanges.value) { library.selectionChanges.value }
+        return CompanionDisplay(false, { false }, modeRead = read, readingMode = true)
+    }
+    private val mutable = MutableStateFlow<CompanionDisplay?>(pending())
     val display = mutable.asStateFlow()
     private val revision = MutableStateFlow(0L)
     private val invalidator = object : PersonalDataDisplayMemory.Listener {
         override fun transition(blocked: Boolean) {
-            mutable.value = null
+            mutable.value?.modeRead?.retire()
+            mutable.value = if (blocked) null else pending()
             revision.update { it + 1L }
         }
     }
@@ -37,36 +65,73 @@ internal class CompanionDisplayModel @Inject constructor(private val tokens: Tok
             combine(tokens.ordinaryDisplaySessions.catch { emit(null) }, library.selectionChanges, revision) {
                 session, _, _ -> session
             }.collectLatest { session ->
-                mutable.value = null
-                if (session == null) return@collectLatest
                 val stamp = tokens.capturePersonalDisplayStamp() ?: return@collectLatest
-                val live = { tokens.isCurrentPersonalDisplayStamp(stamp) }
-                try {
-                    val binding = session.companionBinding() ?: return@collectLatest
-                    val state = if (binding == CompanionBinding.DEVICE_ONLY) {
-                        if (tokens.currentOrdinaryDisplaySession() != session) return@collectLatest
-                        CompanionDisplay(true, live)
+                var original: CompanionModeRead? = null
+                tokens.publishPersonalDisplayStamp(stamp) {
+                    val old = mutable.value
+                    if (session == null) {
+                        old?.modeRead?.retire()
+                        mutable.value = null
                     } else {
-                        val access = library.capture(session, live)
-                        val catalog = library.catalog(access)
-                        val pick = catalog.selection
-                        suspend fun load(entry: CompanionEntry?): CompanionCandidate? {
-                            if (entry == null || entry in catalog.damaged || pick?.mode != CompanionMode.FULL) return null
-                            return try { library.read(access, entry) } catch (error: Exception) {
-                                if (error is CancellationException) throw error
-                                null
+                        val next = old?.takeIf { it.readingMode && it.modeRead?.current() == true }
+                            ?: pending().also { old?.modeRead?.retire(); mutable.value = it }
+                        original = next.modeRead
+                    }
+                    true
+                }
+                val read = original ?: return@collectLatest
+                val authenticated = session ?: return@collectLatest
+                val live = { read.current() && tokens.isCurrentPersonalDisplayStamp(stamp) }
+                fun publish(state: CompanionDisplay): Boolean {
+                    val accepted = tokens.publishPersonalDisplayStamp(stamp) {
+                        if (mutable.value?.modeRead !== read || !read.current()) false else {
+                            mutable.value = state
+                            true
+                        }
+                    }
+                    if (accepted) read.resolve(state.access, state.mode)
+                    return accepted
+                }
+                try {
+                    when (authenticated.companionBinding()) {
+                        CompanionBinding.DEVICE_ONLY -> {
+                            check(tokens.currentOrdinaryDisplaySession() == authenticated)
+                            publish(CompanionDisplay(true, live, modeRead = read))
+                        }
+                        CompanionBinding.ACCOUNT -> {
+                            val access = library.capture(authenticated, live)
+                            val pick = library.selection(access)
+                            val full = pick?.mode == CompanionMode.FULL
+                            var state = CompanionDisplay(pick == null, access::isLive, access, pick?.mode,
+                                modeRead = read, loadingAppearance = full && pick?.appearance != null,
+                                loadingPersonality = full && pick?.personality != null)
+                            if (!publish(state)) return@collectLatest
+                            suspend fun load(entry: CompanionEntry): CompanionCandidate? =
+                                try { library.read(access, entry) } catch (error: Exception) {
+                                    if (error is CancellationException) throw error
+                                    null
+                                }
+                            if (state.loadingAppearance) {
+                                state = state.copy(appearance = load(requireNotNull(pick?.appearance)), loadingAppearance = false)
+                                if (!publish(state)) return@collectLatest
+                            }
+                            if (state.loadingPersonality) {
+                                publish(state.copy(personality = load(requireNotNull(pick?.personality)), loadingPersonality = false))
                             }
                         }
-                        CompanionDisplay(pick == null, access::isLive, access, pick?.mode,
-                            load(pick?.appearance), load(pick?.personality))
+                        null -> throw IllegalStateException("COMPANION_BINDING_REQUIRED")
                     }
-                    tokens.publishPersonalDisplayStamp(stamp) { mutable.value = state; true }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
-                    // Reading a damaged preference must never resurrect a legacy device choice.
-                    mutable.value = null
+                    tokens.publishPersonalDisplayStamp(stamp) {
+                        if (mutable.value?.modeRead === read) { read.retire(); mutable.value = null }
+                        true
+                    }
                 }
             }
         }
+    }
+    override fun onCleared() {
+        mutable.value?.modeRead?.retire()
     }
 }

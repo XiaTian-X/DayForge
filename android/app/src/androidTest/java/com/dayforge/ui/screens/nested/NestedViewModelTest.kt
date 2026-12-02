@@ -518,7 +518,7 @@ class NestedViewModelTest {
     }
 
     @Test fun acceptedChildIncrementRetainsFollowUpsWhenHierarchyExpires() = runTest {
-        viewModel.companionMetricInvitations = true
+        viewModel.companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Invitation
         val parent = habit(HabitType.GOAL, "Goal", uuid = "offscreen-goal")
         habitDao.insert(parent)
         val child = habit(HabitType.COUNTING, "Offscreen child", uuid = "offscreen-child",

@@ -209,6 +209,50 @@ class CompanionInteractionPhysicalTest {
         compose.onNodeWithText(label).assertDoesNotExist()
     }
 
+    @Test fun firstVisitKeepsItsNamedCardReceiptThroughModeAndArtworkPublication() {
+        val read = CompanionModeRead(0) { 0 }
+        val pending = CompanionDisplay(false, { false }, modeRead = read, readingMode = true)
+        val displayed = kotlinx.coroutines.flow.MutableStateFlow<CompanionDisplay?>(pending)
+        val access = mockk<com.dayforge.data.companion.CompanionLibraryAccess> {
+            every { isLive() } returns true
+        }
+        val library = mockk<com.dayforge.data.companion.CompanionLibrary>()
+        io.mockk.coEvery { library.position(access, "habits") } returns null
+        val model = mockk<CompanionDisplayModel>()
+        every { model.display } returns displayed
+        every { model.library } returns library
+        lateinit var input: CompanionVisit
+        val name = "Cold selection"
+        val saved = "$name · " + InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.companion_confirmed)
+        compose.setContent { MaterialTheme {
+            CompanionHost(model, "habits", Unit, { true }, Modifier.fillMaxSize()) {
+                val captured = currentCompanionInput()
+                androidx.compose.runtime.SideEffect { if (captured != null) input = captured }
+                Box(Modifier.offset(y = 180.dp).companionBounds(cardUuid = first.uuid)) { CompanionCardStatus(first.uuid) }
+            }
+        } }
+        val original = compose.runOnIdle {
+            val attempt = requireNotNull(input.request(first, name, CompanionActivity.CHECK) {})
+            attempt.admitted()
+            attempt.check(com.dayforge.domain.service.HabitCompletionOutcome(checkChange =
+                com.dayforge.data.model.CheckFactChange(com.dayforge.data.model.CheckFactChange.Kind.ADDED, 13)))
+            attempt
+        }
+        compose.onNodeWithContentDescription(saved, useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("companion-character", useUnmergedTree = true).assertDoesNotExist()
+        val selected = CompanionDisplay(false, { true }, access, com.dayforge.data.companion.CompanionMode.FULL,
+            modeRead = read, loadingAppearance = true)
+        compose.runOnIdle { displayed.value = selected; read.resolve(null, selected.mode) }
+        val named = compose.onNodeWithContentDescription(saved, useUnmergedTree = true)
+        named.assertIsDisplayed()
+        val originalNode = named.fetchSemanticsNode().id
+        compose.onNodeWithTag("companion-character", useUnmergedTree = true).assertDoesNotExist()
+        compose.runOnIdle { displayed.value = selected.copy(loadingAppearance = false) }
+        compose.onNodeWithTag("companion-character", useUnmergedTree = true).assertExists()
+        assertEquals(originalNode, named.fetchSemanticsNode().id)
+        compose.runOnIdle { assertSame(original, input.current) }
+    }
+
     @Test fun aDropFollowsOnlyThatCardAndCancelOrScrollNeverOverwritesTheFreeSpot() {
         val access = mockk<com.dayforge.data.companion.CompanionLibraryAccess> { every { isLive() } returns true }
         val saved = mutableListOf<com.dayforge.data.companion.CompanionPosition>()

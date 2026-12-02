@@ -155,8 +155,10 @@ internal class CompanionFiles(parent: File, private val owner: String, private v
         fun slot(id: String?) = id?.let { ref -> state.versions.single { it.ready?.instance == ref }.entry(owner) }
         return CompanionSelection(pick.generation, slot(pick.appearance), slot(pick.personality), pick.mode)
     }
+    fun selection(): CompanionSelection? = state.pick?.let(::selected)
+
     fun catalog(): CompanionCatalog {
-        val selection = state.pick?.let(::selected)
+        val selection = selection()
         val damaged = listOfNotNull(selection?.appearance, selection?.personality).filterNot { entry ->
             intact(requireEntry(entry))
         }.toSet()

@@ -284,7 +284,7 @@ class NestedViewModel internal constructor(
     internal suspend fun openTimerFollowUp(item: com.dayforge.ui.metrics.PageTimerStop, complete: Boolean?):
         com.dayforge.data.repository.LegacyTimerGoalReview? =
         try { timerStopEntries.open(item, complete) } catch (error: Exception) { reportInputFailure(error); null }
-    @Volatile internal var companionMetricInvitations = false
+    @Volatile internal var companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Direct
     internal val invitationFrames = databaseHost?.let { host ->
         com.dayforge.ui.producerEpochFrameState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,
             metricCoordinator.invitationFrames, metricCoordinator::publishInvitationFrame)
@@ -366,7 +366,7 @@ class NestedViewModel internal constructor(
             }
             return
         }
-        val prompt = metricCoordinator.capturePagePrompt(companionMetricInvitations)
+        val prompt = metricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(habitId, timing = com.dayforge.domain.service.CompletionActionTiming.Operation.CHECK_IN, selection = selection, feedback = feedback) {
             val outcome = completionCoordinator.checkIn(
                 habitId = habitId,
@@ -520,7 +520,7 @@ class NestedViewModel internal constructor(
     fun incrementCount(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null, feedback: CompanionAttempt? = null) {
         if (!acceptsRenderedInput(habitId, selection)) return
         val displayed = topLevelHabitsWithChildren.value.flatMap { it.children }.find { it.habit.id == habitId } ?: return
-        val prompt = metricCoordinator.capturePagePrompt(companionMetricInvitations)
+        val prompt = metricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
             timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection, feedback = feedback) {
             val identity = displayed.countActionIdentity
@@ -656,7 +656,7 @@ class NestedViewModel internal constructor(
             if (databaseHost == null) activeTimerState.value
             else requireNotNull(frame) { "DATABASE_EPOCH_INPUT_REQUIRED" }.value
         } ?: return
-        val prompt = metricCoordinator.capturePagePrompt(companionMetricInvitations)
+        val prompt = metricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(currentState.habitId, sourceEpoch = frame?.publication) {
             try {
                 metricCoordinator.showPromptAfterTimerStop(timerCoordinator.stopTimer(currentState), currentState.authority, page = prompt)

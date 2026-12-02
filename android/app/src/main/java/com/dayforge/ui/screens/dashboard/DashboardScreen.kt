@@ -101,8 +101,8 @@ fun DashboardScreen(
     val invitationFrame by viewModel.invitationFrames.collectAsStateWithLifecycle()
     val timerFollowUps by viewModel.timerFollowUps.collectAsStateWithLifecycle()
     val metricInvitations = if (viewModel.fixedGraphConstruction) fixedInvitations else invitationFrame?.value.orEmpty()
-    val useInvitations = com.dayforge.ui.companion.currentCompanionVisit()?.enabled == true
-    SideEffect { viewModel.companionMetricInvitations = useInvitations }
+    val routing = com.dayforge.ui.companion.currentMetricRouting()
+    SideEffect { viewModel.companionMetricRouting = routing }
 
     val reactivationDialogFrameValue by viewModel.reactivationDialogFrame.collectAsStateWithLifecycle()
     val renderedReactivationDialogFrame = reactivationDialogFrameValue
@@ -151,12 +151,13 @@ fun DashboardScreen(
     val timerPose = if (timerSource == null || renderedActiveTimerFrame?.publication?.isCurrentInMemory() != true) null
         else if (activeTimer?.isPaused == true) "timer_pause" else "timer_focus"
     androidx.compose.runtime.LaunchedEffect(visit, timerSource, timerPose) { visit?.timerPose = timerPose }
+    val inputVisit = com.dayforge.ui.companion.currentCompanionInput()
     fun feedback(id: Long, kind: com.dayforge.ui.companion.CompanionActivity): com.dayforge.ui.companion.CompanionAttempt? {
         val selection = habitSelection(id) ?: return null
         val rendered = renderedHabits.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
         val row = rendered.habit
         if (row.completionPolicy == "one_and_done" || row.isLegacyTemporaryTask() || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
-        return visit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid,
+        return inputVisit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid,
             refresh = { viewModel.retryProgress(rendered.progressReadSource()) }) {
             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
                 selection, onHabitClick, onHabitSelection)

@@ -26,6 +26,10 @@ import com.dayforge.widget.IsolatedWidgetRefreshRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import javax.inject.Inject
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Before
@@ -178,6 +182,57 @@ class CompletionPromptEpochTest {
             assertEquals(1, graph.metricLogDao.countAll())
             assertEquals(2.75, graph.metricLogDao.getLogsInRange(metric, 0L, Long.MAX_VALUE).single().value, 0.0)
         }
+    }
+
+    @Test fun originalCheckWaitsOnlyToRouteItsOptionalInputAndDropsAnExpiredVisit() = runBlocking<Unit> {
+        suspend fun resolve(name: String, invite: Boolean, leave: Boolean) {
+            val waiting = CompletableDeferred<Unit>()
+            val choice = CompletableDeferred<Boolean>()
+            val here = java.util.concurrent.atomic.AtomicBoolean(true)
+            lateinit var pending: Job
+            val request = coordinator.capturePagePrompt(PageMetricRouting(here::get,
+                reading = { !choice.isCompleted }, launch = { work -> pending = launch { work() } }) {
+                waiting.complete(Unit)
+                choice.await()
+            })
+            val fact = checked(name, null)
+            // The actual graph operation and its lease return while the selection is still unread.
+            epochs.host.withGraph { coordinator.showCompletionPrompt(fact, request) }
+            withTimeout(15_000) { waiting.await() }
+            assertFalse(choice.isCompleted)
+            assertTrue(pending.isActive)
+            assertNull(coordinator.postCheckInState.value)
+            assertTrue(coordinator.invitations.value.isEmpty())
+            here.set(!leave)
+            choice.complete(invite)
+            withTimeout(15_000) { pending.join() }
+            epochs.host.withGraph { graph ->
+                val day = java.time.LocalDate.parse(fact.claim.date)
+                assertEquals(fact.claim.completionUuid,
+                    graph.completionDao.getCompletionsInRange(fact.habit.id, day, day.plusDays(1)).single().uuid)
+                assertEquals(0, graph.metricLogDao.countAll())
+            }
+            when {
+                leave -> {
+                    assertNull(coordinator.postCheckInState.value)
+                    assertTrue(coordinator.invitations.value.isEmpty())
+                }
+                invite -> {
+                    assertNull(coordinator.postCheckInState.value)
+                    assertEquals(name, coordinator.invitations.value.single().habitName)
+                    coordinator.openInvitation(coordinator.invitations.value.single())
+                }
+                else -> assertTrue(coordinator.invitations.value.isEmpty())
+            }
+            if (!leave) {
+                val frame = requireNotNull(coordinator.postCheckInFrames.value)
+                assertEquals(fact.claim.completionUuid, frame.value?.factPrompt?.source?.completionUuid)
+                epochs.host.withSourceGraph(frame.publication) { coordinator.closePrompt(requireNotNull(frame.value), frame) }
+            }
+        }
+        resolve("Expired before selection", false, leave = true)
+        resolve("Original direct route", false, leave = false)
+        resolve("Original named invitation", true, leave = false)
     }
 
     @Test fun goalWithoutLinksAndIndependentMetricKeepAnAlreadyOpenedForm() = runBlocking<Unit> {

@@ -51,13 +51,13 @@ internal val LocalQuietCompanion = compositionLocalOf<CompanionDisplay?> { null 
 @Composable
 internal fun QuietCompanion(pose: String = "idle") {
     val state = LocalQuietCompanion.current
-    if (isCompanionEntry() && state?.mode == CompanionMode.FULL && state.live())
+    if (isCompanionEntry() && state?.mode == CompanionMode.FULL && !state.loadingAppearance && state.live())
         CompanionArt(pose, state.appearance, 44.dp, Modifier.testTag("companion-quiet"))
 }
 
 @Composable
 internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId: Any,
-    isCurrent: () -> Boolean, modifier: Modifier, content: @Composable () -> Unit) {
+    isCurrent: () -> Boolean, modifier: Modifier, canRender: () -> Boolean = { true }, content: @Composable () -> Unit) {
     val state = model?.display?.collectAsStateWithLifecycle()?.value
     val focused = LocalWindowInfo.current.isWindowFocused
     val owner = LocalLifecycleOwner.current
@@ -66,27 +66,45 @@ internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId:
     val foreground = focused && lifecycle == Lifecycle.State.RESUMED
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val explicit = state?.mode in setOf(CompanionMode.FULL, CompanionMode.COMPACT)
-    val visit = remember(model, page, visitId, state) {
-        if (state == null || !explicit) null else CompanionVisit(belongsHere = { isCurrent() && state.live() },
-            editorSession = state.access?.session) {
-            state.live() && isCurrent() && owner.lifecycle.currentState == Lifecycle.State.RESUMED && view.hasWindowFocus()
+    val read = state?.modeRead
+    val visit = remember(model, page, visitId, read ?: state) {
+        if (state == null) null else {
+            val current = { isCurrent() && canRender() && (read?.current() ?: state.live()) }
+            CompanionVisit(belongsHere = current, currentEditorSession = { read?.session ?: state.access?.session }) {
+                current() && owner.lifecycle.currentState == Lifecycle.State.RESUMED && view.hasWindowFocus()
+            }
         }
     }
     DisposableEffect(visit) { onDispose { visit?.leave() } }
     LaunchedEffect(visit, foreground) { if (!foreground) visit?.obscure() }
+    val pageScope = key(visit) { rememberCoroutineScope() }
+    val route = remember(visit, model) {
+        when {
+            visit == null && model == null -> com.dayforge.ui.metrics.PageMetricRouting.Direct
+            visit == null -> com.dayforge.ui.metrics.PageMetricRouting.Unavailable
+            // The coordinator may consult this while publishing under its monitor. The native
+            // account/graph fence already protects that publication; never acquire it in reverse.
+            else -> com.dayforge.ui.metrics.PageMetricRouting({ visit.enabled && isCurrent() && read?.current() != false },
+                reading = { read?.reading() == true }, launch = { work -> pageScope.launch { work() } }) {
+                if (read == null) explicit else read.invitations()
+            }
+        }
+    }
     val interactive = page == "habits" || page == "goals"
-    val show = state != null && state.live() && isCurrent() && foreground && !ime
+    val show = state != null && state.live() && isCurrent() && canRender() && foreground && !ime
     val places = remember(visit) { CompanionPlaces() }
     val placementScope = rememberCoroutineScope()
     val writes = remember(model) { PagePositionWrites(placementScope) }
     CompositionLocalProvider(LocalCompanionEntry provides (visitId as? androidx.navigation.NavBackStackEntry),
         LocalLegacyCountCompanion provides (state?.legacyAllowed == true && show && page == "habits"),
-        LocalCompanionPresentation provides visit,
+        LocalCompanionPresentation provides visit.takeIf { explicit },
+        LocalCompanionInput provides visit.takeIf { explicit || state?.readingMode == true },
+        LocalCompanionRouting provides route,
         LocalQuietCompanion provides state.takeIf { show && !interactive },
         LocalCompanionPlaces provides places.takeIf { show && interactive && explicit }) {
         Box(modifier) {
             content()
-            if (show && interactive && visit != null)
+            if (show && interactive && explicit && visit != null)
                 CompanionOverlay(model, state, page, visit, places, writes)
         }
     }
@@ -142,8 +160,11 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
         position = next
         writes.save(model.library, access, page, next)
     }
+    fun ownsPosition() = visit.mayDraw() && model.display.value?.let {
+        it === state || state.modeRead != null && state.modeRead === it.modeRead
+    } == true
     fun drop(point: Offset, allowSnap: Boolean) {
-        if (!visit.mayDraw() || model.display.value !== state) { places.cancelDrag(); return }
+        if (!ownsPosition()) { places.cancelDrag(); return }
         moving = false
         when (val result = places.drop(point, viewport, avatarSize, snap, allowSnap)) {
             is CompanionPlaces.Drop.Free -> rememberPosition(result.point, header = false)
@@ -225,7 +246,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                                     else stringResource(R.string.companion_dock_card, destination)
                                 }
                                 TextButton(onClick = {
-                                    if (moving && visit.mayDraw() && state === model.display.value &&
+                                    if (moving && ownsPosition() &&
                                         places.choose(choice, viewport, avatarSize)) {
                                         moving = false
                                         places.chosenHeaderPoint(viewport, avatarSize)?.let { rememberPosition(it, header = true) }
@@ -249,7 +270,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
         }
         val offCardSave = attempt?.hasSavedReceipt == true && summary <= 1 &&
             (attempt.receiptPlace == CompanionReceiptPlace.HEADER || !places.hasVisibleCard(attempt.selection.uuid))
-        if (full && resting != null) {
+        if (full && !state.loadingAppearance && resting != null) {
             val local = resting - viewport.topLeft
             val artModifier = Modifier.offset { IntOffset(local.x.roundToInt(), local.y.roundToInt()) }
                 .size(64.dp).testTag("companion-character")
@@ -298,7 +319,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                 "gentle" -> stringResource(R.string.trial_gentle)
                 else -> null
             }
-            val aside = if (!full || summary > 1 || week != null && attempt.weekShown == null) null else tone ?: savedLine?.value ?: when (phase) {
+            val aside = if (!full || state.loadingPersonality || summary > 1 || week != null && attempt.weekShown == null) null else tone ?: savedLine?.value ?: when (phase) {
                 CompanionPhase.WRITING -> stringResource(R.string.companion_working)
                 CompanionPhase.COUNT_SAVED -> stringResource(R.string.companion_count_saved)
                 CompanionPhase.SAVED -> stringResource(if (attempt.activity == CompanionActivity.TIMER)

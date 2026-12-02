@@ -17,6 +17,13 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
+import com.dayforge.ui.companion.CompanionDisplayModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
@@ -117,6 +124,47 @@ class CompanionLibraryTest {
         assertNull(persisted.line("unknown", "en"))
         assertNull(persisted.line("count_saved", "fr"))
         assertEquals(mapOf(imageSource to 1, speechSource to 1), opens)
+    }
+
+    @Test fun authenticatedModeIsReadyBeforeEitherPackAndOldReadExpiresOnDisable() = runBlocking<Unit> {
+        assertNull(library.selection(access))
+        val cat = library.install(access, candidate(appearance, 1))
+        val voice = library.install(access, candidate(personality, 1))
+        val pick = library.apply(access, 0, cat, voice, CompanionMode.FULL)
+        val store = ViewModelStore()
+        lateinit var model: CompanionDisplayModel
+        var job: Job? = null
+        try {
+            val before = companionDecoder.withLock {
+                withContext(Dispatchers.Main.immediate) {
+                    model = CompanionDisplayModel(tokens, library).also { store.put("cold-mode", it) }
+                    job = requireNotNull(model.viewModelScope.coroutineContext[Job])
+                }
+                withTimeout(5_000) { model.display.first { it?.mode == CompanionMode.FULL }!! }.also {
+                    assertTrue(it.loadingAppearance && it.loadingPersonality)
+                    assertNull(it.appearance)
+                    assertNull(it.personality)
+                }
+            }
+            val read = requireNotNull(before.modeRead)
+            assertTrue(before.live())
+            assertEquals(access.session, read.session)
+            assertEquals(true, read.invitations())
+            val loaded = withTimeout(10_000) { model.display.first { it?.appearance != null && it.personality != null }!! }
+            assertSame(read, loaded.modeRead)
+            assertEquals(cat.digest, loaded.appearance!!.digest)
+            assertEquals(voice.digest, loaded.personality!!.digest)
+            assertEquals(pick, library.selection(access))
+            library.disable(access, pick.generation)
+            assertFalse(loaded.live())
+            assertNull(read.invitations())
+            val off = withTimeout(5_000) { model.display.first { it?.mode == CompanionMode.OFF }!! }
+            assertFalse(off.legacyAllowed)
+            assertEquals(false, off.modeRead!!.invitations())
+        } finally {
+            withContext(Dispatchers.Main.immediate) { store.clear() }
+            withTimeout(5_000) { job?.join() }
+        }
     }
 
     @Test fun deletingOldAppearanceKeepsAllSharedPosesAndOldDraftCannotBindReinstalledVersion() = runBlocking<Unit> {

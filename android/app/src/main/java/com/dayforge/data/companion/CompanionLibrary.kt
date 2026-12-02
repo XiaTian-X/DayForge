@@ -137,6 +137,7 @@ internal class CompanionLibrary(
             result
         }
 
+    suspend fun selection(access: CompanionLibraryAccess): CompanionSelection? = inspect(access) { it.selection() }
     suspend fun catalog(access: CompanionLibraryAccess): CompanionCatalog = inspect(access) { it.catalog() }
     suspend fun install(access: CompanionLibraryAccess, candidate: CompanionCandidate): CompanionEntry {
         check(candidate.access === access) { "COMPANION_ACCESS_CHANGED" }

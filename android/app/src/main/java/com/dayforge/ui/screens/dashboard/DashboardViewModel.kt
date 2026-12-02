@@ -392,7 +392,7 @@ class DashboardViewModel internal constructor(
             if (databaseHost == null) activeTimerState.value
             else requireNotNull(frame) { "DATABASE_EPOCH_INPUT_REQUIRED" }.value
         } ?: return
-        val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricInvitations)
+        val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(currentState.habitId, sourceEpoch = frame?.publication) {
             try {
                 linkedMetricCoordinator.showPromptAfterTimerStop(timerCoordinator.stopTimer(currentState), currentState.authority, page = prompt)
@@ -446,7 +446,7 @@ class DashboardViewModel internal constructor(
     internal suspend fun openTimerFollowUp(item: com.dayforge.ui.metrics.PageTimerStop, complete: Boolean?):
         com.dayforge.data.repository.LegacyTimerGoalReview? =
         try { timerStopEntries.open(item, complete) } catch (error: Exception) { reportInputFailure(error); null }
-    @Volatile internal var companionMetricInvitations = false
+    @Volatile internal var companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Direct
     internal val invitationFrames = databaseHost?.let { host ->
         com.dayforge.ui.producerEpochFrameState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,
             linkedMetricCoordinator.invitationFrames, linkedMetricCoordinator::publishInvitationFrame)
@@ -877,7 +877,7 @@ class DashboardViewModel internal constructor(
     fun checkIn(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null, feedback: CompanionAttempt? = null) {
         if (!acceptsRenderedInput(habitId, selection)) return
         val displayed = habitsWithStats.value.find { it.habit.id == habitId }
-        val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricInvitations)
+        val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(habitId, timing = com.dayforge.domain.service.CompletionActionTiming.Operation.CHECK_IN, selection = selection, feedback = feedback) {
             val outcome = completionCoordinator.checkIn(
                 habitId = habitId,
@@ -1055,7 +1055,7 @@ class DashboardViewModel internal constructor(
         companion: com.dayforge.ui.CountCompanionAttempt?, feedback: CompanionAttempt? = null) {
         if (!acceptsRenderedInput(habitId, selection)) return
         val displayed = habitsWithStats.value.find { it.habit.id == habitId } ?: return
-        val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricInvitations)
+        val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
             timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection, companion = companion, feedback = feedback) {
             val identity = displayed.countActionIdentity

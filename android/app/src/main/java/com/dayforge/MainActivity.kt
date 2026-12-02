@@ -246,9 +246,9 @@ internal fun MainScreen(
             androidx.hilt.navigation.compose.hiltViewModel(owner)
         } else null
         val tab = selectedTab
-        com.dayforge.ui.companion.CompanionHost(model, page.orEmpty(), entry ?: navController, {
-            permit.canRender() && navController.currentBackStackEntry === entry && selectedTab == tab
-        }, area) { navContent(androidx.compose.ui.Modifier.fillMaxSize()) }
+        val onPage = { navController.currentBackStackEntry === entry && selectedTab == tab }
+        com.dayforge.ui.companion.CompanionHost(model, page.orEmpty(), entry ?: navController, onPage,
+            area, permit::canRender) { navContent(androidx.compose.ui.Modifier.fillMaxSize()) }
         }
     }
 }
