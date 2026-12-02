@@ -6,6 +6,7 @@
     <string name="companion_removed">Undone</string>
     <string name="companion_no_change">No new entry</string>
     <string name="companion_verify">Save status needs checking</string>
+    <string name="companion_undo_refresh">Undone on this device. Progress could not be refreshed.</string>
     <string name="companion_refresh">Saved. Progress could not be refreshed.</string>
     <string name="companion_focusing">Timer running</string>
     <string name="companion_resting">Timer paused</string>

@@ -59,6 +59,12 @@ internal fun QuietCompanion(pose: String = "idle") {
 internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId: Any,
     isCurrent: () -> Boolean, modifier: Modifier, canRender: () -> Boolean = { true }, content: @Composable () -> Unit) {
     val state = model?.display?.collectAsStateWithLifecycle()?.value
+    val feedbackPage = key(page, visitId) {
+        val pageCurrent by rememberUpdatedState(isCurrent)
+        val mayDisplay by rememberUpdatedState(canRender)
+        remember { CompletionFeedbackPage { pageCurrent() && mayDisplay() } }
+    }
+    DisposableEffect(feedbackPage) { onDispose { feedbackPage.leave() } }
     val focused = LocalWindowInfo.current.isWindowFocused
     val owner = LocalLifecycleOwner.current
     val lifecycle by owner.lifecycle.currentStateAsState()
@@ -70,7 +76,8 @@ internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId:
     val visit = remember(model, page, visitId, read ?: state) {
         if (state == null) null else {
             val current = { isCurrent() && canRender() && (read?.current() ?: state.live()) }
-            CompanionVisit(belongsHere = current, currentEditorSession = { read?.session ?: state.access?.session }) {
+            CompanionVisit(belongsHere = current, currentEditorSession = { read?.session ?: state.access?.session },
+                handlesProblems = { read?.explicitCompanion() ?: (explicit && state.live()) }) {
                 current() && owner.lifecycle.currentState == Lifecycle.State.RESUMED && view.hasWindowFocus()
             }
         }
@@ -96,6 +103,7 @@ internal fun CompanionHost(model: CompanionDisplayModel?, page: String, visitId:
     val placementScope = rememberCoroutineScope()
     val writes = remember(model) { PagePositionWrites(placementScope) }
     CompositionLocalProvider(LocalCompanionEntry provides (visitId as? androidx.navigation.NavBackStackEntry),
+        LocalCompletionFeedbackPage provides feedbackPage,
         LocalLegacyCountCompanion provides (state?.legacyAllowed == true && show && page == "habits"),
         LocalCompanionPresentation provides visit.takeIf { explicit },
         LocalCompanionInput provides visit.takeIf { explicit || state?.readingMode == true },
@@ -204,7 +212,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     }
     val summary = attempt?.summary ?: 0
     LaunchedEffect(attempt, phase, summary, attempt?.weekShown, attempt?.receiptPlace == CompanionReceiptPlace.HEADER) {
-        if (attempt != null && phase?.readingCount != true && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED)) {
+        if (attempt != null && phase?.readingCount != true && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED, CompanionPhase.UNDO_REFRESH_FAILED, CompanionPhase.NOT_RECORDED)) {
             if (phase == CompanionPhase.COUNT_SAVED && summary == 0) return@LaunchedEffect
             val readingTime = if (attempt.targetProgress != null || attempt.weekShown == true || summary > 1) 5000L else 4000L
             val duration = accessibility?.calculateRecommendedTimeoutMillis(readingTime, containsText = true) ?: readingTime
@@ -308,7 +316,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             CompanionArt(pose, state.appearance, 64.dp, artModifier)
         }
         if (!moving && !places.isDragging && attempt != null && !offCardSave && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
-            (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED)) {
+            (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED || phase == CompanionPhase.UNDO_REFRESH_FAILED)) {
             val fact = factText(attempt)
             val stage = when (phase) {
                 CompanionPhase.WRITING -> if (longWrite) "writing" else "received"
@@ -395,6 +403,7 @@ internal fun factText(attempt: CompanionAttempt): String {
     CompanionPhase.NOT_RECORDED -> R.string.companion_not_recorded
     CompanionPhase.UNKNOWN -> R.string.companion_verify
     CompanionPhase.REFRESH_FAILED -> R.string.companion_refresh
+    CompanionPhase.UNDO_REFRESH_FAILED -> R.string.companion_undo_refresh
     CompanionPhase.FOCUS -> R.string.companion_focusing
     CompanionPhase.PAUSED -> R.string.companion_resting
     CompanionPhase.ABANDONED -> R.string.companion_abandoned

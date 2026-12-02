@@ -31,6 +31,8 @@ internal class CompanionModeRead(val revision: Long, private val currentRevision
 
     fun current() = !retired && currentRevision() == revision
     fun reading() = current() && !answer.isCompleted
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun explicitCompanion(): Boolean = current() && answer.isCompleted && answer.getCompleted() == true
     suspend fun invitations(): Boolean? = if (current()) answer.await().takeIf { current() } else null
     fun resolve(access: CompanionLibraryAccess?, mode: CompanionMode?) {
         session = access?.session

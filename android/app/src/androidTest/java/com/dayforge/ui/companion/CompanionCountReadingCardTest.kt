@@ -150,6 +150,27 @@ class CompanionCountReadingCardTest {
         assertEquals(CompanionPhase.REFRESH_FAILED, replacement.phase)
         assertEquals(listOf(replacement), visit.problems)
         replacement.finish()
+        // Same-command local proof survives failure before the final button model is accepted.
+        for (undo in listOf(false, true)) {
+            val issued = attempt(a)
+            val original = CompletionFailureFeedback(CompletionFeedbackPage.Standalone, publication, issued)
+            original.admit()
+            val command = uuid()
+            requireNotNull(issued.countObserver(a, gate) { a })(proof(a, command, undo))
+            assertEquals(command, issued.localCommandId)
+            original.failed(context, IllegalStateException("unexpected read failure")) { fail("Duplicate original Toast: $it") }
+            issued.finish()
+            assertEquals(if (undo) CompanionPhase.UNDO_REFRESH_FAILED else CompanionPhase.REFRESH_FAILED, issued.phase)
+            assertTrue(issued in visit.problems)
+            assertTrue(visit.canInspect(issued))
+        }
+        val conflicting = attempt(a)
+        val otherCommand = uuid()
+        requireNotNull(conflicting.countObserver(a, gate) { a })(proof(a, uuid(), undo = true))
+        conflicting.count(accepted(otherCommand))
+        conflicting.failed(CommittedActionRefreshFailed(IllegalStateException("different command")))
+        assertEquals(CompanionPhase.UNKNOWN, conflicting.phase)
+        conflicting.finish()
         val cancelled = attempt(a)
         val late = requireNotNull(cancelled.countObserver(a, gate) { a })
         late(proof(a, uuid()))

@@ -34,9 +34,10 @@ class HabitCompletionCoordinator private constructor(
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
         checkIdentity: com.dayforge.domain.model.CheckActionIdentity? = null,
         captureChange: Boolean = false,
+        reportWriteRefusal: Boolean = false,
         displayedHabit: () -> HabitEntity?
     ): HabitCompletionOutcome {
-        val displayed = displayedHabit() ?: return if (captureChange) HabitCompletionOutcome(rejectedBeforeWrite = true) else HabitCompletionOutcome.NONE
+        val displayed = displayedHabit() ?: return if (captureChange || reportWriteRefusal) HabitCompletionOutcome(rejectedBeforeWrite = true) else HabitCompletionOutcome.NONE
         check(displayed.id == habitId) { "CHECK_ACTION_EXPIRED" }
         val result = if (displayed.completionPolicy == "one_and_done")
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, oneTimeAuthority)
@@ -45,7 +46,7 @@ class HabitCompletionCoordinator private constructor(
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, identity = checkIdentity, captureChange = captureChange)
         }
         else checkInService.toggleCheckIn(context, habitId, captureChange = captureChange)
-        if (captureChange && result is CheckInResult.Error && result.rejectedBeforeWrite) {
+        if ((captureChange || reportWriteRefusal) && result is CheckInResult.Error && result.rejectedBeforeWrite) {
             return HabitCompletionOutcome(rejectedBeforeWrite = true)
         }
         val success = result as? CheckInResult.Success ?: return HabitCompletionOutcome.NONE

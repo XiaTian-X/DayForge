@@ -24,7 +24,7 @@ internal enum class CompanionActivity(val savedLine: String) {
 
 internal enum class CompanionPhase(val pose: String) {
     WRITING("writing"), SAVED("celebrate"), COUNT_SAVED("count_mark"), UNDONE("idle"),
-    NO_CHANGE("idle"), NOT_RECORDED("concerned"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"),
+    NO_CHANGE("idle"), NOT_RECORDED("concerned"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"), UNDO_REFRESH_FAILED("concerned"),
     FOCUS("timer_focus"), PAUSED("timer_pause"), ABANDONED("idle"),
     COUNT_ADD_READING("writing"), COUNT_UNDO_READING("idle");
 
@@ -73,6 +73,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
     private val belongsHere: () -> Boolean = { true },
     editorSession: com.dayforge.data.local.LocalDataSession? = null,
     private val currentEditorSession: () -> com.dayforge.data.local.LocalDataSession? = { editorSession },
+    private val handlesProblems: () -> Boolean = { true },
     private val live: () -> Boolean) {
     internal val editorSession get() = currentEditorSession()
     var enabled by mutableStateOf(true)
@@ -115,8 +116,12 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         current = attempt
     }
 
-    fun canInspect(attempt: CompanionAttempt): Boolean =
-        enabled && belongsHere() && attempt in problems && attempt.selection.publication.isCurrentInMemory()
+    fun ownsSource(attempt: CompanionAttempt): Boolean =
+        enabled && belongsHere() && attempt.selection.publication.isCurrentInMemory()
+
+    fun retainsProblems(attempt: CompanionAttempt): Boolean = ownsSource(attempt) && handlesProblems()
+
+    fun canInspect(attempt: CompanionAttempt): Boolean = attempt in problems && ownsSource(attempt)
 
     fun firstResult(key: String): Boolean = seen.add(key)
 
@@ -148,6 +153,12 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
 
     fun problem(attempt: CompanionAttempt) {
         if (accepts(attempt) && attempt !in problems) problems.add(attempt)
+    }
+
+    /** Dialog focus and temporary occlusion expire animations, but the same visit can
+     * still offer its source-bound failure from the review menu when it becomes visible. */
+    fun retainProblem(attempt: CompanionAttempt) {
+        if (attempt !in problems) problems.add(attempt)
     }
 
     fun dismiss(attempt: CompanionAttempt) {
@@ -253,15 +264,15 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
     }
 
     internal fun admitted() {
-        if (!visit.accepts(this)) return
-        if (admitted) return
+        if (admitted || !visit.ownsSource(this)) return
         admitted = true
-        visit.admitted(this)
+        if (visit.accepts(this)) visit.admitted(this)
     }
 
     internal var localCommandId: String? = null
         private set
     private var localSourceCurrent: (() -> Boolean)? = null
+    private var conflictingReceipt = false
 
     internal fun visible(): Boolean = visit.accepts(this) && (!phase.readingCount || localSourceCurrent?.invoke() == true)
 
@@ -293,11 +304,14 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
     internal fun count(result: CountButtonModel) {
         if (!admitted || !visit.accepts(this)) return
         if (localCommandId != null && localCommandId != result.commandId) {
+            // A failure from delivering the other model cannot qualify the original command.
+            conflictingReceipt = true
             visit.finishCount(this)
             visit.endGroup(this)
             visit.dismiss(this)
             return
         }
+        conflictingReceipt = false
         if (!visit.firstResult("count/${result.commandId}")) {
             if (phase == CompanionPhase.WRITING || phase.readingCount) {
                 visit.finishCount(this)
@@ -336,10 +350,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
 
     internal fun check(outcome: com.dayforge.domain.service.HabitCompletionOutcome) {
         if (outcome.rejectedBeforeWrite) {
-            if (admitted && visit.accepts(this)) {
-                result(CompanionPhase.NOT_RECORDED)
-                visit.problem(this)
-            }
+            rejectBeforeWrite()
             return
         }
         val change = outcome.checkChange ?: return
@@ -362,12 +373,25 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
             weekCandidate === claim && weekShown == null) weekShown = show
     }
 
-    internal fun failed(error: Exception) {
-        if (!admitted || !visit.accepts(this)) return
+    internal fun failurePhase(error: Exception): CompanionPhase = when {
+        conflictingReceipt -> CompanionPhase.UNKNOWN
+        phase == CompanionPhase.COUNT_UNDO_READING || phase == CompanionPhase.UNDONE -> CompanionPhase.UNDO_REFRESH_FAILED
+        phase == CompanionPhase.NO_CHANGE -> CompanionPhase.NO_CHANGE
+        phase == CompanionPhase.COUNT_ADD_READING || phase == CompanionPhase.COUNT_SAVED ||
+            phase == CompanionPhase.SAVED || error is CommittedActionRefreshFailed -> CompanionPhase.REFRESH_FAILED
+        else -> CompanionPhase.UNKNOWN
+    }
+
+    internal fun failed(error: Exception): Boolean = retainFailure(failurePhase(error))
+
+    internal fun rejectBeforeWrite(): Boolean = retainFailure(CompanionPhase.NOT_RECORDED)
+
+    private fun retainFailure(fact: CompanionPhase): Boolean {
+        if (!admitted || !visit.retainsProblems(this)) return false
         visit.endGroup(this)
-        phase = if (error is CommittedActionRefreshFailed || phase in setOf(CompanionPhase.SAVED, CompanionPhase.COUNT_SAVED))
-            CompanionPhase.REFRESH_FAILED else CompanionPhase.UNKNOWN
-        visit.problem(this)
+        phase = fact
+        visit.retainProblem(this)
+        return true
     }
 
     internal fun finish() {
@@ -380,7 +404,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         if (phase == CompanionPhase.WRITING || phase.readingCount) visit.dismiss(this)
     }
 
-    internal val canRefresh get() = phase in setOf(CompanionPhase.REFRESH_FAILED, CompanionPhase.NOT_RECORDED) && refreshSource != null
+    internal val canRefresh get() = phase in setOf(CompanionPhase.REFRESH_FAILED, CompanionPhase.UNDO_REFRESH_FAILED, CompanionPhase.NOT_RECORDED) && refreshSource != null
     internal fun refresh() { if (canRefresh && refreshSource != null) visit.refresh(this, refreshSource) }
     internal fun inspect() { if (visit.canInspect(this)) inspectSource() }
 }

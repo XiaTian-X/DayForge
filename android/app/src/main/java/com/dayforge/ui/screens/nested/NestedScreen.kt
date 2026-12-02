@@ -110,7 +110,11 @@ fun NestedScreen(
     val timerFollowUps by viewModel.timerFollowUps.collectAsStateWithLifecycle()
     val metricInvitations = if (viewModel.fixedGraphConstruction) fixedInvitations else invitationFrame?.value.orEmpty()
     val routing = com.dayforge.ui.companion.currentMetricRouting()
-    SideEffect { viewModel.companionMetricRouting = routing }
+    val feedbackPage = com.dayforge.ui.companion.currentCompletionFeedbackPage()
+    SideEffect {
+        viewModel.companionMetricRouting = routing
+        viewModel.completionFeedbackPage = feedbackPage
+    }
 
     val reactivationDialogFrameValue by viewModel.reactivationDialogFrame.collectAsStateWithLifecycle()
     val renderedReactivationDialogFrame = reactivationDialogFrameValue

@@ -517,6 +517,46 @@ class NestedViewModelTest {
         assertEquals("", viewModel.reactivationHabitName.value)
     }
 
+    @Test fun aDepartedChildFailureCannotSendAToastToTheNextPage() = runTest {
+        val parent = habit(HabitType.GOAL, "Parent", uuid = "parent-source")
+        habitDao.insert(parent)
+        val child = habit(HabitType.COUNTING, "Child", uuid = "child-source", parentUuid = parent.uuid)
+        val id = habitDao.insert(child)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.topLevelHabitsWithChildren.collect {} }
+        withContext(Dispatchers.Default) { withTimeout(5_000) {
+            viewModel.topLevelHabitsWithChildren.first { rows -> rows.any { row -> row.children.any { it.habit.id == id } } }
+        } }
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        io.mockk.coEvery { checkInService.incrementCount(context, id) } coAnswers {
+            entered.complete(Unit); release.await(); throw IllegalStateException("original result unavailable")
+        }
+        val source = com.dayforge.data.local.DatabaseEpochPublication(Any(), { true }, { it(); true }, { it() })
+        val selection = com.dayforge.data.local.DatabaseObjectSelection.habit(id, child.uuid, source)
+        val page = com.dayforge.ui.companion.CompletionFeedbackPage { true }
+        viewModel.completionFeedbackPage = page
+        val messages = java.util.concurrent.CopyOnWriteArrayList<CharSequence>()
+        io.mockk.mockkStatic(android.widget.Toast::class)
+        try {
+            io.mockk.every { android.widget.Toast.makeText(context, capture(messages), android.widget.Toast.LENGTH_LONG) } returns io.mockk.mockk(relaxed = true)
+            viewModel.incrementCount(id, selection)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { entered.await() } }
+            assertTrue(id in viewModel.busyHabitIds.value)
+            page.leave(); viewModel.completionFeedbackPage = com.dayforge.ui.companion.CompletionFeedbackPage { true }
+            release.complete(Unit)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { viewModel.busyHabitIds.first { id !in it } } }
+            assertTrue(messages.toString(), messages.isEmpty())
+            viewModel.incrementCount(id, selection)
+            withContext(Dispatchers.Default) { withTimeout(5_000) {
+                while (messages.isEmpty()) kotlinx.coroutines.delay(10)
+            } }
+            assertEquals(listOf(context.getString(com.dayforge.R.string.companion_verify)), messages.toList())
+        } finally {
+            release.complete(Unit)
+            io.mockk.unmockkStatic(android.widget.Toast::class)
+        }
+    }
+
     @Test fun acceptedChildIncrementRetainsFollowUpsWhenHierarchyExpires() = runTest {
         viewModel.companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Invitation
         val parent = habit(HabitType.GOAL, "Goal", uuid = "offscreen-goal")

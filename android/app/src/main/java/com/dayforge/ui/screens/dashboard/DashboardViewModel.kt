@@ -1,6 +1,7 @@
 package com.dayforge.ui.screens.dashboard
 
 import com.dayforge.ui.companion.CompanionAttempt
+import com.dayforge.ui.companion.CompletionFailureFeedback
 import com.dayforge.domain.service.isLegacyTemporaryTask
 import android.content.Context
 import android.os.Handler
@@ -447,6 +448,7 @@ class DashboardViewModel internal constructor(
         com.dayforge.data.repository.LegacyTimerGoalReview? =
         try { timerStopEntries.open(item, complete) } catch (error: Exception) { reportInputFailure(error); null }
     @Volatile internal var companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Direct
+    @Volatile internal var completionFeedbackPage = com.dayforge.ui.companion.CompletionFeedbackPage.Standalone
     internal val invitationFrames = databaseHost?.let { host ->
         com.dayforge.ui.producerEpochFrameState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,
             linkedMetricCoordinator.invitationFrames, linkedMetricCoordinator::publishInvitationFrame)
@@ -875,19 +877,23 @@ class DashboardViewModel internal constructor(
      * For temporary tasks: deletes after completion if no linked metrics.
      */
     fun checkIn(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null, feedback: CompanionAttempt? = null) {
-        if (!acceptsRenderedInput(habitId, selection)) return
+        val original = CompletionFailureFeedback(completionFeedbackPage, selection?.publication, feedback)
+        if (!acceptsRenderedInput(habitId, selection, failure = original)) return
         val displayed = habitsWithStats.value.find { it.habit.id == habitId }
+        val failure = original.forRecurring(displayed?.habit)
         val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricRouting)
-        launchCompletion(habitId, timing = com.dayforge.domain.service.CompletionActionTiming.Operation.CHECK_IN, selection = selection, feedback = feedback) {
+        launchCompletion(habitId, timing = com.dayforge.domain.service.CompletionActionTiming.Operation.CHECK_IN, selection = selection, feedback = feedback, failure = failure) {
             val outcome = completionCoordinator.checkIn(
                 habitId = habitId,
                 finalizeTemporaryTasks = true,
                 displayedHabit = { displayed?.habit },
                 oneTimeAuthority = displayed?.oneTimeStatus?.authority,
                 captureChange = feedback != null || databaseHost != null && displayed?.habit?.let { it.appearance == null && it.targetCycles != null } == true,
+                reportWriteRefusal = failure != null && databaseHost != null,
                 checkIdentity = displayed?.checkActionIdentity
             )
-            feedback?.check(outcome)
+            if (outcome.rejectedBeforeWrite && failure != null) failure.rejected(context, ::showCompletionError)
+            else feedback?.check(outcome)
             if (publishCompletionFollowUp(outcome, displayed?.habit, prompt)) return@launchCompletion
             outcome.goalProgress?.let { progress -> onGoalReached(displayed?.habit, progress) }
             if (outcome.shouldDeleteTemporaryTask) {
@@ -924,13 +930,14 @@ class DashboardViewModel internal constructor(
         }
     }
 
-    private fun reportInputFailure(error: Exception) {
+    private fun reportInputFailure(error: Exception, failure: CompletionFailureFeedback? = null) {
         if (error is kotlinx.coroutines.CancellationException) throw error
         Log.w(TAG, "Screen input rejected", error)
-        Toast.makeText(context, com.dayforge.ui.actionFailureMessage(context, error), Toast.LENGTH_LONG).show()
+        val show = { showCompletionError(com.dayforge.ui.actionFailureMessage(context, error)) }
+        if (failure == null) show() else failure.publish(show)
     }
-    private fun <T> captureInput(block: () -> T): T? = try { block() }
-        catch (error: Exception) { reportInputFailure(error); null }
+    private fun <T> captureInput(failure: CompletionFailureFeedback? = null, block: () -> T): T? = try { block() }
+        catch (error: Exception) { reportInputFailure(error, failure); null }
 
     private suspend fun <T> withPromptInput(frame: DatabaseEpochValue<LinkedMetricPromptState?>?,
         block: suspend () -> T): T {
@@ -939,9 +946,9 @@ class DashboardViewModel internal constructor(
     }
 
     private fun acceptsRenderedInput(id: Long, selection: DatabaseObjectSelection?,
-        kind: DatabaseObjectSelection.Kind = DatabaseObjectSelection.Kind.HABIT): Boolean {
+        kind: DatabaseObjectSelection.Kind = DatabaseObjectSelection.Kind.HABIT, failure: CompletionFailureFeedback? = null): Boolean {
         val host = databaseHost ?: return true
-        return captureInput {
+        return captureInput(failure) {
             check(selection != null && selection.kind == kind && selection.id == id && selection.publication.belongsTo(host)) {
                 "DATABASE_EPOCH_INPUT_REQUIRED"
             }
@@ -1001,12 +1008,16 @@ class DashboardViewModel internal constructor(
             .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptySet())
     } ?: completionActions.active
 
+    private fun showCompletionError(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
     private fun launchCompletion(habitId: Long, identity: com.dayforge.domain.model.CountActionIdentity? = null,
         isCount: Boolean = false, timing: com.dayforge.domain.service.CompletionActionTiming.Operation? = null,
         selection: com.dayforge.data.local.DatabaseObjectSelection? = null,
         sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = selection?.publication,
         companion: com.dayforge.ui.CountCompanionAttempt? = null,
-        feedback: CompanionAttempt? = null,
+        feedback: CompanionAttempt? = null, failure: CompletionFailureFeedback? = null,
         block: suspend (HabitEntity?) -> Unit) {
         val operation: suspend () -> Unit = {
             try {
@@ -1014,7 +1025,7 @@ class DashboardViewModel internal constructor(
                 val admitted: suspend () -> Unit = {
                     withRenderedInput(habitId, selection, sourceEpoch) { verifiedHabit ->
                         companion?.admitted()
-                        feedback?.admitted()
+                        if (failure == null) feedback?.admitted() else failure.admit()
                         val reader = dashboardReadRepository
                         if (timing == null || reader == null) block(verifiedHabit)
                         else reader.withInteractiveReadPriority { block(verifiedHabit) }
@@ -1026,17 +1037,21 @@ class DashboardViewModel internal constructor(
             }
             catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
-                feedback?.failed(error)
                 Log.e(TAG, "Completion operation failed", error)
-                android.widget.Toast.makeText(context, com.dayforge.ui.actionFailureMessage(context, error),
-                    android.widget.Toast.LENGTH_LONG).show()
+                if (failure == null) showCompletionError(com.dayforge.ui.actionFailureMessage(context, error))
+                else failure.failed(context, error, ::showCompletionError)
             } finally { companion?.finished(); feedback?.finish() }
         }
         if (isCount && countActions != null) {
-            if (identity != null && countActions.launch(viewModelScope, identity, operation) == null) {
+            if (identity == null || countActions.launch(viewModelScope, identity, operation) == null) {
                 viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
-                    if (databaseHost == null || sourceEpoch?.isCurrentInMemory() == true)
-                        Toast.makeText(context, R.string.widget_count_busy_not_recorded, Toast.LENGTH_SHORT).show()
+                    if (identity == null) {
+                        if (sourceEpoch != null) failure?.rejected(context, ::showCompletionError)
+                    } else {
+                        val busy = { Toast.makeText(context, R.string.widget_count_busy_not_recorded, Toast.LENGTH_SHORT).show() }
+                        if (failure != null) failure.publish(busy)
+                        else if (databaseHost == null || sourceEpoch?.isCurrentInMemory() == true) busy()
+                    }
                 }
             }
         } else completionActions.launch(viewModelScope, habitId, block = operation)
@@ -1053,11 +1068,15 @@ class DashboardViewModel internal constructor(
 
     internal fun incrementCount(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection?,
         companion: com.dayforge.ui.CountCompanionAttempt?, feedback: CompanionAttempt? = null) {
-        if (!acceptsRenderedInput(habitId, selection)) return
-        val displayed = habitsWithStats.value.find { it.habit.id == habitId } ?: return
+        val original = CompletionFailureFeedback(completionFeedbackPage, selection?.publication, feedback)
+        if (!acceptsRenderedInput(habitId, selection, failure = original)) return
+        val displayed = habitsWithStats.value.find { it.habit.id == habitId } ?: run {
+            if (selection != null) original.rejected(context, ::showCompletionError)
+            return
+        }
         val prompt = linkedMetricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
-            timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection, companion = companion, feedback = feedback) {
+            timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection, companion = companion, feedback = feedback, failure = original) {
             val identity = displayed.countActionIdentity
             val onLocal = countObserver(habitId, identity, feedback)
             val outcome = if (onLocal == null) completionCoordinator.incrementCount(habitId, identity) { displayed.habit }
@@ -1082,10 +1101,14 @@ class DashboardViewModel internal constructor(
      * Triggers goal completion dialog if targetCycles reached.
      */
     fun decrementCount(habitId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null, feedback: CompanionAttempt? = null) {
-        if (!acceptsRenderedInput(habitId, selection)) return
-        val displayed = habitsWithStats.value.find { it.habit.id == habitId } ?: return
+        val original = CompletionFailureFeedback(completionFeedbackPage, selection?.publication, feedback)
+        if (!acceptsRenderedInput(habitId, selection, failure = original)) return
+        val displayed = habitsWithStats.value.find { it.habit.id == habitId } ?: run {
+            if (selection != null) original.rejected(context, ::showCompletionError)
+            return
+        }
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
-            timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_DECREMENT, selection = selection, feedback = feedback) {
+            timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_DECREMENT, selection = selection, feedback = feedback, failure = original) {
             val identity = displayed.countActionIdentity
             val onLocal = countObserver(habitId, identity, feedback)
             val outcome = completionCoordinator.decrementCount(habitId, identity, onLocal)

@@ -197,6 +197,15 @@ class HabitCompletionCoordinatorTest {
         coVerify(exactly = 0) { metricRepository.getLinkedMetricSnapshots(any()) }
     }
 
+    @Test fun thePageCanReportAKnownPreWriteRefusalWithoutEnablingFactChangeCapture() = runTest {
+        coEvery { checkInService.toggleCheckIn(context, 7L) } returns CheckInResult.Error("Habit changed", rejectedBeforeWrite = true)
+        assertEquals(HabitCompletionOutcome.NONE, coordinator.checkIn(7L, true) { habit() })
+        assertTrue(coordinator.checkIn(7L, true, reportWriteRefusal = true) { habit() }.rejectedBeforeWrite)
+        assertTrue(coordinator.checkIn(7L, true, reportWriteRefusal = true) { null }.rejectedBeforeWrite)
+        coVerify(exactly = 2) { checkInService.toggleCheckIn(context, 7L) }
+        coVerify(exactly = 0) { metricRepository.getLinkedMetricSnapshots(any()) }
+    }
+
     @Test
     fun check_in_undo_has_no_follow_up_action() = runTest {
         coEvery { checkInService.toggleCheckIn(context, 7L) } returns

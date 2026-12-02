@@ -112,6 +112,78 @@ class CompanionProgressReadTest {
         assertFalse(fourth.outstanding)
     }
 
+    @Test fun onlyAConfirmedCompanionOwnsAnAdmittedFailureAcrossOcclusion() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val bad = IllegalStateException("original result unavailable")
+        val fallback = mutableListOf<String>()
+        val source = publication()
+        var foreground = true
+        var onPage = true
+        val page = CompletionFeedbackPage { onPage }
+        val revision = 1L
+        val mode = CompanionModeRead(revision) { revision }
+        val screen = CompanionVisit(belongsHere = { onPage && mode.current() }, handlesProblems = mode::explicitCompanion) { foreground && onPage }
+        fun request(): Pair<CompanionAttempt, CompletionFailureFeedback> {
+            val attempt = requireNotNull(screen.request(selection, habit.name, CompanionActivity.CHECK) {})
+            return attempt to CompletionFailureFeedback(page, source, attempt)
+        }
+        val (pending, cold) = request()
+        cold.admit()
+        cold.failed(context, bad, fallback::add)
+        assertEquals(listOf(context.getString(com.dayforge.R.string.companion_verify)), fallback)
+        assertTrue(screen.problems.isEmpty())
+        mode.resolve(null, com.dayforge.data.companion.CompanionMode.COMPACT)
+        pending.finish()
+        assertTrue(screen.problems.isEmpty())
+
+        val (unadmitted, before) = request()
+        before.failed(context, IllegalStateException("DATABASE_EPOCH_SELECTION_CHANGED"), fallback::add)
+        assertEquals(context.getString(com.dayforge.R.string.database_view_expired), fallback.last())
+        assertFalse(unadmitted in screen.problems)
+        val (rejected, decline) = request()
+        decline.admit(); decline.rejected(context) { fail("Duplicate refusal: $it") }
+        assertEquals(CompanionPhase.NOT_RECORDED, rejected.phase)
+        val (unknown, original) = request()
+        original.admit(); foreground = false; screen.obscure()
+        original.failed(context, bad) { fail("Obscured active visit lost its issue: $it") }
+        unknown.finish()
+        assertEquals(CompanionPhase.UNKNOWN, unknown.phase)
+        foreground = true
+        assertTrue(screen.canInspect(unknown)); assertTrue(screen.canInspect(rejected))
+
+        // A pending read can resolve to a legacy-only choice or OFF while this operation is running.
+        for (choice in listOf(null, com.dayforge.data.companion.CompanionMode.OFF)) {
+            val read = CompanionModeRead(2L) { 2L }
+            val visit = CompanionVisit(handlesProblems = read::explicitCompanion) { true }
+            val item = requireNotNull(visit.request(selection, habit.name, CompanionActivity.CHECK) {})
+            val original = CompletionFailureFeedback(page, source, item)
+            original.admit()
+            read.resolve(null, choice)
+            val count = fallback.size
+            original.failed(context, bad, fallback::add)
+            assertEquals(count + 1, fallback.size)
+            assertEquals(context.getString(com.dayforge.R.string.companion_verify), fallback.last())
+            assertTrue(visit.problems.isEmpty())
+        }
+
+        val plain = CompletionFailureFeedback(page, source, null)
+        plain.admit(); plain.failed(context, bad, fallback::add)
+        plain.rejected(context, fallback::add)
+        assertEquals(listOf(context.getString(com.dayforge.R.string.companion_verify),
+            context.getString(com.dayforge.R.string.companion_not_recorded)), fallback.takeLast(2))
+        val emitted = fallback.toList()
+        onPage = false
+        plain.failed(context, bad, fallback::add)
+        onPage = true
+        page.leave(); screen.leave()
+        original.failed(context, bad, fallback::add)
+        assertEquals(emitted, fallback); assertTrue(screen.problems.isEmpty())
+        val restored = CompletionFailureFeedback(CompletionFeedbackPage { true }, source, null)
+        restored.admit(); epoch++
+        restored.failed(context, bad, fallback::add)
+        assertEquals(emitted, fallback)
+    }
+
     @Test fun sourceProjectionRejectsChangedSessionDeviceRoundKindOrMissingAuthority() {
         val request = requireNotNull(monitor.retryProgress(owner, source))
         val restarted = ChallengeRoundHead(habit.uuid, UUID.randomUUID().toString(), 1)

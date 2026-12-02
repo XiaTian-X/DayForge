@@ -214,6 +214,27 @@ class DashboardViewModelTest {
             viewModel.incrementCount(id)
             awaitCondition { messages.size == 2 && id !in viewModel.busyHabitIds.value }
             assertEquals(context.getString(com.dayforge.R.string.metric_error_record_failed, "WRITE_DENIED"), messages.last())
+            val habit = requireNotNull(repository.getHabitById(id))
+            val publication = com.dayforge.data.local.DatabaseEpochPublication(Any(), { true }, { it(); true }, { it() })
+            val selection = com.dayforge.data.local.DatabaseObjectSelection.habit(habit, publication)
+            val screen = com.dayforge.ui.companion.CompanionVisit { true }
+            val attempt = requireNotNull(screen.request(selection, habit.name, com.dayforge.ui.companion.CompanionActivity.COUNT) {})
+            // An unavailable optional form route does not revoke the originating dashboard.
+            viewModel.companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Unavailable
+            val before = messages.toList()
+            viewModel.incrementCount(id, selection, null, attempt)
+            awaitCondition { attempt in screen.problems && id !in viewModel.busyHabitIds.value }
+            assertEquals(com.dayforge.ui.companion.CompanionPhase.UNKNOWN, attempt.phase)
+            assertEquals(before, messages)
+            viewModel.incrementCount(id, selection)
+            awaitCondition { messages.size == before.size + 1 && id !in viewModel.busyHabitIds.value }
+            assertEquals(context.getString(com.dayforge.R.string.companion_verify), messages.last())
+
+            val missing = id + 1_000
+            viewModel.incrementCount(missing, com.dayforge.data.local.DatabaseObjectSelection.habit(missing,
+                java.util.UUID.randomUUID().toString(), publication))
+            assertEquals(context.getString(com.dayforge.R.string.companion_not_recorded), messages.last())
+            io.mockk.coVerify(exactly = 0) { checkInService.incrementCount(context, missing) }
             subscription.cancel()
         } finally { io.mockk.unmockkStatic(Toast::class) }
     }

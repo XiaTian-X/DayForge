@@ -6,6 +6,7 @@
     <string name="companion_removed">已撤销</string>
     <string name="companion_no_change">本次未新增</string>
     <string name="companion_verify">保存情况待核实</string>
+    <string name="companion_undo_refresh">已撤销，进度暂未刷新</string>
     <string name="companion_refresh">已保存，进度暂未刷新</string>
     <string name="companion_focusing">正在计时</string>
     <string name="companion_resting">计时已暂停</string>
