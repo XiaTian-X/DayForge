@@ -333,6 +333,12 @@ DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
 
 **夹具与验收配置。** R3 的三个 Display 类实际使用修改过的 `CountDisplayNativeSpy`。8/80/730 档 Display 成本使用另一套夹具。G0 修改的表声明在 journal 安装与 SQL 认证处生效，R4 覆盖其原生断言和直接调用这些入口的完整测试；其它 G0 共同依赖方和年度诊断仍在完整发现中分别核算。原生进程夹具进入 `CountCommandProcessDriver`，具备各自正式准入后验证其 count/metric/retained 组。旧 v20 ACCOUNT_BOUND 的专门升级另用 `python3 -m tools.run_bound_count_upgrade`，提供两组实装 APK，宿主总容量 600 秒。相关命令、PID、留数据安装、原主根和命令重放证据均按[跨进程合同](../PROCESS_RECOVERY_TESTING.md#已绑定-v20-count-命令升级至-v21)归档。R1–R6 以及这些专用组均独立于正式三个固定分片。
 
+### 小组件弃计时与随后两次家庭打卡的原件
+
+Mi 6 的专项 run `1289e48cc94544f3ad85a1539588b9d0` 中，逐例 logcat 和 UTP 均记录了 PID 17526 先执行 14 项计时测试，再执行 2 项家庭打卡。弃计时方法的日志记录原 `CountdownDiscardActivity` 获得前台、随后销毁，以及过期请求被拒绝。该方法通过的原断言还核对了原会话、唯一可用的“放弃”按钮、一次系统无障碍点击、活动计时清空及开始／暂停／继续／取消分别对应的四份出箱来源。点击本身没有单独导出事件，重审时可对照原方法与逐例日志。该日志 SHA-256 为 `15c38834f897afdfa4ebd03f4cc06853b844fe19629354d6f959c4448c26d161`。[原计时方法](../../android/app/src/androidTest/java/com/dayforge/domain/service/TimerServicePersistenceTest.kt) · [原窗口点击](../../android/app/src/androidTest/java/com/dayforge/domain/service/CountdownDiscardWindow.kt)
+
+同一进程继续执行两条家庭打卡路径。实际填写的路径留下 2 条打卡事实，5 个请求均收到 ACK，另有 10 份原窗口输入回执。跳过填写的路径也留下 2 条打卡事实，3 个请求均收到 ACK，并记录了下一次输入与原 ACK 事务的重叠。两条路径共归档 19 张截图。原 UTP SHA-256 为 `fcdbbd955a49f12aec44ada585ed407335d553fe7bb20feca2ef001936599e3d`，30 份附加文件的摘要清单为 `c4b8d2e49d2d2f5699d0a42fb7e8b9c293825c7fa6a658550153a170b03ec81b`。真人对角色台词和读屏顺序的判断见本表的[真人试用记录](#mi-6-真人试用记录)。
+
 ## 正式三片的实际容量与专用配置
 
 **12 月 3 日修订候选的整片预留。** 第 0、1、2 片分别为 855、885、785 分钟。依据是 `dfd3fccf` 和 `f81ef793` 在 Mi 6 上按方法归档的原始 XML、同机已通过的定向样本和既有长用例预约。数据库清理保护处的快速失败和断连后的未报告项都没有给出该方法完整业务的时长。仅凭最近一次正常完成及原预约，预计为 745、848、781 分钟。另有 41 项缺少正常完成时长，实际失败前已花的时间超过旧预约。只修正这 41 项并沿用原余量口径，三片为 842、879、781 分钟。进一步保留各方法最近一次实际执行业务的失败耗时下界后，为 854、885、781 分钟。最终普通/Worker 配置必须重新在 Mi 6 发现、分配并核对身份，届时以实际方法和原时限重算。下表为早期候选建立原预留时使用的样本。
