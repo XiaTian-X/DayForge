@@ -8,13 +8,42 @@
 
 Toast 测量记录目标应用实际创建的文字和 Android 对同一实例的显示回调，给一个确定会显示的正对照。对一笔无需系统提示的操作，在其业务收尾后核对实际请求数。试验记录写明是否见到系统显示回调。人工读屏与使用者对文案的理解仍由真人试用记录。[Android Toast 显示回调](https://developer.android.com/reference/android/widget/Toast.Callback)
 
+### 用同一测试 APK 对照原版和修正版
+
+从交付仓库取得[失败提示专项补丁](../testing/companion-failure-toast.patch)。在独立的 `7c074e117cfdde6a53f915096b56e8843915bcdf` 工作树应用并构建。补丁 SHA-256 为 `576cc4b9fb0e1986206d03f86ec099232dcda1472d1be7fe84343962e3cc547e`，应用后的 Android 树应为 `86c374908fadbfd6c209425c9c7aad1c0d7c2040`。
+
+```sh
+patch_file="$PWD/docs/testing/companion-failure-toast.patch"
+git -C "$fixture_checkout" apply --check "$patch_file"
+git -C "$fixture_checkout" apply --index "$patch_file"
+git -C "$fixture_checkout" commit -m "Prepare isolated companion failure feedback tests"
+(cd "$fixture_checkout" && DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-build)
+```
+
+分别将同一份签名测试 APK 与 `f81ef793`、`0d4fe411` 各自实际执行过的普通应用 APK 配对，核对应用来源、签名及实装摘要。普通批次有业务断言失败时，若原生执行、原 XML、实装匹配和清理都可复核，仍可取其实际运行过的应用用于独立对照，并保留该批原失败。旧版冻结应用为 `e81e06b2fb3b420115097beecc77c340fba161166a25db5b92c450943a01ebcc`。测试从每个目标应用按名称读取所需的字符串，保留该版本的资源名和 ID。
+
+下列参数用于一次目标版本。宿主持有设备验证锁，在 Mi 6 的原生发现和实跑之间清理并重装同一对隔离包，再次校验两包。换另一个版本时生成新的运行标识。五项均按原 150 秒限时、1.5 倍及 3 分钟余量估算，每个目标预留 22 分钟，整组上限 2,700 秒。
+
+```bash
+suite=com.dayforge.ui.CompanionFailureToastPhysicalTest
+runner=com.dayforge.testbed.test/com.dayforge.HiltTestRunner
+output=/sdcard/Android/media/com.dayforge.testbed/additional_test_output
+nonce=$(uuidgen | tr '[:upper:]' '[:lower:]')
+args=(-e class "$suite" -e timeout_msec 150000 -e additionalTestOutputDir "$output" -e dfFailureToastRun "$nonce")
+adb -s "$ANDROID_SERIAL" shell am instrument -w -r "${args[@]}" -e log true "$runner"
+# 宿主在这里清理、重装并校验两只隔离包。
+adb -s "$ANDROID_SERIAL" shell am instrument -w -r "${args[@]}" -e log false -e coverage true "$runner"
+```
+
+每个目标保留同 PID 的五项原 TestRunner 状态、目标 UID 的逐例日志、覆盖输入及清理记录。卸载前归档 `companion-failure-toast/<方法>/proof.json`。每项先用本应用的正对照观察一次系统显示，然后分别记录业务 Toast 的文字、实例、创建与显示时刻。已创建但在原期限内未收到显示回调的项目保留该状态和原失败。两版均按相同的正确行为验收，原版的失败单列。此专项的原生回执与普通应用来源的 XML 各自对应自己的运行。
+
 ## 首页计数被拒绝后核实原命令
 
 给真实首页计数的同步来源行分别注入过大的错误文字、过大的载荷。原入口先提交一份可恢复的命令（T0），再尝试原子写入打卡事实及待同步请求（T1）。测试从原生连接观察该命令的 T0 成功返回，在 T1 前读取整库的带类型镜像。T0 前后须核对新增意图、初始执行状态、原账户及命令根的变化，同时验证业务表未变。
 
 只有原 T1 的更新已经发生、原大小校验确实拒绝、完整事务已经退出，才比较整个主库与 T0 后的快照。重新打开同一数据库文件，从恢复入口续办同一命令。预留的事实 UUID、数量、待同步请求及其原始来源必须一一对应；再读同一命令后，业务行和完整数据库镜像仍须与首次恢复结果相同。小组件的两个对照沿用其原入口，分别核对整次操作前后的完整回滚以及合法重试。
 
-使用完整的 `CountTrustSourceResourceChainTest` 和 `CountTrustSourceResourceFallbackChainTest`。两项增强的首页用例各按原 150 秒预留，既有小组件两项在同台 Mi 6 用时 35.907、36.039 秒。合计按 1.5 倍加 3 分钟为本批预留 13 分钟，普通整批上限 2,700 秒，构建另计。这项定向验证与原 `f81ef793` 全量结果分别登记。
+使用完整的 `CountTrustSourceResourceChainTest` 和 `CountTrustSourceResourceFallbackChainTest`。既有小组件两项在同台 Mi 6 用时 35.907、36.039 秒。这次四项使用修订后的共用夹具，开跑前各按完整 150 秒估算，再取 1.5 倍加 3 分钟，给整批预留 18 分钟。普通整批上限 2,700 秒，构建另计。这项定向验证与原 `f81ef793` 全量结果分别登记。
 
 ## 两种关闭操作各自跨进程生效
 
