@@ -1,0 +1,413 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt
+new file mode 100644
+index 00000000..1bfc95a0
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt
+@@ -0,0 +1,321 @@
++package com.dayforge.ui
++
++import android.Manifest
++import android.graphics.Bitmap
++import android.graphics.Color
++import android.graphics.Rect
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.view.MotionEvent
++import android.view.PixelCopy
++import android.view.ViewTreeObserver
++import android.view.Window
++import androidx.annotation.RequiresApi
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SdkSuppress
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.MainActivity
++import com.dayforge.R
++import com.dayforge.data.companion.*
++import com.dayforge.data.local.entity.MetricEntity
++import com.dayforge.data.repository.NEXT_OPERATION
++import com.dayforge.domain.model.IconReference
++import com.dayforge.domain.model.ObjectAppearance
++import com.dayforge.sync.AutoSyncCoordinator
++import dagger.hilt.android.testing.BindValue
++import dagger.hilt.android.testing.HiltAndroidTest
++import io.mockk.mockk
++import java.io.File
++import java.util.UUID
++import kotlin.math.roundToInt
++import kotlinx.coroutines.*
++import kotlinx.serialization.json.*
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++
++/** A newly opened real Home with an already installed, explicitly selected pack.
++ * The blocked arm holds the same decoder used by both catalog entry parsing and pose rasterization.
++ * These are observation bounds from the Activity launch request in a prepared instrumentation process. */
++@HiltAndroidTest
++@RequiresApi(31)
++@SdkSuppress(minSdkVersion = 31)
++@RunWith(AndroidJUnit4::class)
++class CompanionColdArtStartupTest : CompanionWindowJourneyFixture() {
++    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
++    private val inst = InstrumentationRegistry.getInstrumentation()
++    private val values = linkedMapOf<String, JsonElement>()
++    private lateinit var folder: File
++    private lateinit var owner: MainActivity
++    private lateinit var sample: CompanionCandidate
++    private val lostFocus = java.util.concurrent.CopyOnWriteArrayList<Long>()
++    private val watchFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (!focused) lostFocus += now() }
++    private val pages = "Cold art pages"
++    private fun now() = SystemClock.elapsedRealtimeNanos()
++    private fun save() {
++        val pending = File(folder, "journey.next")
++        pending.writeText(JsonObject(values).toString())
++        java.nio.file.Files.move(pending.toPath(), File(folder, "journey.json").toPath(),
++            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
++    }
++
++    private suspend fun <T : Any> until(read: suspend () -> T?): T = withTimeout(15_000) {
++        var row = read()
++        while (row == null) { delay(16); row = read() }
++        row
++    }
++
++    private data class Frame(val id: Int, val activityId: Int, val tree: CountJourneyWindows.Snapshot)
++    private suspend fun home(): Frame? = withContext(Dispatchers.Main.immediate) {
++        val s = state(owner) ?: return@withContext null
++        windows.snapshotOf(owner.window)?.takeIf { it.focused && it.window == s.windowId }?.let {
++            Frame(s.windowId, s.activityId, it)
++        }
++    }
++    private suspend fun ownFocused() = withContext(Dispatchers.Main.immediate) { windows.focusedSnapshot() }
++
++    private fun metricField(tree: CountJourneyWindows.Snapshot): CountJourneyWindows.Node? {
++        val named = tree.nodes.filter { "$pages (pages)" in it.text }.map { it.id }.toSet()
++        if (named.size != 1) return null
++        val editable = tree.nodes.filter { it.enabled && it.editable != null }
++        // The unmerged field label can be a sibling inside Material's merged field.
++        return editable.singleOrNull { it.descendants.any(named::contains) } ?: editable.singleOrNull()
++    }
++
++    /** Only the owned app window's surface is copied. Convert screen-space node bounds into that window. */
++    private suspend fun pixels(window: Window, crop: androidx.compose.ui.geometry.Rect? = null): Bitmap {
++        val (bitmap, copied) = withContext(Dispatchers.Main.immediate) {
++            val view = window.decorView
++            check(view.isAttachedToWindow && view.hasWindowFocus() && window.context.applicationInfo.uid == android.os.Process.myUid())
++            val at = IntArray(2).also(view::getLocationOnScreen)
++            val local = IntArray(2).also(view::getLocationInWindow)
++            val x = local[0] - at[0]; val y = local[1] - at[1]
++            val region = if (crop == null) Rect(local[0], local[1], local[0] + view.width, local[1] + view.height)
++                else Rect(crop.left.roundToInt() + x, crop.top.roundToInt() + y, crop.right.roundToInt() + x, crop.bottom.roundToInt() + y)
++            val image = Bitmap.createBitmap(region.width(), region.height(), Bitmap.Config.ARGB_8888)
++            val done = CompletableDeferred<Int>()
++            PixelCopy.request(window, region, image, { done.complete(it) }, Handler(Looper.getMainLooper()))
++            image to done
++        }
++        val status = copied.await()
++        if (status != PixelCopy.SUCCESS) { bitmap.recycle(); error("Application window pixel copy failed ($status)") }
++        return bitmap
++    }
++
++    private fun writeImage(file: String, bitmap: Bitmap) {
++        File(folder, file).outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++    }
++    private suspend fun screenshot(file: String) {
++        val bitmap = pixels(owner.window)
++        try { writeImage(file, bitmap) } finally { bitmap.recycle() }
++    }
++
++    private fun ensureNoEarlyForm(tree: CountJourneyWindows.Snapshot) {
++        val message = owner.getString(R.string.post_checkin_message, checkName)
++        val field = metricField(tree)
++        if (tree.text(message) || field != null) {
++            values["unexpected_editor_observed_ns"] = JsonPrimitive(now())
++            values["unexpected_editor_window_id"] = JsonPrimitive(tree.window)
++            values["unexpected_editor_has_metric_label"] = JsonPrimitive(tree.text("$pages (pages)"))
++            values["unexpected_editor_shows_source_name"] = JsonPrimitive(tree.text(message))
++            values["unexpected_editor_has_named_input"] = JsonPrimitive(field != null)
++            error("Optional metric form for the original CHECK opened before a named invitation tap")
++        }
++    }
++    private suspend fun namedAction(window: Int): CountJourneyWindows.Node = until {
++        ownFocused()?.let { tree ->
++            ensureNoEarlyForm(tree)
++            val label = owner.getString(R.string.followup_fill_metric, checkName)
++            if (tree.window != window || !tree.focused) null else tree.button(label)?.takeIf {
++                it.enabled && it.fullyVisible && tree.nodes.count { node -> label in node.text } == 1
++            }
++        }
++    }
++
++    private data class Match(val bitmap: Bitmap, val yes: Int, val total: Int, val observed: Long)
++    private suspend fun verifyPixels(first: Frame) {
++        val character = until {
++            ownFocused()?.let { ensureNoEarlyForm(it) }
++            home()?.takeIf { it.id == first.id && it.activityId == first.activityId }?.tree?.nodes?.singleOrNull {
++                it.tag == "companion-character" && it.fullyVisible
++            }
++        }
++        val width = character.bounds.width.roundToInt()
++        val refs = mutableListOf<Bitmap>()
++        try {
++            for (dark in listOf(false, true)) refs += requireNotNull(sample.raster("idle", dark, width))
++            val found = until {
++                ownFocused()?.let { ensureNoEarlyForm(it) }
++                val frame = home()?.takeIf { it.id == first.id && it.activityId == first.activityId } ?: return@until null
++                val node = frame.tree.nodes.singleOrNull { it.tag == "companion-character" && it.fullyVisible } ?: return@until null
++                val image = pixels(owner.window, node.bounds)
++                val observed = now()
++                var keep = false
++                try {
++                    if (home()?.tree?.nodes?.singleOrNull { it.id == node.id }?.bounds != node.bounds) return@until null
++                    for (ref in refs) {
++                        if (image.width != ref.width || image.height != ref.height) continue
++                        var yes = 0; var total = 0
++                        for (y in 2 until image.height - 2 step 4) for (x in 2 until image.width - 2 step 4) {
++                            val color = ref.getPixel(x, y)
++                            if (Color.alpha(color) == 255) { total++; if (image.getPixel(x, y) == color) yes++ }
++                        }
++                        if (total >= 24 && yes * 10 >= total * 9) {
++                            keep = true
++                            return@until Match(image, yes, total, observed)
++                        }
++                    }
++                    null
++                } finally { if (!keep) image.recycle() }
++            }
++            try { writeImage("imported_idle.png", found.bitmap) } finally { found.bitmap.recycle() }
++            values["pixel_window_id"] = JsonPrimitive(first.id)
++            values["pixel_observed_ns"] = JsonPrimitive(found.observed)
++            values["matched_pixels"] = JsonPrimitive(found.yes); values["compared_pixels"] = JsonPrimitive(found.total)
++            values["screenshot_after"] = JsonPrimitive("imported_idle.png")
++        } finally { refs.forEach(Bitmap::recycle) }
++    }
++
++    @Suppress("DEPRECATION")
++    private fun runJourney(block: Boolean) = runBlocking<Unit> {
++        val args = InstrumentationRegistry.getArguments()
++        val nonce = requireNotNull(args.getString("dfColdArtRun"))
++        check(UUID.fromString(nonce).toString() == nonce)
++        val app = inst.targetContext
++        val root = File(requireNotNull(args.getString("additionalTestOutputDir"))).canonicalFile
++        check(app.packageName == "com.dayforge.testbed" &&
++            app.externalMediaDirs.filterNotNull().any { root == File(it, "additional_test_output").canonicalFile })
++        val arm = if (block) "blocked" else "normal"
++        folder = File(root, "companion-cold-art/$nonce/$arm").also { check(it.mkdirs()) }
++        values.putAll(buildJsonObject {
++            put("run", nonce); put("arm", arm); put("completed", false); put("pid", android.os.Process.myPid())
++            put("habit_uuid", checkUuid); put("decoder_lock_before_launch_ns", JsonNull); put("decoder_unlock_ns", JsonNull)
++            put("measurement", "prepared_process_activity_launch_observation_upper_bound")
++        })
++        save()
++        val key = Any()
++        fun unlock() {
++            if (companionDecoder.holdsLock(key)) {
++                companionDecoder.unlock(key)
++                values["decoder_unlock_ns"] = JsonPrimitive(now())
++            }
++        }
++        try {
++            if (Build.VERSION.SDK_INT >= 33) inst.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
++            var baseline = emptySet<Long>()
++            startWindowJourney("cold-art", output = folder, select = { access ->
++                values["account_uuid"] = JsonPrimitive(access.session.authentication.userId)
++                val bytes = inst.context.assets.open("check-in-companion-v2/cat-clerk-r2.zip").use { it.readBytes() }
++                sample = CompanionCandidate.parse(access, CompanionKind.APPEARANCE, bytes, access::checkLive)
++                assertEquals("f8827c2fee1b6ee1e51319d9500afd5f814b18b47019e3818f06ce6be20c0e3b", sample.fileHash)
++                val installed = library.install(access, sample)
++                val selection = library.apply(access, 0L, installed, null, CompanionMode.FULL)
++                assertEquals(selection, library.catalog(access).selection)
++                assertEquals(installed, selection.appearance)
++                values["pack_file_sha256"] = JsonPrimitive(sample.fileHash); values["pack_id"] = JsonPrimitive(installed.packId)
++                values["revision"] = JsonPrimitive(installed.revision); values["pack_digest"] = JsonPrimitive(installed.digest)
++                values["selection_generation"] = JsonPrimitive(selection.generation)
++                epochs.current { g ->
++                    val habit = requireNotNull(g.habitDao.getHabitByUuid(checkUuid))
++                    val id = g.metricRepository.createMetric(MetricEntity(name = pages, unit = "pages", iconResId = 0,
++                        colorHex = "#476476", appearance = ObjectAppearance(IconReference.Role("metric.custom"), "#476476", "object")),
++                        creationAuthority = g.nextObjectCreator.capture())
++                    g.metricRepository.linkHabits(requireNotNull(g.metricDao.getMetricById(id)), setOf(habit.id))
++                    assertEquals(listOf(id), g.habitMetricLinkDao.getLinksByHabitSync(habit.id).map { it.metricId })
++                    assertEquals(0, g.metricLogDao.countAll())
++                    baseline = g.syncOutboxDao.getAll().map { it.id }.toSet()
++                }
++            }, beforeLaunch = {
++                if (block) {
++                    withTimeout(10_000) { companionDecoder.lock(key) }
++                    values["decoder_lock_before_launch_ns"] = JsonPrimitive(now())
++                }
++                values["launch_requested_ns"] = JsonPrimitive(now())
++            })
++            scenario.onActivity { owner = it }
++            val (frame, button) = until {
++                val f = home() ?: return@until null
++                val card = originalCard(f.tree) ?: return@until null
++                if (f.tree.nodes.none { it.id in card.descendants && checkName in it.text }) return@until null
++                originalAction(owner, f.tree, card)?.let { f to it }
++            }
++            values["button_observed_ns"] = JsonPrimitive(now()); values["original_window_id"] = JsonPrimitive(frame.id)
++            values["original_activity_id"] = JsonPrimitive(frame.activityId); values["button_node_id"] = JsonPrimitive(button.id)
++            values["character_node_at_ready"] = JsonPrimitive(frame.tree.nodes.any { it.tag == "companion-character" })
++            assertEquals(block, companionDecoder.holdsLock(key))
++            scenario.onActivity {
++                check(it === owner && it.window.decorView.hasWindowFocus())
++                it.window.decorView.viewTreeObserver.addOnWindowFocusChangeListener(watchFocus)
++            }
++            screenshot("original_button.png"); values["screenshot_before"] = JsonPrimitive("original_button.png")
++            val factId = tapAndProve(button)
++            val proof = originalCheckReceipt()
++            values["receipt"] = proof
++            assertEquals(frame.id, proof.getValue("window").jsonPrimitive.int)
++            assertEquals(factId, proof.getValue("fact").jsonPrimitive.content)
++            val request = proof.getValue("request").jsonPrimitive.content
++            // Recurring CHECK optional prompts are delivered by the page's coordinator. The
++            // persisted completion_metric_prompts table is the one-time workflow's contract.
++            values["committed_fact_uuid"] = JsonPrimitive(factId)
++            assertEquals(block, companionDecoder.holdsLock(key))
++            save()
++            namedAction(frame.id)
++            values["named_invitation_observed_ns"] = JsonPrimitive(now())
++            values["named_invitation_habit"] = JsonPrimitive(checkUuid)
++            unlock()
++            verifyPixels(frame)
++            val entry = namedAction(frame.id)
++            val entryTouch = windows.tap(entry)
++            val events = windows.dispatches(entryTouch)
++            assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), events.map { it.action })
++            assertTrue(events.all { it.window == frame.id && it.handled && entry.bounds.contains(androidx.compose.ui.geometry.Offset(it.rawX, it.rawY)) })
++            values["invitation_down_ns"] = JsonPrimitive(events.first().enteredAt)
++            values["invitation_up_ns"] = JsonPrimitive(events.last().enteredAt)
++            val beforeEntry = lostFocus.filter { it < events.first().enteredAt }
++            values["focus_losses_before_named_touch_ns"] = JsonArray(beforeEntry.map(::JsonPrimitive))
++            assertTrue("The original window lost focus before the optional named action: $beforeEntry", beforeEntry.isEmpty())
++            val opened = until {
++                ownFocused()?.takeIf {
++                    it.focused && it.text(owner.getString(R.string.post_checkin_message, checkName)) && metricField(it) != null
++                }
++            }
++            values["explicit_editor_window_id"] = JsonPrimitive(opened.window)
++            values["explicit_editor_observed_ns"] = JsonPrimitive(now())
++            epochs.current { g ->
++                val facts = g.completionDao.getAllCompletionsOnce()
++                val fact = facts.single()
++                val fresh = g.syncOutboxDao.getAll().filterNot { it.id in baseline }
++                val row = fresh.single()
++                assertEquals(checkUuid, fact.habitUuid); assertEquals(factId, fact.uuid); assertEquals(1, fact.value)
++                assertEquals(factId, row.entityUuid); assertEquals(request, row.operationId)
++                assertEquals(row.id, requireNotNull(g.database.nextRequestDao().origin(NEXT_OPERATION, request)).queueId)
++                val logs = g.metricLogDao.countAll(); assertEquals(0, logs)
++                values["verified_post_load_fact_count"] = JsonPrimitive(facts.size)
++                values["verified_post_load_new_outbox"] = JsonPrimitive(fresh.size)
++                values["verified_metric_rows"] = JsonPrimitive(logs)
++            }
++            values["completed"] = JsonPrimitive(true)
++            save()
++        } catch (failure: Throwable) {
++            try {
++                unlock()
++                values["observed_focus_losses_ns"] = JsonArray(lostFocus.map(::JsonPrimitive))
++                values["error"] = JsonPrimitive("${failure.javaClass.name}: ${failure.message?.take(280)}")
++                values["completed"] = JsonPrimitive(false)
++                save()
++            } catch (other: Throwable) { failure.addSuppressed(other) }
++            throw failure
++        } finally { unlock() }
++    }
++
++    @org.junit.After fun releaseFocusObservation() {
++        if (::owner.isInitialized) inst.runOnMainSync {
++            owner.window.decorView.viewTreeObserver.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(watchFocus)
++        }
++    }
++
++    @Test(timeout = 150_000) fun aOriginalCheckIsActionableWhileSelectedCustomArtIsUnloaded() = runJourney(true)
++    @Test(timeout = 150_000) fun bOriginalCheckOnNormallyOpeningSelectedCustomArt() = runJourney(false)
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt
+index 9fb5e022..5268862c 100644
+--- a/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt
+@@ -91,11 +91,17 @@ abstract class CompanionWindowJourneyFixture {
+     internal lateinit var windows: CountJourneyWindows
+
+     @Suppress("DEPRECATION")
+-    internal suspend fun startWindowJourney(label: String) {
++    internal suspend fun startWindowJourney(
++        label: String,
++        output: File? = null,
++        select: (suspend (CompanionLibraryAccess) -> Unit)? = null,
++        beforeLaunch: suspend () -> Unit = {}
++    ) {
+         check(app.packageName == "com.dayforge.testbed" && label.matches(Regex("[a-z-]+")))
+         val root = File(requireNotNull(InstrumentationRegistry.getArguments().getString("additionalTestOutputDir"))).canonicalFile
+         check(app.externalMediaDirs.filterNotNull().any { root == File(it, "additional_test_output").canonicalFile })
+-        evidence = File(root, "companion-window/$label-$account").also { check(it.mkdirs()) }
++        evidence = if (output == null) File(root, "companion-window/$label-$account").also { check(it.mkdirs()) }
++            else output.canonicalFile.also { check(it.toPath().startsWith(root.toPath()) && it.isDirectory) }
+         hilt.inject()
+         themes.current()
+         epochs.connect()
+@@ -119,12 +125,13 @@ abstract class CompanionWindowJourneyFixture {
+         preferences.setBatteryGuidanceShown()
+         access = library.capture(requireNotNull(epochs.tokens.localFactAccess()).session) { true }
+         ownerDirectory = File(File(app.noBackupFilesDir, "companion-library-v1"), access.owner).also { check(!it.exists()) }
+-        library.apply(access, 0, null, null, CompanionMode.FULL)
++        if (select == null) library.apply(access, 0, null, null, CompanionMode.FULL) else select(access)
+         assertNull(position())
+         windows = CountJourneyWindows(evidence, inspectTags = true)
+         native.arm()
+         val intent = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
+             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
++        beforeLaunch()
+         scenario = ActivityScenario.launch(intent)
+         scenario.onActivity { task = it.taskId; previousOrientation = it.requestedOrientation }
+     }
+@@ -189,7 +196,7 @@ abstract class CompanionWindowJourneyFixture {
+
+     private val cardByWindow = mutableMapOf<Int, Int>()
+
+-    private fun originalCard(tree: CountJourneyWindows.Snapshot): CountJourneyWindows.Node? {
++    internal fun originalCard(tree: CountJourneyWindows.Snapshot): CountJourneyWindows.Node? {
+         val titled = tree.nodes.filter { checkName in it.text }.map { it.id }.toSet()
+         val tagged = tree.nodes.singleOrNull { it.tag == "dashboard-habit-$checkUuid" }
+         val remembered = cardByWindow[tree.window]?.let { id -> tree.nodes.singleOrNull { it.id == id } }
+@@ -200,7 +207,7 @@ abstract class CompanionWindowJourneyFixture {
+         return source
+     }
+
+-    private fun originalAction(owner: MainActivity, tree: CountJourneyWindows.Snapshot, card: CountJourneyWindows.Node): CountJourneyWindows.Node? {
++    internal fun originalAction(owner: MainActivity, tree: CountJourneyWindows.Snapshot, card: CountJourneyWindows.Node): CountJourneyWindows.Node? {
+         val labels = tree.nodes.filter { it.id in card.descendants && owner.getString(R.string.action_check_in) in it.text }.map { it.id }.toSet()
+         val minimum = 48f * owner.resources.displayMetrics.density - 1f
+         return tree.nodes.filter { it.id != card.id && it.id in card.descendants && it.click && it.enabled &&
+@@ -473,7 +480,8 @@ abstract class CompanionWindowJourneyFixture {
+             native.ends.single { it.kind == CheckHouseholdNativeTrace.Kind.CHECK }
+         }
+         val factId = epochs.current { graph -> graph.database.withTransaction {
+-            val fact = graph.completionDao.getAllCompletionsOnce().single()
++            val facts = graph.completionDao.getAllCompletionsOnce()
++            val fact = facts.single()
+             assertEquals(checkUuid, fact.habitUuid); assertEquals(1, fact.value)
+             val after = graph.syncOutboxDao.getAll()
+             assertEquals(before, after.filter { row -> before.any { it.id == row.id } })
+@@ -484,13 +492,17 @@ abstract class CompanionWindowJourneyFixture {
+             assertTrue(end.endAt >= events.last().enteredAt)
+             records += buildJsonObject { put("stage", "original_check"); put("fact", fact.uuid); put("request", row.operationId)
+                 put("down_entered_ns", events.first().enteredAt); put("up_entered_ns", events.last().enteredAt)
+-                put("native_sequence", end.sequence); put("native_end_ns", end.endAt) }
++                put("window", button.window); put("new_facts", facts.size); put("new_outbox", after.size - before.size)
++                put("native_sequence", end.sequence); put("native_begin_ns", end.beginAt)
++                put("native_acquired_ns", end.acquiredAt); put("native_end_ns", end.endAt) }
+             fact.uuid
+         } }
+         assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
+         return factId
+     }
+
++    internal fun originalCheckReceipt(): JsonObject = records.single { it["stage"]?.jsonPrimitive?.content == "original_check" }
++
+     internal suspend fun visibleSavedCheck(label: String) {
+         val locked = withTimeout(15_000) {
+             var window: Int? = null

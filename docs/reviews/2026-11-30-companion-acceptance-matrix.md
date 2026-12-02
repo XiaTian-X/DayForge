@@ -33,6 +33,32 @@
 
 分别记录启动至观察到按钮、原窗口收下触摸至事务 END 的时长。人为阻塞用于证明可操作性；自然加载时间需由另外的不加锁样本测量。每笔只为该次观测上界。专用仪器和原目标应用分别固定摘要，专项与普通分片各自保留证据。
 
+### 在两个应用版本上复用同一份冷加载仪器
+
+在独立的 `6196d1a233897ca9f92e2f0a329539bd03883271` 工作树里应用[专用测试补丁](../testing/companion-cold-art-v2.patch)。从含本文件的交付仓根目录执行下列命令，`fixture_checkout` 指向该独立工作树。使用 JDK 17 和项目锁定的 Android SDK。补丁只修改两份测试源，仪器自带修订 2 的猫形象样包。
+
+```sh
+patch_file="$PWD/docs/testing/companion-cold-art-v2.patch"
+git -C "$fixture_checkout" apply --check "$patch_file"
+git -C "$fixture_checkout" apply "$patch_file"
+(cd "$fixture_checkout" && DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-build)
+```
+
+固定这次产出的 `android/app/build/outputs/apk/androidTest/deviceTest/app-deviceTest-androidTest.apk`。基线和候选各自提供从原始工作树构建的普通覆盖 `deviceTest/app-deviceTest.apk`。在两次独立安装之间仅更换目标应用。三份 APK 须使用同一测试证书，目标保留 Room v21 及该夹具使用的形象包接口。夹具要求 API 31 或更高，本次指定 Mi 6、API 35。
+
+验证宿主独占指定设备后，分别安装并核对目标应用和仪器的实装摘要。每个版本生成新的小写 UUID 作为 `nonce`。用同一组参数加 `-e log true` 发现完整类的两个方法，结束发现进程，再执行实际命令。每个方法限时 150 秒，每版整组预留 420 秒。
+
+```sh
+adb -s "$ANDROID_SERIAL" shell am instrument -w -r \
+  -e class com.dayforge.ui.CompanionColdArtStartupTest \
+  -e timeout_msec 150000 \
+  -e dfColdArtRun "$nonce" \
+  -e additionalTestOutputDir /sdcard/Android/media/com.dayforge.testbed/additional_test_output \
+  com.dayforge.testbed.test/com.dayforge.HiltTestRunner
+```
+
+卸载前从输出目录的 `companion-cold-art/<nonce>/{blocked,normal}/` 分别保存本次 `journey.json`、原窗输入和截图，保留 instrumentation 逐项结果及实际 PID 的 TestRunner 日志。成功时应能对上同一笔触摸、提交、具名邀请、自选图像素，以及主动点击后才取得焦点的指标编辑框。失败时保存当时获得焦点的窗口与已提交笔数。收尾核对两只隔离包和相应进程已清理。该专用类与候选普通固定分片分别计数。
+
 修订后的普通仪器增加三个档位与访问断言，预计全套为 6,049 项，仍以最终 Mi 6 原生发现为准。双包五个完整类先执行，含包库新增用例共预计 26 项。这样能尽早取得专用仪器复测所需的同源应用。随后执行产品主路径 14 项、停靠与包库 39 项，以及首页、目标页和指标分派四个完整类 49 项。后者已有 48 项同机样本合计 467.564 秒，给新的指标用例预留 150 秒，含准备及余量约 19 分钟。
 
 上一轮完整三片暴露了两个同进程夹具边界。提交故障复验使用 `G0DeferredRefreshTest` 和 `G0CommitWindowSafetyTest` 的完整 11 项，最近同机合计 32.743 秒，给强化的并发写入及收尾预留约 6 分钟。计时服务与家庭打卡按完整类同进程先后运行，共预计 16 项，既有样本合计 689.755 秒，含准备和余量约 21 分钟。旧会话接受与回执另跑完整的两项，原 150 秒业务时限保留。各批原 XML 与原生顺序分别核对。
