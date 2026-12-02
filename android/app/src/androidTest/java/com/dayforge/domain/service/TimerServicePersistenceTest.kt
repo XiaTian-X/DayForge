@@ -53,6 +53,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.test.StandardTestDispatcher
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -62,6 +63,7 @@ import org.junit.runner.RunWith
 
 /** Real Android service lifecycle, foreground notifications, Room and outbox transactions. */
 @HiltAndroidTest
+@OptIn(androidx.compose.ui.test.ExperimentalTestApi::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @RunWith(AndroidJUnit4::class)
 class TimerServicePersistenceTest {
     // These synthetic accounts keep the original commands pending for inspection. Capture the
@@ -83,7 +85,9 @@ class TimerServicePersistenceTest {
         }
     }
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
-    @get:Rule(order = 3) val compose = createEmptyComposeRule()
+    // Replica availability can change on a worker. Queue Compose work for the Android main thread.
+    private val effects = StandardTestDispatcher()
+    @get:Rule(order = 3) val compose = createEmptyComposeRule(effectContext = effects)
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = ApplicationProvider.getApplicationContext()
     private lateinit var database: HabitDatabase
@@ -133,6 +137,8 @@ class TimerServicePersistenceTest {
             stopService()
             if (::tokens.isInitialized) sessions.exclusive { tokens.clearTokens() }
             if (::activity.isInitialized) activity.close()
+            instrumentation.waitForIdleSync()
+            instrumentation.runOnMainSync { effects.scheduler.runCurrent() }
         } finally {
             releaseGraph.complete(Unit)
             withTimeout(5_000) { pinnedGraph?.await() }
@@ -155,7 +161,10 @@ class TimerServicePersistenceTest {
     }
 
     private suspend fun awaitState(predicate: suspend () -> Boolean) = withTimeout(15_000) {
-        while (!predicate()) delay(50)
+        while (!predicate()) {
+            instrumentation.runOnMainSync { effects.scheduler.runCurrent() }
+            delay(50)
+        }
     }
 
     private suspend fun awaitCommands(count: Int) = awaitState {
@@ -481,7 +490,8 @@ class TimerServicePersistenceTest {
                 com.dayforge.ui.companion.CompanionCardStatus(selection.uuid)
             }
         } }
-        withTimeout(5_000) { subscribed.await() }
+        compose.waitUntil(5_000) { subscribed.isCompleted }
+        subscribed.await()
         compose.runOnIdle { assertNull(visit.current) }
         send(TimerService.ACTION_DISCARD, legacy = claim)
         awaitCommands(2)
