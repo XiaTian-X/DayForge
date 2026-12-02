@@ -132,11 +132,15 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     val access = state.access ?: return
     var position by remember(access, page) { mutableStateOf(CompanionPosition(.5f, 0f, header = true)) }
     var placed by remember(access, page) { mutableStateOf(false) }
+    var hasNoSavedPosition by remember(access, page) { mutableStateOf(false) }
     LaunchedEffect(access, page) {
         try {
             writes.settle()
             val saved = model.library.position(access, page)
-            if (!placed && saved != null) position = saved
+            if (!placed) {
+                hasNoSavedPosition = saved == null
+                if (saved != null) position = saved
+            }
         } catch (error: Exception) { if (error is CancellationException) throw error }
     }
     var moving by remember(visit) { mutableStateOf(false) }
@@ -149,7 +153,8 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     val height = (viewport.height - side).coerceAtLeast(0f)
     val desired = viewport.topLeft + Offset(position.x * width, position.y * height)
     val avatarSize = Size(side, side)
-    val resting = places.resting(viewport, avatarSize, desired, snap, preferHeader = position.header)
+    val resting = places.resting(viewport, avatarSize, desired, snap, preferHeader = position.header,
+        automatic = hasNoSavedPosition && !placed)
     fun rememberPosition(point: Offset, header: Boolean) {
         val next = CompanionPosition(
             if (width > 0f) ((point.x - viewport.left) / width).coerceIn(0f, 1f) else 0f,

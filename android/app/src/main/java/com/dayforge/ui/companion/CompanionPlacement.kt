@@ -163,7 +163,7 @@ internal class CompanionPlaces {
     fun chosenHeaderPoint(viewport: Rect, size: Size): Offset? =
         dock?.takeIf { it.target is CompanionHeaderEdge }?.let { dockPoint(it, viewport, size) }
 
-    fun resting(viewport: Rect, size: Size, free: Offset, snap: Float, preferHeader: Boolean = false): Offset? {
+    fun resting(viewport: Rect, size: Size, free: Offset, snap: Float, preferHeader: Boolean, automatic: Boolean): Offset? {
         dragging?.let { point ->
             return near(point, viewport, size, snap)?.let { dockPoint(it, viewport, size) } ?: fit(viewport, size, point)
         }
@@ -173,7 +173,10 @@ internal class CompanionPlaces {
             val header = edges.keys.filterIsInstance<CompanionHeaderEdge>().firstOrNull()
             if (header != null) {
                 val x = if (preferHeader && target == null && !useHeader) free.x + size.width / 2 else null
-                return shortcut(header, viewport, size, x)?.let { dockPoint(it, viewport, size) }
+                val onHeader = shortcut(header, viewport, size, x)?.let { dockPoint(it, viewport, size) }
+                // A first visit may use nearby empty space. An explicit edge choice stays attached.
+                if (onHeader != null || !automatic || target != null || useHeader) return onHeader
+                return fit(viewport, size, free)
             }
             return fit(viewport, size, Offset(viewport.center.x - size.width / 2, viewport.top))
         }

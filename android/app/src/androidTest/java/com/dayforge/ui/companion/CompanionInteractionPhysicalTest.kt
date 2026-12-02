@@ -268,6 +268,7 @@ class CompanionInteractionPhysicalTest {
         var otherTop by androidx.compose.runtime.mutableIntStateOf(270)
         var pageVisit by androidx.compose.runtime.mutableIntStateOf(0)
         var showHeader by androidx.compose.runtime.mutableStateOf(false)
+        var crowdedHeader by androidx.compose.runtime.mutableStateOf(true)
         var hideSecond by androidx.compose.runtime.mutableStateOf(false)
         var coverOriginal by androidx.compose.runtime.mutableStateOf(false)
         var epochLive = true
@@ -285,7 +286,9 @@ class CompanionInteractionPhysicalTest {
                         if (showHeader) Box(Modifier.fillMaxWidth().height(90.dp)
                             .companionHeaderEdge().testTag("actual-header")) {
                             Box(Modifier.size(48.dp).companionBounds().testTag("protected-header-action"))
-                        }
+                        } else if (crowdedHeader) Box(Modifier.fillMaxWidth().height(0.dp).companionHeaderEdge())
+                        if (crowdedHeader) Box(Modifier.fillMaxWidth().height(90.dp)
+                            .companionBounds().testTag("protected-top"))
                     }
                 }
             }
@@ -294,6 +297,8 @@ class CompanionInteractionPhysicalTest {
         val avatar = "companion-character"
         compose.waitUntil(5_000) { compose.onAllNodesWithTag(avatar, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
         val page = bounds("placement-page")
+        assertTrue(bounds(avatar).top >= bounds("protected-top").bottom - 1.5f)
+        compose.runOnIdle { assertTrue(saved.isEmpty()); crowdedHeader = false }
         fun place(center: Offset) {
             compose.onNodeWithTag(avatar, useUnmergedTree = true).performClick()
             compose.onNodeWithTag("placement-page").performTouchInput { click(center - page.topLeft) }
@@ -348,6 +353,10 @@ class CompanionInteractionPhysicalTest {
         }
         assertHeader()
         compose.runOnIdle { assertEquals(2, saved.size); assertTrue(saved.last().header); pageVisit++ }
+        assertHeader()
+        compose.runOnIdle { crowdedHeader = true }
+        compose.onNodeWithTag(avatar, useUnmergedTree = true).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(2, saved.size); crowdedHeader = false }
         assertHeader()
 
         // Capture the accessible action from the rendered menu. A recycled copy or revoked
