@@ -34,7 +34,7 @@ Toast 测量记录目标应用实际创建的文字和 Android 对同一实例�
 
 ### 用同一测试 APK 对照原版和修正版
 
-从交付仓库取得[失败提示专项补丁](../testing/companion-failure-toast.patch)。在独立的 `0aaeaa67` 工作树应用并构建。补丁 SHA-256 为 `0849c3db08bec0d1cca334557a9c6b26c054ee94238af95d7662522dca294dec`，应用后的 Android 树应为 `a18358c3e1048f2609ea51f0a4629b0b3f8e2ced`。
+从交付仓库取得[失败提示专项补丁](../testing/companion-failure-toast.patch)。在独立的 `e510faed` 工作树应用并构建。补丁 SHA-256 为 `39d714d6d6e7a0fd6ff33a4a4c0b6555194ec03ea277e0819cf12ddc76abf8d5`，应用后的 Android 树应为 `c0f352e1184a65ef17da6aed79b15d22f5e965aa`。
 
 ```sh
 patch_file="$PWD/docs/testing/companion-failure-toast.patch"
@@ -44,9 +44,14 @@ git -C "$fixture_checkout" commit -m "Prepare isolated companion failure feedbac
 (cd "$fixture_checkout" && DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-build)
 ```
 
-分别将同一份签名测试 APK 与 `f81ef793`、`0d4fe411` 各自实际执行过的普通应用 APK 配对，核对应用来源、签名及实装摘要。普通批次有业务断言失败时，若原生执行、原 XML、实装匹配和清理都可复核，仍可取其实际运行过的应用用于独立对照，并保留该批原失败。旧版冻结应用为 `e81e06b2fb3b420115097beecc77c340fba161166a25db5b92c450943a01ebcc`。测试从每个目标应用按名称读取所需的字符串，保留该版本的资源名和 ID。 泛用错误提示使用该次真实异常的消息填充目标应用的格式参数，完整文字须与实际创建的 Toast 一致。来自原页面失败处理方法而未能识别的请求也须留下证据。 临时遮挡用例在相同的 7 秒内驱动 Compose 测试帧，同时核实原筛选菜单已消失、同一 Activity 的原窗口重新取得焦点。随后从该页点击具名核实入口，检查选中对象、原事实及待同步行。
+分别将同一份签名测试 APK 与 `f81ef793`、`e510faed` 各自实际执行过的普通应用 APK 配对，核对应用来源、签名及实装摘要。普通批次有业务断言失败时，若原生执行、原 XML、实装匹配和清理都可复核，仍可取其实际运行过的应用用于独立对照，并保留该批原失败。旧版冻结应用为 `e81e06b2fb3b420115097beecc77c340fba161166a25db5b92c450943a01ebcc`。测试从每个目标应用按名称读取所需的字符串，保留该版本的资源名和 ID。 泛用错误提示使用该次真实异常的消息填充目标应用的格式参数，完整文字须与实际创建的 Toast 一致。来自原页面失败处理方法而未能识别的请求也须留下证据。 临时遮挡用例在相同的 7 秒内驱动 Compose 测试帧，同时核实原筛选菜单已消失、同一 Activity 的原窗口重新取得焦点。回焦后按原来源能否继续读取分两项核实。
 
-下列参数用于一次目标版本。宿主持有设备验证锁，在 Mi 6 的原生发现和实跑之间清理并重装同一对隔离包，再次校验两包。换另一个版本时生成新的运行标识。五项均按原 150 秒限时、1.5 倍及 3 分钟余量估算，每个目标预留 22 分钟，整组上限 2,700 秒。
+1. 另有一次已获准的读取尚未返回时，从“待处理”点击具名核实。若原详情拒读，必须看到明确的读取错误、重读按钮和返回重开的提示。返回原页，释放并发读取。若仍须重读，只能点页面上的读取重试。确认旧按钮和旧选择失效，再从新卡打开真实详情。
+2. 没有并发读取时，保留同一故障与筛选步骤。原数据库关闭并换库后，不再提供旧问题入口。再次调用旧动作不得导航。必须由用户重新点击新卡。
+
+两项都要在有效详情看到相同的习惯和连胜，读到原完成记录，并确认原请求和唯一待同步行没有变化。测试用隔离 Activity 组合真实页面、导航选择和详情模型。它不单独证明正式导航栈重建。上一轮五项测试仍可从[原版补丁](https://github.com/XiaTian-X/DayForge/blob/6556321a2167bcd5d3c44fa8bac276a4108743da/docs/testing/companion-failure-toast.patch)复现。
+
+下列参数用于一次目标版本。宿主持有设备验证锁，在 Mi 6 的原生发现和实跑之间清理并重装同一对隔离包，再次校验两包。换另一个版本时生成新的运行标识。六项均按原 150 秒限时、1.5 倍及 3 分钟余量估算，每个目标预留 26 分钟，整组上限 2,700 秒。
 
 ```bash
 suite=com.dayforge.ui.CompanionFailureToastPhysicalTest
@@ -59,7 +64,7 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w -r "${args[@]}" -e log true "$ru
 adb -s "$ANDROID_SERIAL" shell am instrument -w -r "${args[@]}" -e log false -e coverage true "$runner"
 ```
 
-每个目标保留同 PID 的五项原 TestRunner 状态、目标 UID 的逐例日志、覆盖输入及清理记录。卸载前归档 `companion-failure-toast/<方法>/proof.json`。每项先用本应用的正对照观察一次系统显示，然后分别记录业务 Toast 的文字、实例、创建与显示时刻。已创建但在原期限内未收到显示回调的项目保留该状态和原失败。两版均按相同的正确行为验收，原版的失败单列。此专项的原生回执与普通应用来源的 XML 各自对应自己的运行。
+每个目标保留同 PID 的六项原 TestRunner 状态、目标 UID 的逐例日志、覆盖输入及清理记录。卸载前归档 `companion-failure-toast/<方法>/proof.json`。每项先用本应用的正对照观察一次系统显示，然后分别记录业务 Toast 的文字、实例、创建与显示时刻。已创建但在原期限内未收到显示回调的项目保留该状态和原失败。两版均按相同的正确行为验收，原版的失败单列。此专项的原生回执与普通应用来源的 XML 各自对应自己的运行。
 
 ## 首页计数被拒绝后核实原命令
 

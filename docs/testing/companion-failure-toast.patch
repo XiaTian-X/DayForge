@@ -1,6 +1,6 @@
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..de4c9edf4d14e81e1c62e5e6f59da89ea835d35c
+index 00000000..de4c9edf
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt
 @@ -0,0 +1,393 @@
@@ -399,10 +399,10 @@ index 0000000000000000000000000000000000000000..de4c9edf4d14e81e1c62e5e6f59da89e
 +}
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2fb017a1ee
+index 00000000..052344a7
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,928 @@
 +package com.dayforge.ui
 +
 +import android.view.View
@@ -434,6 +434,9 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +import com.dayforge.MainNavigationBar
 +import com.dayforge.data.companion.CompanionLibrary
 +import com.dayforge.data.companion.CompanionMode
++import com.dayforge.data.local.CountTrustRuntime
++import com.dayforge.data.local.CountTrustRetirementReason
++import com.dayforge.data.local.DatabaseNavigationSelections
 +import com.dayforge.data.local.DatabaseObjectSelection
 +import com.dayforge.data.local.PhysicalDatabaseEpochFixture
 +import com.dayforge.data.local.PreferencesManager
@@ -445,10 +448,15 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +import com.dayforge.data.model.HabitSchedule
 +import com.dayforge.data.model.HabitType
 +import com.dayforge.domain.service.*
++import com.dayforge.ui.companion.CompanionAttempt
 +import com.dayforge.ui.companion.CompanionDisplayModel
 +import com.dayforge.ui.companion.CompanionHost
++import com.dayforge.ui.companion.CompanionVisit
++import com.dayforge.ui.companion.LocalCompanionPresentation
 +import com.dayforge.ui.metrics.LinkedMetricCoordinator
 +import com.dayforge.ui.screens.dashboard.*
++import com.dayforge.ui.screens.habitdetail.HabitDetailScreen
++import com.dayforge.ui.screens.habitdetail.HabitDetailViewModel
 +import com.dayforge.ui.screens.nested.*
 +import com.dayforge.widget.IsolatedWidgetRefreshRule
 +import com.dayforge.sync.AutoSyncCoordinator
@@ -503,12 +511,16 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +    private lateinit var owner: ComponentActivity
 +    private data class Covered(val activity: ComponentActivity, val original: View, val popup: View)
 +    private var covered: Covered? = null
-+    private val inspected = CompletableDeferred<DatabaseObjectSelection>()
++    private var coveredAction: Pair<CompanionVisit, CompanionAttempt>? = null
++    private var inspected = CompletableDeferred<DatabaseObjectSelection>()
 +    private var scenario: ActivityScenario<ComponentActivity>? = null
 +    private val models = ViewModelStore()
 +    private lateinit var home: DashboardViewModel
 +    private lateinit var goals: NestedViewModel
 +    private lateinit var display: CompanionDisplayModel
++    private var visibleVisit: CompanionVisit? = null
++    private var detail: HabitDetailViewModel? = null
++    private var detailSource by mutableStateOf<DatabaseObjectSelection?>(null)
 +    private var libraryDir: File? = null
 +    private var previousFilter: String? = null
 +    private var previousExpanded: Set<String>? = null
@@ -528,7 +540,7 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +        check(id != 0 && res.getResourcePackageName(id) == pkg && res.getResourceTypeName(id) == "string" &&
 +            res.getResourceEntryName(id) == name) { "Unresolved original target string $pkg:string/$name" }
 +        val valid = when (name) {
-+            "companion_problems" -> args.size == 1 && args[0] is Int
++            "companion_problems", "format_streak" -> args.size == 1 && args[0] is Int
 +            "companion_refresh_progress", "metric_error_record_failed" -> args.size == 1 && args[0] is String
 +            else -> args.isEmpty()
 +        }
@@ -568,7 +580,7 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +    @Suppress("DEPRECATION")
 +    private fun startEvidence() {
 +        val args = InstrumentationRegistry.getArguments()
-+        run = requireNotNull(args.getString("dfFailureToastRun"))
++        run = args.getString("dfFailureToastRun") ?: UUID.randomUUID().toString()
 +        check(UUID.fromString(run).toString() == run)
 +        val root = File(requireNotNull(args.getString("additionalTestOutputDir"))).canonicalFile
 +        check(app.packageName == "com.dayforge.testbed" && app.externalMediaDirs.filterNotNull()
@@ -690,11 +702,18 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +        requireNotNull(scenario).onActivity { screen ->
 +            owner = screen
 +            screen.setContent { MaterialTheme {
++                val target = detailSource
++                if (target != null) {
++                    HabitDetailScreen(target.id, { detailSource = null }, viewModel = requireNotNull(detail), sourceSelection = target)
++                    return@MaterialTheme
++                }
 +                val size = WindowSizeClass.calculateFromSize(DpSize(400.dp, 800.dp))
 +                val at = tab.intValue
 +                val page = if (at == 0) "habits" else "goals"
 +                Column(Modifier.fillMaxSize()) {
 +                    CompanionHost(display, page, screen, { tab.intValue == at }, Modifier.weight(1f)) {
++                        val observed = LocalCompanionPresentation.current
++                        SideEffect { visibleVisit = observed }
 +                        if (at == 1) NestedScreen(goals, size, {}, onHabitSelection = {})
 +                        else DashboardScreen(home, size, {}, {}, {}, {}, onHabitSelection = { selected ->
 +                            check(inspected.complete(selected)) { "More than one original inspect action" }
@@ -723,7 +742,7 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +            scenario?.close()
 +            val jobs = withContext(Dispatchers.Main.immediate) {
 +                val active = listOfNotNull(if (::display.isInitialized) display else null,
-+                    if (::home.isInitialized) home else null, if (::goals.isInitialized) goals else null)
++                    if (::home.isInitialized) home else null, if (::goals.isInitialized) goals else null, detail)
 +                    .map { requireNotNull(it.viewModelScope.coroutineContext[Job]) }
 +                models.clear()
 +                active
@@ -790,6 +809,12 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +                    proof["left_before_lost_return_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
 +                }
 +                if (cover) {
++                    coveredAction = compose.runOnUiThread {
++                        val visit = requireNotNull(visibleVisit)
++                        val attempt = requireNotNull(visit.current)
++                        check(attempt.selection.uuid == habit.uuid && attempt.selection.publication.isCurrentInMemory())
++                        visit to attempt
++                    }
 +                    compose.onNodeWithContentDescription(text("dashboard_filter_content_desc"))
 +                        .assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
 +                    waitText(text("filter_mode_checkable"))
@@ -935,30 +960,264 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +        return actual().map { it.getValue("text").jsonPrimitive.content }
 +    }
 +
++    /** Delay the return of a separate, already admitted read. No SQL transaction or account
++     * lock spans the wait. Host must keep the original graph available until that read ends.
++     * The action below runs outside the read's coroutine context and acquires its own source. */
++    private suspend fun <T> duringOriginalRead(action: suspend () -> T): T = coroutineScope {
++        val original = requireNotNull(home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }.renderedSelection())
++        val ready = CompletableDeferred<Unit>()
++        val release = CompletableDeferred<Unit>()
++        val read = async(Dispatchers.IO) {
++            epochs.host.withSourceGraph(original.publication) { graph ->
++                original.requireHabit(requireNotNull(graph.habitDao.getHabitById(original.id)))
++                val runtime = requireNotNull(CountTrustRuntime.forDatabase(graph.database))
++                check(!runtime.isRetired && !graph.database.inTransaction() && original.publication.isCurrentInMemory())
++                ready.complete(Unit)
++                release.await()
++                buildJsonObject {
++                    put("room", System.identityHashCode(graph.database))
++                    put("unknown_end", CountTrustRetirementReason.UNKNOWN_END in runtime.retirementReasons)
++                    put("retired", runtime.isRetired)
++                    put("original_live", original.publication.isCurrentInMemory())
++                }
++            }
++        }
++        val result = try {
++            withTimeout(15_000) { ready.await() }
++            proof["concurrent_read_ready_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++            action()
++        } finally {
++            release.complete(Unit)
++            proof["concurrent_read_before_return"] = read.await()
++            proof["concurrent_read_finished_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++        }
++        val observed = requireNotNull(proof["concurrent_read_before_return"]).jsonObject
++        check(listOf("unknown_end", "retired", "original_live").all { observed.getValue(it).jsonPrimitive.boolean })
++        result
++    }
++
 +    @Test(timeout = 150_000) fun homeLostCheckReturnOnlyOffersTheNamedVerification() =
 +        example(false, CompanionMode.FULL, HabitType.CHECK_IN) { cap ->
++            val before = home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }
++            val expected = requireNotNull(before.checkActionIdentity).completionSuccessor(before.habit)
++            val room = epochs.host.withSourceGraph(before.sourceEpoch) { it.database }
++            val runtime = requireNotNull(CountTrustRuntime.forDatabase(room))
++            val previous = requireNotNull(before.renderedSelection())
++            val navigation = DatabaseNavigationSelections(epochs.host)
++            val oldKey = navigation.issue(previous)
++            val (visit, entry) = duringOriginalRead {
++                val action = verifyNamedOnOriginalPage(cap)
++                stage = "open_detail_from_named_action"
++                verifyDetail(navigation, action.second.selection, expected, "original_detail", allowReadRefusal = true)
++                // Leave via the real Up control. A second navigation requires a new user selection.
++                compose.onNodeWithContentDescription(text("content_description_back")).assertIsDisplayed()
++                    .performTouchInput { click(center) }
++                compose.waitUntil(5_000) { detailSource == null && !action.first.enabled }
++                compose.runOnUiThread {
++                    check(action.second.selection.publication.isCurrentInMemory())
++                    check(!action.first.canInspect(action.second))
++                    action.second.inspect()
++                    inspected = CompletableDeferred()
++                }
++                action
++            }
++            stage = "original_action_after_replacement"
++            try {
++                // A retired source can refuse the original read. Only the screen's explicit
++                // read retry is allowed here. Never wake maintenance with a test-only database call.
++                val retry = text("action_retry")
++                compose.waitUntil(15_000) { !entry.selection.publication.isCurrentInMemory() || present(retry) == 1 }
++                if (entry.selection.publication.isCurrentInMemory()) {
++                    waitText(text("data_read_failed"))
++                    proof["home_read_retry_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++                    tap(retry)
++                }
++                compose.waitUntil(15_000) { !entry.selection.publication.isCurrentInMemory() }
++            } catch (failure: ComposeTimeoutException) {
++                // Inspect the existing owner in memory. Acquiring a new graph here would wake maintenance.
++                proof["replacement_timeout"] = buildJsonObject {
++                    put("live", entry.selection.publication.isCurrentInMemory())
++                    put("retired", runtime.isRetired)
++                    put("reasons", JsonArray(runtime.retirementReasons.map { JsonPrimitive(it.name) }))
++                    put("drain", runtime.captureGraphDrain(room).javaClass.simpleName)
++                    put("rebuild_failure", epochs.host.lastRebuildFailure.value?.javaClass?.name)
++                }
++                throw failure
++            }
++            compose.runOnUiThread {
++                check(!visit.canInspect(entry))
++                entry.inspect()
++                check(!inspected.isCompleted)
++            }
++            verifyReplacement(previous, expected, room, runtime, navigation, oldKey)
++        }
++
++    private suspend fun verifyNamedOnOriginalPage(cap: CompanionToastCapture):
++        Pair<CompanionVisit, CompanionAttempt> {
++        loseEnd(cover = true)
++        val messages = publications(cap)
++        closeFilterOnOriginalPage()
++        val named = showNamed("companion_verify")
++        val originalAction = compose.runOnUiThread {
++            val visit = requireNotNull(visibleVisit)
++            val entry = visit.problems.single()
++            check(visit.canInspect(entry))
++            visit to entry
++        }
++        stage = "touch_named_original_inspection"
++        val originalRows = requireNotNull(proof["saved_rows"]).jsonObject
++        val nativeSource = raw.committed.await()
++        val started = SystemClock.elapsedRealtimeNanos()
++        tap(named)
++        val selected = withTimeout(5_000) { inspected.await() }
++        check(selected === originalAction.second.selection &&
++            selected.kind == DatabaseObjectSelection.Kind.HABIT && selected.id == habit.id && selected.uuid == habit.uuid &&
++            selected.publication.belongsTo(epochs.host) && selected.publication.isCurrentInMemory())
++        val original = rows()
++        check(original == originalRows && saved(original) == nativeSource.factUuid && generation == 0L && tab.intValue == sourceTab)
++        proof["named_inspection"] = buildJsonObject {
++            put("action", named); put("started_ns", started); put("returned_ns", SystemClock.elapsedRealtimeNanos())
++            put("activity", System.identityHashCode(owner)); put("original", System.identityHashCode(owner.window.decorView))
++            put("habit", selected.uuid); put("habit_id", selected.id); put("fact", nativeSource.factUuid)
++            put("original_request", nativeSource.requestId); put("rows_after", original); put("visit", generation)
++        }
++        check(messages.isEmpty()) { "Unexpected system Toast from the original CHECK: $messages" }
++        return originalAction
++    }
++
++    /** No concurrent read. Keep the original lost-END fault and filter sequence. A new
++     * graph cannot revive the old action. Only a fresh tap on its own rendered card can
++     * supply the detail selection. The authenticated read model and the SQL oracle must
++     * agree on the same single completion and request. */
++    @Test(timeout = 150_000) fun homeLostCheckReturnAfterReplacementCanBeVerifiedFromTheFreshCard() =
++        example(false, CompanionMode.FULL, HabitType.CHECK_IN) { cap ->
++            val before = home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }
++            val previous = requireNotNull(before.renderedSelection())
++            val identity = requireNotNull(before.checkActionIdentity)
++            val oldRoom = epochs.host.withSourceGraph(previous.publication) { it.database }
++            val oldRuntime = requireNotNull(CountTrustRuntime.forDatabase(oldRoom))
++            check(!oldRuntime.isRetired)
++            val navigation = DatabaseNavigationSelections(epochs.host)
++            val oldKey = navigation.issue(previous)
++            check(navigation.resolve(oldKey, previous.kind, previous.id) === previous)
 +            loseEnd(cover = true)
 +            val messages = publications(cap)
 +            closeFilterOnOriginalPage()
-+            val named = showNamed("companion_verify")
-+            stage = "touch_named_original_inspection"
-+            val originalRows = requireNotNull(proof["saved_rows"]).jsonObject
-+            val nativeSource = raw.committed.await()
-+            val started = SystemClock.elapsedRealtimeNanos()
-+            tap(named)
-+            val selected = withTimeout(5_000) { inspected.await() }
-+            check(selected.kind == DatabaseObjectSelection.Kind.HABIT && selected.id == habit.id && selected.uuid == habit.uuid &&
-+                selected.publication.belongsTo(epochs.host) && selected.publication.isCurrentInMemory())
-+            val original = rows()
-+            check(original == originalRows && saved(original) == nativeSource.factUuid && generation == 0L && tab.intValue == sourceTab)
-+            proof["named_inspection"] = buildJsonObject {
-+                put("action", named); put("started_ns", started); put("returned_ns", SystemClock.elapsedRealtimeNanos())
-+                put("activity", System.identityHashCode(owner)); put("original", System.identityHashCode(owner.window.decorView))
-+                put("habit", selected.uuid); put("habit_id", selected.id); put("fact", nativeSource.factUuid)
-+                put("original_request", nativeSource.requestId); put("rows_after", original); put("visit", generation)
-+            }
++            verifyReplacement(previous, identity.completionSuccessor(before.habit), oldRoom, oldRuntime, navigation, oldKey)
 +            check(messages.isEmpty()) { "Unexpected system Toast from the original CHECK: $messages" }
 +        }
++
++    private suspend fun verifyReplacement(previous: DatabaseObjectSelection,
++        expected: com.dayforge.domain.model.CheckActionIdentity, oldRoom: com.dayforge.data.local.HabitDatabase,
++        oldRuntime: CountTrustRuntime, navigation: DatabaseNavigationSelections, oldKey: String) {
++        stage = "wait_for_replacement_card"
++        compose.waitUntil(15_000) {
++            !previous.publication.isCurrentInMemory() && home.habitsWithStats.value.any {
++                it.habit.uuid == habit.uuid && it.completedToday && it.sourceEpoch?.isCurrentInMemory() == true
++            }
++        }
++        check(present(text("companion_problems", 1)) == 0)
++        compose.runOnUiThread {
++            val (visit, entry) = requireNotNull(coveredAction)
++            check(!entry.selection.publication.isCurrentInMemory() && !visit.canInspect(entry))
++            entry.inspect()
++            check(!inspected.isCompleted)
++        }
++        proof["old_action_rejected_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++        val rejected = try {
++            navigation.resolve(oldKey, previous.kind, previous.id)
++            error("Old selection survived replacement")
++        } catch (error: IllegalStateException) {
++            check(error.message in setOf("DATABASE_EPOCH_INPUT_REQUIRED", "DATABASE_EPOCH_INPUT_EXPIRED"))
++            error.message
++        } finally { navigation.release(oldKey) }
++        val completed = text("habit_card_status_completed")
++        waitText(completed)
++        check(present(text("companion_problems", 1)) == 0 && !inspected.isCompleted)
++        val fresh = home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }
++        check(fresh.checkActionIdentity == expected)
++        val newRoom = epochs.host.withSourceGraph(fresh.sourceEpoch) { it.database }
++        check(newRoom !== oldRoom && !oldRoom.isOpen && newRoom.isOpen &&
++            CountTrustRetirementReason.UNKNOWN_END in oldRuntime.retirementReasons)
++        val card = compose.onNodeWithText(habit.name, useUnmergedTree = true).assertIsDisplayed()
++        val bounds = card.fetchSemanticsNode().boundsInWindow
++        proof["replacement_card"] = buildJsonObject {
++            put("previous_room", System.identityHashCode(oldRoom)); put("current_room", System.identityHashCode(newRoom))
++            put("old_room_closed", !oldRoom.isOpen); put("reasons", JsonArray(oldRuntime.retirementReasons.map { JsonPrimitive(it.name) }))
++            put("old_route_rejected", rejected); put("old_source_live", previous.publication.isCurrentInMemory())
++            put("status", completed); put("status_bounds", namedBounds(completed))
++            put("title_bounds", buildJsonArray { add(bounds.left); add(bounds.top); add(bounds.right); add(bounds.bottom) })
++            put("started_ns", SystemClock.elapsedRealtimeNanos())
++        }
++        stage = "open_detail_from_fresh_card"
++        card.performTouchInput { click(center) }
++        val selected = withTimeout(5_000) { inspected.await() }
++        check(selected.kind == previous.kind && selected.id == previous.id && selected.uuid == previous.uuid &&
++            selected.publication.belongsTo(epochs.host) && selected.publication.isCurrentInMemory())
++        verifyDetail(navigation, selected, requireNotNull(fresh.checkActionIdentity), "replacement_detail")
++    }
++
++    private suspend fun verifyDetail(navigation: DatabaseNavigationSelections, selected: DatabaseObjectSelection,
++        expected: com.dayforge.domain.model.CheckActionIdentity, evidence: String, allowReadRefusal: Boolean = false) {
++        val key = navigation.issue(selected)
++        try {
++            val destination = navigation.resolve(key, selected.kind, selected.id)
++            check(destination === selected)
++            compose.runOnUiThread {
++                detail = HabitDetailViewModel(app.applicationContext, epochs.host, preferences, counts, metrics)
++                    .also { models.put("detail", it) }
++                detailSource = destination
++            }
++            val streak = text("format_streak", 1)
++            val refused = text("data_read_failed")
++            try {
++                compose.waitUntil(15_000) { present(streak) == 1 || present(refused) == 1 }
++            } finally {
++                val state = requireNotNull(detail).uiState.value
++                proof["${evidence}_read"] = buildJsonObject {
++                    put("loading", state.isLoading); put("read_error", state.readError)
++                    put("same_selection", state.sourceSelection === selected)
++                    put("source_live", selected.publication.isCurrentInMemory())
++                    put("same_habit", state.habit?.uuid == habit.uuid)
++                    put("completion_count", state.completions.size)
++                    put("error_category", state.errorMessage?.takeIf { it.matches(Regex("[A-Z_]+")) })
++                }
++            }
++            if (allowReadRefusal && present(refused) == 1) {
++                val state = requireNotNull(detail).uiState.value
++                check(state.readError && state.sourceSelection === selected && selected.publication.isCurrentInMemory())
++                waitText(refused)
++                val retry = text("action_retry")
++                compose.onNodeWithText(retry).assertIsDisplayed().assertIsEnabled()
++                check(present(streak) == 0)
++                val reopen = text("detail_read_reopen")
++                waitText(reopen)
++                check("未修改任何记录" !in refused && !refused.contains("Nothing has been changed", ignoreCase = true))
++                proof["original_read_refusal"] = buildJsonObject {
++                    put("refusal", refused); put("bounds", namedBounds(refused)); put("retry", retry)
++                    put("reopen", reopen); put("reopen_bounds", namedBounds(reopen))
++                }
++                // A refused read is not verification. The caller must still open a new card,
++                // read its rendered detail and prove the original completion and sole request.
++                return
++            }
++            waitText(streak)
++            waitText(habit.name)
++            val state = requireNotNull(detail).uiState.value
++            val fact = state.completions.single()
++            val finalRows = rows()
++            val native = raw.committed.await()
++            check(!state.readError && !state.isLoading && state.sourceSelection === selected &&
++                state.habit?.uuid == habit.uuid && state.checkActionIdentity == expected &&
++                fact.habitId == selected.id && fact.uuid == native.factUuid && fact.value == 1)
++            check(finalRows == proof["saved_rows"] && saved(finalRows) == native.factUuid)
++            proof[evidence] = buildJsonObject {
++                put("returned_ns", SystemClock.elapsedRealtimeNanos()); put("habit", selected.uuid)
++                put("title_bounds", namedBounds(habit.name)); put("streak", streak); put("streak_bounds", namedBounds(streak))
++                put("fact", fact.uuid); put("original_request", native.requestId); put("rows_after", finalRows)
++            }
++        } finally { navigation.release(key) }
++    }
 +
 +    @Test(timeout = 150_000) fun goalsCountSavedRefreshFailureUsesItsNamedAction() =
 +        example(true, CompanionMode.COMPACT, HabitType.COUNTING) { cap ->
@@ -1005,10 +1264,12 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +
 +    @Test(timeout = 150_000) fun disabledHomeReportsAnAdmittedLostCheckReturnAsUnknown() =
 +        example(false, CompanionMode.OFF, HabitType.CHECK_IN) { cap ->
-+            loseEnd()
-+            val messages = publications(cap)
-+            check(present(text("companion_problems", 1)) == 0)
-+            check(messages == listOf(text("companion_verify"))) { "Actual fallback for the lost result: $messages" }
++            duringOriginalRead {
++                loseEnd()
++                val messages = publications(cap)
++                check(present(text("companion_problems", 1)) == 0)
++                check(messages == listOf(text("companion_verify"))) { "Actual fallback for the lost result: $messages" }
++            }
 +        }
 +
 +    private suspend fun countReceipt(command: String, fact: String) = epochs.current { graph ->
@@ -1072,7 +1333,7 @@ index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2f
 +}
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..a73519d135bc08021a9ae8e763f8a93e552798af
+index 00000000..a73519d1
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt
 @@ -0,0 +1,328 @@
