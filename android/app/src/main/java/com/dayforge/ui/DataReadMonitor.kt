@@ -22,7 +22,13 @@ internal class DataReadMonitor(private val tag: String) {
     private val retries = MutableStateFlow(0L)
     private var requestedProgress: ProgressReadRequest? = null
 
-    @Synchronized fun retry() {
+    // A read may have overlapped the owner's first drain check. After an explicit retry,
+    // allow one more wake when the failed read has unwound. This never retries a write,
+    // changes eligibility, or makes a stale selection current.
+    private val afterFailedRetry = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+
+    @Synchronized fun retry(onFailure: (() -> Unit)? = null) {
+        afterFailedRetry.set(onFailure)
         requestedProgress = null
         retries.value = nextRetry.incrementAndGet()
     }
@@ -45,7 +51,15 @@ internal class DataReadMonitor(private val tag: String) {
         requestedProgress?.takeIf { it.generation == generation }?.also { requestedProgress = null }
 
     /** Called inside a verified memory-only publication, before exposing its successful data. */
-    fun publicationSucceeded() { failed.value = false }
+    fun publicationSucceeded() {
+        afterFailedRetry.set(null)
+        failed.value = false
+    }
+
+    private fun readFailed() {
+        failed.value = true
+        afterFailedRetry.getAndSet(null)?.invoke()
+    }
     /** Includes exceptions thrown by DAO/DataStore sources, not just projection calculations. */
     fun <T> recover(fallback: T, source: () -> Flow<T>): Flow<T> = recoverForGeneration(fallback) { source() }
 
@@ -54,17 +68,17 @@ internal class DataReadMonitor(private val tag: String) {
         flow { emitAll(source(generation)) }.retryChangedHabitSnapshot().catch { error ->
             if (error is CancellationException) throw error
             Log.e(tag, "Read source failed; explicit retry restarts the subscription", error)
-            failed.value = true
+            readFailed()
             emit(fallback)
         }
     }
     suspend fun <T> read(fallback: T, block: suspend () -> T): T = try {
-        block().also { failed.value = false }
+        block().also { publicationSucceeded() }
     } catch (error: Exception) {
         if (error is CancellationException) throw error
         if (error is HabitReadSnapshotChanged) throw error
         Log.e(tag, "Cannot read personal data; retry remains available", error)
-        failed.value = true
+        readFailed()
         fallback
     }
 }

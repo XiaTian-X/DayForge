@@ -160,7 +160,11 @@ class DashboardViewModel internal constructor(
     // Use filterMode to switch between different display modes (all, time_window, checkable, terminated)
     private val readMonitor = com.dayforge.ui.DataReadMonitor(TAG)
     val readError = readMonitor.error
-    fun retryRead() = readMonitor.retry()
+    fun retryRead() {
+        val host = databaseHost
+        host?.requestRebuild()
+        readMonitor.retry(host?.let { it::requestRebuild })
+    }
     internal fun retryProgress(source: com.dayforge.ui.ProgressReadSource?) = readMonitor.retryProgress(databaseHost, source)
     private val baseCombineFlow by lazy { combine(
         this@DashboardViewModel.habitRepository.allHabits,

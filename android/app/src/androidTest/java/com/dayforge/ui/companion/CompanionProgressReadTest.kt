@@ -331,6 +331,24 @@ class CompanionProgressReadTest {
         assertTrue(visit.problems.isEmpty())
     }
 
+    @Test fun failedExplicitReadCanWakeMaintenanceOnceWithoutReplayingTheRead() = runTest {
+        var wakes = 0
+        var reads = 0
+        suspend fun refuse() = monitor.read(false) { reads++; error("read unavailable") }
+        assertFalse(refuse())
+        assertEquals(0, wakes)
+        monitor.retry { wakes++ }
+        assertFalse(refuse())
+        assertEquals(1, wakes)
+        assertFalse(refuse())
+        assertEquals(1, wakes)
+        monitor.retry { wakes++ }
+        assertTrue(monitor.read(false) { reads++; true })
+        assertFalse(refuse())
+        assertEquals(1, wakes)
+        assertEquals(5, reads)
+    }
+
     @Test fun sourceProjectionRejectsChangedSessionDeviceRoundKindOrMissingAuthority() {
         val request = requireNotNull(monitor.retryProgress(owner, source))
         val restarted = ChallengeRoundHead(habit.uuid, UUID.randomUUID().toString(), 1)

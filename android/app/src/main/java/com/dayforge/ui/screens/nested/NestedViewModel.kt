@@ -170,7 +170,11 @@ class NestedViewModel internal constructor(
      */
     private val readMonitor = com.dayforge.ui.DataReadMonitor(TAG)
     val readError = readMonitor.error
-    fun retryRead() = readMonitor.retry()
+    fun retryRead() {
+        val host = databaseHost
+        host?.requestRebuild()
+        readMonitor.retry(host?.let { it::requestRebuild })
+    }
     internal fun retryProgress(source: com.dayforge.ui.ProgressReadSource?) = readMonitor.retryProgress(databaseHost, source)
     val topLevelHabitsWithChildren: StateFlow<List<ParentHabitWithChildren>> = databaseHost?.let { host ->
         com.dayforge.ui.epochPublishedState(viewModelScope, host, com.dayforge.ui.VisibleScreenSharing,

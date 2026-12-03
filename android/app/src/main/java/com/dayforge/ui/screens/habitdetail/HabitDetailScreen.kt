@@ -196,7 +196,7 @@ fun HabitDetailScreen(
         }
     ) { paddingValues ->
         if (state.readError) com.dayforge.ui.components.DataReadFailure({ viewModel.retryRead(state) },
-            Modifier.fillMaxSize().padding(paddingValues))
+            Modifier.fillMaxSize().padding(paddingValues), hint = stringResource(R.string.detail_read_reopen))
         else Surface(
             modifier = Modifier
                 .fillMaxSize()

@@ -78,7 +78,8 @@
     <string name="action_done">完成</string>
     <string name="action_close">关闭</string>
     <string name="action_retry">重试</string>
-    <string name="data_read_failed">暂时无法读取数据，未修改任何记录。请检查账户或同步状态后重试。</string>
+    <string name="data_read_failed">暂时无法读取数据。请重新读取，核对记录后再操作。</string>
+    <string name="detail_read_reopen">也可以返回上一页，重新打开详情核对记录。</string>
     <string name="theme_load_failed">主题加载失败。已保留原选择与个人数据。</string>
     <string name="theme_unavailable">不可用 / 需要恢复</string>
     <string name="theme_loading">正在加载主题…</string>
