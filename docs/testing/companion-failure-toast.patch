@@ -399,12 +399,15 @@ index 0000000000000000000000000000000000000000..de4c9edf4d14e81e1c62e5e6f59da89e
 +}
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e0361fe91322
+index 0000000000000000000000000000000000000000..39ee1fbb8fc1249dc491810be00f1f2fb017a1ee
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,667 @@
 +package com.dayforge.ui
 +
++import android.view.View
++import android.view.WindowManager
++import android.view.inspector.WindowInspector
 +import android.os.Process
 +import android.os.SystemClock
 +import androidx.activity.ComponentActivity
@@ -420,6 +423,7 @@ index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e036
 +import androidx.compose.ui.test.junit4.createEmptyComposeRule
 +import androidx.compose.ui.unit.DpSize
 +import androidx.compose.ui.unit.dp
++import androidx.lifecycle.Lifecycle
 +import androidx.lifecycle.ViewModelStore
 +import androidx.lifecycle.viewModelScope
 +import androidx.room.withTransaction
@@ -430,6 +434,7 @@ index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e036
 +import com.dayforge.MainNavigationBar
 +import com.dayforge.data.companion.CompanionLibrary
 +import com.dayforge.data.companion.CompanionMode
++import com.dayforge.data.local.DatabaseObjectSelection
 +import com.dayforge.data.local.PhysicalDatabaseEpochFixture
 +import com.dayforge.data.local.PreferencesManager
 +import com.dayforge.data.local.entity.HabitEntity
@@ -496,6 +501,9 @@ index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e036
 +    private lateinit var epoch: String
 +    private lateinit var habit: HabitEntity
 +    private lateinit var owner: ComponentActivity
++    private data class Covered(val activity: ComponentActivity, val original: View, val popup: View)
++    private var covered: Covered? = null
++    private val inspected = CompletableDeferred<DatabaseObjectSelection>()
 +    private var scenario: ActivityScenario<ComponentActivity>? = null
 +    private val models = ViewModelStore()
 +    private lateinit var home: DashboardViewModel
@@ -688,7 +696,9 @@ index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e036
 +                Column(Modifier.fillMaxSize()) {
 +                    CompanionHost(display, page, screen, { tab.intValue == at }, Modifier.weight(1f)) {
 +                        if (at == 1) NestedScreen(goals, size, {}, onHabitSelection = {})
-+                        else DashboardScreen(home, size, {}, {}, {}, {})
++                        else DashboardScreen(home, size, {}, {}, {}, {}, onHabitSelection = { selected ->
++                            check(inspected.complete(selected)) { "More than one original inspect action" }
++                        })
 +                    }
 +                    MainNavigationBar(at) { next ->
 +                        check(next == 0 || next == 1)
@@ -787,6 +797,32 @@ index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e036
 +                        while (withContext(Dispatchers.Main.immediate) { owner.window.decorView.hasWindowFocus() }) delay(20)
 +                    }
 +                    check(generation == 0L && tab.intValue == sourceTab)
++                    stage = "capture_original_filter_window"
++                    proof["own_windows_at_cover"] = compose.runOnUiThread {
++                        val decor = owner.window.decorView
++                        JsonArray(WindowInspector.getGlobalWindowViews().filter { it.context.packageName == app.packageName &&
++                            it.context.applicationInfo.uid == Process.myUid() }.map { v ->
++                            val lp = v.layoutParams as? WindowManager.LayoutParams
++                            buildJsonObject {
++                                put("view", System.identityHashCode(v)); put("original", v === decor); put("type", lp?.type ?: 0)
++                                put("original_token", lp?.token != null && lp.token == decor.applicationWindowToken)
++                                put("attached", v.isAttachedToWindow); put("shown", v.isShown); put("focused", v.hasWindowFocus())
++                            }
++                        })
++                    }
++                    val source = compose.runOnUiThread {
++                        val decor = owner.window.decorView
++                        val window = WindowInspector.getGlobalWindowViews().single { v ->
++                            val lp = v.layoutParams as? WindowManager.LayoutParams
++                            v !== decor && v.isAttachedToWindow && v.isShown && v.hasWindowFocus() &&
++                                v.context.packageName == app.packageName && v.context.applicationInfo.uid == Process.myUid() &&
++                                lp != null && lp.type in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW &&
++                                lp.token != null && lp.token == decor.applicationWindowToken
++                        }
++                        Covered(owner, decor, window)
++                    }
++                    covered = source
++                    proof["covered_window"] = focusState(source)
 +                    proof["filter_popup_cover_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
 +                }
 +            } finally { raw.release() }
@@ -801,16 +837,80 @@ index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e036
 +        check(original.queueId == after.getValue("outbox").jsonArray.single().jsonObject.getValue("row_id").jsonPrimitive.long)
 +    }
 +
-+    private fun showNamed(phaseId: String, refresh: Boolean = false) {
++    private fun focusState(source: Covered) = compose.runOnUiThread {
++        buildJsonObject {
++            put("time_ns", SystemClock.elapsedRealtimeNanos()); put("activity", System.identityHashCode(source.activity))
++            put("original", System.identityHashCode(source.original)); put("popup", System.identityHashCode(source.popup))
++            put("uid", Process.myUid()); put("package", source.original.context.packageName)
++            put("same_original", owner === source.activity && owner.window.decorView === source.original)
++            put("resumed", source.activity.lifecycle.currentState == Lifecycle.State.RESUMED)
++            put("original_attached", source.original.isAttachedToWindow); put("original_focused", source.original.hasWindowFocus())
++            put("popup_attached", source.popup.isAttachedToWindow); put("popup_focused", source.popup.hasWindowFocus())
++            put("popup_registered", WindowInspector.getGlobalWindowViews().any { it === source.popup })
++            put("tab", tab.intValue); put("visit", generation); put("filter", home.filterMode.value)
++        }
++    }
++
++    private fun closeFilterOnOriginalPage() {
++        val source = requireNotNull(covered)
++        val allLabel = text("filter_mode_all")
++        val item = hasText(allLabel) and hasClickAction() and hasAnyAncestor(isPopup())
++        val option = compose.onNode(item).assertIsDisplayed().assertIsEnabled()
++        val bounds = option.fetchSemanticsNode().boundsInWindow
++        val before = focusState(source)
++        val started = SystemClock.elapsedRealtimeNanos()
++        option.performTouchInput { click(center) }
++        proof["filter_dismiss_touch"] = buildJsonObject {
++            put("label", allLabel); put("before", before); put("started_ns", started)
++            put("returned_ns", SystemClock.elapsedRealtimeNanos())
++            put("bounds", buildJsonArray { add(bounds.left); add(bounds.top); add(bounds.right); add(bounds.bottom) })
++        }
++        stage = "waiting_for_original_window_after_filter"
++        val firstFrame = compose.mainClock.currentTime
++        try {
++            // The filter exits with a Compose transition. The production navigation journey
++            // advances the test frame clock while waiting for the original Android window.
++            compose.waitUntil(7_000) {
++                compose.runOnUiThread {
++                    owner === source.activity && owner.window.decorView === source.original &&
++                        owner.lifecycle.currentState == Lifecycle.State.RESUMED && source.original.isAttachedToWindow &&
++                        source.original.hasWindowFocus() && !source.popup.isAttachedToWindow &&
++                        WindowInspector.getGlobalWindowViews().none { it === source.popup } &&
++                        generation == 0L && tab.intValue == sourceTab
++                }
++            }
++        } finally {
++            proof["after_filter_wait"] = buildJsonObject {
++                put("window", focusState(source)); put("test_frame_start_ms", firstFrame)
++                put("test_frame_end_ms", compose.mainClock.currentTime)
++            }
++        }
++        compose.onAllNodes(item).assertCountEquals(0)
++        compose.onAllNodes(hasText(text("filter_mode_checkable")) and hasAnyAncestor(isPopup())).assertCountEquals(0)
++        check(home.filterMode.value == "all")
++        proof["original_window_recovered"] = focusState(source)
++    }
++
++    private fun showNamed(phaseId: String, refresh: Boolean = false): String {
 +        stage = "original_named_problem"
 +        val problems = text("companion_problems", 1)
-+        tap(problems)
++        try { tap(problems) } catch (error: ComposeTimeoutException) {
++            covered?.let { source ->
++                try {
++                    proof["problem_lookup_after_focus"] = buildJsonObject {
++                        put("label", problems); put("count", present(problems)); put("window", focusState(source))
++                    }
++                } catch (observation: Exception) { error.addSuppressed(observation) }
++            }
++            throw error
++        }
 +        val name = habit.name + " · " + text(phaseId) + " · " + text("companion_inspect")
 +        waitText(name)
 +        val action = if (refresh) text("companion_refresh_progress", habit.name) else null
 +        action?.let(::waitText)
 +        proof["named_problem"] = buildJsonObject { put("menu", problems); put("inspect", name); put("inspect_bounds", namedBounds(name))
 +            action?.let { put("refresh", it); put("refresh_bounds", namedBounds(it)) } }
++        return name
 +    }
 +
 +    /** The VM's original action has relinquished its busy slot. endAction posts another
@@ -839,13 +939,24 @@ index 0000000000000000000000000000000000000000..b361e6053f122dc07fbde9122942e036
 +        example(false, CompanionMode.FULL, HabitType.CHECK_IN) { cap ->
 +            loseEnd(cover = true)
 +            val messages = publications(cap)
-+            val all = hasText(text("filter_mode_all")) and hasClickAction() and hasAnyAncestor(isPopup())
-+            compose.onNode(all).assertIsDisplayed().performTouchInput { click(center) }
-+            withTimeout(7_000) {
-+                while (!withContext(Dispatchers.Main.immediate) { owner.window.decorView.hasWindowFocus() }) delay(20)
++            closeFilterOnOriginalPage()
++            val named = showNamed("companion_verify")
++            stage = "touch_named_original_inspection"
++            val originalRows = requireNotNull(proof["saved_rows"]).jsonObject
++            val nativeSource = raw.committed.await()
++            val started = SystemClock.elapsedRealtimeNanos()
++            tap(named)
++            val selected = withTimeout(5_000) { inspected.await() }
++            check(selected.kind == DatabaseObjectSelection.Kind.HABIT && selected.id == habit.id && selected.uuid == habit.uuid &&
++                selected.publication.belongsTo(epochs.host) && selected.publication.isCurrentInMemory())
++            val original = rows()
++            check(original == originalRows && saved(original) == nativeSource.factUuid && generation == 0L && tab.intValue == sourceTab)
++            proof["named_inspection"] = buildJsonObject {
++                put("action", named); put("started_ns", started); put("returned_ns", SystemClock.elapsedRealtimeNanos())
++                put("activity", System.identityHashCode(owner)); put("original", System.identityHashCode(owner.window.decorView))
++                put("habit", selected.uuid); put("habit_id", selected.id); put("fact", nativeSource.factUuid)
++                put("original_request", nativeSource.requestId); put("rows_after", original); put("visit", generation)
 +            }
-+            check(generation == 0L)
-+            showNamed("companion_verify")
 +            check(messages.isEmpty()) { "Unexpected system Toast from the original CHECK: $messages" }
 +        }
 +
