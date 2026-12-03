@@ -26,6 +26,24 @@ DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 DAYFORGE_TARGETED_TIMEOUT_SECONDS=3900 \
   com.dayforge.ui.CheckCompanionFirstReadPhysicalTest
 ```
 
+### 列表还没更新时，第二次点击不能撤销
+
+用[延迟列表专项补丁](../testing/companion-stale-check.patch)在独立的 `e379f78a` 工作树构建仪器。补丁 SHA-256 为 `e8eb0fd4ce2621647392c81d93b4dc66d833203b91985c73c6b6930ff8690e7b`，应用后的 Android 树为 `05566e073003af1b3fe579ba14f53c7289be864a`。四项采用原 150 秒限时，按 1.5 倍和额外 180 秒预留 18 分钟，整批上限 2,700 秒。
+
+```sh
+patch_file="$PWD/docs/testing/companion-stale-check.patch"
+git -C "$fixture_checkout" apply --check "$patch_file"
+git -C "$fixture_checkout" apply --index "$patch_file"
+git -C "$fixture_checkout" commit -m "Prepare isolated stale CHECK input tests"
+(cd "$fixture_checkout" && DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted com.dayforge.ui.StaleCheckButtonPhysicalTest)
+```
+
+在首页和目标页分别验证完整档、关闭档。只延迟列表投影，先等原操作的忙碌状态确实结束。保留原窗口触点、可点击状态、截图、原记录和请求。完整档检查原位置的勾不可点击，重新点这里也没有打开父卡。等提示消失后，对仍可点击的旧“打卡”再点一次。两档都必须保留唯一原记录、请求及待同步行。
+
+再按住旧按钮，等新列表显示已完成，画面提交后才抬手。只有随后一次独立点击“已完成”才允许撤销。原删除请求须指向同一记录。闭环要核对用户实际能操作的控件，不能只靠数据库终值、控件文字或截图之一判定。关闭档这四项只证明操作和存储，系统 Toast 是否显示另行验收。
+
+跨版本对照时，对两个普通应用分别使用同一份专项仪器。原生发现、实跑和清理按下节执行，类名改为 `com.dayforge.ui.StaleCheckButtonPhysicalTest`，不传 `dfFailureToastRun`。从 `companion-stale-check/<方法>/` 取完整目录，含 `journey.json`、原窗口输入、阶段截图和存储证据。旧版也按同一组正确行为断言，触发错误时保留失败。
+
 ## 保存结果待核实时的页面与系统提示
 
 在习惯首页和目标页分别检查原按钮、具名问题入口与应用发起的系统 Toast。完整或简洁档的原操作已经接纳时，当前来源只发表一份真实状态。已知原事务已经提交但应用未收到结果，用原记录及出箱核实事实，界面只能提示待核实。应用已收到本机回执、后续读取失败时，界面分别保留已保存或已撤销。写入前的明确拒绝、未接纳的忙碌点击和已离开的页面分别验证。
