@@ -39,7 +39,7 @@ index 31746eb8fda627144f2a67851c75180334c2165d..52bd5d994ef36121255c8ebe4324d93e
          SyncV2Change(0, type, uuid, "upsert", 1, JsonObject(body + mapOf("public_id" to JsonPrimitive(uuid),
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..39000a9838b1eda0c35380572b7989aa1588f39c
+index 0000000000000000000000000000000000000000..6c65dfef7df91c30bcc2ff3fad3bbb6467f6c274
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionTwoGoalWindowTest.kt
 @@ -0,0 +1,386 @@
@@ -184,11 +184,11 @@ index 0000000000000000000000000000000000000000..39000a9838b1eda0c35380572b7989aa
 +        }
 +        assertEquals(2, subjects.map { it.habit.name }.distinct().size)
 +        assertEquals(2, subjects.map { metricLabel(it) }.distinct().size)
-+        input = GoalPairWindowInput(CountJourneyWindows(directory, inspectTags = true), ::record)
 +        val intent = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
 +            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
 +        val owner = instrumentation.startActivitySync(intent) as MainActivity
 +        activity = owner
++        input = GoalPairWindowInput(CountJourneyWindows(directory, inspectTags = true), owner, ::record)
 +        withContext(Dispatchers.Main.immediate) { input.windows.observeInput(owner.window) { false } }
 +        return if (reverse) subjects.reversed() else subjects
 +    }
@@ -431,23 +431,28 @@ index 0000000000000000000000000000000000000000..39000a9838b1eda0c35380572b7989aa
 +}
 diff --git a/android/app/src/androidTest/java/com/dayforge/ui/GoalPairWindowInput.kt b/android/app/src/androidTest/java/com/dayforge/ui/GoalPairWindowInput.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..2a4711fccb179c799924f8d253e6de9088413157
+index 0000000000000000000000000000000000000000..a67a4004a9d5aa4ed6eb9c4e55a2d9c59e96a630
 --- /dev/null
 +++ b/android/app/src/androidTest/java/com/dayforge/ui/GoalPairWindowInput.kt
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,223 @@
 +package com.dayforge.ui
 +
 +import android.accessibilityservice.AccessibilityServiceInfo
++import android.graphics.Rect
 +import android.graphics.Region
 +import android.os.Process
 +import android.os.SystemClock
 +import android.view.MotionEvent
 +import android.view.View
 +import android.view.WindowManager
++import android.view.accessibility.AccessibilityNodeInfo
 +import android.view.accessibility.AccessibilityWindowInfo
 +import android.view.inspector.WindowInspector
 +import androidx.compose.ui.geometry.Offset
 +import androidx.test.platform.app.InstrumentationRegistry
++import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
++import androidx.test.runner.lifecycle.Stage
++import com.dayforge.MainActivity
 +import kotlinx.coroutines.Dispatchers
 +import kotlinx.coroutines.delay
 +import kotlinx.coroutines.withContext
@@ -456,8 +461,9 @@ index 0000000000000000000000000000000000000000..2a4711fccb179c799924f8d253e6de90
 +
 +/** A real app Activity/Dialog receives witnessed system touch. A Compose menu has its own
 + * WindowManager root, with no Window.Callback. Verify its original anchor and hit-tested surface,
-+ * record the system injections, and let the calling journey verify the selected source. */
-+internal class GoalPairWindowInput(val windows: CountJourneyWindows, private val event: (JsonObject) -> Unit) {
++ * issue one Android accessibility click on its named node, then verify the selected source in the journey. */
++internal class GoalPairWindowInput(val windows: CountJourneyWindows, private val activity: MainActivity,
++    private val event: (JsonObject) -> Unit) {
 +    private val instrumentation = InstrumentationRegistry.getInstrumentation()
 +    private val ui get() = instrumentation.uiAutomation
 +    private val now get() = SystemClock.elapsedRealtimeNanos()
@@ -506,6 +512,11 @@ index 0000000000000000000000000000000000000000..2a4711fccb179c799924f8d253e6de90
 +
 +    @Suppress("DEPRECATION")
 +    private fun popup(original: Int, label: String): Popup? {
++        val app = instrumentation.targetContext
++        val resumed = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
++            .filter { it.packageName == app.packageName }
++        if (resumed.singleOrNull() !== activity || activity.isFinishing || activity.isDestroyed ||
++            !activity.window.decorView.isAttachedToWindow || activity.applicationInfo.uid != Process.myUid()) return null
 +        val screen = windows.focusedSnapshot() ?: return null
 +        val node = control(screen, label) ?: return null
 +        val roots = WindowInspector.getGlobalWindowViews()
@@ -513,68 +524,135 @@ index 0000000000000000000000000000000000000000..2a4711fccb179c799924f8d253e6de90
 +        val root = roots.singleOrNull { System.identityHashCode(it) == screen.window && it.isShown &&
 +            it.hasWindowFocus() && it.isAttachedToWindow } ?: return null
 +        val lp = root.layoutParams as? WindowManager.LayoutParams ?: return null
-+        if (root === parent || root.context.applicationInfo.uid != Process.myUid() ||
++        if (root === parent || parent.context.packageName != app.packageName ||
++            parent.context.applicationInfo.uid != Process.myUid() || root.context.applicationInfo.uid != Process.myUid() ||
 +            root.context.packageName != instrumentation.targetContext.packageName ||
 +            root.display?.displayId != android.view.Display.DEFAULT_DISPLAY ||
 +            lp.token == null || lp.token != parent.applicationWindowToken ||
 +            lp.type !in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW) return null
 +        val nodeInfo = root.createAccessibilityNodeInfo() ?: return null
 +        val id = try { nodeInfo.windowId } finally { nodeInfo.recycle() }
-+        val point = node.bounds.center
-+        val all = ui.windows
-+        try {
-+            val target = all.singleOrNull { it.id == id && it.isFocused && it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
-+            fun hits(w: AccessibilityWindowInfo): Boolean {
-+                val bounds = Region()
-+                if (android.os.Build.VERSION.SDK_INT >= 30) w.getRegionInScreen(bounds)
-+                else android.graphics.Rect().also { w.getBoundsInScreen(it); bounds.set(it) }
-+                return bounds.contains(point.x.toInt(), point.y.toInt())
-+            }
-+            if (!hits(target) || all.any { it.layer > target.layer && hits(it) }) return null
-+        } finally {
-+            all.forEach { it.recycle() }
-+        }
 +        return Popup(root, parent, id, node)
 +    }
 +
++    private data class SystemButton(val node: AccessibilityNodeInfo, val bounds: Rect)
++
++    /** Walk only the qualified application's popup. Compose exposes virtual text children whose
++     * first clickable ancestor supplies ACTION_CLICK. An incomplete/ambiguous tree cannot select a node. */
++    @Suppress("DEPRECATION")
++    private fun systemButton(surface: Popup, label: String, observing: (String) -> Unit): SystemButton? {
++        val point = surface.node.bounds.center
++        val windows = ui.windows
++        try {
++            observing("system_focused_window")
++            val window = windows.singleOrNull { it.id == surface.accessibilityId && it.isFocused &&
++                it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
++            fun hits(w: AccessibilityWindowInfo): Boolean {
++                val region = Region()
++                if (android.os.Build.VERSION.SDK_INT >= 30) w.getRegionInScreen(region)
++                else Rect().also { w.getBoundsInScreen(it); region.set(it) }
++                return region.contains(point.x.toInt(), point.y.toInt())
++            }
++            observing("unobscured_region")
++            if (!hits(window) || windows.any { it.layer > window.layer && hits(it) }) return null
++            observing("original_accessibility_root")
++            val root = window.root ?: return null
++            val acquired = mutableListOf(root)
++            try {
++                val pkg = instrumentation.targetContext.packageName
++                if (root.windowId != window.id || root.packageName?.toString() != pkg || !root.isVisibleToUser) return null
++                val viewport = Rect().also(root::getBoundsInScreen)
++                val choices = mutableSetOf<AccessibilityNodeInfo>()
++                fun visit(node: AccessibilityNodeInfo, parentButton: AccessibilityNodeInfo?, depth: Int): Boolean {
++                    check(depth <= 32 && acquired.size <= 256) { "Unexpected original popup accessibility tree" }
++                    if (node.windowId != window.id || node.packageName?.toString() != pkg) return false
++                    val button = if (node.isClickable) node else parentButton
++                    if (node.text?.toString() == label && node.isEnabled && node.isVisibleToUser &&
++                        button != null && button.isEnabled && button.isVisibleToUser &&
++                        button.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) {
++                        choices.add(button)
++                    }
++                    for (i in 0 until node.childCount) {
++                        val child = node.getChild(i) ?: return false
++                        acquired.add(child)
++                        if (!visit(child, button, depth + 1)) return false
++                    }
++                    return true
++                }
++                observing("complete_window_tree")
++                if (!visit(root, null, 0)) return null
++                observing("unique_named_buttons=${choices.size}")
++                val choice = choices.singleOrNull() ?: return null
++                val bounds = Rect().also(choice::getBoundsInScreen)
++                observing("matching_screen_bounds=$bounds")
++                if (bounds.isEmpty || !viewport.contains(bounds) || !bounds.contains(point.x.toInt(), point.y.toInt()) ||
++                    !surface.node.bounds.contains(Offset(bounds.exactCenterX(), bounds.exactCenterY()))) return null
++                return SystemButton(AccessibilityNodeInfo.obtain(choice), bounds)
++            } finally {
++                acquired.asReversed().forEach { it.recycle() }
++            }
++        } finally {
++            windows.forEach { it.recycle() }
++        }
++    }
++
++    /** No pointer event or app callback is synthesized here. The framework gets one request on the
++     * very node re-read from this menu. Later original UI and native ENDs establish its effect. */
++    @Suppress("DEPRECATION")
 +    suspend fun choosePopup(stage: String, parent: Int, label: String) = withTimeout(15_000) {
 +        val flag = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
 +        val addFlag = ui.serviceInfo.flags and flag == 0
++        var qualification = "original_popup_and_anchor"
++        var sent = false
++        val observing: (String) -> Unit = { qualification = it }
 +        try {
 +            if (addFlag) ui.serviceInfo = ui.serviceInfo.apply { flags = flags or flag }
-+            var target: Popup?
++            var surface: Popup?
++            var candidate: SystemButton?
 +            do {
-+                target = withContext(Dispatchers.Main.immediate) { popup(parent, label) }
-+                if (target == null) delay(16)
-+            } while (target == null)
-+            val original = requireNotNull(target)
-+            val verified = withContext(Dispatchers.Main.immediate) { popup(parent, label) }
-+            check(verified == original) { "Original focused popup or its named action changed before touch" }
-+            val point = original.node.bounds.center
-+            val downTime = SystemClock.uptimeMillis()
-+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-+                val motion = journeyFinger(downTime, action, point.x, point.y)
-+                val started = now
-+                var accepted: Boolean? = null
++                qualification = "original_popup_and_anchor"
++                surface = withContext(Dispatchers.Main.immediate) { popup(parent, label) }
++                // Access to virtual children and ACTION_CLICK must leave the app's main looper free.
++                candidate = surface?.let { systemButton(it, label, observing) }
++                if (candidate == null) delay(16)
++            } while (candidate == null)
++            val original = requireNotNull(surface)
++            val first = requireNotNull(candidate)
++            try {
++                val fresh = requireNotNull(systemButton(original, label, observing)) { "Named Android popup action disappeared" }
 +                try {
-+                    accepted = ui.injectInputEvent(motion, true)
-+                    check(accepted) { "System did not accept $label action $action" }
-+                } finally {
-+                    val returned = now
-+                    motion.recycle()
-+                    event(buildJsonObject {
-+                        put("stage", stage); put("input", "system_touch_to_verified_popup"); put("label", label)
-+                        put("anchor", parent); put("popup", System.identityHashCode(original.root))
-+                        put("accessibility_window", original.accessibilityId); put("node", original.node.id)
-+                        put("x", point.x); put("y", point.y); put("down_time_ms", downTime)
-+                        put("bounds", buildJsonArray { original.node.bounds.let { b ->
-+                            add(b.left); add(b.top); add(b.right); add(b.bottom)
-+                        } })
-+                        put("action", action); put("accepted", accepted?.let(::JsonPrimitive) ?: JsonNull)
-+                        put("started_ns", started); put("returned_ns", returned)
-+                    })
-+                }
-+            }
++                    check(first.node == fresh.node && first.bounds == fresh.bounds &&
++                        withContext(Dispatchers.Main.immediate) { popup(parent, label) } == original) {
++                        "Original Activity, popup, or named Android node changed before selecting $label"
++                    }
++                    val started = now
++                    var accepted: Boolean? = null
++                    try {
++                        sent = true
++                        accepted = fresh.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
++                        check(accepted) { "Original Android popup node did not accept $label" }
++                    } finally {
++                        val returned = now
++                        event(buildJsonObject {
++                            put("stage", stage); put("input", "system_accessibility_click_on_verified_popup"); put("label", label)
++                            put("owner_activity", System.identityHashCode(activity)); put("owner_class", activity.javaClass.name)
++                            put("window_package", fresh.node.packageName.toString()); put("owner_uid", Process.myUid())
++                            put("anchor", parent); put("popup", System.identityHashCode(original.root))
++                            put("accessibility_window", fresh.node.windowId); put("node", original.node.id)
++                            put("bounds", buildJsonArray { original.node.bounds.let { add(it.left); add(it.top); add(it.right); add(it.bottom) } })
++                            put("accessibility_bounds", buildJsonArray { fresh.bounds.let { add(it.left); add(it.top); add(it.right); add(it.bottom) } })
++                            put("action", AccessibilityNodeInfo.ACTION_CLICK); put("accepted", accepted?.let(::JsonPrimitive) ?: JsonNull)
++                            put("started_ns", started); put("returned_ns", returned)
++                        })
++                    }
++                } finally { fresh.node.recycle() }
++            } finally { first.node.recycle() }
++        } catch (failure: Exception) {
++            if (!sent) event(buildJsonObject {
++                put("stage", stage); put("label", label); put("anchor", parent)
++                put("popup_lookup", qualification); put("no_system_action_requested", true)
++            })
++            throw failure
 +        } finally {
 +            if (addFlag) ui.serviceInfo = ui.serviceInfo.apply { flags = flags and flag.inv() }
 +        }

@@ -79,7 +79,9 @@ Mi 6 普通运行 `a69f3dfda41d4f929cc9fa0e7863e09c` 的两个协调器用例已
 
 修订的专项在首页真实窗口读取具名的目标、菜单、邀请与指标字段，在已认证数据库中核对对应的习惯、轮次、完成事实、原指标和请求来源。对 A 的旧决定不能处理 B 的负例，由两个独立的生产协调器用例验证，原正式第 0 片分别通过，用时 75.716、63.065 秒。较早的窗口测试另行注入了两个按实例保存状态的协调器，在两个方向都已看见“其他待处理目标（1）”后误读空值。两份原失败与修订专项分别归档。[早期窗口测试补丁](https://github.com/XiaTian-X/DayForge/blob/7c074e11/docs/testing/companion-two-goal-window.patch)
 
-从交付工作树取得[修订后的双目标窗口补丁](../testing/companion-two-goal-window.patch)，SHA-256 为 `ab818c8ed05473db0f335bde99b63f4908ba82d1d030b025cc59e664c7ea6010`。在独立的 `55572153` 工作树应用后，Android 树应为 `0d5a43ac19413b523c289279e0474a8170f4f9c8`。使用项目锁定的 JDK 与 SDK，`ANDROID_SERIAL` 取已授权的 Mi 6。
+实际卡片和确认框沿用原系统手指输入。弹出菜单的两个选择各只对一个实名的 Android 无障碍节点执行一次 `ACTION_CLICK`。点击前再次核对前台 Activity、应用 UID、父窗口 token、焦点、可见区域及节点是否唯一。记录系统是否接纳，并由下一实名窗口、真实事务及最后存储结果验证选中对象。之前用虚拟手指触碰弹出菜单的两次尝试，均在正确的菜单项位置收到系统拒绝，未执行业务选择。[前一次触摸方法](https://github.com/XiaTian-X/DayForge/blob/dc1a0cc0/docs/testing/companion-two-goal-window.patch)
+
+从交付工作树取得[修订后的双目标窗口补丁](../testing/companion-two-goal-window.patch)，SHA-256 为 `1571878b8ca990fbcc1fc0bd9cfe34f91a25f26587e4da947a304014aadd1b05`。在独立的 `0aaeaa67` 工作树应用后，Android 树应为 `906610173257a6b1c2e3faf9b4a380f9fd89084a`。使用项目锁定的 JDK 与 SDK，`ANDROID_SERIAL` 取已授权的 Mi 6。
 
 ```sh
 patch_file="$PWD/docs/testing/companion-two-goal-window.patch"
