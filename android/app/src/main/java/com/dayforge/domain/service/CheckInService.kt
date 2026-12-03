@@ -17,6 +17,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/** An add-only control encountered an existing completion before this request wrote anything. */
+internal class CheckAlreadyRecorded : IllegalStateException("CHECK_ALREADY_RECORDED")
+
 /** Transient evidence from the original T1 writer, before the ordinary progress read. */
 class CountLocalFact private constructor(internal val commandId: String, internal val habitUuid: String,
     internal val undone: Boolean) {
@@ -187,6 +190,7 @@ class CheckInService @Inject constructor(
      * Per TARGET-03/08: Undo operations do NOT trigger goalReached.
      * @param context Context for scheduling widget refresh
      * @param habitId The ID of the habit
+     * @param onlyIfIncomplete Preserve an ordinary CHECK button's add intent when its display is stale.
      * @param onLocalCheck Optional observer of the original captured CHECK result, before
      * progress is read. It receives no milestone, goal, or permission to write again.
      * @return CheckInResult.Success with completed, progress, goalReached; or CheckInResult.Error
@@ -194,9 +198,11 @@ class CheckInService @Inject constructor(
     suspend fun toggleCheckIn(context: Context, habitId: Long, expectedHabitUuid: String? = null,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
         identity: com.dayforge.domain.model.CheckActionIdentity? = null, captureChange: Boolean = false,
+        onlyIfIncomplete: Boolean = false,
         onLocalCheck: ((CheckFactChange) -> Unit)? = null): CheckInResult =
         withHabitAction(habitId, includeHistory = true, projectChecks = true) {
-            toggleCheckInLocked(context, habitId, expectedHabitUuid, oneTimeAuthority, it, identity, captureChange, onLocalCheck)
+            toggleCheckInLocked(context, habitId, expectedHabitUuid, oneTimeAuthority, it, identity,
+                captureChange, onlyIfIncomplete, onLocalCheck)
         }
 
     private fun observeCheck(change: CheckFactChange?, observer: ((CheckFactChange) -> Unit)?) {
@@ -212,7 +218,7 @@ class CheckInService @Inject constructor(
 
     private suspend fun toggleCheckInLocked(context: Context, habitId: Long, expectedHabitUuid: String?,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority?, captured: CompletionActionSnapshot,
-        identity: com.dayforge.domain.model.CheckActionIdentity?, captureChange: Boolean,
+        identity: com.dayforge.domain.model.CheckActionIdentity?, captureChange: Boolean, onlyIfIncomplete: Boolean,
         onLocalCheck: ((CheckFactChange) -> Unit)?): CheckInResult {
         val habit = captured.evidence?.habit ?: currentHabit(requireNotNull(captured.edit.value))
         if (expectedHabitUuid != null && habit.uuid != expectedHabitUuid) return CheckInResult.Error("Habit changed", rejectedBeforeWrite = true)
@@ -222,6 +228,9 @@ class CheckInService @Inject constructor(
             it.requireAuthority(requireNotNull(captured.edit.authority))
         }
 
+        // A captured add intent cannot turn into a toggle if the plan changed while queued.
+        check(!onlyIfIncomplete || (habit.habitType == com.dayforge.data.model.HabitType.CHECK_IN &&
+            habit.completionPolicy != "one_and_done" && !habit.isLegacyTemporaryTask())) { "CHECK_ACTION_EXPIRED" }
         if (habit.completionPolicy == "one_and_done") {
             return CheckInResult.Success(habitRepository.toggleOneTime(context, habitId, habit.uuid, oneTimeAuthority), 0, false)
         }
@@ -234,6 +243,7 @@ class CheckInService @Inject constructor(
                 captured.evidence?.checkHistory != null -> captured.evidence.checkHistory.todayCompletions.maxByOrNull { it.id }?.id
                 else -> readCurrentHabitSnapshot { habitRepository.getCheckProjection(habit).todayLatestCompletionId }
             }
+            if (onlyIfIncomplete && lastId != null) throw CheckAlreadyRecorded()
             var change: CheckFactChange? = null
             val recordedId = CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
                 if (captureChange) {
@@ -277,6 +287,7 @@ class CheckInService @Inject constructor(
         }
 
         val todayCount = readCurrentHabitSnapshot { habitRepository.getTodayCompletionCount(habitId) }
+        if (onlyIfIncomplete && todayCount > 0) throw CheckAlreadyRecorded()
         val removeId = if (todayCount > 0) readCurrentHabitSnapshot { habitRepository.getTodayCompletionId(habitId) } else null
         val change = if (captureChange) {
             // An undo whose target disappeared must never turn into an addition.

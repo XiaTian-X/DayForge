@@ -37,19 +37,22 @@ class HabitCompletionCoordinator private constructor(
         checkIdentity: CheckActionIdentity? = null,
         captureChange: Boolean = false,
         reportWriteRefusal: Boolean = false,
+        onlyIfIncomplete: Boolean = false,
         onLocalCheck: ((CheckFactChange) -> Unit)? = null,
         displayedHabit: () -> HabitEntity?
     ): HabitCompletionOutcome {
         val displayed = displayedHabit() ?: return if (captureChange || reportWriteRefusal) HabitCompletionOutcome(rejectedBeforeWrite = true) else HabitCompletionOutcome.NONE
         check(displayed.id == habitId) { "CHECK_ACTION_EXPIRED" }
+        val addOnly = onlyIfIncomplete && displayed.habitType == HabitType.CHECK_IN && !displayed.isLegacyTemporaryTask()
         val result = if (displayed.completionPolicy == "one_and_done")
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, oneTimeAuthority)
         else if (displayed.appearance != null && displayed.completionPolicy == "recurring") {
             requireNotNull(checkIdentity) { "CHECK_ACTION_REQUIRED" }
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, identity = checkIdentity,
-                captureChange = captureChange, onLocalCheck = onLocalCheck)
+                captureChange = captureChange, onlyIfIncomplete = addOnly, onLocalCheck = onLocalCheck)
         }
-        else checkInService.toggleCheckIn(context, habitId, captureChange = captureChange, onLocalCheck = onLocalCheck)
+        else checkInService.toggleCheckIn(context, habitId, expectedHabitUuid = if (addOnly) displayed.uuid else null,
+            captureChange = captureChange, onlyIfIncomplete = addOnly, onLocalCheck = onLocalCheck)
         if ((captureChange || reportWriteRefusal) && result is CheckInResult.Error && result.rejectedBeforeWrite) {
             return HabitCompletionOutcome(rejectedBeforeWrite = true)
         }

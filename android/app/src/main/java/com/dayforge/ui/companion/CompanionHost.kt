@@ -395,6 +395,7 @@ internal fun factText(attempt: CompanionAttempt): String {
     if (attempt.phase == CompanionPhase.SAVED && attempt.activity == CompanionActivity.METRIC)
         return stringResource(R.string.companion_metric_recorded)
     return stringResource(when (attempt.phase) {
+    CompanionPhase.ALREADY_RECORDED -> R.string.companion_check_already_recorded
     CompanionPhase.REMOVING -> R.string.companion_removing
     CompanionPhase.CHECK_UNCHANGED_READING -> R.string.companion_unchanged_reading
     CompanionPhase.UNCHANGED_REFRESH_FAILED -> R.string.companion_unchanged_refresh

@@ -923,6 +923,7 @@ class DashboardViewModel internal constructor(
                 oneTimeAuthority = displayed?.oneTimeStatus?.authority,
                 captureChange = trackedCheck != null || feedback != null ||
                     databaseHost != null && displayed?.habit?.let { it.appearance == null && it.targetCycles != null } == true,
+                onlyIfIncomplete = trackedCheck != null,
                 onLocalCheck = trackedCheck?.let { it::checkReturned },
                 reportWriteRefusal = failure != null && databaseHost != null,
                 checkIdentity = displayed?.checkActionIdentity
@@ -1071,7 +1072,7 @@ class DashboardViewModel internal constructor(
         companion: com.dayforge.ui.CountCompanionAttempt? = null,
         feedback: CompanionAttempt? = null, failure: CompletionFailureFeedback? = null,
         block: suspend (HabitEntity?) -> Unit) {
-        val operation: suspend () -> Unit = {
+        val operation: suspend () -> Unit = operation@{
             try {
                 if (isCount) (identity?.habitUuid ?: selection?.uuid)?.let { countButtonModels.begin(it, sourceEpoch) }
                 val admitted: suspend () -> Unit = {
@@ -1089,6 +1090,10 @@ class DashboardViewModel internal constructor(
             }
             catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
+                if (error is com.dayforge.domain.service.CheckAlreadyRecorded && failure != null) {
+                    failure.alreadyRecorded(context, ::showCompletionError)
+                    return@operation
+                }
                 Log.e(TAG, "Completion operation failed", error)
                 if (failure == null) showCompletionError(com.dayforge.ui.actionFailureMessage(context, error))
                 else failure.failed(context, error, ::showCompletionError)

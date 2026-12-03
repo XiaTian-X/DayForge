@@ -403,6 +403,7 @@ class NestedViewModel internal constructor(
                 oneTimeAuthority = displayed?.oneTimeStatus?.authority,
                 captureChange = trackedCheck != null || feedback != null ||
                     databaseHost != null && displayedHabit?.let { it.appearance == null && it.targetCycles != null } == true,
+                onlyIfIncomplete = trackedCheck != null,
                 onLocalCheck = trackedCheck?.let { it::checkReturned },
                 reportWriteRefusal = failure != null && databaseHost != null,
                 checkIdentity = displayed?.checkActionIdentity
@@ -536,7 +537,7 @@ class NestedViewModel internal constructor(
         sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = selection?.publication,
         feedback: CompanionAttempt? = null, failure: CompletionFailureFeedback? = null,
         block: suspend (HabitEntity?) -> Unit) {
-        val operation: suspend () -> Unit = {
+        val operation: suspend () -> Unit = operation@{
             try {
                 if (isCount) (identity?.habitUuid ?: selection?.uuid)?.let { countButtonModels.begin(it, sourceEpoch) }
                 val admitted: suspend () -> Unit = { withRenderedInput(habitId, selection, sourceEpoch) { habit ->
@@ -548,6 +549,10 @@ class NestedViewModel internal constructor(
             }
             catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
+                if (error is com.dayforge.domain.service.CheckAlreadyRecorded && failure != null) {
+                    failure.alreadyRecorded(context, ::showCompletionError)
+                    return@operation
+                }
                 Log.e(TAG, "Completion operation failed", error)
                 if (failure == null) showCompletionError(com.dayforge.ui.actionFailureMessage(context, error))
                 else failure.failed(context, error, ::showCompletionError)

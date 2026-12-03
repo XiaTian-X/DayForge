@@ -290,6 +290,110 @@ class CheckInServiceRefreshTest {
         coVerify(exactly = 0) { repository.applyCheckChange(context, row, null, null, null) }
     }
 
+    @Test fun addOnlyRejectsBothPreparedSourcesBeforeChoosingAnUndoOrPublishingAReceipt() = runTest {
+        val row = habit.copy(habitType = HabitType.CHECK_IN)
+        val today = LocalDate.now()
+        val fact = CompletionEntity(id = 10L, habitId = row.id, date = System.currentTimeMillis(),
+            recordedLocalDate = today.toString())
+        val history = CheckHistory(today, listOf(fact), null)
+        val projected = checkProjection(row, history)
+        val complete = RecurringCompletionSnapshot(row, originalAuthority, history, null, projected.followUp)
+        for (before in listOf(projected, complete)) {
+            val captured = CompletionActionSnapshot(ObjectEditSnapshot(row, originalAuthority), before)
+            coEvery { repository.prepareCheckCompletionProjected(row.id, true) } returns captured
+            try {
+                service.toggleCheckIn(context, row.id, captureChange = true, onlyIfIncomplete = true,
+                    onLocalCheck = { fail("The existing fact does not belong to the stale click") })
+                fail("A stale add cannot become a toggle")
+            } catch (expected: CheckAlreadyRecorded) {
+                assertEquals("CHECK_ALREADY_RECORDED", expected.message)
+            }
+        }
+        coVerify(exactly = 2) { repository.prepareCheckCompletionProjected(row.id, true) }
+        confirmVerified(repository)
+    }
+
+    @Test fun legacyAddOnlyStopsAtThePositiveDayCountWithoutLookingForARowToDelete() = runTest {
+        val row = habit.copy(habitType = HabitType.CHECK_IN, appearance = null, completionPolicy = null)
+        coEvery { repository.prepareCheckCompletionProjected(row.id, true) } returns
+            CompletionActionSnapshot(ObjectEditSnapshot(row, null))
+        coEvery { repository.getHabitById(row.id) } returns row
+        coEvery { repository.getTodayCompletionCount(row.id) } returns 2
+        try {
+            service.toggleCheckIn(context, row.id, onlyIfIncomplete = true)
+            fail("The add-only boundary must also hold without a companion receipt")
+        } catch (expected: CheckAlreadyRecorded) {
+            assertEquals("CHECK_ALREADY_RECORDED", expected.message)
+        }
+        coVerify(exactly = 1) { repository.prepareCheckCompletionProjected(row.id, true) }
+        coVerify(exactly = 1) { repository.getHabitById(row.id) }
+        coVerify(exactly = 1) { repository.getTodayCompletionCount(row.id) }
+        confirmVerified(repository)
+    }
+
+    @Test fun aChangedPlanCannotDowngradeTheOriginalAddToAnotherKindsToggle() = runTest {
+        val row = habit.copy(habitType = HabitType.CHECK_IN, appearance = null, completionPolicy = null)
+        for (changed in listOf(row.copy(failMode = FailMode.LOOSE, targetCycles = 1, iconResId = 53),
+            row.copy(completionPolicy = "one_and_done"), row.copy(habitType = HabitType.COUNTING))) {
+            coEvery { repository.prepareCheckCompletionProjected(row.id, true) } returns
+                CompletionActionSnapshot(ObjectEditSnapshot(changed, null))
+            coEvery { repository.getHabitById(row.id) } returns changed
+            try {
+                service.toggleCheckIn(context, row.id, row.uuid, onlyIfIncomplete = true)
+                fail("An ordinary add cannot adopt the new plan's operation")
+            } catch (error: IllegalStateException) {
+                assertEquals("CHECK_ACTION_EXPIRED", error.message)
+            }
+        }
+        coVerify(exactly = 3) { repository.prepareCheckCompletionProjected(row.id, true) }
+        coVerify(exactly = 3) { repository.getHabitById(row.id) }
+        confirmVerified(repository)
+    }
+
+    @Test fun queuedAddReadsAfterTheFirstWriterAndCannotUndoItsNewCompletion() = runTest {
+        val row = habit.copy(habitType = HabitType.CHECK_IN)
+        val captured = prepareCheck(row, null)
+        val today = LocalDate.now()
+        val fact = CompletionEntity(id = 10L, habitId = row.id, date = System.currentTimeMillis(),
+            recordedLocalDate = today.toString())
+        val after = checkProjection(row, CheckHistory(today, listOf(fact), null))
+        val change = CheckFactChange(CheckFactChange.Kind.ADDED, fact.id)
+        val observed = mutableListOf<CheckFactChange>()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { repository.applyCheckChange(context, row, originalAuthority, null, null) } coAnswers {
+            entered.complete(Unit)
+            release.await()
+            change
+        }
+        coEvery { repository.readCompletionAfterProjected(captured, true, fact.id) } returns after
+        coEvery { repository.getHabitForEditing(row.id) } returns captured.edit
+        coEvery { repository.getHabitById(row.id) } returns row
+        coEvery { repository.getCheckProjection(row) } coAnswers {
+            assertEquals(listOf(change), observed)
+            requireNotNull(after.checkDisplay)
+        }
+        suspend fun add() = service.toggleCheckIn(context, row.id, captureChange = true, onlyIfIncomplete = true,
+            onLocalCheck = { observed.add(it) })
+        val first = async { add() }
+        runCurrent()
+        assertTrue(entered.isCompleted)
+        val queued = async { runCatching { add() } }
+        runCurrent()
+        assertFalse(queued.isCompleted)
+        coVerify(exactly = 1) { repository.getHabitForEditing(row.id) }
+        release.complete(Unit)
+        assertSame(change, (first.await() as CheckInResult.Success).checkChange)
+        assertTrue(queued.await().exceptionOrNull() is CheckAlreadyRecorded)
+        assertEquals(listOf(change), observed)
+        coVerify(exactly = 1) { repository.prepareCheckCompletionProjected(row.id, true) }
+        coVerify(exactly = 1) { repository.applyCheckChange(context, row, originalAuthority, null, null) }
+        coVerify(exactly = 1) { repository.readCompletionAfterProjected(captured, true, fact.id) }
+        coVerify(exactly = 1) { repository.getHabitById(row.id) }
+        coVerify(exactly = 1) { repository.getCheckProjection(row) }
+        confirmVerified(repository)
+    }
+
     @Test fun checkUndoUsesTwoSnapshotsAndRetainsOtherSameDayFacts() = runTest {
         val check = habit.copy(habitType = HabitType.CHECK_IN)
         coEvery { repository.getHabitForEditing(check.id) } returns ObjectEditSnapshot(check, originalAuthority)

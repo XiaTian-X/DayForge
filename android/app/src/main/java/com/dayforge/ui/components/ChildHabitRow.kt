@@ -266,7 +266,8 @@ fun ChildHabitRow(
 
         // Row 3: Check-in button (left aligned, compact)
         // GOAL 类型不需要打卡按钮
-        com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
+        // A CHECK receipt must not move the button under a second tap.
+        if (habit.habitType != HabitType.CHECK_IN) com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
         if (habit.habitType != HabitType.GOAL) {
             Row(
                 modifier = Modifier
@@ -310,6 +311,8 @@ fun ChildHabitRow(
                 )
             }
         }
+
+        if (habit.habitType == HabitType.CHECK_IN) com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
 
         // Linked metrics section (if any)
         if (linkedMetrics.isNotEmpty()) {

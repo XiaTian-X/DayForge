@@ -73,6 +73,10 @@ internal class CompletionFailureFeedback(
         if (page.current() && source?.isCurrentInMemory() != false && checkSource?.invoke() != false) action()
     }
 
+    fun alreadyRecorded(context: Context, fallback: (String) -> Unit) = publish {
+        if (attempt?.alreadyRecorded() != true) fallback(context.getString(R.string.companion_check_already_recorded))
+    }
+
     fun rejected(context: Context, fallback: (String) -> Unit) = publish {
         if (attempt?.rejectBeforeWrite() != true) fallback(context.getString(R.string.companion_not_recorded))
     }

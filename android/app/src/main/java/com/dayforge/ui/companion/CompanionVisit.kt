@@ -27,7 +27,7 @@ internal enum class CompanionPhase(val pose: String) {
     WRITING("writing"), SAVED("celebrate"), COUNT_SAVED("count_mark"), UNDONE("idle"),
     NO_CHANGE("idle"), NOT_RECORDED("concerned"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"), UNDO_REFRESH_FAILED("concerned"),
     FOCUS("timer_focus"), PAUSED("timer_pause"), ABANDONED("idle"),
-    REMOVING("writing"), CHECK_ADD_READING("writing"), CHECK_UNDO_READING("idle"), CHECK_UNCHANGED_READING("idle"),
+    ALREADY_RECORDED("idle"), REMOVING("writing"), CHECK_ADD_READING("writing"), CHECK_UNDO_READING("idle"), CHECK_UNCHANGED_READING("idle"),
     UNCHANGED_REFRESH_FAILED("concerned"), COUNT_ADD_READING("writing"), COUNT_UNDO_READING("idle");
 
     val readingCheck get() = this == CHECK_ADD_READING || this == CHECK_UNDO_READING || this == CHECK_UNCHANGED_READING
@@ -236,6 +236,10 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
     private var acceptedCount: CountButtonModel? = null
     private var drawnCount: CountButtonModel? = null
 
+    internal val awaitingCheckRow get() = activity == CompanionActivity.CHECK && (
+        phase == CompanionPhase.CHECK_ADD_READING || phase == CompanionPhase.ALREADY_RECORDED ||
+            confirmedAddition && (phase == CompanionPhase.SAVED || phase == CompanionPhase.REFRESH_FAILED))
+
     internal val hasSavedReceipt get() = confirmedAddition && (phase == CompanionPhase.SAVED || phase == CompanionPhase.COUNT_SAVED)
 
     internal fun markReceiptDrawn(place: CompanionReceiptPlace) {
@@ -322,6 +326,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         if (!admitted || finished || activity != CompanionActivity.CHECK || phase != CompanionPhase.WRITING ||
             !visit.canShowLocalCheck(this, change) || !visit.accepts(this)) return
         selection.publication.publish {
+            confirmedAddition = change.kind == CheckFactChange.Kind.ADDED
             phase = when (change.kind) {
                 CheckFactChange.Kind.ADDED -> CompanionPhase.CHECK_ADD_READING
                 CheckFactChange.Kind.REMOVED -> CompanionPhase.CHECK_UNDO_READING
@@ -445,6 +450,12 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
 
     internal fun failed(error: Exception, check: CheckFactChange? = null): Boolean =
         retainFailure(check?.refreshFailure ?: failurePhase(error))
+
+    internal fun alreadyRecorded(): Boolean {
+        if (!admitted || finished || !visit.accepts(this) || visit.current !== this) return false
+        result(CompanionPhase.ALREADY_RECORDED)
+        return true
+    }
 
     internal fun rejectBeforeWrite(): Boolean = retainFailure(CompanionPhase.NOT_RECORDED)
 

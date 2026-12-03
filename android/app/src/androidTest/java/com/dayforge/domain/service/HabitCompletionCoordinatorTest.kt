@@ -28,6 +28,36 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 
 @RunWith(AndroidJUnit4::class)
 class HabitCompletionCoordinatorTest {
+    @Test fun addOnlyRefusalEscapesBeforeAnyGoalOrMetricAndOneTimeKeepsItsOriginalEntry() = runTest {
+        val shown = habit(targetCycles = 1).copy(completionPolicy = "recurring",
+            appearance = com.dayforge.domain.model.ObjectAppearance(
+                com.dayforge.domain.model.IconReference.Role("habit.custom"), "#123456", "object"))
+        val identity = mockk<CheckActionIdentity>()
+        val refusal = CheckAlreadyRecorded()
+        coEvery { checkInService.toggleCheckIn(context, shown.id, shown.uuid, identity = identity,
+            onlyIfIncomplete = true) } throws refusal
+        try {
+            coordinator.checkIn(shown.id, true, checkIdentity = identity, onlyIfIncomplete = true) { shown }
+            org.junit.Assert.fail("A rejected addition has no completion or follow-up to deliver")
+        } catch (actual: CheckAlreadyRecorded) {
+            assertSame(refusal, actual)
+        }
+        coVerify(exactly = 1) { checkInService.toggleCheckIn(context, shown.id, shown.uuid, identity = identity,
+            onlyIfIncomplete = true) }
+        val once = shown.copy(completionPolicy = "one_and_done")
+        val authority = mockk<com.dayforge.domain.model.OneTimeActionAuthority>()
+        coEvery { checkInService.toggleCheckIn(context, once.id, once.uuid, authority) } returns
+            CheckInResult.Success(false, 0, false)
+        assertEquals(HabitCompletionOutcome.NONE,
+            coordinator.checkIn(once.id, true, oneTimeAuthority = authority, onlyIfIncomplete = true) { once })
+        coVerify(exactly = 1) { checkInService.toggleCheckIn(context, once.id, once.uuid, authority) }
+        val temporary = temporaryTask()
+        coEvery { checkInService.toggleCheckIn(context, temporary.id) } returns CheckInResult.Success(false, 0, false)
+        assertEquals(HabitCompletionOutcome.NONE, coordinator.checkIn(temporary.id, true, onlyIfIncomplete = true) { temporary })
+        coVerify(exactly = 1) { checkInService.toggleCheckIn(context, temporary.id) }
+        io.mockk.confirmVerified(checkInService, habitRepository, metricRepository)
+    }
+
     @Test fun typedFollowUpsUseTheVerifiedPostCommitPlanNotTheOldCard() = runTest {
         val shown = habit(targetCycles = 1).copy(completionPolicy = "recurring",
             appearance = com.dayforge.domain.model.ObjectAppearance(

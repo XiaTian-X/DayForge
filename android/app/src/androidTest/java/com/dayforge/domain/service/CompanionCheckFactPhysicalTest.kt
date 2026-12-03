@@ -40,14 +40,28 @@ class CompanionCheckFactPhysicalTest {
         } }
         val selection = epochs.habitSelection(habit.id)
         epochs.host.withSourceGraph(selection.publication) { graph ->
+            val coordinator = HabitCompletionCoordinator(context, graph.checkInService, graph.habitRepository, graph.metricRepository)
             val observed = mutableListOf<CheckFactChange>()
             val added = graph.checkInService.toggleCheckIn(context, habit.id, habit.uuid, captureChange = true,
-                onLocalCheck = { observed.add(it) }) as CheckInResult.Success
+                onlyIfIncomplete = true, onLocalCheck = { observed.add(it) }) as CheckInResult.Success
             assertEquals(CheckFactChange.Kind.ADDED, added.checkChange?.kind)
             assertEquals(listOf(added.checkChange), observed)
             val first = requireNotNull(added.checkChange?.factId)
             val second = graph.habitRepository.logCompletion(context, habit.id, 1, expectedHabitUuid = habit.uuid)
             assertNotEquals(first, second)
+            val existing = graph.database.completionDao().getAllCompletionsOnce()
+            val queued = graph.database.syncOutboxDao().getAll()
+            try {
+                coordinator.checkIn(habit.id, true, captureChange = true, onlyIfIncomplete = true,
+                    onLocalCheck = { observed.add(it) }) { habit }
+                fail("An out-of-date add must not remove either original completion")
+            } catch (expected: CheckAlreadyRecorded) {
+                assertEquals("CHECK_ALREADY_RECORDED", expected.message)
+            }
+            assertEquals(listOf(added.checkChange), observed)
+            assertEquals(existing, graph.database.completionDao().getAllCompletionsOnce())
+            assertEquals(queued, graph.database.syncOutboxDao().getAll())
+            // A caller that actually requested a toggle can still undo today's latest completion.
             val undone = graph.checkInService.toggleCheckIn(context, habit.id, habit.uuid, captureChange = true,
                 onLocalCheck = { observed.add(it) }) as CheckInResult.Success
             assertTrue(undone.completed)
@@ -63,7 +77,6 @@ class CompanionCheckFactPhysicalTest {
 
             // A rendered "completed" button still names first, even after a later addition.
             val later = graph.habitRepository.logCompletion(context, habit.id, 1, expectedHabitUuid = habit.uuid)
-            val coordinator = HabitCompletionCoordinator(context, graph.checkInService, graph.habitRepository, graph.metricRepository)
             assertEquals(CheckFactChange(CheckFactChange.Kind.REMOVED, first), coordinator.undoCheck(habit, first, null))
             assertEquals(listOf(later), graph.database.completionDao().getAllCompletionsOnce().map { it.id })
             val pending = graph.database.syncOutboxDao().getAll()
