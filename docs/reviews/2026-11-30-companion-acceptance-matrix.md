@@ -44,6 +44,23 @@ git -C "$fixture_checkout" commit -m "Prepare isolated stale CHECK input tests"
 
 跨版本对照时，对两个普通应用分别使用同一份专项仪器。原生发现、实跑和清理按下节执行，类名改为 `com.dayforge.ui.StaleCheckButtonPhysicalTest`，不传 `dfFailureToastRun`。从 `companion-stale-check/<方法>/` 取完整目录，含 `journey.json`、原窗口输入、阶段截图和存储证据。旧版也按同一组正确行为断言，触发错误时保留失败。
 
+## 拖动中切号与计时静候
+
+在独立的 `e379f78a` 工作树应用[账户和计时验证补丁](../testing/companion-account-timer.patch)。补丁 SHA-256 为 `3067f501ae11d5950155b02c2ff4733a00da718fc2d3a6138944f12f88502bff`。应用后的 Android 树为 `66d082347ef68b75a0931fd81a11fe62bef56890`。只增加或调整仪器端观测。共两个完整类、四个方法，每项仍限 150 秒。按上限的 1.5 倍加 180 秒预留 18 分钟。构建和整批上限分别为 3,600、2,700 秒。
+
+```sh
+patch_file="$PWD/docs/testing/companion-account-timer.patch"
+git -C "$fixture_checkout" apply --check "$patch_file"
+git -C "$fixture_checkout" apply --index "$patch_file"
+git -C "$fixture_checkout" commit -m "Prepare isolated account and timer observations"
+(cd "$fixture_checkout" && DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-targeted \
+  com.dayforge.ui.CompanionAccountBoundaryPhysicalTest com.dayforge.ui.CompanionQuietTimerTest)
+```
+
+账户测试从原应用退出，用合成登录绑定进入另一账户，再回到原账户。保留 `companion-accounts` 下的窗口输入、语义树、图片、已确认搭配及位置。拖动跨越退出时要保留同一根手指，不能在新账户补一次按下。原手势和旧菜单都不能在 B 生效。测试同时核对原图、按压着色、B 的内置图和整屏残留。另两项分别在待核实问题和两个候选都已预览时切号。试搭用隔离选择器交付样包，解析、预览和旧动作检查仍走真实设置页面。
+
+计时测试在原图已有绘制回调上做等价委托。静候期间不截图、不主动请求绘制、不注入播报，记录倒计时变化、原角色局部绘制、语义和交给测试服务的应用事件。先后两个正对照必须观测到绘制与事件。原回调和监听器必须在结束时还原。保留 `companion-window` 下的 `quiet-timer.json` 和各阶段截图，分别核对真实暂停、继续及自动停止。全窗口绘制和真人听读另行判断。
+
 ## 保存结果待核实时的页面与系统提示
 
 在习惯首页和目标页分别检查原按钮、具名问题入口与应用发起的系统 Toast。完整或简洁档的原操作已经接纳时，当前来源只发表一份真实状态。已知原事务已经提交但应用未收到结果，用原记录及出箱核实事实，界面只能提示待核实。应用已收到本机回执、后续读取失败时，界面分别保留已保存或已撤销。写入前的明确拒绝、未接纳的忙碌点击和已离开的页面分别验证。
@@ -52,7 +69,7 @@ Toast 测量记录目标应用实际创建的文字和 Android 对同一实例�
 
 ### 用同一测试 APK 对照原版和修正版
 
-从交付仓库取得[失败提示专项补丁](../testing/companion-failure-toast.patch)。在独立的 `e510faed` 工作树应用并构建。补丁 SHA-256 为 `39d714d6d6e7a0fd6ff33a4a4c0b6555194ec03ea277e0819cf12ddc76abf8d5`，应用后的 Android 树应为 `c0f352e1184a65ef17da6aed79b15d22f5e965aa`。
+从交付仓库取得[失败提示专项补丁](../testing/companion-failure-toast.patch)。在独立的 `e379f78a` 工作树应用并构建。补丁 SHA-256 为 `39d714d6d6e7a0fd6ff33a4a4c0b6555194ec03ea277e0819cf12ddc76abf8d5`，应用后的 Android 树应为 `9e2579e1ff773c9e02b66350798d2b133006789c`。历史批次从 `e510faed` 应用同一补丁得到 `c0f352e1184a65ef17da6aed79b15d22f5e965aa`。
 
 ```sh
 patch_file="$PWD/docs/testing/companion-failure-toast.patch"
@@ -62,7 +79,7 @@ git -C "$fixture_checkout" commit -m "Prepare isolated companion failure feedbac
 (cd "$fixture_checkout" && DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 ./tools/verify android-build)
 ```
 
-分别将同一份签名测试 APK 与 `f81ef793`、`e510faed` 各自实际执行过的普通应用 APK 配对，核对应用来源、签名及实装摘要。普通批次有业务断言失败时，若原生执行、原 XML、实装匹配和清理都可复核，仍可取其实际运行过的应用用于独立对照，并保留该批原失败。旧版冻结应用为 `e81e06b2fb3b420115097beecc77c340fba161166a25db5b92c450943a01ebcc`。测试从每个目标应用按名称读取所需的字符串，保留该版本的资源名和 ID。 泛用错误提示使用该次真实异常的消息填充目标应用的格式参数，完整文字须与实际创建的 Toast 一致。来自原页面失败处理方法而未能识别的请求也须留下证据。 临时遮挡用例在相同的 7 秒内驱动 Compose 测试帧，同时核实原筛选菜单已消失、同一 Activity 的原窗口重新取得焦点。回焦后按原来源能否继续读取分两项核实。
+分别将同一份签名测试 APK 与 `f81ef793`、待验候选各自实际执行过的普通应用 APK 配对，核对应用来源、签名及实装摘要。普通批次有业务断言失败时，若原生执行、原 XML、实装匹配和清理都可复核，仍可取其实际运行过的应用用于独立对照，并保留该批原失败。旧版冻结应用为 `e81e06b2fb3b420115097beecc77c340fba161166a25db5b92c450943a01ebcc`。测试从每个目标应用按名称读取所需的字符串，保留该版本的资源名和 ID。 泛用错误提示使用该次真实异常的消息填充目标应用的格式参数，完整文字须与实际创建的 Toast 一致。来自原页面失败处理方法而未能识别的请求也须留下证据。 临时遮挡用例在相同的 7 秒内驱动 Compose 测试帧，同时核实原筛选菜单已消失、同一 Activity 的原窗口重新取得焦点。回焦后按原来源能否继续读取分两项核实。
 
 1. 另有一次已获准的读取尚未返回时，从“待处理”点击具名核实。若原详情拒读，必须看到明确的读取错误、重读按钮和返回重开的提示。返回原页，释放并发读取。若仍须重读，只能点页面上的读取重试。确认旧按钮和旧选择失效，再从新卡打开真实详情。
 2. 没有并发读取时，保留同一故障与筛选步骤。原数据库关闭并换库后，不再提供旧问题入口。再次调用旧动作不得导航。必须由用户重新点击新卡。
@@ -128,7 +145,7 @@ Mi 6 普通运行 `a69f3dfda41d4f929cc9fa0e7863e09c` 的两个协调器用例已
 
 实际卡片和确认框沿用原系统手指输入。弹出菜单的两个选择各只对一个实名的 Android 无障碍节点执行一次 `ACTION_CLICK`。点击前再次核对前台 Activity、应用 UID、父窗口 token、焦点、可见区域及节点是否唯一。记录系统是否接纳，并由下一实名窗口、真实事务及最后存储结果验证选中对象。之前用虚拟手指触碰弹出菜单的两次尝试，均在正确的菜单项位置收到系统拒绝，未执行业务选择。[前一次触摸方法](https://github.com/XiaTian-X/DayForge/blob/dc1a0cc0/docs/testing/companion-two-goal-window.patch)
 
-从交付工作树取得[修订后的双目标窗口补丁](../testing/companion-two-goal-window.patch)，SHA-256 为 `1571878b8ca990fbcc1fc0bd9cfe34f91a25f26587e4da947a304014aadd1b05`。在独立的 `0aaeaa67` 工作树应用后，Android 树应为 `906610173257a6b1c2e3faf9b4a380f9fd89084a`。使用项目锁定的 JDK 与 SDK，`ANDROID_SERIAL` 取已授权的 Mi 6。
+从交付工作树取得[修订后的双目标窗口补丁](../testing/companion-two-goal-window.patch)，SHA-256 为 `1571878b8ca990fbcc1fc0bd9cfe34f91a25f26587e4da947a304014aadd1b05`。在独立的 `e379f78a` 工作树应用后，Android 树应为 `8273eed94ae1a3610cb269891e7e3cfbf63a4475`。历史批次从 `0aaeaa67` 应用同一补丁，得到 `906610173257a6b1c2e3faf9b4a380f9fd89084a`。使用项目锁定的 JDK 与 SDK，`ANDROID_SERIAL` 取已授权的 Mi 6。
 
 ```sh
 patch_file="$PWD/docs/testing/companion-two-goal-window.patch"
@@ -395,6 +412,20 @@ Mi 6 的专项 run `1289e48cc94544f3ad85a1539588b9d0` 中，逐例 logcat 和 UT
 同一进程继续执行两条家庭打卡路径。实际填写的路径留下 2 条打卡事实，5 个请求均收到 ACK，另有 10 份原窗口输入回执。跳过填写的路径也留下 2 条打卡事实，3 个请求均收到 ACK，并记录了下一次输入与原 ACK 事务的重叠。两条路径共归档 19 张截图。原 UTP SHA-256 为 `fcdbbd955a49f12aec44ada585ed407335d553fe7bb20feca2ef001936599e3d`，30 份附加文件的摘要清单为 `c4b8d2e49d2d2f5699d0a42fb7e8b9c293825c7fa6a658550153a170b03ec81b`。真人对角色台词和读屏顺序的判断见本表的[真人试用记录](#mi-6-真人试用记录)。
 
 ## 正式三片的实际容量与专用配置
+
+### 防误撤销候选的同机发现与预算
+
+普通树和真实 Worker 树均冻结到 `e379f78a934cb6943f18cf70f0fc014fb8b46c36`。12 月 3 日 Mi 6 的独立发现 `6515054192694ceab2640ff76cc0b248` 共 6,074 项，比 `0aaeaa67` 多 22 项。发现只核对身份。正式入口仍会重新构建、发现并核对实际运行。三项真实 Worker 在专用进程连续执行，普通三片合计 6,071 项。
+
+| 普通片 | 实际发现的普通项 | 本候选同包实测计价 | 其余历史计价 | 含余量估算 | 已批准上限 | 剩余 |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 2,051 | 78 | 1,973 | 50,921 秒 | 855 分钟 | 379 秒 |
+| 1 | 1,963 | 66 | 1,897 | 52,512 秒 | 885 分钟 | 588 秒 |
+| 2 | 2,057 | 69 | 1,988 | 46,535 秒 | 785 分钟 | 565 秒 |
+
+用同一对普通 APK 的三个完整类批次更新 213 项，保留实质失败的时间下界及没有可靠时长时的预约。每片各自求和乘 1.5 加 180 秒，再向上取整。已批准的片额仍足够。整次会话另留 195 分钟，宿主上限共 45 小时 20 分钟。各项 150 秒、业务断言、清理保护及性能参考线均保持原值。身份清单 SHA-256 为 `1c304888fe4b8ed44a48599e110f530734eba636669283bee651d1a075527f58`，计划为 `9f737c0d2831f7df8b7c67af1e8d51f53fb2002d8576e1bf45056ad22eae6b83`。
+
+### 先前各版的容量依据
 
 **12 月 3 日修订候选的整片预留。** 第 0、1、2 片分别为 855、885、785 分钟。依据是 `dfd3fccf` 和 `f81ef793` 在 Mi 6 上按方法归档的原始 XML、同机已通过的定向样本和既有长用例预约。数据库清理保护处的快速失败和断连后的未报告项都没有给出该方法完整业务的时长。仅凭最近一次正常完成及原预约，预计为 745、848、781 分钟。另有 41 项缺少正常完成时长，实际失败前已花的时间超过旧预约。只修正这 41 项并沿用原余量口径，三片为 842、879、781 分钟。进一步保留各方法最近一次实际执行业务的失败耗时下界后，为 854、885、781 分钟。最终普通/Worker 配置必须重新在 Mi 6 发现、分配并核对身份，届时以实际方法和原时限重算。下表为早期候选建立原预留时使用的样本。
 
