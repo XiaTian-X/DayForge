@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.dayforge.data.model.CheckFactChange
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.domain.service.CommittedActionRefreshFailed
 import com.dayforge.domain.service.CountActionGate
@@ -26,9 +27,19 @@ internal enum class CompanionPhase(val pose: String) {
     WRITING("writing"), SAVED("celebrate"), COUNT_SAVED("count_mark"), UNDONE("idle"),
     NO_CHANGE("idle"), NOT_RECORDED("concerned"), UNKNOWN("concerned"), REFRESH_FAILED("concerned"), UNDO_REFRESH_FAILED("concerned"),
     FOCUS("timer_focus"), PAUSED("timer_pause"), ABANDONED("idle"),
-    COUNT_ADD_READING("writing"), COUNT_UNDO_READING("idle");
+    REMOVING("writing"), CHECK_ADD_READING("writing"), CHECK_UNDO_READING("idle"), CHECK_UNCHANGED_READING("idle"),
+    UNCHANGED_REFRESH_FAILED("concerned"), COUNT_ADD_READING("writing"), COUNT_UNDO_READING("idle");
 
+    val readingCheck get() = this == CHECK_ADD_READING || this == CHECK_UNDO_READING || this == CHECK_UNCHANGED_READING
+    val pending get() = this == WRITING || this == REMOVING || readingCount || readingCheck
+    val refreshFailed get() = this == REFRESH_FAILED || this == UNDO_REFRESH_FAILED || this == UNCHANGED_REFRESH_FAILED
     val readingCount get() = this == COUNT_ADD_READING || this == COUNT_UNDO_READING
+}
+
+internal val CheckFactChange.refreshFailure get() = when (kind) {
+    CheckFactChange.Kind.ADDED -> CompanionPhase.REFRESH_FAILED
+    CheckFactChange.Kind.REMOVED -> CompanionPhase.UNDO_REFRESH_FAILED
+    CheckFactChange.Kind.NO_CHANGE -> CompanionPhase.UNCHANGED_REFRESH_FAILED
 }
 
 internal val LocalCompanionInput = compositionLocalOf<CompanionVisit?> { null }
@@ -82,7 +93,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         private set
     val problems = mutableStateListOf<CompanionAttempt>()
     private val seen = mutableSetOf<String>()
-    private val pendingCounts = mutableStateMapOf<String, CompanionAttempt>()
+    private val pendingCards = mutableStateMapOf<String, CompanionAttempt>()
     var timerPose by mutableStateOf<String?>(null)
         internal set
     private var generation = 0L
@@ -99,12 +110,13 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
     fun ownsEditor(): Boolean = enabled && belongsHere()
 
     fun accepts(attempt: CompanionAttempt): Boolean =
-        enabled && attempt.generation == generation && live() && attempt.selection.publication.isCurrentInMemory()
+        enabled && attempt.generation == generation && live() && attempt.sourceCurrent()
 
     fun admitted(attempt: CompanionAttempt) {
         if (!accepts(attempt)) return
+        if (attempt.activity == CompanionActivity.COUNT || attempt.activity == CompanionActivity.CHECK)
+            pendingCards[attempt.selection.uuid] = attempt
         if (attempt.activity == CompanionActivity.COUNT) {
-            pendingCounts[attempt.selection.uuid] = attempt
             val group = countGroup?.takeIf { it.uuid == attempt.selection.uuid && it.round == attempt.round &&
                 !it.announced && (it.pending > 0 || it.remainingQuietMillis() > 0) }
                 ?: CompanionCountGroup(attempt.selection.uuid, attempt.round, clock)
@@ -117,7 +129,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
     }
 
     fun ownsSource(attempt: CompanionAttempt): Boolean =
-        enabled && belongsHere() && attempt.selection.publication.isCurrentInMemory()
+        enabled && belongsHere() && attempt.sourceCurrent()
 
     fun retainsProblems(attempt: CompanionAttempt): Boolean = ownsSource(attempt) && handlesProblems()
 
@@ -126,15 +138,18 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
     fun firstResult(key: String): Boolean = seen.add(key)
 
     fun cardStatus(habitUuid: String): CompanionAttempt? =
-        pendingCounts[habitUuid]?.takeIf { (it.phase == CompanionPhase.WRITING || it.phase.readingCount) && it.visible() }
+        pendingCards[habitUuid]?.takeIf { it.phase.pending && it.visible() }
             ?: current?.takeIf { it.selection.uuid == habitUuid && it.visible() }
 
-    fun canShowLocalCount(attempt: CompanionAttempt, commandId: String): Boolean =
-        pendingCounts[attempt.selection.uuid] === attempt && "count/$commandId" !in seen &&
-            pendingCounts.values.none { it.localCommandId == commandId }
+    fun canShowLocalCheck(attempt: CompanionAttempt, change: CheckFactChange): Boolean =
+        pendingCards[attempt.selection.uuid] === attempt && attempt.checkKey(change)?.let { it in seen } != true
 
-    fun finishCount(attempt: CompanionAttempt) {
-        if (pendingCounts[attempt.selection.uuid] === attempt) pendingCounts.remove(attempt.selection.uuid)
+    fun canShowLocalCount(attempt: CompanionAttempt, commandId: String): Boolean =
+        pendingCards[attempt.selection.uuid] === attempt && "count/$commandId" !in seen &&
+            pendingCards.values.none { it.localCommandId == commandId }
+
+    fun finishCard(attempt: CompanionAttempt) {
+        if (pendingCards[attempt.selection.uuid] === attempt) pendingCards.remove(attempt.selection.uuid)
     }
 
     fun endGroup(attempt: CompanionAttempt) {
@@ -171,6 +186,17 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         progressRead = retry()?.let { attempt to it }
     }
 
+    fun discardExpiredChecks() {
+        fun expired(item: CompanionAttempt) = item.activity == CompanionActivity.CHECK && !item.sourceCurrent()
+        progressRead?.takeIf { expired(it.first) }?.let {
+            it.second.close()
+            progressRead = null
+        }
+        current?.takeIf(::expired)?.let(::dismiss)
+        pendingCards.values.filter(::expired).forEach(::finishCard)
+        problems.removeAll(::expired)
+    }
+
     fun progressObserved(generation: Long, row: DatabaseObjectSelection?) {
         val (attempt, request) = progressRead ?: return
         if (row == null || !mayDraw() || !canInspect(attempt)) return
@@ -187,7 +213,7 @@ internal class CompanionVisit(private val clock: () -> Long = SystemClock::uptim
         generation++
         current = null
         seen.clear()
-        pendingCounts.clear()
+        pendingCards.clear()
         countGroup = null
     }
 
@@ -273,8 +299,36 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         private set
     private var localSourceCurrent: (() -> Boolean)? = null
     private var conflictingReceipt = false
+    private var checkSource: (() -> Boolean)? = null
 
-    internal fun visible(): Boolean = visit.accepts(this) && (!phase.readingCount || localSourceCurrent?.invoke() == true)
+    internal fun bindCheck(current: () -> Boolean) {
+        check(!admitted && checkSource == null)
+        checkSource = current
+    }
+
+    internal fun sourceCurrent() = selection.publication.isCurrentInMemory() && checkSource?.invoke() != false
+
+    internal fun visible(): Boolean = visit.accepts(this) &&
+        (!phase.readingCount || localSourceCurrent?.invoke() == true)
+
+    internal fun removing() {
+        if (admitted && !finished && activity == CompanionActivity.CHECK && visit.accepts(this)) phase = CompanionPhase.REMOVING
+    }
+
+    /** The original write has returned. Progress, celebrations and deduplication still belong
+     * to the final projection. A late result must never replace another habit's current turn. */
+    @androidx.annotation.MainThread
+    internal fun localCheck(change: CheckFactChange) {
+        if (!admitted || finished || activity != CompanionActivity.CHECK || phase != CompanionPhase.WRITING ||
+            !visit.canShowLocalCheck(this, change) || !visit.accepts(this)) return
+        selection.publication.publish {
+            phase = when (change.kind) {
+                CheckFactChange.Kind.ADDED -> CompanionPhase.CHECK_ADD_READING
+                CheckFactChange.Kind.REMOVED -> CompanionPhase.CHECK_UNDO_READING
+                CheckFactChange.Kind.NO_CHANGE -> CompanionPhase.CHECK_UNCHANGED_READING
+            }
+        }
+    }
 
     /** The screen's original Main coroutine resumes here after the repository call. No frame wait or queued callback. */
     @androidx.annotation.MainThread
@@ -306,7 +360,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         if (localCommandId != null && localCommandId != result.commandId) {
             // A failure from delivering the other model cannot qualify the original command.
             conflictingReceipt = true
-            visit.finishCount(this)
+            visit.finishCard(this)
             visit.endGroup(this)
             visit.dismiss(this)
             return
@@ -314,7 +368,7 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         conflictingReceipt = false
         if (!visit.firstResult("count/${result.commandId}")) {
             if (phase == CompanionPhase.WRITING || phase.readingCount) {
-                visit.finishCount(this)
+                visit.finishCard(this)
                 visit.dismiss(this)
             }
             return
@@ -348,6 +402,8 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         remainingDays = (target - snapshot.targetProgress).takeIf { snapshot.targetProgress >= 0 && target > 0 && it > 0 }
     }
 
+    internal fun checkKey(change: CheckFactChange) = change.factId?.let { "check/${selection.uuid}/${change.kind}/$it" }
+
     internal fun check(outcome: com.dayforge.domain.service.HabitCompletionOutcome) {
         if (outcome.rejectedBeforeWrite) {
             rejectBeforeWrite()
@@ -355,12 +411,12 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         }
         val change = outcome.checkChange ?: return
         val phase = when (change.kind) {
-            com.dayforge.data.model.CheckFactChange.Kind.ADDED -> CompanionPhase.SAVED
-            com.dayforge.data.model.CheckFactChange.Kind.REMOVED -> CompanionPhase.UNDONE
-            com.dayforge.data.model.CheckFactChange.Kind.NO_CHANGE -> CompanionPhase.NO_CHANGE
+            CheckFactChange.Kind.ADDED -> CompanionPhase.SAVED
+            CheckFactChange.Kind.REMOVED -> CompanionPhase.UNDONE
+            CheckFactChange.Kind.NO_CHANGE -> CompanionPhase.NO_CHANGE
         }
-        confirmedAddition = change.kind == com.dayforge.data.model.CheckFactChange.Kind.ADDED && change.factId != null
-        result(phase, change.factId?.let { "check/${selection.uuid}/${change.kind}/$it" }, outcome.goalProgress)
+        confirmedAddition = change.kind == CheckFactChange.Kind.ADDED && change.factId != null
+        result(phase, checkKey(change), outcome.goalProgress)
         progress(outcome.followUp)
         val claim = outcome.followUp?.claim
         if (change.reachedFirstWeek && visit.current === this && visit.accepts(this) && phase == CompanionPhase.SAVED &&
@@ -375,6 +431,11 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
 
     internal fun failurePhase(error: Exception): CompanionPhase = when {
         conflictingReceipt -> CompanionPhase.UNKNOWN
+        activity == CompanionActivity.CHECK && error is CommittedActionRefreshFailed && error.checkChange != null ->
+            error.checkChange.refreshFailure
+        phase == CompanionPhase.CHECK_UNCHANGED_READING -> CompanionPhase.UNCHANGED_REFRESH_FAILED
+        phase == CompanionPhase.CHECK_UNDO_READING -> CompanionPhase.UNDO_REFRESH_FAILED
+        phase == CompanionPhase.CHECK_ADD_READING -> CompanionPhase.REFRESH_FAILED
         phase == CompanionPhase.COUNT_UNDO_READING || phase == CompanionPhase.UNDONE -> CompanionPhase.UNDO_REFRESH_FAILED
         phase == CompanionPhase.NO_CHANGE -> CompanionPhase.NO_CHANGE
         phase == CompanionPhase.COUNT_ADD_READING || phase == CompanionPhase.COUNT_SAVED ||
@@ -382,7 +443,8 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         else -> CompanionPhase.UNKNOWN
     }
 
-    internal fun failed(error: Exception): Boolean = retainFailure(failurePhase(error))
+    internal fun failed(error: Exception, check: CheckFactChange? = null): Boolean =
+        retainFailure(check?.refreshFailure ?: failurePhase(error))
 
     internal fun rejectBeforeWrite(): Boolean = retainFailure(CompanionPhase.NOT_RECORDED)
 
@@ -398,13 +460,13 @@ class CompanionAttempt internal constructor(private val visit: CompanionVisit, i
         if (finished) return
         finished = true
         group?.let { it.pending-- }
-        if (activity == CompanionActivity.COUNT) visit.finishCount(this)
+        visit.finishCard(this)
         localSourceCurrent = null
         localCommandId = null
-        if (phase == CompanionPhase.WRITING || phase.readingCount) visit.dismiss(this)
+        if (phase.pending) visit.dismiss(this)
     }
 
-    internal val canRefresh get() = phase in setOf(CompanionPhase.REFRESH_FAILED, CompanionPhase.UNDO_REFRESH_FAILED, CompanionPhase.NOT_RECORDED) && refreshSource != null
+    internal val canRefresh get() = (phase.refreshFailed || phase == CompanionPhase.NOT_RECORDED) && refreshSource != null
     internal fun refresh() { if (canRefresh && refreshSource != null) visit.refresh(this, refreshSource) }
     internal fun inspect() { if (visit.canInspect(this)) inspectSource() }
 }

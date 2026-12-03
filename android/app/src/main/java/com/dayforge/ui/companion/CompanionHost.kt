@@ -212,7 +212,8 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
     }
     val summary = attempt?.summary ?: 0
     LaunchedEffect(attempt, phase, summary, attempt?.weekShown, attempt?.receiptPlace == CompanionReceiptPlace.HEADER) {
-        if (attempt != null && phase?.readingCount != true && phase !in setOf(CompanionPhase.WRITING, CompanionPhase.UNKNOWN, CompanionPhase.REFRESH_FAILED, CompanionPhase.UNDO_REFRESH_FAILED, CompanionPhase.NOT_RECORDED)) {
+        if (attempt != null && phase?.pending == false && !phase.refreshFailed &&
+            phase != CompanionPhase.UNKNOWN && phase != CompanionPhase.NOT_RECORDED) {
             if (phase == CompanionPhase.COUNT_SAVED && summary == 0) return@LaunchedEffect
             val readingTime = if (attempt.targetProgress != null || attempt.weekShown == true || summary > 1) 5000L else 4000L
             val duration = accessibility?.calculateRecommendedTimeoutMillis(readingTime, containsText = true) ?: readingTime
@@ -316,7 +317,7 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
             CompanionArt(pose, state.appearance, 64.dp, artModifier)
         }
         if (!moving && !places.isDragging && attempt != null && !offCardSave && (phase != CompanionPhase.COUNT_SAVED || summary > 0) &&
-            (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase == CompanionPhase.REFRESH_FAILED || phase == CompanionPhase.UNDO_REFRESH_FAILED)) {
+            (full || summary > 1 || phase == CompanionPhase.UNKNOWN || phase?.refreshFailed == true)) {
             val fact = factText(attempt)
             val stage = when (phase) {
                 CompanionPhase.WRITING -> if (longWrite) "writing" else "received"
@@ -394,12 +395,15 @@ internal fun factText(attempt: CompanionAttempt): String {
     if (attempt.phase == CompanionPhase.SAVED && attempt.activity == CompanionActivity.METRIC)
         return stringResource(R.string.companion_metric_recorded)
     return stringResource(when (attempt.phase) {
-    CompanionPhase.COUNT_ADD_READING -> R.string.companion_count_saved_reading
-    CompanionPhase.COUNT_UNDO_READING -> R.string.companion_count_undone_reading
+    CompanionPhase.REMOVING -> R.string.companion_removing
+    CompanionPhase.CHECK_UNCHANGED_READING -> R.string.companion_unchanged_reading
+    CompanionPhase.UNCHANGED_REFRESH_FAILED -> R.string.companion_unchanged_refresh
+    CompanionPhase.CHECK_ADD_READING, CompanionPhase.COUNT_ADD_READING -> R.string.companion_count_saved_reading
+    CompanionPhase.CHECK_UNDO_READING, CompanionPhase.COUNT_UNDO_READING -> R.string.companion_count_undone_reading
     CompanionPhase.WRITING -> R.string.companion_recording
     CompanionPhase.SAVED, CompanionPhase.COUNT_SAVED -> R.string.companion_confirmed
     CompanionPhase.UNDONE -> R.string.companion_removed
-    CompanionPhase.NO_CHANGE -> R.string.companion_no_change
+    CompanionPhase.NO_CHANGE -> if (attempt.activity == CompanionActivity.CHECK) R.string.companion_unchanged else R.string.companion_no_change
     CompanionPhase.NOT_RECORDED -> R.string.companion_not_recorded
     CompanionPhase.UNKNOWN -> R.string.companion_verify
     CompanionPhase.REFRESH_FAILED -> R.string.companion_refresh
@@ -428,10 +432,14 @@ internal fun CompanionCardStatus(uuid: String, titleClipped: Boolean = false) {
     val fact = if (current.activity == CompanionActivity.COUNT && remaining != null) progressText.removePrefix(" · ")
         else factText(current) + progressText
     val named = "${current.name} · $fact"
-    val source = if (current.phase.readingCount) Modifier.testTag("companion-count-local-$uuid") else Modifier
+    val source = when {
+        current.phase.readingCount -> Modifier.testTag("companion-count-local-$uuid")
+        current.phase.readingCheck -> Modifier.testTag("companion-check-local-$uuid")
+        else -> Modifier
+    }
     // Both cards can be in flight at once. Keep the existing status line at its required
     // wrapped height from admission through progress reading, without moving the next button.
-    val slot = if (current.activity == CompanionActivity.COUNT && (current.phase == CompanionPhase.WRITING || current.phase.readingCount)) {
+    val slot = if ((current.activity == CompanionActivity.COUNT || current.activity == CompanionActivity.CHECK) && current.phase.pending) {
         val add = stringResource(R.string.companion_count_saved_reading)
         val undo = stringResource(R.string.companion_count_undone_reading)
         val prefix = if (titleClipped) "${current.name} · " else ""

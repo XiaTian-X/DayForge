@@ -40,14 +40,19 @@ class CompanionCheckFactPhysicalTest {
         } }
         val selection = epochs.habitSelection(habit.id)
         epochs.host.withSourceGraph(selection.publication) { graph ->
-            val added = graph.checkInService.toggleCheckIn(context, habit.id, habit.uuid, captureChange = true) as CheckInResult.Success
+            val observed = mutableListOf<CheckFactChange>()
+            val added = graph.checkInService.toggleCheckIn(context, habit.id, habit.uuid, captureChange = true,
+                onLocalCheck = { observed.add(it) }) as CheckInResult.Success
             assertEquals(CheckFactChange.Kind.ADDED, added.checkChange?.kind)
+            assertEquals(listOf(added.checkChange), observed)
             val first = requireNotNull(added.checkChange?.factId)
             val second = graph.habitRepository.logCompletion(context, habit.id, 1, expectedHabitUuid = habit.uuid)
             assertNotEquals(first, second)
-            val undone = graph.checkInService.toggleCheckIn(context, habit.id, habit.uuid, captureChange = true) as CheckInResult.Success
+            val undone = graph.checkInService.toggleCheckIn(context, habit.id, habit.uuid, captureChange = true,
+                onLocalCheck = { observed.add(it) }) as CheckInResult.Success
             assertTrue(undone.completed)
             assertEquals(CheckFactChange(CheckFactChange.Kind.REMOVED, second), undone.checkChange)
+            assertEquals(listOf(added.checkChange, undone.checkChange), observed)
             assertNotNull(graph.database.completionDao().getCompletionById(first))
             assertNull(graph.database.completionDao().getCompletionById(second))
             val before = graph.database.syncOutboxDao().getAll()
@@ -55,6 +60,16 @@ class CompanionCheckFactPhysicalTest {
             assertEquals(CheckFactChange(CheckFactChange.Kind.NO_CHANGE, null), gone)
             assertEquals(before, graph.database.syncOutboxDao().getAll())
             assertEquals(listOf(first), graph.database.completionDao().getAllCompletionsOnce().map { it.id })
+
+            // A rendered "completed" button still names first, even after a later addition.
+            val later = graph.habitRepository.logCompletion(context, habit.id, 1, expectedHabitUuid = habit.uuid)
+            val coordinator = HabitCompletionCoordinator(context, graph.checkInService, graph.habitRepository, graph.metricRepository)
+            assertEquals(CheckFactChange(CheckFactChange.Kind.REMOVED, first), coordinator.undoCheck(habit, first, null))
+            assertEquals(listOf(later), graph.database.completionDao().getAllCompletionsOnce().map { it.id })
+            val pending = graph.database.syncOutboxDao().getAll()
+            assertEquals(CheckFactChange(CheckFactChange.Kind.NO_CHANGE, null), coordinator.undoCheck(habit, first, null))
+            assertEquals(pending, graph.database.syncOutboxDao().getAll())
+            assertEquals(listOf(later), graph.database.completionDao().getAllCompletionsOnce().map { it.id })
         }
     }
 }

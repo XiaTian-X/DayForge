@@ -14,10 +14,10 @@ import com.dayforge.ui.screens.nested.ChildHabitWithStats
 /** The source of an explicit progress read. Nothing here authorizes a business action. */
 internal class ProgressReadSource private constructor(
     val selection: DatabaseObjectSelection,
-    private val identity: Identity
+    val identity: Identity
 ) {
-    private data class Identity(
-        val type: HabitType, val legacy: Boolean, val session: LocalDataSession?,
+    data class Identity(
+        val uuid: String, val type: HabitType, val legacy: Boolean, val session: LocalDataSession?,
         val device: String?, val round: ChallengeRoundHead?
     )
 
@@ -33,15 +33,15 @@ internal class ProgressReadSource private constructor(
             return identityOf(habit, count, check)?.let { ProgressReadSource(selection, it) }
         }
 
-        private fun identityOf(habit: HabitEntity, count: CountActionIdentity?, check: CheckActionIdentity?): Identity? {
+        fun identityOf(habit: HabitEntity, count: CountActionIdentity?, check: CheckActionIdentity?): Identity? {
             if (habit.completionPolicy == "one_and_done" || habit.isLegacyTemporaryTask()) return null
             val legacy = habit.appearance == null
             return when (habit.habitType) {
                 HabitType.COUNTING -> count?.takeIf { it.habitId == habit.id && it.habitUuid == habit.uuid }
-                    ?.let { Identity(habit.habitType, legacy, it.session, it.deviceId, it.roundHead) }
-                HabitType.CHECK_IN -> if (legacy && check == null) Identity(habit.habitType, true, null, null, null)
+                    ?.let { Identity(habit.uuid, habit.habitType, legacy, it.session, it.deviceId, it.roundHead) }
+                HabitType.CHECK_IN -> if (legacy && check == null) Identity(habit.uuid, habit.habitType, true, null, null, null)
                     else check?.takeIf { it.habitId == habit.id && it.habitUuid == habit.uuid }
-                        ?.let { Identity(habit.habitType, legacy, it.session, it.deviceId, it.roundHead) }
+                        ?.let { Identity(habit.uuid, habit.habitType, legacy, it.session, it.deviceId, it.roundHead) }
                 else -> null
             }
         }

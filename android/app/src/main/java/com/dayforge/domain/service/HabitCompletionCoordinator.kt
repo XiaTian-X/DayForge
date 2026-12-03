@@ -2,11 +2,13 @@ package com.dayforge.domain.service
 
 import android.content.Context
 import com.dayforge.data.local.entity.HabitEntity
+import com.dayforge.data.model.CheckFactChange
 import com.dayforge.data.model.CheckInResult
 import com.dayforge.data.model.FailMode
 import com.dayforge.data.model.HabitType
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.repository.MetricRepository
+import com.dayforge.domain.model.CheckActionIdentity
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 
@@ -32,9 +34,10 @@ class HabitCompletionCoordinator private constructor(
         habitId: Long,
         finalizeTemporaryTasks: Boolean,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
-        checkIdentity: com.dayforge.domain.model.CheckActionIdentity? = null,
+        checkIdentity: CheckActionIdentity? = null,
         captureChange: Boolean = false,
         reportWriteRefusal: Boolean = false,
+        onLocalCheck: ((CheckFactChange) -> Unit)? = null,
         displayedHabit: () -> HabitEntity?
     ): HabitCompletionOutcome {
         val displayed = displayedHabit() ?: return if (captureChange || reportWriteRefusal) HabitCompletionOutcome(rejectedBeforeWrite = true) else HabitCompletionOutcome.NONE
@@ -43,14 +46,15 @@ class HabitCompletionCoordinator private constructor(
             checkInService.toggleCheckIn(context, habitId, displayed.uuid, oneTimeAuthority)
         else if (displayed.appearance != null && displayed.completionPolicy == "recurring") {
             requireNotNull(checkIdentity) { "CHECK_ACTION_REQUIRED" }
-            checkInService.toggleCheckIn(context, habitId, displayed.uuid, identity = checkIdentity, captureChange = captureChange)
+            checkInService.toggleCheckIn(context, habitId, displayed.uuid, identity = checkIdentity,
+                captureChange = captureChange, onLocalCheck = onLocalCheck)
         }
-        else checkInService.toggleCheckIn(context, habitId, captureChange = captureChange)
+        else checkInService.toggleCheckIn(context, habitId, captureChange = captureChange, onLocalCheck = onLocalCheck)
         if ((captureChange || reportWriteRefusal) && result is CheckInResult.Error && result.rejectedBeforeWrite) {
             return HabitCompletionOutcome(rejectedBeforeWrite = true)
         }
         val success = result as? CheckInResult.Success ?: return HabitCompletionOutcome.NONE
-        return afterCommittedAction {
+        return afterCommittedAction(success.checkChange) {
         val habit = success.followUp?.habit ?: displayed
         if (habit.appearance != null && habit.completionPolicy == "recurring")
             requireNotNull(success.followUp) { "COMPLETION_FOLLOW_UP_REQUIRED" }
@@ -66,8 +70,11 @@ class HabitCompletionCoordinator private constructor(
             temporaryTaskHasPromptMetrics == false
 
         val goalProgress = success.progress.takeIf { success.goalReached && !isTemporaryTask }
+        // Another entry can still qualify the day after an undo. Its existence does not
+        // authorize a new invitation from this button.
+        val canPrompt = success.checkChange?.let { it.kind == CheckFactChange.Kind.ADDED } ?: true
         val promptHabit = habit.takeIf {
-            (success.followUp?.completed ?: success.completed) &&
+            canPrompt && (success.followUp?.completed ?: success.completed) &&
                 (!isTemporaryTask || temporaryTaskHasPromptMetrics ?: hasPromptMetrics(habitId))
         }
 
@@ -84,9 +91,25 @@ class HabitCompletionCoordinator private constructor(
         identity: com.dayforge.domain.model.CountActionIdentity? = null): com.dayforge.data.repository.CountCommandReceipt? =
         habitRepository.logCompletionWithReceipt(context, habitId, value, countIdentity = identity).command
 
+    /** The completed control selected this exact row. A disappearing target is a no-op,
+     * even if another completion has since become today's latest one. */
+    internal suspend fun undoCheck(habit: HabitEntity, completionId: Long, identity: CheckActionIdentity?): CheckFactChange {
+        require(habit.habitType == HabitType.CHECK_IN && !habit.isLegacyTemporaryTask()) { "CHECK_ACTION_EXPIRED" }
+        if (habit.appearance != null) {
+            require(habit.completionPolicy == "recurring") { "CHECK_ACTION_EXPIRED" }
+            requireNotNull(identity) { "CHECK_ACTION_REQUIRED" }
+            require(identity.habitId == habit.id && identity.habitUuid == habit.uuid) { "CHECK_ACTION_EXPIRED" }
+        } else {
+            require((habit.completionPolicy == null || habit.completionPolicy == "recurring") && identity == null) {
+                "CHECK_ACTION_EXPIRED"
+            }
+        }
+        return habitRepository.applyCheckChange(context, habit, null, identity, completionId)
+    }
+
     suspend fun undoCompletion(completionId: Long, oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
         identity: com.dayforge.domain.model.CountActionIdentity? = null,
-        checkIdentity: com.dayforge.domain.model.CheckActionIdentity? = null): com.dayforge.data.repository.CountCommandReceipt? =
+        checkIdentity: CheckActionIdentity? = null): com.dayforge.data.repository.CountCommandReceipt? =
         habitRepository.undoCompletionWithReceipt(context, completionId, oneTimeAuthority, countIdentity = identity, checkIdentity = checkIdentity).command
 
     internal suspend fun acknowledgeCountResultDelivery(receipt: com.dayforge.data.repository.CountCommandReceipt) =
@@ -147,7 +170,7 @@ data class HabitCompletionOutcome(
     val shouldDeleteTemporaryTask: Boolean = false,
     val followUp: com.dayforge.data.repository.WidgetFactSnapshot? = null,
     val command: com.dayforge.data.repository.CountCommandReceipt? = null,
-    val checkChange: com.dayforge.data.model.CheckFactChange? = null,
+    val checkChange: CheckFactChange? = null,
     val rejectedBeforeWrite: Boolean = false
 ) {
     companion object {

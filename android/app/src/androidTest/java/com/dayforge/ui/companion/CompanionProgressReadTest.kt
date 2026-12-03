@@ -6,6 +6,9 @@ import com.dayforge.data.local.DatabaseEpochPublication
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.data.local.LocalDataSession
 import com.dayforge.data.local.entity.HabitEntity
+import com.dayforge.R
+import com.dayforge.data.model.CheckFactChange
+import com.dayforge.domain.service.HabitCompletionOutcome
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.ChallengeRoundHead
@@ -182,6 +185,150 @@ class CompanionProgressReadTest {
         restored.admit(); epoch++
         restored.failed(context, bad, fallback::add)
         assertEquals(emitted, fallback)
+    }
+
+    @Test fun originalCheckReportsItsDirectionBeforeProgressWithoutStealingAnotherCardsTurn() {
+        val first = requireNotNull(visit.request(selection, habit.name, CompanionActivity.CHECK) {})
+        var sameRound = true
+        first.bindCheck { sameRound }
+        first.admitted()
+        val other = DatabaseObjectSelection.habit(11, "other", publication())
+        val second = requireNotNull(visit.request(other, "Other", CompanionActivity.CHECK) {})
+        second.admitted()
+        val added = CheckFactChange(CheckFactChange.Kind.ADDED, 31)
+        first.localCheck(added)
+        assertSame(second, visit.current)
+        assertSame(second, visit.cardStatus(other.uuid))
+        assertSame(first, visit.cardStatus(habit.uuid))
+        assertEquals(CompanionPhase.CHECK_ADD_READING, first.phase)
+        assertFalse(first.hasSavedReceipt)
+        assertNull(first.weekCandidate)
+        assertNull(first.remainingDays)
+        assertNull(first.targetProgress)
+        sameRound = false
+        assertNull(visit.cardStatus(habit.uuid))
+        first.finish()
+        assertSame(second, visit.current)
+        assertNull(visit.cardStatus(habit.uuid))
+
+        second.localCheck(added)
+        second.check(HabitCompletionOutcome(goalProgress = 7, checkChange = added))
+        second.finish()
+        assertSame(second, visit.current)
+        assertEquals(CompanionPhase.SAVED, second.phase)
+        assertEquals(7, second.targetProgress)
+        assertTrue(second.hasSavedReceipt)
+        val duplicate = requireNotNull(visit.request(other, "Other", CompanionActivity.CHECK) {})
+        duplicate.admitted()
+        duplicate.localCheck(added)
+        assertEquals(CompanionPhase.WRITING, duplicate.phase)
+        duplicate.check(HabitCompletionOutcome(checkChange = added))
+        duplicate.finish()
+        assertNull(visit.current)
+        assertNull(visit.cardStatus(other.uuid))
+    }
+
+    @Test fun checkReadFailuresKeepTheReturnedFactAcrossFocusLossAndInPlainFeedback() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val page = CompletionFeedbackPage { pageCurrent }
+        val error = IllegalStateException("progress unavailable")
+        val changes = listOf(
+            CheckFactChange(CheckFactChange.Kind.ADDED, 7),
+            CheckFactChange(CheckFactChange.Kind.REMOVED, 7),
+            CheckFactChange(CheckFactChange.Kind.NO_CHANGE, null)
+        )
+        val reading = listOf(CompanionPhase.CHECK_ADD_READING, CompanionPhase.CHECK_UNDO_READING,
+            CompanionPhase.CHECK_UNCHANGED_READING)
+        val failed = listOf(CompanionPhase.REFRESH_FAILED, CompanionPhase.UNDO_REFRESH_FAILED,
+            CompanionPhase.UNCHANGED_REFRESH_FAILED)
+        val words = listOf(R.string.record_saved_refresh_failed, R.string.companion_undo_refresh, R.string.companion_unchanged_refresh)
+        changes.forEachIndexed { i, change ->
+            val item = requireNotNull(visit.request(selection, habit.name, CompanionActivity.CHECK,
+                refresh = { retries++; null }) {})
+            val original = CompletionFailureFeedback(page, selection.publication, item)
+            original.admit()
+            original.checkReturned(change)
+            assertEquals(reading[i], item.phase)
+            assertFalse(item.hasSavedReceipt)
+            visit.obscure()
+            original.failed(context, error) { fail("Duplicate notice: $it") }
+            item.finish()
+            assertEquals(failed[i], item.phase)
+            assertTrue(visit.canInspect(item))
+            assertTrue(item.canRefresh)
+            assertNull(visit.current)
+            item.refresh()
+            assertEquals(i + 1, retries)
+
+            val plain = CompletionFailureFeedback(page, selection.publication, null)
+            val messages = mutableListOf<String>()
+            plain.admit()
+            plain.failed(context, CommittedActionRefreshFailed(error, change), messages::add)
+            plain.checkReturned(change)
+            plain.failed(context, error, messages::add)
+            pageCurrent = false
+            plain.failed(context, error, messages::add)
+            pageCurrent = true
+            assertEquals(List(2) { context.getString(words[i]) }, messages)
+        }
+    }
+
+    @Test fun filteringKeepsTheOriginalIssueButAnObservedNewRoundRetiresItPermanently() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        var row: CheckActionIdentity? = check
+        var opens = 0
+        val attempt = requireNotNull(visit.request(selection, habit.name, CompanionActivity.CHECK, head.roundUuid,
+            refresh = { requireNotNull(monitor.retryProgress(owner, source)).also { requested = it } }) { opens++ })
+        val feedback = CompletionFailureFeedback(CompletionFeedbackPage.Standalone, selection.publication, attempt)
+        feedback.bindCheck { row?.let { source.matches(habit, null, it) } ?: true }
+        feedback.admit()
+        feedback.checkReturned(CheckFactChange(CheckFactChange.Kind.ADDED, 21))
+        row = null
+        visit.discardExpiredChecks()
+        feedback.failed(context, IllegalStateException("progress")) { fail(it) }
+        attempt.finish()
+        attempt.inspect()
+        assertEquals(1, opens)
+        attempt.refresh()
+        assertTrue(requested.outstanding)
+        row = check.copy(roundHead = ChallengeRoundHead(habit.uuid, UUID.randomUUID().toString(), 1))
+        visit.discardExpiredChecks()
+        row = check
+        visit.discardExpiredChecks()
+        assertFalse(requested.outstanding)
+        assertNull(visit.current)
+        assertTrue(visit.problems.isEmpty())
+        assertFalse(visit.canInspect(attempt))
+        attempt.inspect()
+        feedback.failed(context, IllegalStateException("late")) { fail(it) }
+        assertEquals(1, opens)
+        assertTrue(visit.problems.isEmpty())
+    }
+
+    @Test fun explicitUndoNeverAddsOrCelebratesAndLateCallbacksCannotReviveAnExpiredSource() {
+        fun start() = requireNotNull(visit.request(selection, habit.name, CompanionActivity.CHECK) {}).also { it.admitted() }
+        val undo = start()
+        undo.removing()
+        assertEquals(CompanionPhase.REMOVING, undo.phase)
+        val removed = CheckFactChange(CheckFactChange.Kind.REMOVED, 21)
+        undo.check(HabitCompletionOutcome(checkChange = removed))
+        undo.finish()
+        assertEquals(CompanionPhase.UNDONE, undo.phase)
+        assertFalse(undo.hasSavedReceipt)
+        assertNull(undo.weekCandidate)
+        val missing = start()
+        missing.removing()
+        missing.check(HabitCompletionOutcome(checkChange = CheckFactChange(CheckFactChange.Kind.NO_CHANGE, null)))
+        missing.finish()
+        assertEquals(CompanionPhase.NO_CHANGE, missing.phase)
+        assertFalse(missing.hasSavedReceipt)
+        val expired = start()
+        epoch++
+        expired.localCheck(removed)
+        expired.failed(CommittedActionRefreshFailed(IllegalStateException("progress"), removed))
+        expired.finish()
+        assertNull(visit.cardStatus(habit.uuid))
+        assertTrue(visit.problems.isEmpty())
     }
 
     @Test fun sourceProjectionRejectsChangedSessionDeviceRoundKindOrMissingAuthority() {

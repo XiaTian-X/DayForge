@@ -1,4 +1,8 @@
 <resources>
+    <string name="companion_unchanged">No change</string>
+    <string name="companion_removing">Undoing…</string>
+    <string name="companion_unchanged_reading">No change. Reading progress…</string>
+    <string name="companion_unchanged_refresh">No change. Progress could not be refreshed.</string>
     <string name="companion_recording">Saving…</string>
     <string name="companion_confirmed">Saved on this device</string>
     <string name="companion_count_saved_reading">Saved on this device. Reading progress…</string>

@@ -6,6 +6,7 @@ import androidx.compose.runtime.compositionLocalOf
 import com.dayforge.R
 import com.dayforge.data.local.DatabaseEpochPublication
 import com.dayforge.data.local.entity.HabitEntity
+import com.dayforge.data.model.CheckFactChange
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.service.CommittedActionRefreshFailed
 import com.dayforge.domain.service.isLegacyTemporaryTask
@@ -38,6 +39,28 @@ internal class CompletionFailureFeedback(
 ) {
     private val source = publication ?: attempt?.selection?.publication
     private var admitted = false
+    private var localCheck: CheckFactChange? = null
+    private var checkSource: (() -> Boolean)? = null
+
+    // A filtered-out row can still be inspected. A row from another round, device or
+    // account cannot inherit this result, even when its local id and UUID are unchanged.
+    fun bindCheck(matches: () -> Boolean) {
+        var expired = false
+        val current = {
+            if (!expired && !matches()) expired = true
+            !expired
+        }
+        checkSource = current
+        attempt?.bindCheck(current)
+    }
+
+    // Keep the original direction even when the companion is off or temporarily obscured.
+    // Only the originating page can publish it, and only a verified projection supplies progress.
+    fun checkReturned(change: CheckFactChange) {
+        if (!admitted) return
+        localCheck = change
+        if (page.current()) attempt?.localCheck(change)
+    }
 
     fun forRecurring(habit: HabitEntity?): CompletionFailureFeedback? =
         takeUnless { habit?.habitType == HabitType.GOAL || habit?.completionPolicy == "one_and_done" || habit?.isLegacyTemporaryTask() == true }
@@ -47,7 +70,7 @@ internal class CompletionFailureFeedback(
     fun publish(action: () -> Unit) {
         // Original UI callbacks, including a platform Toast, run outside the database
         // publication monitor. Check both lifetimes in the same non-suspending UI turn.
-        if (page.current() && source?.isCurrentInMemory() != false) action()
+        if (page.current() && source?.isCurrentInMemory() != false && checkSource?.invoke() != false) action()
     }
 
     fun rejected(context: Context, fallback: (String) -> Unit) = publish {
@@ -55,11 +78,13 @@ internal class CompletionFailureFeedback(
     }
 
     fun failed(context: Context, error: Exception, fallback: (String) -> Unit) = publish {
-        if (attempt?.failed(error) == true) return@publish
-        val fact = attempt?.failurePhase(error)
+        val check = localCheck ?: (error as? CommittedActionRefreshFailed)?.checkChange
+        if (attempt?.failed(error, check) == true) return@publish
+        val fact = check?.refreshFailure ?: attempt?.failurePhase(error)
         val message = when {
             !admitted || (source == null && attempt == null) -> actionFailureMessage(context, error)
             fact == CompanionPhase.UNDO_REFRESH_FAILED -> context.getString(R.string.companion_undo_refresh)
+            fact == CompanionPhase.UNCHANGED_REFRESH_FAILED -> context.getString(R.string.companion_unchanged_refresh)
             fact == CompanionPhase.NO_CHANGE -> context.getString(R.string.companion_no_change)
             fact == CompanionPhase.REFRESH_FAILED || fact == null && error is CommittedActionRefreshFailed ->
                 context.getString(R.string.record_saved_refresh_failed)

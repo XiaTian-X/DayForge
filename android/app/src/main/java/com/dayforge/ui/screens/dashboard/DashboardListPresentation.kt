@@ -12,6 +12,7 @@ import com.dayforge.data.repository.DashboardProjectionBatch
 import com.dayforge.data.repository.DashboardReadRepository
 import com.dayforge.domain.model.FilterMode
 import com.dayforge.domain.service.readCurrentHabitSnapshot
+import com.dayforge.ui.ProgressReadSource
 import com.dayforge.ui.ProgressReadRequest
 import com.dayforge.ui.DataReadMonitor
 import java.time.Duration
@@ -21,7 +22,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 
 /** One accepted batch, including the requested source even when the display filter hides it. */
-internal data class DashboardReadFrame(val rows: List<HabitWithStats>, val refreshed: HabitWithStats? = null)
+internal data class DashboardReadFrame(val rows: List<HabitWithStats>, val refreshed: HabitWithStats? = null,
+    val sources: Map<Long, ProgressReadSource.Identity?> = emptyMap())
 
 /** One active read + one dirty flag. Only this holder publishes the list AND its progress.
  * Registry -> monitor is the lock order; no repository/registry call may run under monitor.
@@ -182,6 +184,11 @@ internal class DashboardListPresentation(
                 val arranged = withContext(Dispatchers.Default) {
                     builder.arrange(stats, mode, ZonedDateTime.now(), pending.value)
                 }
+                // Keep only comparison data for filtered rows. It can invalidate an old
+                // action, but cannot supply an edit ticket or a replacement selection.
+                val sources = stats.associate { row ->
+                    row.habit.id to ProgressReadSource.identityOf(row.habit, row.countActionIdentity, row.checkActionIdentity)
+                }
                 val accepted = repository.publish(batch) {
                     synchronized(monitor) {
                         if (active && !blocked && generation === work.first) {
@@ -190,7 +197,7 @@ internal class DashboardListPresentation(
                             windows.value = stats
                             mutable.value = arranged
                             val original = request?.let { r -> stats.firstOrNull { it.progressReadGeneration == r.generation } }
-                            frame.value = DashboardReadFrame(mutable.value, original)
+                            frame.value = DashboardReadFrame(mutable.value, original, sources)
                             if (original != null) refreshed = request
                             val eligible = arranged.filter { it.shouldCountToday }
                             progress.value = eligible.count { it.completedToday } to eligible.size

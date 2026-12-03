@@ -12,10 +12,11 @@ import com.dayforge.data.local.DatabaseObjectSelection
 @Composable
 internal fun <T> ObserveCompanionProgressRead(visit: CompanionVisit?, rows: T,
     observe: (T, (Long, DatabaseObjectSelection?) -> Unit) -> Unit) {
-    if (visit == null || visit.problems.isEmpty()) return
+    if (visit == null) return
     val focused = LocalWindowInfo.current.isWindowFocused
     val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value == Lifecycle.State.RESUMED
     LaunchedEffect(visit, rows, focused, resumed) {
-        if (focused && resumed) observe(rows, visit::progressObserved)
+        visit.discardExpiredChecks()
+        if (focused && resumed && visit.problems.isNotEmpty()) observe(rows, visit::progressObserved)
     }
 }

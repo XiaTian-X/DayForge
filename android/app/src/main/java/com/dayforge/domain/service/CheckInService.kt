@@ -3,6 +3,7 @@ package com.dayforge.domain.service
 import android.content.Context
 import com.dayforge.data.local.dao.CompletionDao
 import com.dayforge.data.local.dao.TimeLogDao
+import com.dayforge.data.model.CheckFactChange
 import com.dayforge.data.model.CheckInResult
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.repository.CountCommandOutcome
@@ -12,6 +13,7 @@ import com.dayforge.data.repository.CountCommandStore
 import com.dayforge.data.repository.CompletionActionSnapshot
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -185,16 +187,33 @@ class CheckInService @Inject constructor(
      * Per TARGET-03/08: Undo operations do NOT trigger goalReached.
      * @param context Context for scheduling widget refresh
      * @param habitId The ID of the habit
+     * @param onLocalCheck Optional observer of the original captured CHECK result, before
+     * progress is read. It receives no milestone, goal, or permission to write again.
      * @return CheckInResult.Success with completed, progress, goalReached; or CheckInResult.Error
      */
     suspend fun toggleCheckIn(context: Context, habitId: Long, expectedHabitUuid: String? = null,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
-        identity: com.dayforge.domain.model.CheckActionIdentity? = null, captureChange: Boolean = false): CheckInResult =
-        withHabitAction(habitId, includeHistory = true, projectChecks = true) { toggleCheckInLocked(context, habitId, expectedHabitUuid, oneTimeAuthority, it, identity, captureChange) }
+        identity: com.dayforge.domain.model.CheckActionIdentity? = null, captureChange: Boolean = false,
+        onLocalCheck: ((CheckFactChange) -> Unit)? = null): CheckInResult =
+        withHabitAction(habitId, includeHistory = true, projectChecks = true) {
+            toggleCheckInLocked(context, habitId, expectedHabitUuid, oneTimeAuthority, it, identity, captureChange, onLocalCheck)
+        }
+
+    private fun observeCheck(change: CheckFactChange?, observer: ((CheckFactChange) -> Unit)?) {
+        if (change == null || observer == null) return
+        try {
+            observer(change)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            // Keep the original progress and follow-up reads available if optional feedback fails.
+            android.util.Log.w("CheckInService", "Transient check feedback unavailable (${error.javaClass.simpleName})")
+        }
+    }
 
     private suspend fun toggleCheckInLocked(context: Context, habitId: Long, expectedHabitUuid: String?,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority?, captured: CompletionActionSnapshot,
-        identity: com.dayforge.domain.model.CheckActionIdentity?, captureChange: Boolean): CheckInResult {
+        identity: com.dayforge.domain.model.CheckActionIdentity?, captureChange: Boolean,
+        onLocalCheck: ((CheckFactChange) -> Unit)?): CheckInResult {
         val habit = captured.evidence?.habit ?: currentHabit(requireNotNull(captured.edit.value))
         if (expectedHabitUuid != null && habit.uuid != expectedHabitUuid) return CheckInResult.Error("Habit changed", rejectedBeforeWrite = true)
         identity?.let {
@@ -215,7 +234,7 @@ class CheckInService @Inject constructor(
                 captured.evidence?.checkHistory != null -> captured.evidence.checkHistory.todayCompletions.maxByOrNull { it.id }?.id
                 else -> readCurrentHabitSnapshot { habitRepository.getCheckProjection(habit).todayLatestCompletionId }
             }
-            var change: com.dayforge.data.model.CheckFactChange? = null
+            var change: CheckFactChange? = null
             val recordedId = CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
                 if (captureChange) {
                     change = habitRepository.applyCheckChange(context, habit, captured.edit.authority, identity, lastId)
@@ -229,7 +248,8 @@ class CheckInService @Inject constructor(
             }
             // Undo may legitimately become a no-op if an independent entry already removed it.
             if (lastId == null) CompletionActionTiming.mark(CompletionActionTiming.Stage.COMMIT_OBSERVED)
-            return afterCommittedAction { readCurrentHabitSnapshot {
+            observeCheck(change, onLocalCheck)
+            return afterCommittedAction(change) { readCurrentHabitSnapshot {
                 val view = CompletionActionTiming.measure(CompletionActionTiming.Stage.AFTER_READ) {
                     habitRepository.readCompletionAfterProjected(captured, allowActivation = lastId == null,
                         recordedCompletionId = recordedId)
@@ -242,7 +262,7 @@ class CheckInService @Inject constructor(
                 val completed = after?.completedToday ?: requireNotNull(original).completedToday
                 val originalChange = change
                 val before = captured.evidence?.followUp
-                val checkedChange = if (originalChange?.kind == com.dayforge.data.model.CheckFactChange.Kind.ADDED &&
+                val checkedChange = if (originalChange?.kind == CheckFactChange.Kind.ADDED &&
                     before != null && projection?.sixDaysBeforeToday == true && !projection.completedToday &&
                     projection.todayQuantity == 0L && after?.sixDaysBeforeToday == true && after.todayQuantity == 1L &&
                     after.todayLatestCompletionId == originalChange.factId && after.today == projection.today &&
@@ -257,41 +277,27 @@ class CheckInService @Inject constructor(
         }
 
         val todayCount = readCurrentHabitSnapshot { habitRepository.getTodayCompletionCount(habitId) }
-        val completed: Boolean
-        val isUndo: Boolean
-        var change: com.dayforge.data.model.CheckFactChange? = null
-
-        if (todayCount > 0) {
-            // Undo: delete most recent completion
-            val completionId = readCurrentHabitSnapshot { habitRepository.getTodayCompletionId(habitId) }
-            if (completionId != null) {
-                if (captureChange) change = habitRepository.applyCheckChange(context, habit, captured.edit.authority, identity, completionId)
-                else habitRepository.undoCompletion(context, completionId, authority = captured.edit.authority)
-                completed = afterCommittedAction { readCurrentHabitSnapshot {
-                    habitRepository.getTodayCompletionCount(habitId) > 0
-                } }
-                isUndo = true
-            } else {
-                if (captureChange) change = com.dayforge.data.model.CheckFactChange(com.dayforge.data.model.CheckFactChange.Kind.NO_CHANGE, null)
-                completed = true // Edge case: no completion ID found
-                isUndo = false
-            }
+        val removeId = if (todayCount > 0) readCurrentHabitSnapshot { habitRepository.getTodayCompletionId(habitId) } else null
+        val change = if (captureChange) {
+            // An undo whose target disappeared must never turn into an addition.
+            if (todayCount > 0 && removeId == null) CheckFactChange(CheckFactChange.Kind.NO_CHANGE, null)
+            else habitRepository.applyCheckChange(context, habit, captured.edit.authority, identity, removeId)
         } else {
-            // Check in: create completion
-            if (captureChange) change = habitRepository.applyCheckChange(context, habit, captured.edit.authority, identity, null)
-            else habitRepository.logCompletion(context, habitId, 1, captured.edit.authority, habit.uuid)
-            completed = true
-            isUndo = false
+            if (removeId != null) habitRepository.undoCompletion(context, removeId, authority = captured.edit.authority)
+            else if (todayCount <= 0) habitRepository.logCompletion(context, habitId, 1, captured.edit.authority, habit.uuid)
+            null
         }
-
-        // Calculate progress and goal detection
-        return afterCommittedAction { readCurrentHabitSnapshot {
-            val current = currentHabit(habit)
-            val progress = getDistinctDayCountForTarget(current)
-            // Undo never triggers goalReached; do not combine a new history with an old target.
-            CheckInResult.Success(completed, progress, !isUndo && change?.kind != com.dayforge.data.model.CheckFactChange.Kind.NO_CHANGE &&
-                current.targetCycles != null && progress >= current.targetCycles, checkChange = change)
-        } }
+        observeCheck(change, onLocalCheck)
+        return afterCommittedAction(change) {
+            val completed = removeId == null || readCurrentHabitSnapshot { habitRepository.getTodayCompletionCount(habitId) > 0 }
+            readCurrentHabitSnapshot {
+                val current = currentHabit(habit)
+                val progress = getDistinctDayCountForTarget(current)
+                // Undo never triggers goalReached; do not combine a new history with an old target.
+                CheckInResult.Success(completed, progress, removeId == null && change?.kind != CheckFactChange.Kind.NO_CHANGE &&
+                    current.targetCycles != null && progress >= current.targetCycles, checkChange = change)
+            }
+        }
     }
 
     /**

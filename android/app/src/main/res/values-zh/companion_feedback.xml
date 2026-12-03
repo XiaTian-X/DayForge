@@ -1,4 +1,8 @@
 <resources>
+    <string name="companion_unchanged">本次无变化</string>
+    <string name="companion_removing">正在撤销</string>
+    <string name="companion_unchanged_reading">本次无变化，正在读取进度</string>
+    <string name="companion_unchanged_refresh">本次无变化，进度暂未刷新</string>
     <string name="companion_recording">正在保存</string>
     <string name="companion_confirmed">已保存在本机</string>
     <string name="companion_count_saved_reading">已保存在本机，正在读取进度</string>

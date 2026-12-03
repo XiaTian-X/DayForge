@@ -379,12 +379,16 @@ fun NestedScreen(
                                 viewModel.toggleParentExpand(parentWithChildren.habit.uuid, parentWithChildren.renderedSelection())  // Use existing viewModel
                             },
                             onChildCheckIn = { habitId, value ->
-                                viewModel.logCompletion(habitId, value, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.CHECK))
+                                parentWithChildren.children.firstOrNull { it.habit.id == habitId }?.let { child ->
+                                    viewModel.logCompletion(habitId, value, child.renderedSelection(),
+                                        feedback(habitId, CompanionActivity.CHECK), child)
+                                }
                             },
                             onChildUndo = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.lastCompletionId != null) {
-                                    viewModel.undoCompletion(child.lastCompletionId, selection = child.renderedSelection())
+                                    viewModel.undoCompletion(child.lastCompletionId, selection = child.renderedSelection(),
+                                        feedback = feedback(habitId, CompanionActivity.CHECK), displayed = child)
                                 }
                             },
                             onChildIncrement = { habitId ->
@@ -460,12 +464,16 @@ fun NestedScreen(
                                 viewModel.toggleParentExpand(parentWithChildren.habit.uuid, parentWithChildren.renderedSelection())
                             },
                             onChildCheckIn = { habitId, value ->
-                                viewModel.logCompletion(habitId, value, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.CHECK))
+                                parentWithChildren.children.firstOrNull { it.habit.id == habitId }?.let { child ->
+                                    viewModel.logCompletion(habitId, value, child.renderedSelection(),
+                                        feedback(habitId, CompanionActivity.CHECK), child)
+                                }
                             },
                             onChildUndo = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.lastCompletionId != null) {
-                                    viewModel.undoCompletion(child.lastCompletionId, selection = child.renderedSelection())
+                                    viewModel.undoCompletion(child.lastCompletionId, selection = child.renderedSelection(),
+                                        feedback = feedback(habitId, CompanionActivity.CHECK), displayed = child)
                                 }
                             },
                             onChildIncrement = { habitId ->

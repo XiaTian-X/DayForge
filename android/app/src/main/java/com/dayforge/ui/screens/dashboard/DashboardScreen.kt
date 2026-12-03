@@ -139,6 +139,8 @@ fun DashboardScreen(
     val renderedHabits = habitsWithStats
     fun habitSelection(id: Long): DatabaseObjectSelection? = renderedHabits.find { it.habit.id == id }?.renderedSelection()
     val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    val checkSources by viewModel.checkSources.collectAsStateWithLifecycle()
+    LaunchedEffect(visit, checkSources) { visit?.discardExpiredChecks() }
     if (visit != null && visit.problems.isNotEmpty()) {
         val refreshed by viewModel.refreshedProgress.collectAsStateWithLifecycle()
         com.dayforge.ui.companion.ObserveCompanionProgressRead(visit, refreshed) { row, observed ->
@@ -385,13 +387,15 @@ fun DashboardScreen(
                     onEdit = { habitId -> navigateHabit(habitId, edit = true) },
                     onCheckIn = { habitId ->
                         scope.launch {
-                            viewModel.checkIn(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.CHECK))
+                            val row = renderedHabits.firstOrNull { it.habit.id == habitId } ?: return@launch
+                            viewModel.checkIn(habitId, row.renderedSelection(), feedback(habitId, CompanionActivity.CHECK), row)
                         }
                     },
                     onUndo = { habitId, completionId ->
                         completionId?.let { id ->
                             scope.launch {
-                                viewModel.undoCompletion(id, selection = habitSelection(habitId))
+                                val row = renderedHabits.firstOrNull { it.habit.id == habitId } ?: return@launch
+                                viewModel.undoCompletion(id, row.renderedSelection(), feedback(habitId, CompanionActivity.CHECK), row)
                             }
                         }
                     },
@@ -469,13 +473,15 @@ fun DashboardScreen(
                             onCheckIn = { value ->
                                 scope.launch {
                                     // Per TARGET-15: Use checkIn method for goal detection
-                                    viewModel.checkIn(habit.id, selection = habitSelection(habit.id), feedback = feedback(habit.id, CompanionActivity.CHECK))
+                                    viewModel.checkIn(habit.id, habitWithStats.renderedSelection(),
+                                        feedback(habit.id, CompanionActivity.CHECK), habitWithStats)
                                 }
                             },
                             onUndo = {
                                 habitWithStats.lastCompletionId?.let { completionId ->
                                     scope.launch {
-                                        viewModel.undoCompletion(completionId, selection = habitSelection(habit.id))
+                                        viewModel.undoCompletion(completionId, habitWithStats.renderedSelection(),
+                                            feedback(habit.id, CompanionActivity.CHECK), habitWithStats)
                                     }
                                 }
                             },

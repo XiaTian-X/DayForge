@@ -1,5 +1,7 @@
 package com.dayforge.ui.screens.nested
 
+import com.dayforge.ui.progressReadSource
+import com.dayforge.domain.service.HabitCompletionOutcome
 import com.dayforge.ui.companion.CompanionAttempt
 import com.dayforge.ui.companion.CompletionFailureFeedback
 import android.content.Context
@@ -351,16 +353,28 @@ class NestedViewModel internal constructor(
 
     // ========== Check-in Operations ==========
 
+    private fun bindCheck(feedback: CompletionFailureFeedback, original: ChildHabitWithStats): Boolean {
+        val source = original.progressReadSource() ?: return false
+        fun current(): Boolean {
+            val row = topLevelHabitsWithChildren.value.asSequence().flatMap { it.children.asSequence() }
+                .firstOrNull { it.habit.id == original.habit.id } ?: return true
+            return source.matches(row.habit, row.countActionIdentity, row.checkActionIdentity)
+        }
+        if (!current()) return false
+        feedback.bindCheck(::current)
+        return true
+    }
+
     /**
      * Log a completion for a child habit.
      * Uses the shared completion coordinator for consistent behavior with DashboardViewModel.
      * Per TARGET-15: Triggers goal completion dialog if targetCycles reached.
      * Triggers post-check-in dialog for linked metrics.
      */
-    fun logCompletion(habitId: Long, value: Int = 1, selection: com.dayforge.data.local.DatabaseObjectSelection? = null, feedback: CompanionAttempt? = null) {
+    fun logCompletion(habitId: Long, value: Int = 1, selection: com.dayforge.data.local.DatabaseObjectSelection? = null, feedback: CompanionAttempt? = null,
+        displayed: ChildHabitWithStats? = topLevelHabitsWithChildren.value.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.id == habitId }) {
         val original = CompletionFailureFeedback(completionFeedbackPage, selection?.publication, feedback)
         if (!acceptsRenderedInput(habitId, selection, failure = original)) return
-        val displayed = topLevelHabitsWithChildren.value.flatMap { it.children }.find { it.habit.id == habitId }
         val displayedHabit = displayed?.habit ?: findHabitById(habitId)
         if (displayedHabit?.habitType == HabitType.COUNTING) {
             launchCompletion(habitId, displayed?.countActionIdentity, isCount = true, selection = selection, feedback = feedback) {
@@ -370,6 +384,12 @@ class NestedViewModel internal constructor(
             return
         }
         val failure = original.forRecurring(displayedHabit)
+        val trackedCheck = failure?.takeIf { databaseHost != null && displayedHabit?.habitType == HabitType.CHECK_IN }
+        if (trackedCheck != null && (displayed == null || selection == null || selection.uuid != displayed.habit.uuid ||
+                selection.publication !== displayed.sourceEpoch || !bindCheck(trackedCheck, displayed))) {
+            original.publish { showCompletionError(context.getString(com.dayforge.R.string.database_view_expired)) }
+            return
+        }
         val prompt = metricCoordinator.capturePagePrompt(companionMetricRouting)
         launchCompletion(habitId, timing = com.dayforge.domain.service.CompletionActionTiming.Operation.CHECK_IN, selection = selection, feedback = feedback, failure = failure) {
             val outcome = completionCoordinator.checkIn(
@@ -377,7 +397,9 @@ class NestedViewModel internal constructor(
                 finalizeTemporaryTasks = false,
                 displayedHabit = { displayedHabit },
                 oneTimeAuthority = displayed?.oneTimeStatus?.authority,
-                captureChange = feedback != null || databaseHost != null && displayedHabit?.let { it.appearance == null && it.targetCycles != null } == true,
+                captureChange = trackedCheck != null || feedback != null ||
+                    databaseHost != null && displayedHabit?.let { it.appearance == null && it.targetCycles != null } == true,
+                onLocalCheck = trackedCheck?.let { it::checkReturned },
                 reportWriteRefusal = failure != null && databaseHost != null,
                 checkIdentity = displayed?.checkActionIdentity
             )
@@ -394,12 +416,28 @@ class NestedViewModel internal constructor(
     /**
      * Undo a completion for a child habit.
      */
-    fun undoCompletion(completionId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null) {
+    fun undoCompletion(completionId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null,
+        feedback: CompanionAttempt? = null, displayed: ChildHabitWithStats? =
+            topLevelHabitsWithChildren.value.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.lastCompletionId == completionId }) {
         if (databaseHost != null && !acceptsRenderedInput(selection?.id ?: -1L, selection)) return
-        val displayed = topLevelHabitsWithChildren.value.flatMap { it.children }
-            .find { it.lastCompletionId == completionId } ?: return
+        if (displayed == null || displayed.lastCompletionId != completionId) return
         val authority = displayed.oneTimeStatus?.authority
         val checkIdentity = displayed.checkActionIdentity
+        val original = CompletionFailureFeedback(completionFeedbackPage, selection?.publication, feedback)
+        val failure = original.forRecurring(displayed.habit)
+        if (databaseHost != null && displayed.habit.habitType == HabitType.CHECK_IN && failure != null) {
+            if (selection == null || selection.uuid != displayed.habit.uuid || selection.publication !== displayed.sourceEpoch ||
+                !bindCheck(failure, displayed)) {
+                original.publish { showCompletionError(context.getString(com.dayforge.R.string.database_view_expired)) }
+                return
+            }
+            launchCompletion(displayed.habit.id, selection = selection, feedback = feedback, failure = failure) {
+                feedback?.removing()
+                val change = completionCoordinator.undoCheck(displayed.habit, completionId, checkIdentity)
+                feedback?.check(HabitCompletionOutcome(checkChange = change))
+            }
+            return
+        }
         launchCompletion(displayed.habit.id, displayed.countActionIdentity, displayed.habit.habitType == HabitType.COUNTING, selection = selection) {
             check(displayed.habit.appearance == null || displayed.habit.completionPolicy != "recurring" ||
                 displayed.habit.habitType != HabitType.CHECK_IN || checkIdentity != null) { "CHECK_ACTION_REQUIRED" }
