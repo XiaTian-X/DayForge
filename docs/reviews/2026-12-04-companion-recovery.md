@@ -6,7 +6,7 @@
 
 按[一期规划](../designs/2026-11-30-companion-delivery-plan.md#六验收矩阵与完成条件)点名的完整类、三类打卡和后续、双包、账户、停靠、跨页以及升级入口选取 57 类、437 个方法。这个范围用于定位用户旅程中的缺口。发布仍按仓库正式全量、近发布表现及各自专项判断。
 
-当前代码及复验见[填写指标时的跨帧操作](#填写指标时的跨帧操作)。每次换安装包均分开记录。
+**一期核心 57 类、437 项已有同一对普通安装包的完整类通过记录。** 在同一应用上更新仪器后，三个独立批次又通过 58 项。两种仪器分别列出，不能相加宣称全量通过。当前应用及复验见[填写指标时的跨帧操作](#填写指标时的跨帧操作)和[计时恢复的真实窗口](#计时恢复的真实窗口)。每次换安装包均分开记录。
 
 ## 原候选的缺口
 
@@ -120,8 +120,89 @@ com.dayforge.data.repository.G0ColdNativeReadBoundaryTest com.dayforge.data.repo
 
 `4f2f0e8dfc19b77bf98b2495f51b0de5ce0598d3` 应用与仪器 SHA-256 为 `944439c5324fa6607ee450b8bf08dcbda9c84aeb7b20c73945531469d88e5f94`、`bcad0b7627afd1e5dd52466d2567db55b5649357be3879fe8538c91aecf9e4ad`。
 
+同一对安装包的通过批次合计覆盖 579 个不同方法，含下方 57 个核心类的 437 项。另有两个批次未通过。完整保留两次计时批次，因为原进程在第八项中断。下表不能代替正式全量。
+
 | 范围 | 通过 / 报告 | 进程 | run | XML SHA-256 |
 |---|---:|---:|---|---|
 | 表单输入、提交和跨帧来源 | 2/2 | 19266 | `34ca6e87e10f46d583f5b233215bcee6` | `26fec91b11f9dd9950eadd4362cd4fe8f2c5521194292262cf3ec0d7001fc1bd` |
 | 来源保护和指标表单 | 18/18 | 20029 | `cdf38cfd6ee148ec987dab536f66d39d` | `92d6e08b89c9dbf71743999043a89e23803eed2d6f2dd21f0ec944b11c0f7012` |
 | 指标交付后进入设置 | 27/27 | 21007 | `50a8b23edec9426ba95a0cfd8bac1305` | `1e9ba895d20838d0fe8eacf6ab78ea615d3129b6c8bc8b0c5da345ce135f1341` |
+| 计时菜单跨帧、移除与过期 | 3/3 | 23001 | `dff7167679e8452c9d11d8141827951a` | `bf785017a4f1b23c1d35de1efd9a118e59d4c93c2aa655b1be7d6126e62e42a4` |
+| 贯穿旅程、包库和布局 | 35/35 | 23800 | `fa7c432ada7e4275bd6ad2b93c77ea64` | `c98bf28efe6cbefce5352f6d232d62204ff12d5f1d05e161a50cb86699c3d09e` |
+| 打卡回执、核实和撤销 | 58/58 | 25641 | `f0e221a7f83b4fc09e87142f69e37ada` | `9bf3354630ca7555a142069f6c283d139fb0eb3d42c4e284ee41b956773665a8` |
+| 首页、目标页和导航 | 115/115 | 26566 | `d2de6a0c5a0148bb8928dcf0ec782597` | `fe5c4c216ae49abc0bee11d33b493da718286d8b44f417901dd645c2f3e5e5e6` |
+| 目标、姿势、手势和后续 | 72/72 | 28284 | `899c6d38be444da2955556d0970e74a1` | `6c7e53364804108ac6a756283591f50f274ee6ddd1010c100a3cfd6475cda934` |
+| 指标交付和计时 | 39/39 | 29657 | `f5df7ef63e2449bda862706ef0b72ebb` | `13de9f0352800c8402e4438c9e212059e2311cb3e7d6e3e5f117d86acf21f372` |
+| 旧计时提醒单列 | 3/3 | 30740 | `5a559bf793da43548650bb4f5b9af897` | `7e7d938bc8df6c1101ab42e8f1e679820576bc75c53e78f45f7a4a34ed495f04` |
+| 计时后进入家庭旅程 | **7/8，另 8 未报告** | 31537 | `9095519422a94b94983f142e340fc55e` | `cbaf73aaba88601878fa7e4a0d7025b33695a5d6cbfd31c5a10f56df18f85bcd` |
+| 图标、主题与设置 | 86/86 | 381 | `b380083028cc48e9a639577e9433230b` | `8251db750bae508b8286d5402640fc563d67680a8c7ff12da2341ae3e87952bb` |
+| 趋势图、指标详情和输入 | 71/71 | 2951 | `78a752c8c9af4b35a104eaf8b5b27b85` | `7e3159c1946df6357309121fcd60a4aa9dddc34b3236efcb578de3d7232c26ab` |
+| 小组件回调与真实任务 | 15/15 | 6238 | `f6b1f652bfd8457d9894982ae9189f42` | `98166dda505d54c0433ddff245995ade5ef6131fdf3a4b4c0be22b87975f2721` |
+| 旧会话、后继开库和调度 | 19/19 | 7293 | `25d26987439c4e1f8d3aa76cfcdb6a49` | `890c92c65db8944bec24e99d6c3dc2e3455b71ddaebbcc593ed6c90aad3f3e29` |
+| 计时后进入家庭旅程 | 16/16 | 8208 | `1ed2e9f6bdb04935a02a0f84107519ea` | `1a078cd3a53a35febca4e243640035679daa9ccffb6984bf4581169b66b3c7df` |
+| 旧回调迁移 | **0/2** | 10702 | `7aef47dae8dc4c65833428110cdf161e` | `da4395070d8bb41adbc932125fc3eeca34919325cede3b9263835c47c1965455` |
+
+**计时窗口销毁。** 进程 31537 在测试恢复倒计时后销毁目标窗口时发生 Compose `SlotWriter.removeGroup` 越界。线程快照显示测试已进入清理，尚未观察到指标窗口。无法确定测试为何先进入清理。首批原覆盖文件为空。相同安装包在新进程中以同一顺序完成 14 项计时和两项家庭打卡，16/16 通过。两批均保留原时限。
+
+**旧小组件的系统提示。** 两个方法均在等包含原文的系统无障碍通知事件时触及 5 秒上限，后续的重复派发断言未执行。独立的真实计数任务验证不替代这里的可见提示判定。
+
+### 一期核心范围的完整类
+
+下面按同一对安装包的成功批次列出核心类。run 前缀与上表对应。括号内为该完整类的真实方法数。一个批次可能另含相邻类。只计算同一批中完整发现、实际通过且清理已核对的类。表外运行的失败和缺项保持原判定。
+
+| run 前缀 | 核心方法 | 完整类 |
+|---|---:|---|
+| `cdf38cfd` | 14 | `PostCheckInDialogTest`（14） |
+| `50a8b23e` | 11 | `SavedMetricDeliveryConsumerTest`（9）、`SavedMetricDeliveryReopenTest`（2） |
+| `fa7c432a` | 33 | `CollapsedCheckRollbackJourneyTest`（1）、`CompanionCountComparisonTest`（4）、`CompanionLibraryTest`（12）、`CompanionNavigationJourneyTest`（3）、`CompanionRotationWindowTest`（1）、`CompanionSettingsTest`（4）、`CompanionSplitWindowTest`（1）、`TimerMetricStopDirectUpgradeTest`（2）、`TimerMetricStopTrustMigrationTest`（5） |
+| `f0e221a7` | 54 | `CheckCompanionFirstReadPhysicalTest`（2）、`CheckInServiceRefreshTest`（19）、`CompanionCheckButtonTest`（2）、`CompanionCheckFactPhysicalTest`（1）、`CompanionProgressReadTest`（9）、`HabitCompletionCoordinatorTest`（21） |
+| `d2de6a0c` | 101 | `CheckInMetricPromptTest`（2）、`CheckInServiceTest`（15）、`CheckProjectionConsumerTest`（6）、`CompanionAccessibleTimeoutTest`（2）、`CompanionCountLocalReceiptTest`（2）、`CompanionCountReadingCardTest`（2）、`CompanionInteractionPhysicalTest`（11）、`CompanionLargeTextWindowTest`（3）、`CountButtonCommandPhysicalTest`（16）、`DashboardViewModelTest`（20）、`EntryNavigationTest`（2）、`KanbanCompanionPlacementTest`（1）、`NestedViewModelTest`（12）、`ReplicaPresentationGateTest`（7） |
+| `899c6d38` | 59 | `CompanionArtTest`（3）、`CompanionBubbleGestureTest`（2）、`CompletionPromptEpochTest`（7）、`DayForgeWindowTest`（9）、`GoalCompletionDialogTest`（1）、`HabitLifecycleCoordinatorTest`（18）、`HabitTimerCoordinatorTest`（6）、`LinkedMetricCoordinatorTest`（11）、`WidgetGoalEpochTest`（2） |
+| `f5df7ef6` | 39 | `CountActionGateTest`（7）、`HabitGoalEpochIdentityTest`（3）、`LegacyTimerGoalReviewTest`（4）、`LegacyWidgetTimerClaimTest`（8）、`MetricSubmissionPhasePhysicalTest`（5）、`TimerCompletionFollowUpTest`（12） |
+| `5a559bf7` | 3 | `LegacyTimerHintUpgradeTest`（3） |
+| `b3800830` | 86 | `AccountIconImportTest`（35）、`IconPackArchiveTest`（21）、`SettingsThemeIntegrationTest`（8）、`ThemeCatalogRepositoryTest`（22） |
+| `78a752c8` | 13 | `IndependentMetricConsumerPhysicalTest`（9）、`IndependentMetricOpaquePhysicalTest`（4） |
+| `f6b1f652` | 8 | `CheckInActionCallbackTest`（8） |
+| `1ed2e9f6` | 16 | `CheckHouseholdJourneyTest`（2）、`TimerServicePersistenceTest`（14） |
+
+## 计时恢复的真实窗口
+
+`4f2f0e8d` 之后的两轮调整只改变 Android 仪器和记录。三轮实装应用的 SHA-256 相同。上方 437 项来自原仪器的独立完整类，换仪器后另列。
+
+### 显式排队的试验
+
+为排查设置页组合崩溃和计时窗口销毁时的崩溃，`ec2d7063` 在设置配置类及恢复倒计时的单个方法中试用 `StandardTestDispatcher`。两处崩溃没有共同根因的实证。以下两个批次均未通过，仪器摘要为 `c1515614ab038d0103d2ee6b2f8d976e833fc7b468f3fa4da63a85006c4f4943`。
+
+| 范围 | 通过 / 报告 | 进程 | run | XML SHA-256 |
+|---|---:|---:|---|---|
+| 计时后进入家庭旅程 | **15/16** | 11460 | `12d28f27339e43fe99af8d389e6b5441` | `311669a2eaa4e3767ced99519947bd1f6c0ed1402647c7863cf6cb8f88314b17` |
+| 指标交付后进入设置 | **23/27** | 13854 | `6778c2a931f34872bdf29085cc1e15f8` | `12a12b16191cc5846f9538cc4fffb913a9ee0c44363307a95d03d58837a7eb57` |
+
+计时方法已核对原停止、目标决定及后继指标资格，但点击跳过后表单未按时消失。目标进程 11460 记录到 Room 拒绝在主线程开启事务。结合当前 Compose 测试库、协程及 Room 的实现，可能是显式测试调度器与帧拦截器并存，移除其中一个后仍有主调度器。没有直接采到当次协程的完整上下文。保留 Room 原拒绝。设置配置有四项在原 5 秒内未满足条件。两项还在等导出选项，另外两项未等到测试注册器收到导入请求。没有实际交付文件，不能归因为系统文件选择器失败。已撤回这次调度试验。
+
+### 最终的计时和设置复验
+
+`571406ddf249e8e3200e83af48c9c0ab4b2b0acd` 保留了测试体退出前的错误记录，设置使用原调度。仪器摘要为 `4651df8e75c6899bdd3b019d26ff2ae19a051a25eb358c68639a9ef73e25246d`。
+
+[恢复倒计时的用例](../../android/app/src/androidTest/java/com/dayforge/domain/service/TimerServicePersistenceTest.kt)在 API 29 起使用 Android 窗口帧。它从原持久开始记录恢复，由服务真正停止，必须先看到目标窗口。确认前没有提前启动同一停止的指标窗口。两次操作都核对原 Activity 和会话，再对唯一、可见、启用且有焦点的窗口中的实际控件发送触摸。跳过后在原 5 秒内同时检查该窗口销毁、所有已挂载应用窗口中都没有表单标题。随后核对跳过状态。旧请求再次打开的 Activity 确实启动，检测到目标已变化后退出。原时长和待同步队列不变。
+
+[窗口检查](../../android/app/src/androidTest/java/com/dayforge/domain/service/TimerFollowUpWindow.kt)使用与原 Compose 检查相同的合并语义和文本匹配。输入投递到目标应用的视图。Mi 6 的日志记录了目标及指标窗口各自的按下与抬起。API 26–28 没有对应的公开窗口枚举接口，沿用原 Compose 规则、触摸和断言，未在这些版本实测。该方法用时 20.381 秒。随后同进程的两项家庭旅程记录到四次 Worker 成功。第二场的后台确认申请进入另一笔打卡的前台窗口，实际确认事务开始晚于该笔本机提交。平台帧旅程通过不能证明原测试帧环境的崩溃已经消失。
+
+| 范围 | 通过 / 报告 | 进程 | run | XML SHA-256 |
+|---|---:|---:|---|---|
+| 计时后进入家庭旅程 | 16/16 | 15328 | `97de3b6361274bb7891065daa1810b92` | `199dec926a1176980418d5d571423e6924ab63cd4a73753d348d018231be1183` |
+| 指标交付后进入设置 | 27/27 | 17679 | `2f955cc63b74482a978ecd9a1745fd13` | `467b701e764ab4c2112500ffb6c0396875c07661bca7bfac720e89b182e5afed` |
+| 跨页旅程、图表及两组跨帧对照 | 15/15 | 20181 | `9d8408fd5687419ebaab535f603e5a62` | `9c574334ce6149e1967f5ae14aaefbb98c1a301bf353ebe9107a914576e32806` |
+
+### 旧计数回调的独立前台对照
+
+为了在通知超时后也能核对业务结果，另取 `4f2f0e8d` 的干净工作树，应用[前台观测补丁](../testing/companion-widget-foreground.patch)，单独提交后运行下列完整类。补丁摘要为 `6bfa5df604308cc42d3bbe3503868d2a3648475af4cc7f9557bbc4d81757ffbc`，应用后的 Android 树为 `0835cd08991e5562a7d82a76b16bcba9337c56d9`。只在该仪器对照中让隔离应用的空白窗口处于前台，收窄本次仪器订阅到本包，并展示一条独立短提示。后者不能满足原事件断言。两项各保留原 150 秒限时，含余量估 630 秒。
+
+```sh
+DAYFORGE_BUILD_TIMEOUT_SECONDS=3600 DAYFORGE_TARGETED_TIMEOUT_SECONDS=2700 \
+  ./tools/verify android-targeted com.dayforge.data.repository.LegacyWidgetCallbackMigrationTest
+```
+
+Mi 6 run `f31847dd6b9b4e97ae160433e15f4a68`，PID 19354，**0/2**，XML 摘要 `fd5867438c14ed2e0a90349884675de649a8dc701cc91b6d9991f70e5f2442f4`。实装应用与仪器摘要分别为 `6fd9dccc1d185962f3a2461a98bbf6473d3eddfe01c407c66fd5f684c6725f0c`、`31177a9c8173247c9ce747a57e610495f4227972b5c3ef5a6e7c3646b35ea354`。与正式双包分别记录。
+
+普通加一和倒计数减号的缓存参数均可按原格式读回。每例两次派发均返回，两次整库对照均未变化，刷新请求累计从 1 到 2，新增完成记录和对应出站操作均为零。两个窗口场景都核实了前台条件、关闭和订阅恢复。隔离包的通知当时关闭，无障碍处于可用状态。真实提示与独立短提示都没在各自的 5 秒内收到符合条件的事件。缺少事件不能确定用户是否看见提示，也不能归因到某个系统设置。未改系统通知设置。旧用例和本次对照都保留失败。
