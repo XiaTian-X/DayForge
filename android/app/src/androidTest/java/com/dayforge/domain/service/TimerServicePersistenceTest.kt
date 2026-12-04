@@ -961,7 +961,10 @@ class TimerServicePersistenceTest {
             assertEquals(60_000L, completed.timerActiveElapsedMillis)
             assertEquals(listOf("start", "stop"), database.timeLogDao().getPendingTimerCommands().map { it.commandType })
             android.util.Log.i("TimerGoalJourney", "Verified original stop and goal before confirmation")
-            windows.tap(confirm, goal)
+            if (android.os.Build.VERSION.SDK_INT >= 29) withContext(Dispatchers.Main.immediate) {
+                check(followUps.none { it is com.dayforge.widget.checkin.MetricPromptActivity })
+                windows.tap(confirm, goal)
+            } else windows.tap(confirm, goal)
             windows.awaitVisible(title)
             val metricWindow = withContext(Dispatchers.Main.immediate) {
                 monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)

@@ -112,11 +112,20 @@ private object PlatformFollowUpWindow {
         check(!node.boundsInRoot.isEmpty && view.getLocalVisibleRect(visible) &&
             visible.contains(point.x.toInt(), point.y.toInt()))
         val pointer = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER }
-        val coords = MotionEvent.PointerCoords().apply { x = point.x; y = point.y; pressure = 1f; size = 1f }
+        // Match Compose touch injection. Retain screen coordinates in rawX/rawY
+        // while the child view receives its own local coordinates.
+        val origin = IntArray(2).also(view::getLocationOnScreen)
+        val coords = MotionEvent.PointerCoords().apply {
+            x = point.x + origin[0]
+            y = point.y + origin[1]
+            pressure = 1f
+            size = 1f
+        }
         val down = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, 1, arrayOf(pointer),
                 arrayOf(coords), 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            event.offsetLocation(-origin[0].toFloat(), -origin[1].toFloat())
             try { check(view.dispatchTouchEvent(event)) { "Follow-up window rejected touch $action" } }
             finally { event.recycle() }
             android.util.Log.i("TimerGoalJourney", "Delivered action=$action to ${owner.javaClass.simpleName}")
