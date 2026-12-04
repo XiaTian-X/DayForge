@@ -107,17 +107,20 @@ class ChartAppearanceTest {
         compose.runOnIdle { records.value = recent.takeLast(1) }
         compose.onNodeWithText(empty).assertDoesNotExist()
         compose.onNodeWithTag("metric-trend-chart", useUnmergedTree = true).assertIsDisplayed()
-        compose.runOnIdle { records.value = recent }
         painted(red)
+        compose.runOnIdle { records.value = recent }
+        painted(red, plotOnly = true)
 
         compose.runOnIdle { records.value = older }
         assertEmpty()
         compose.onNodeWithText(compose.activity.getString(R.string.chart_30_days)).performClick()
-        painted(red)
+        painted(red, plotOnly = true)
         compose.onNodeWithText(compose.activity.getString(R.string.chart_7_days)).performClick()
         assertEmpty()
         compose.runOnIdle { records.value = recent }
-        painted(red)
+        painted(red, plotOnly = true)
+        compose.runOnIdle { records.value = emptyList() }
+        assertEmpty()
     }
 
     @Test fun savedLineTargetAndGridReachNativePixelsAndModeSwitchRepaints() {
