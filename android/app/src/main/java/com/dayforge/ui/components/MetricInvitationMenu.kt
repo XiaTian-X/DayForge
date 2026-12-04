@@ -7,6 +7,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.layout.Column
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.data.repository.LegacyTimerGoalReview
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
@@ -31,7 +32,10 @@ internal fun MetricInvitationMenu(items: List<MetricInvitation>, onOpen: (Metric
     val scope = rememberCoroutineScope()
     var reviewed by remember { mutableStateOf<Pair<PageTimerStop, LegacyTimerGoalReview>?>(null) }
     fun openStop(entry: PageTimerStop, complete: Boolean? = null) {
-        scope.launch {
+        // Keep the menu's cancellation lifetime, but enter the database operation on
+        // Main. A frame interceptor can otherwise resume after the operation's
+        // thread context has been restored, losing the original database binding.
+        scope.launch(Dispatchers.Main.immediate) {
             val review = onOpenStop(entry, complete)
             reviewed = if (review == null || !entry.publication.isCurrentInMemory()) null else entry to review
         }
