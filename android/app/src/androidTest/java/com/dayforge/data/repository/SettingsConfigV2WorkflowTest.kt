@@ -59,15 +59,11 @@ import org.junit.runner.RunWith
 /** Real settings/VM, persistent Room, producer, owned files and loopback HTTP. Only the system
  * picker/network observations and provider opens are boundaries; all descriptors/bytes are real.
  */
-@OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
 @RunWith(AndroidJUnit4::class)
 class SettingsConfigV2WorkflowTest : NextObjectEditorFixture() {
     private val nativeFault = ConfigMetricNativeFault()
     init { storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, nativeFault) } }
-    // Keep background import publications queued for the same test frames that measure the settings list.
-    @get:Rule(order = 0) val compose = createAndroidComposeRule<ComponentActivity>(
-        effectContext = kotlinx.coroutines.test.StandardTestDispatcher()
-    )
+    @get:Rule(order = 0) val compose = createAndroidComposeRule<ComponentActivity>()
     private lateinit var themes: DeviceThemeController
     private var model: SettingsViewModel? = null
     private val inputUri = Uri.parse("content://config-test/source")
