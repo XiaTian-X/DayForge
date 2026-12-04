@@ -48,6 +48,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.first
 import com.dayforge.data.repository.TimerTerminalFeedback
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -63,11 +65,7 @@ import org.junit.runner.RunWith
 
 @Target(AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.RUNTIME)
-private annotation class UsePlatformWidgetFrames
-
-@Target(AnnotationTarget.FUNCTION)
-@Retention(AnnotationRetention.RUNTIME)
-private annotation class QueueFollowUpFrames
+private annotation class UsePlatformWidgetFrames(val minApi: Int = 26)
 
 /** Real Android service lifecycle, foreground notifications, Room and outbox transactions. */
 @HiltAndroidTest
@@ -93,17 +91,10 @@ class TimerServicePersistenceTest {
     }
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
     private val compose by lazy { createEmptyComposeRule() }
-    // This journey opens and destroys two Compose windows while Room publishes.
-    // Dispatch their effects from the test frame pump, including during real window disposal.
-    private val followUpEffects by lazy { kotlinx.coroutines.test.StandardTestDispatcher() }
-    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
-    private val followUpFrames by lazy { createEmptyComposeRule(effectContext = followUpEffects) }
     @get:Rule(order = 3) val windowFrames = TestRule { test, description ->
-        when {
-            description.getAnnotation(UsePlatformWidgetFrames::class.java) != null -> test
-            description.getAnnotation(QueueFollowUpFrames::class.java) != null -> followUpFrames.apply(test, description)
-            else -> compose.apply(test, description)
-        }
+        val platform = description.getAnnotation(UsePlatformWidgetFrames::class.java)
+        if (platform != null && android.os.Build.VERSION.SDK_INT >= platform.minApi) test
+        else compose.apply(test, description)
     }
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = ApplicationProvider.getApplicationContext()
@@ -910,8 +901,7 @@ class TimerServicePersistenceTest {
         assertEquals(5, habits.getHabitById(habitId)!!.targetValue); assertFalse(habits.getHabitById(habitId)!!.isCountdown)
     }
 
-    @QueueFollowUpFrames
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @UsePlatformWidgetFrames(minApi = 29)
     @Test fun recoveredTypedCountdownPublishesOriginalGoalBeforeExplicitMetricsAndRejectsItsLateIntent() = runBlocking {
         typed(true)
         val edit = habits.getHabitForEditing(habitId)
@@ -955,32 +945,31 @@ class TimerServicePersistenceTest {
             send(null)
             awaitCommands(2); awaitServiceStopped()
             val confirm = context.getString(R.string.action_confirm_complete)
-            followUpFrames.waitUntil(5000) {
-                followUpFrames.onAllNodes(androidx.compose.ui.test.hasText(confirm)).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
-            }
-            var displayed: com.dayforge.data.repository.TimerCompletionFollowUpClaim? = null
-            instrumentation.runOnMainSync {
-                val goal = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
-                    .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+            val title = context.getString(R.string.post_checkin_title)
+            val windows = TimerFollowUpWindow { compose }
+            windows.awaitVisible(confirm)
+            val (goal, displayed) = withContext(Dispatchers.Main.immediate) {
+                check(followUps.none { it is com.dayforge.widget.checkin.MetricPromptActivity })
+                val owner = monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
                     .filterIsInstance<com.dayforge.widget.checkin.GoalCompletionActivity>().single()
-                displayed = com.dayforge.data.repository.TimerCompletionFollowUpClaim.read(goal.intent)
+                check(owner in followUps)
+                owner to requireNotNull(com.dayforge.data.repository.TimerCompletionFollowUpClaim.read(owner.intent))
             }
-            assertEquals(originalStop, requireNotNull(displayed).source)
-            assertTrue(followUpFrames.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
-                .fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty())
+            assertEquals(originalStop, displayed.source)
+            windows.absent(title)
             val completed = requireNotNull(database.timeLogDao().getTimeLogByUuid(session))
             assertEquals(60_000L, completed.timerActiveElapsedMillis)
             assertEquals(listOf("start", "stop"), database.timeLogDao().getPendingTimerCommands().map { it.commandType })
             android.util.Log.i("TimerGoalJourney", "Verified original stop and goal before confirmation")
-            followUpFrames.onNodeWithText(confirm).performClick()
-            followUpFrames.waitUntil(5000) {
-                followUpFrames.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
-                    .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
-            }
-            instrumentation.runOnMainSync {
-                val metricWindow = monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+            windows.tap(confirm, goal)
+            windows.awaitVisible(title)
+            val metricWindow = withContext(Dispatchers.Main.immediate) {
+                monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
                     .filterIsInstance<com.dayforge.widget.checkin.MetricPromptActivity>().single()
-                assertEquals(originalStop, TimerActionAuthority.read(metricWindow.intent))
+                    .also {
+                        check(it in followUps)
+                        assertEquals(originalStop, TimerActionAuthority.read(it.intent))
+                    }
             }
             val obligation = requireNotNull(timerWriter.metricStop(habitId, session))
             assertFalse(obligation.goalPending)
@@ -988,21 +977,15 @@ class TimerServicePersistenceTest {
             assertFalse(requireNotNull(habits.getHabitById(habitId)).isActive)
             assertEquals(completed, database.timeLogDao().getTimeLogByUuid(session))
             android.util.Log.i("TimerGoalJourney", "Verified metric invitation after the original goal decision")
-            followUpFrames.onNodeWithText(context.getString(R.string.post_checkin_skip)).performClick()
-            followUpFrames.waitUntil(5000) {
-                followUpFrames.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
-                    .fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
-            }
+            windows.tap(context.getString(R.string.post_checkin_skip), metricWindow)
+            windows.awaitDismissal(title, metricWindow)
             assertEquals("skipped", requireNotNull(timerWriter.metricStop(habitId, session)).metricStage)
             val queues = database.syncOutboxDao().getAll()
             android.util.Log.i("TimerGoalJourney", "Verified skip before reopening the old intent")
             val late = com.dayforge.widget.checkin.GoalCompletionActivity.createIntent(context, habitId, "ignored", 1, 1,
-                timerCompletion = requireNotNull(displayed))
+                timerCompletion = displayed)
             ActivityScenario.launch<com.dayforge.widget.checkin.GoalCompletionActivity>(late).use { scenario ->
-                awaitState {
-                    instrumentation.runOnMainSync { followUpEffects.scheduler.runCurrent() }
-                    scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED
-                }
+                awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
             }
             assertEquals(queues, database.syncOutboxDao().getAll())
             assertEquals(completed, database.timeLogDao().getTimeLogByUuid(session))
@@ -1019,10 +1002,7 @@ class TimerServicePersistenceTest {
                     instrumentation.runOnMainSync { followUps.filterNot { it.isDestroyed }.forEach { it.finish() } }
                     awaitState {
                         var destroyed = false
-                        instrumentation.runOnMainSync {
-                            followUpEffects.scheduler.runCurrent()
-                            destroyed = followUps.all { it.isDestroyed }
-                        }
+                        instrumentation.runOnMainSync { destroyed = followUps.all { it.isDestroyed } }
                         destroyed
                     }
                 } finally { instrumentation.runOnMainSync { monitor.removeLifecycleCallback(callback) } }
