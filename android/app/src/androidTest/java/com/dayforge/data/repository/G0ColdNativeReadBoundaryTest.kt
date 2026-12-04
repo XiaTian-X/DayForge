@@ -2,102 +2,26 @@ package com.dayforge.data.repository
 
 import android.content.ContentValues
 import android.database.Cursor
-import androidx.room.InvalidationTracker
-import androidx.room.Room
 import androidx.room.withTransaction
-import com.dayforge.data.local.HabitDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteProgram
 import androidx.sqlite.db.SupportSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteStatement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.*
-import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /** The primitive closes boot SQL for one owned read scope; it does not certify business rows. */
 @RunWith(AndroidJUnit4::class)
-class G0ColdNativeReadBoundaryTest : G0SealedDomainFixture() {
-    // Only this legacy primitive re-enters coldRead repeatedly on its setup database.
-    // Keep Room's real TEMP invalidation work queued behind the owned outer transaction;
-    // this does not grant another thread any cold SQL/transaction capability.
-    private val roomExecutor = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(256), { task -> Thread(task, "g0-cold-native-room") },
-        ThreadPoolExecutor.AbortPolicy())
-    init {
-        storage.isolatedBuilder = { context ->
-            Room.databaseBuilder(context, HabitDatabase::class.java, "habit_database")
-                .addCallback(domainOpeningCallback()).openHelperFactory(domainGate.factory)
-                .setQueryExecutor(roomExecutor).setTransactionExecutor(roomExecutor).build()
-        }
-    }
-    @After fun closeRoomBeforeRetiringItsExecutor() {
-        var failure: Throwable? = null
-        try { db.close() } catch (error: Throwable) { failure = error }
-        roomExecutor.shutdown() // Drain queued work; never silently discard or swallow it.
-        try {
-            check(roomExecutor.awaitTermination(5, TimeUnit.SECONDS)) { "G0_COLD_ROOM_EXECUTOR_NOT_RETIRED" }
-        } catch (cleanup: Throwable) {
-            if (failure == null) throw cleanup else failure.addSuppressed(cleanup)
-        }
-        failure?.let { throw it }
+class G0ColdNativeReadBoundaryTest : G0ColdRoomFixture() {
+    @Test fun realRoomInvalidationWaitsForColdSnapshotEndAndStillNotifies() = runBlocking<Unit> {
+        assertRefreshAfterColdRead()
+        assertOriginal()
     }
 
-    @Test fun realRoomInvalidationWaitsForColdSnapshotEndAndStillNotifies() = runBlocking<Unit> {
-        // FIFO barriers await actual executor work, not elapsed time or best-effort sleeps.
-        roomExecutor.submit {}.get(5, TimeUnit.SECONDS)
-        val before = requireNotNull(db.metricDao().getMetricById(metric.id))
-        val trace = G0PhaseTrace(driverTiming = false)
-        val notified = CompletableDeferred<Pair<Set<String>, Boolean>>()
-        val notifications = AtomicInteger()
-        val observer = object : InvalidationTracker.Observer("metrics") {
-            override fun onInvalidated(tables: Set<String>) {
-                notifications.incrementAndGet()
-                val ended = synchronized(trace.spans) {
-                    trace.spans.any { it.phase == "tx_end_outer" && it.ok }
-                }
-                notified.complete(tables.toSet() to ended)
-            }
-        }
-        db.invalidationTracker.addObserver(observer)
-        try {
-            roomExecutor.submit {}.get(5, TimeUnit.SECONDS)
-            trace.run {
-                db.withTransaction {
-                    // Same business values: original outbox trigger remains quiet, but Room's
-                    // real UPDATE tracking trigger must mark the TEMP invalidation row.
-                    sql().execSQL("UPDATE metrics SET name=?,description=?,updatedAt=? WHERE id=?",
-                        arrayOf<Any>(before.name, before.description, before.updatedAt, before.id))
-                    sql().query("SELECT * FROM room_table_modification_log WHERE invalidated = 1").use {
-                        assertTrue("actual Room trigger marked a table", it.moveToFirst())
-                    }
-                    domainGate.coldRead(db) {
-                        assertEquals(0, notifications.get())
-                        db.invalidationTracker.refreshAsync()
-                        assertTrue("real Room refresh is queued behind this transaction", roomExecutor.queue.isNotEmpty())
-                        assertFalse(notified.isCompleted)
-                        assertEquals(before, db.metricDao().getMetricById(metric.id))
-                    }
-                }
-            }
-            val (tables, actualEndObserved) = withTimeout(5_000) { notified.await() }
-            assertTrue("metrics" in tables)
-            assertTrue("refresh observer ran only after successful actual outer END", actualEndObserved)
-            roomExecutor.submit {}.get(5, TimeUnit.SECONDS)
-            assertEquals(1, notifications.get())
-            assertEquals(before, db.metricDao().getMetricById(metric.id))
-            assertOriginal()
-        } finally {
-            db.invalidationTracker.removeObserver(observer)
-        }
-    }
     private fun sql(): SupportSQLiteDatabase = db.openHelper.writableDatabase
     private fun denied(body: () -> Unit): Throwable =
         requireNotNull(runCatching(body).exceptionOrNull()).also {
