@@ -71,7 +71,8 @@ class IndependentMetricOpaquePhysicalTest {
         withTimeout(5_000) { job?.join() }
     }
     private suspend fun seed() = epochs.current { graph ->
-        val metric = MetricEntity(name = "Opaque original", unit = "kg", iconResId = 1, colorHex = "#123456", uuid = "legacy-metric")
+        val metric = MetricEntity(name = "Opaque original", unit = "kg", decimalPlaces = 1,
+            iconResId = 1, colorHex = "#123456", uuid = "legacy-metric")
         val id = graph.metricRepository.createMetric(metric)
         graph.metricRepository.recordValue(id, 7.5, "old original", expectedMetricUuid = metric.uuid)
         requireNotNull(graph.metricDao.getMetricById(id))
@@ -89,6 +90,7 @@ class IndependentMetricOpaquePhysicalTest {
     private fun openConfirm(): () -> Boolean {
         compose.onNodeWithText(app.getString(R.string.metric_record_value)).performScrollTo().performClick()
         compose.onNodeWithText(app.getString(R.string.metric_input_enter_value)).performTextInput("12.5")
+        compose.onNode(hasSetTextAction() and hasText("12.5") and hasAnyAncestor(isDialog())).assertIsDisplayed()
         return requireNotNull(compose.onNode(hasText(app.getString(R.string.metric_record_value)) and hasClickAction() and hasAnyAncestor(isDialog()))
             .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
     }
