@@ -17,6 +17,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.dayforge.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
@@ -126,10 +128,12 @@ fun PostCheckInDialog(
         scope.launch {
             try {
                 draftJob?.cancel(); draftJob?.join()
-                block()
+                // Keep editor cancellation and click ordering. Enter source-bound callbacks
+                // on Main so frame deferral cannot resume them without their thread context.
+                withContext(Dispatchers.Main.immediate) { block() }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                withContext(Dispatchers.Main.immediate) {
                     android.widget.Toast.makeText(context, com.dayforge.ui.actionFailureMessage(context, error),
                         android.widget.Toast.LENGTH_LONG).show()
                 }
@@ -233,7 +237,7 @@ fun PostCheckInDialog(
                                 previous?.join()
                                 if (submissionProgress?.value != null) return@launch
                                 try {
-                                    onDraftChange(draft)
+                                    withContext(Dispatchers.Main.immediate) { onDraftChange(draft) }
                                 } catch (error: Exception) {
                                     if (error is CancellationException) throw error
                                     android.widget.Toast.makeText(context, context.getString(R.string.metric_error_record_failed,
