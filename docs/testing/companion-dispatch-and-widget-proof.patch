@@ -1,0 +1,334 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/data/repository/WidgetDigestProbe.kt b/android/app/src/androidTest/java/com/dayforge/data/repository/WidgetDigestProbe.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f69034439b1fbb77b2c3e399b2fc907cf2446cc8
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/data/repository/WidgetDigestProbe.kt
+@@ -0,0 +1,189 @@
++package com.dayforge.data.repository
++
++import android.os.Process
++import android.os.SystemClock
++import android.util.Log
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.data.local.HabitDatabase
++import java.io.File
++import java.util.UUID
++import kotlinx.coroutines.CancellationException
++import org.json.JSONArray
++import org.json.JSONObject
++import org.junit.rules.TestRule
++import org.junit.runner.Description
++import org.junit.runners.model.Statement
++
++/** Test-only. Never emit row values, hashes, credentials, SQL or exception messages. */
++internal class WidgetDigestProbe : TestRule {
++    private class Sample(
++        val whole: String, val tables: Map<String, String>, val storage: String, val anchor: String?
++    )
++
++    private val samples = mutableListOf<Sample?>()
++    private val observations = JSONArray()
++    private var active = false
++    private var stage = "start"
++
++    override fun apply(base: Statement, description: Description): Statement {
++        val method = description.methodName ?: return base
++        val labels = when (method) {
++            "corruptTypedSourceHidesBothSummariesAndReadRetryReloadsBeforeHostSubmission" ->
++                listOf("damaged_before", "damaged_after", "restored_before", "restored_after")
++            "summariesPreserveFrozenCountRuleExcludeTasksAndGoalsAndUpdateOnlyRequestedInstance" ->
++                listOf("typed_before", "typed_after")
++            "actualHostFailureShowsRetryInsteadOfResultOkAndRetryReloadsRealChoices",
++            "accountChangeDuringConfigurationCancelsOldPageWithoutTouchingNewBindingOrDisplay",
++            "allThreeProductionSelectorsConfigureOnceOnDoubleClickWithActualTypedDisplay",
++            "allThreeActualSelectorsUseSavedOledAndBothCardStylesWithoutChangingFacts" ->
++                listOf("configure_before", "configure_after")
++            "closingConfigurationCancelsOwnedWorkAndRestoresPreviousBinding" ->
++                listOf("configure_before", "after_close_and_join")
++            "legacyMotivationKeepsRecordedCountDaysAndQualifiedTimerDaysWithoutBusinessWrites" ->
++                listOf("legacy_before", "legacy_after", "explicit_delete_after", "again_before", "again_after")
++            else -> return base
++        }
++        return object : Statement() {
++            override fun evaluate() {
++                var original: Throwable? = null
++                active = true
++                try {
++                    base.evaluate()
++                } catch (failure: Throwable) {
++                    original = failure
++                    throw failure
++                } finally {
++                    active = false
++                    try {
++                        publish(description.className, method, labels, original != null)
++                    } catch (failure: Exception) {
++                        val problem = IllegalStateException("Widget digest evidence incomplete at $stage (" +
++                            failure.javaClass.name + ")")
++                        Log.e("WidgetDigest", requireNotNull(problem.message))
++                        val primary = original
++                        if (primary == null) throw problem
++                        primary.addSuppressed(problem)
++                    } finally {
++                        samples.clear()
++                    }
++                }
++            }
++        }
++    }
++
++    // Called after the unchanged full proof and inside its original transaction.
++    suspend fun observe(db: HabitDatabase, whole: String) {
++        if (!active) return
++        val started = SystemClock.elapsedRealtimeNanos()
++        val note = JSONObject().put("index", samples.size).put("start_ns", started)
++        observations.put(note)
++        try {
++            stage = "catalog"
++            check(db.inTransaction())
++            val sql = db.openHelper.writableDatabase
++            val names = sql.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'room_%' ORDER BY name")
++                .use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
++            // Only known, non-personal schema names may leave the app, even if the catalog is damaged.
++            check(names.isNotEmpty() && names.all { it in publicTables })
++            val tables = linkedMapOf<String, String>()
++            for (name in names) {
++                stage = "table/$name"
++                tables[name] = nextRestartDatabaseProof(db, only = setOf(name))
++            }
++            stage = "control"
++            val control = sql.query("SELECT storageId,commandRootHash,generation,dirty FROM count_trust_control WHERE id=1").use {
++                check(it.moveToFirst())
++                note.put("generation", it.getLong(2)).put("dirty", it.getLong(3))
++                val pair = it.getString(0) to (if (it.isNull(1)) null else it.getString(1))
++                check(!it.moveToNext())
++                pair
++            }
++            stage = "root"
++            sql.query("SELECT revision,generation FROM count_trust_root WHERE id=1").use {
++                val present = it.moveToFirst()
++                note.put("root_present", present)
++                if (present) {
++                    note.put("root_revision", it.getLong(0)).put("root_generation", it.getLong(1))
++                    check(!it.moveToNext())
++                }
++            }
++            stage = "nodes"
++            sql.query("SELECT count(*) FROM count_trust_nodes").use {
++                check(it.moveToFirst())
++                note.put("node_count", it.getLong(0))
++            }
++            note.put("tables", JSONArray(names)).put("ok", true)
++            samples.add(Sample(whole, tables, control.first, control.second))
++        } catch (cancelled: CancellationException) {
++            throw cancelled
++        } catch (failure: Exception) {
++            // Defer the diagnostic failure until the original test and its assertions have run.
++            note.put("ok", false).put("stage", stage).put("exception_type", failure.javaClass.name)
++            samples.add(null)
++        } finally {
++            note.put("extra_ns", SystemClock.elapsedRealtimeNanos() - started)
++        }
++    }
++
++    @Suppress("DEPRECATION") // Same owned AGP output directory as CountFormalVisibleJourneyTest.
++    private fun publish(suite: String, method: String, labels: List<String>, originalFailed: Boolean) {
++        stage = "compare"
++        var complete = samples.size == labels.size && samples.none { it == null }
++        val comparisons = JSONArray()
++        fun compare(from: Int, to: Int) {
++            val a = samples.getOrNull(from) ?: return
++            val b = samples.getOrNull(to) ?: return
++            val added = b.tables.keys - a.tables.keys
++            val removed = a.tables.keys - b.tables.keys
++            val changed = a.tables.keys.intersect(b.tables.keys).filter { a.tables[it] != b.tables[it] }
++            val wholeChanged = a.whole != b.whole
++            if (wholeChanged != (added.isNotEmpty() || removed.isNotEmpty() || changed.isNotEmpty())) complete = false
++            comparisons.put(JSONObject().put("from", from).put("to", to).put("whole_changed", wholeChanged)
++                .put("added", JSONArray(added.toList())).put("removed", JSONArray(removed.toList()))
++                .put("changed", JSONArray(changed)).put("same_storage", a.storage == b.storage)
++                .put("same_command_anchor", a.anchor == b.anchor))
++        }
++        for (index in 1 until samples.size) compare(index - 1, index)
++        if (labels.first() == "legacy_before") compare(0, 2) // Original assertNotEquals spans the deletion.
++        val report = JSONObject().put("format", 1).put("suite", suite).put("method", method)
++            .put("pid", Process.myPid()).put("labels_by_index", JSONArray(labels))
++            .put("observations", observations).put("comparisons", comparisons)
++            .put("inner_statement_failed", originalFailed).put("evidence_complete", complete)
++
++        stage = "output"
++        val app = InstrumentationRegistry.getInstrumentation().targetContext
++        check(app.packageName == "com.dayforge.testbed")
++        val supplied = File(requireNotNull(InstrumentationRegistry.getArguments().getString("additionalTestOutputDir")))
++        check(supplied.isAbsolute)
++        val root = supplied.canonicalFile
++        check(app.externalMediaDirs.filterNotNull().any { root == File(it, "additional_test_output").canonicalFile })
++        val dir = File(root, "widget-digest")
++        check(dir.canonicalFile == dir && (dir.mkdirs() || dir.isDirectory))
++        val id = UUID.randomUUID().toString()
++        val partial = File(dir, "$id.partial")
++        check(partial.createNewFile())
++        partial.writeText(report.toString())
++        check(partial.renameTo(File(dir, "$id.json")))
++        stage = "incomplete_samples"
++        check(complete)
++    }
++
++    private companion object {
++        // Frozen Room 21 table names and Android metadata. Unknown catalogs fail closed.
++        val publicTables = setOf(
++            "android_metadata", "completion_metric_prompts", "completions", "count_command_intents",
++            "count_command_nodes", "count_command_recovery_roots", "count_command_results",
++            "count_command_status", "count_days", "count_trust_control", "count_trust_nodes",
++            "count_trust_root", "count_trust_routes", "habit_metric_links", "habits",
++            "local_fact_submissions", "metric_logs", "metrics", "next_abandoned_requests",
++            "next_acceptances", "next_challenge_births", "next_challenge_rounds", "next_challenge_state",
++            "next_config_import_payloads", "next_config_imports", "next_recovery_audit_payloads",
++            "next_recovery_audits", "next_recovery_state", "next_rejections", "next_replica_fence",
++            "next_request_origins", "next_restart_materializations", "next_restart_plan_proofs",
++            "next_structural_dependencies", "next_structural_supersessions", "next_sync_state",
++            "next_transmissions", "one_time_transmissions", "sync_conflicts", "sync_control",
++            "sync_entity_state", "sync_outbox", "timelog_day_allocations", "timelogs",
++            "timer_command_outbox", "timer_metric_stops", "timer_segments"
++        )
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/data/repository/WidgetSummaryEntryTest.kt b/android/app/src/androidTest/java/com/dayforge/data/repository/WidgetSummaryEntryTest.kt
+index f4264b72f7c1505439482071ff403ec9368a60a9..84865128d0933c588893b7420daaf6f8b97969e1 100644
+--- a/android/app/src/androidTest/java/com/dayforge/data/repository/WidgetSummaryEntryTest.kt
++++ b/android/app/src/androidTest/java/com/dayforge/data/repository/WidgetSummaryEntryTest.kt
+@@ -83,7 +83,12 @@ class WidgetSummaryEntryTest {
+         appearance = ObjectAppearance(IconReference.Role(if (once) "task.custom" else "habit.custom"), "#123456", "theme"),
+         completionPolicy = if (type == HabitType.GOAL) null else if (once) "one_and_done" else "recurring",
+         creationAuthority = creator.capture())
+-    private suspend fun proof() = db.withTransaction { nextRestartDatabaseProof(db) }
++    private val digestProbe = WidgetDigestProbe()
++    @get:Rule(order = 4) val widgetDigestRule: org.junit.rules.TestRule get() = digestProbe
++
++    private suspend fun proof() = db.withTransaction {
++        nextRestartDatabaseProof(db).also { digestProbe.observe(db, it) }
++    }
+     private suspend fun refresh(progress: androidx.glance.GlanceId, motivation: androidx.glance.GlanceId) {
+         ProgressWidget.refreshWidgetData(app, progress)
+         MotivationWidget.refreshWidgetData(app, motivation)
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CountFormalVisibleJourneyTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CountFormalVisibleJourneyTest.kt
+index cc2274412d7e53a8f4af9cb2f1b7e7f225f5b8bb..705608572a5749190533e685f8957a849b7a2d3b 100644
+--- a/android/app/src/androidTest/java/com/dayforge/ui/CountFormalVisibleJourneyTest.kt
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CountFormalVisibleJourneyTest.kt
+@@ -463,7 +463,7 @@ class CountFormalVisibleJourneyTest {
+         val recordButton = requireNotNull(typed.snapshot.button(saveLabel))
+         recordBoundsEvidence = JsonArray(listOf(recordButton.bounds.left, recordButton.bounds.top,
+             recordButton.bounds.right, recordButton.bounds.bottom).map(::JsonPrimitive))
+-        val record = observed.tap(recordButton).also { recordInputEvidence = it }
++        val record = observed.tapWithGeometry(recordButton).also { recordInputEvidence = it }
+         stage("metric_feedback_visible_wait")
+         val metricBusy = observed.seen("metric_busy", record.started) { snapshot ->
+             snapshot.nodes.any { it.editable == "41.125" && !it.enabled } ||
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CountJourneyWindows.kt b/android/app/src/androidTest/java/com/dayforge/ui/CountJourneyWindows.kt
+index 0bce964a61cd05a865a7e788461a95ae0961b1cd..ff55e3cc413cac2a29581e171e796a32387f6160 100644
+--- a/android/app/src/androidTest/java/com/dayforge/ui/CountJourneyWindows.kt
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CountJourneyWindows.kt
+@@ -80,7 +80,21 @@ internal class CountJourneyWindows(private val directory: File, private val insp
+                 val entered = SystemClock.elapsedRealtimeNanos(); val before = busy()
+                 val rawX = event.rawX; val rawY = event.rawY
+                 val windowId = System.identityHashCode(window.decorView)
+-                val handled = pointerInput.observe(windowId, event) { original.dispatchTouchEvent(event) }
++                val handled = pointerInput.observe(windowId, event) {
++                    val target = inspectedButton
++                    if (target != null && windowId == target.window &&
++                        (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP)) {
++                        val started = SystemClock.elapsedRealtimeNanos()
++                        val frame = try { snapshot(window.decorView) } catch (error: Exception) {
++                            // Forward the original gesture even if inspection fails. Fail the evidence at close.
++                            inspectionErrors += error
++                            null
++                        }
++                        geometry += Geometry(target, event.actionMasked, event.downTime, event.eventTime,
++                            Offset(rawX, rawY), frame, started, SystemClock.elapsedRealtimeNanos())
++                    }
++                    original.dispatchTouchEvent(event)
++                }
+                 val returned = SystemClock.elapsedRealtimeNanos()
+                 dispatched += Dispatch(event.downTime, event.actionMasked, entered, returned,
+                     before, busy(), System.identityHashCode(window.decorView), rawX, rawY, handled)
+@@ -489,6 +503,39 @@ internal class CountJourneyWindows(private val directory: File, private val insp
+         return touch(node.bounds, node.window)
+     }
+
++    // Independent diagnostic. Never retarget, retry, or infer submission from window dispatch.
++    @Volatile private var inspectedButton: Node? = null
++    @Volatile private var inspectionRequested = false
++    private val inspectionErrors = mutableListOf<Exception>()
++    private val geometry = mutableListOf<Geometry>()
++    private data class Geometry(val target: Node, val action: Int, val down: Long, val time: Long,
++        val point: Offset, val frame: Snapshot?, val started: Long, val ended: Long) {
++        fun evidence() = buildJsonObject {
++            fun box(rect: Rect) = JsonArray(listOf(rect.left, rect.top, rect.right, rect.bottom).map(::JsonPrimitive))
++            val actual = frame?.nodes?.singleOrNull { it.id == target.id && it.window == target.window }
++            put("action", action); put("down_time_ms", down); put("event_time_ms", time)
++            put("window", target.window); put("node", target.id)
++            put("raw_x", point.x); put("raw_y", point.y)
++            put("sample_start_ns", started); put("sample_end_ns", ended)
++            put("selected_bounds", box(target.bounds))
++            put("dispatch_bounds", actual?.let { box(it.bounds) } ?: JsonNull)
++            put("inside", actual?.bounds?.contains(point)?.let(::JsonPrimitive) ?: JsonNull)
++            put("enabled", actual?.enabled?.let(::JsonPrimitive) ?: JsonNull)
++            put("click", actual?.click?.let(::JsonPrimitive) ?: JsonNull)
++            put("fully_visible", actual?.fullyVisible?.let(::JsonPrimitive) ?: JsonNull)
++            put("focused", frame?.focused?.let(::JsonPrimitive) ?: JsonNull)
++            put("ime_visible", frame?.imeVisible?.let(::JsonPrimitive) ?: JsonNull)
++            put("ime_bottom", frame?.imeBottom?.let(::JsonPrimitive) ?: JsonNull)
++        }
++    }
++
++    suspend fun tapWithGeometry(node: Node): Input {
++        check(!inspectionRequested)
++        inspectionRequested = true
++        inspectedButton = node
++        return try { tap(node) } finally { inspectedButton = null }
++    }
++
+     suspend fun preparePointerWindow(windowId: Int) = withContext(Dispatchers.Main.immediate) {
+         val root = WindowInspector.getGlobalWindowViews().single { System.identityHashCode(it) == windowId &&
+             it.isAttachedToWindow && it.isShown && it.hasWindowFocus() }
+@@ -547,5 +594,14 @@ internal class CountJourneyWindows(private val directory: File, private val insp
+                 put("window_returned_ns", attempt.receipt?.returned?.let(::JsonPrimitive) ?: JsonNull)
+                 put("handled", attempt.receipt?.handled?.let(::JsonPrimitive) ?: JsonNull)
+             } }).toString())
++        if (inspectionRequested) {
++            File(directory, "record-dispatch.json").writeText(JsonArray(geometry.map { it.evidence() }).toString())
++            if (inspectionErrors.isNotEmpty()) {
++                val failure = IllegalStateException("Record geometry inspection failed")
++                inspectionErrors.forEach { failure.addSuppressed(it) }
++                throw failure
++            }
++            check(geometry.map { it.action } == listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP))
++        }
+     }
+ }
+diff --git a/android/app/src/androidTest/java/com/dayforge/widget/configuration/WidgetConfigurationEntryTest.kt b/android/app/src/androidTest/java/com/dayforge/widget/configuration/WidgetConfigurationEntryTest.kt
+index 28d9aad3d1f4345830fcf9e8c9167d51dc0f8e2f..7e34d18b94d9507bbe6f7754333d90a5f03d364c 100644
+--- a/android/app/src/androidTest/java/com/dayforge/widget/configuration/WidgetConfigurationEntryTest.kt
++++ b/android/app/src/androidTest/java/com/dayforge/widget/configuration/WidgetConfigurationEntryTest.kt
+@@ -26,6 +26,7 @@ import com.dayforge.data.model.HabitSchedule
+ import com.dayforge.data.model.HabitType
+ import com.dayforge.data.repository.HabitRepository
+ import com.dayforge.data.repository.NextObjectCreator
++import com.dayforge.data.repository.WidgetDigestProbe
+ import com.dayforge.data.repository.nextRestartDatabaseProof
+ import com.dayforge.domain.model.IconReference
+ import com.dayforge.domain.model.ObjectAppearance
+@@ -78,7 +79,12 @@ class WidgetConfigurationEntryTest {
+     private val names = listOf(CheckInWidget.PREFS_NAME, CountingWidget.PREFS_NAME, TimerWidget.PREFS_NAME)
+     private fun id(n: Int) = "ab360000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
+     private fun prefs(n: Int) = app.getSharedPreferences(names[n], Context.MODE_PRIVATE)
+-    private suspend fun proof() = storage.database.withTransaction { nextRestartDatabaseProof(storage.database) }
++    private val digestProbe = WidgetDigestProbe()
++    @get:Rule(order = 4) val widgetDigestRule: org.junit.rules.TestRule get() = digestProbe
++
++    private suspend fun proof() = storage.database.withTransaction {
++        nextRestartDatabaseProof(storage.database).also { digestProbe.observe(storage.database, it) }
++    }
+     private suspend fun create(type: HabitType): Long = habits.createHabit("Entry configuration $type", "", type,
+         0, "#123456", HabitSchedule.Daily, targetValue = 1, completionPolicy = "recurring",
+         appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#123456", "theme"), creationAuthority = creator.capture())
