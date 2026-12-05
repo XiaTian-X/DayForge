@@ -13,6 +13,7 @@ import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.data.local.entity.TimerSegmentEntity
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
+import com.dayforge.data.repository.SyncConflictNativeFault
 import com.dayforge.data.repository.SyncV2Merger
 import java.time.Instant
 import java.time.ZoneId
@@ -35,6 +36,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 @RunWith(AndroidJUnit4::class)
 class SyncV2OutboxTest {
     private lateinit var database: HabitDatabase
+    private val fault = SyncConflictNativeFault()
+
+    private fun openDatabase() = HabitDatabaseProvider.build(
+        ApplicationProvider.getApplicationContext(), nativeFactory = fault
+    ).also(HabitDatabaseProvider::setInstanceForTesting)
 
     @Before
     fun setup() {
@@ -42,7 +48,7 @@ class SyncV2OutboxTest {
         check(context.packageName == "com.dayforge.testbed")
         HabitDatabaseProvider.clearInstanceForTesting()
         context.deleteDatabase("habit_database")
-        database = HabitDatabaseProvider.getInstance(context)
+        database = openDatabase()
     }
 
     @After
@@ -66,16 +72,19 @@ class SyncV2OutboxTest {
 
     @Test
     fun failed_outbox_insert_rolls_back_the_business_insert() = runBlocking {
-        val sqlite = database.openHelper.writableDatabase
-        sqlite.execSQL("CREATE TRIGGER reject_outbox BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'test outbox failure'); END")
-        val failure = runCatching { database.habitDao().insert(testHabit()) }.exceptionOrNull()
+        val habit = testHabit()
+        check(database.openHelper.writableDatabase.isOpen)
+        fault.arm(SyncConflictNativeFault.Operation.BUSINESS_OUTBOX_INSERT, habit.uuid)
+        val failure = runCatching { database.habitDao().insert(habit) }.exceptionOrNull()
         assertTrue(failure is android.database.sqlite.SQLiteException)
+        fault.requireRejected(failure)
         reopenDatabase()
         assertNull(database.habitDao().getHabitByName("Water"))
         assertEquals(0, database.syncOutboxDao().count())
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_outbox")
-        database.habitDao().insert(testHabit())
+        fault.requireReleasedByReopen()
+        database.habitDao().insert(habit)
         assertNotNull(database.habitDao().getHabitByName("Water"))
+        assertEquals(habit.uuid, database.syncOutboxDao().getAll().single().entityUuid)
         assertEquals(1, database.syncOutboxDao().count())
     }
 
@@ -84,13 +93,14 @@ class SyncV2OutboxTest {
         val id = database.habitDao().insert(testHabit())
         val before = database.habitDao().getHabitById(id)!!
         val queue = database.syncOutboxDao().getAll()
-        database.openHelper.writableDatabase.execSQL("CREATE TRIGGER reject_outbox BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'test outbox failure'); END")
+        fault.arm(SyncConflictNativeFault.Operation.BUSINESS_OUTBOX_INSERT, before.uuid)
         val failure = runCatching { database.habitDao().updateIsActive(id, false) }.exceptionOrNull()
         assertTrue(failure is android.database.sqlite.SQLiteException)
+        fault.requireRejected(failure)
         reopenDatabase()
         assertEquals(before, database.habitDao().getHabitById(id))
         assertEquals(queue, database.syncOutboxDao().getAll())
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_outbox")
+        fault.requireReleasedByReopen()
         database.habitDao().updateIsActive(id, false)
         assertEquals(false, database.habitDao().getHabitById(id)!!.isActive)
         assertEquals(2, database.syncOutboxDao().count())
@@ -99,7 +109,7 @@ class SyncV2OutboxTest {
     private fun reopenDatabase() {
         database.close()
         HabitDatabaseProvider.clearInstanceForTesting()
-        database = HabitDatabaseProvider.getInstance(ApplicationProvider.getApplicationContext())
+        database = openDatabase()
     }
 
     @Test

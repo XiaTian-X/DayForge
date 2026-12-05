@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.test.core.app.ApplicationProvider
 import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.EndpointResolver
@@ -52,6 +53,7 @@ abstract class SyncPersistenceFixture {
         File(context.cacheDir, "sync-$it-${UUID.randomUUID()}.preferences_pb")
     }
     private val scopes = mutableListOf<CoroutineScope>()
+    protected open val nativeFactory: SupportSQLiteOpenHelper.Factory? = null
     protected lateinit var database: HabitDatabase
     protected lateinit var tokenStore: DataStore<Preferences>
     protected lateinit var tokens: TokenManager
@@ -114,7 +116,9 @@ abstract class SyncPersistenceFixture {
     }
 
     private fun openStores() {
-        database = HabitDatabaseProvider.getInstance(context)
+        database = nativeFactory?.let {
+            HabitDatabaseProvider.build(context, nativeFactory = it).also(HabitDatabaseProvider::setInstanceForTesting)
+        } ?: HabitDatabaseProvider.getInstance(context)
         val stores = files.map { file ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scopes += scope
