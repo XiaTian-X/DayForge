@@ -140,3 +140,21 @@ def test_production_accepts_explicit_security_configuration():
         ADMIN_PASSWORD="a-strong-admin-password",
     )
     assert settings.ENVIRONMENT == "production"
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "key"),
+    [
+        ("HS256", "x"),
+        ("HS256", "   " + DEFAULT_JWT_SECRET + "   "),
+        ("HS256", " " * 32),
+        ("HS256", "replace-with-at-least-32-random-bytes"),
+        ("HS384", "a" * 47),
+        ("HS512", "a" * 63),
+        ("none", "a" * 64),
+    ],
+)
+def test_production_rejects_weak_or_unsupported_signing_settings(algorithm, key):
+    with pytest.raises(ValidationError) as failure:
+        Settings(ENVIRONMENT="production", JWT_ALGORITHM=algorithm, JWT_SECRET_KEY=key)
+    assert "input_value=" not in str(failure.value)

@@ -30,8 +30,8 @@ from tests.asset_file_fixtures import SVG, blob, directory, intents
 from tests.test_asset_declarations import ASSET, asset, setup, snapshot, write_asset
 
 
-@pytest.fixture(params=["jwt", "api"])
-async def transfers(runtime_engine, tmp_path, request):
+@pytest.fixture
+async def transfers(runtime_engine, tmp_path):
     sessions, contexts = await setup(runtime_engine)
     headers, owners = {}, {}
     for owner in (1, 2):
@@ -42,21 +42,18 @@ async def transfers(runtime_engine, tmp_path, request):
             user = await session.get(User, owner)
             assert user is not None
             owners[owner] = user.public_id
-            if request.param == "jwt":
-                headers[owner] = "Bearer " + create_access_token(
-                    await account_token_claims(user, session)
+            headers[owner] = "Bearer " + create_access_token(
+                await account_token_claims(user, session)
+            )
+            key = generate_token()
+            session.add(
+                ApiToken(
+                    user_id=owner,
+                    name="disabled-legacy",
+                    token_hash=hash_token(key),
+                    prefix=key[:11],
                 )
-            else:
-                key = generate_token()
-                session.add(
-                    ApiToken(
-                        user_id=owner,
-                        name="transfer-probe",
-                        token_hash=hash_token(key),
-                        prefix=key[:11],
-                    )
-                )
-                headers[owner] = "Token " + key
+            )
     root = tmp_path / "assets"
     root.mkdir()
     files = AssetFiles(root)
@@ -66,7 +63,7 @@ async def transfers(runtime_engine, tmp_path, request):
             contexts,
             headers,
             owners,
-            request.param,
+            "jwt",
         )
 
 
@@ -161,7 +158,7 @@ async def test_install_replay_read_and_account_isolation_survive_new_service(tra
 async def test_changed_authority_during_file_stage_never_marks_ready(
     transfers, monkeypatch, change
 ):
-    service, contexts, headers, owners, kind = transfers
+    service, contexts, headers, owners, _ = transfers
     reached, release = barrier(monkeypatch, service.files, "publish")
     task = asyncio.create_task(
         service.install(headers[1], contexts[1], ASSET, "light", SVG)
@@ -174,9 +171,7 @@ async def test_changed_authority_during_file_stage_never_marks_ready(
         async with service.sessions.begin() as writer:
             statements = {
                 "inactive": "UPDATE users SET is_active=0 WHERE id=1",
-                "credential": "UPDATE users SET auth_version=auth_version+1 WHERE id=1"
-                if kind == "jwt"
-                else "DELETE FROM api_tokens WHERE user_id=1",
+                "credential": "UPDATE users SET auth_version=auth_version+1 WHERE id=1",
                 "device": "UPDATE client_devices SET revoked_at='2026-09-23 00:00:00' WHERE user_id=1",
                 "capability": "UPDATE user_sync_policies SET primary_editor_device_id=NULL WHERE user_id=1",
                 "epoch": "UPDATE server_instances SET sync_epoch='dddddddd-dddd-4ddd-8ddd-dddddddddddd'",
@@ -189,7 +184,7 @@ async def test_changed_authority_during_file_stage_never_marks_ready(
         with pytest.raises((HTTPException, DomainError)) as caught:
             await asyncio.wait_for(task, timeout=5)
         if change in {"inactive", "credential"} or (
-            kind == "jwt" and change in {"epoch", "instance", "owner"}
+            change in {"epoch", "instance", "owner"}
         ):
             assert (
                 isinstance(caught.value, HTTPException)
@@ -492,7 +487,7 @@ async def test_real_writer_lock_during_final_phase_rolls_back_and_retries(
 async def test_cancellation_after_real_commit_is_recovered_as_committed(
     transfers, runtime_engine
 ):
-    service, contexts, headers, owners, kind = transfers
+    service, contexts, headers, owners, _ = transfers
 
     def cancel_after_commit(session):
         if session.get_bind() is runtime_engine.sync_engine:
@@ -507,8 +502,7 @@ async def test_cancellation_after_real_commit_is_recovered_as_committed(
             event.remove(Session, "after_commit", cancel_after_commit)
         assert active == set(), "commit cancellation must return every connection"
     assert (await availability(service))[0] is not None
-    if kind == "api":
-        assert (await token_usage(service))[0][0] is not None
+    assert (await token_usage(service))[0][0] is None
     installed = intents(service.files, owners[1])[0]
     assert await service.recover(installed) == "committed"
     assert await service.read(headers[1], contexts[1], ASSET, "light") == SVG

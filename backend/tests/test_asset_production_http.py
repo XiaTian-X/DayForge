@@ -30,8 +30,8 @@ from src.storage.asset_root import AssetRootLease, AssetRootBusy
 from tests.test_jwt_runtime_server import isolated_server
 
 
-@pytest.fixture(params=["jwt", "api"])
-async def production_assets(runtime_engine, tmp_path, monkeypatch, request):
+@pytest.fixture
+async def production_assets(runtime_engine, tmp_path, monkeypatch):
     sessions, contexts = await setup(runtime_engine)
     headers = {}
     async with sessions.begin() as session:
@@ -42,21 +42,9 @@ async def production_assets(runtime_engine, tmp_path, monkeypatch, request):
         for owner in (1, 2):
             user = await session.get(User, owner)
             assert user is not None
-            if request.param == "jwt":
-                header = "Bearer " + create_access_token(
-                    await account_token_claims(user, session)
-                )
-            else:
-                key = generate_token()
-                session.add(
-                    ApiToken(
-                        user_id=owner,
-                        name="production-probe",
-                        token_hash=hash_token(key),
-                        prefix=key[:11],
-                    )
-                )
-                header = "Token " + key
+            header = "Bearer " + create_access_token(
+                await account_token_claims(user, session)
+            )
             headers[owner] = {"Authorization": header, "X-DayForge-Protocol": "5"}
     root = tmp_path / "appearance"
     root.mkdir()
@@ -369,9 +357,7 @@ async def test_reauthorization_after_network_and_file_io(
             "user": "UPDATE users SET is_active=0,status='disabled' WHERE id=1",
             "device": "UPDATE client_devices SET revoked_at='2026-10-05T00:00:00Z' WHERE id=1",
             "capability": "UPDATE user_sync_policies SET primary_editor_device_id=NULL WHERE user_id=1",
-            "credential": "DELETE FROM api_tokens WHERE user_id=1"
-            if headers[1]["Authorization"].startswith("Token ")
-            else "UPDATE users SET auth_version=auth_version+1 WHERE id=1",
+            "credential": "UPDATE users SET auth_version=auth_version+1 WHERE id=1",
             "identity": "UPDATE server_instances SET instance_uuid='eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'",
         }[revocation]
         # An independent connection can write while network or file work is held.
@@ -387,16 +373,12 @@ async def test_reauthorization_after_network_and_file_io(
             == {
                 "proof": 426,
                 "server": 426,
-                "epoch": 401
-                if headers[1]["Authorization"].startswith("Bearer ")
-                else 409,
+                "epoch": 401,
                 "user": 401,
                 "device": 404,
                 "capability": 403,
                 "credential": 401,
-                "identity": 401
-                if headers[1]["Authorization"].startswith("Bearer ")
-                else 409,
+                "identity": 401,
             }[revocation]
         )
         async with sessions() as session:
@@ -1408,3 +1390,32 @@ async def test_closed_lifespan_does_not_recreate_unused_database(monkeypatch):
     denied = await raw_call("/api/v2/appearance/quota", {})
     assert denied[0]["status"] == 503
     assert database._engine is None
+
+
+async def test_legacy_token_denied_on_every_asset_route(production_assets):
+    client, sessions, contexts, _, _, _ = production_assets
+    key = generate_token()
+    async with sessions.begin() as session:
+        session.add(
+            ApiToken(
+                user_id=1, name="inactive", token_hash=hash_token(key), prefix=key[:11]
+            )
+        )
+    headers = {"Authorization": "Token " + key, "X-DayForge-Protocol": "5"}
+    before = await snapshot(sessions)
+    paths = {
+        asset_path(),
+        "/api/v2/appearance/packs/" + PACK + "/versions/1",
+        content_path(),
+        "/api/v2/appearance/default-pack",
+    }
+    for method, targets in [
+        ("PUT", paths),
+        ("GET", paths | {"/api/v2/appearance/quota", "/api/v2/appearance/catalog"}),
+    ]:
+        for path in targets:
+            reply = await client.request(
+                method, path, headers=headers, params=contexts[1].model_dump()
+            )
+            assert reply.status_code == 401, (method, path, reply.text)
+    assert await snapshot(sessions) == before

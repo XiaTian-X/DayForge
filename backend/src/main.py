@@ -3,13 +3,16 @@
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlmodel import select
 from sqlalchemy import text
 
 from src.auth.router import router as auth_router
+from src.auth.http_privacy import AccountResponsePrivacy, validation_failure
 from src.admin.router import router as admin_router
 from src.tokens.router import router as tokens_router
+from src.tokens.targets import router as targets_router
 from src.tokens.admin_router import router as admin_tokens_router
 from src.v2.router import router as v2_router
 from src.v2.challenge_router import router as challenge_router
@@ -109,12 +112,15 @@ app.add_middleware(
 # Include routers with /api/v1 prefix
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api/v1")
+app.include_router(targets_router, prefix="/api/v1")
 app.include_router(tokens_router, prefix="/api/v1")
 app.include_router(admin_tokens_router, prefix="/api/v1")
 app.include_router(v2_router)
 app.include_router(challenge_router)
 app.include_router(appearance_router)
 app.add_middleware(AppearanceNoRedirect)
+app.add_middleware(AccountResponsePrivacy)
+app.add_exception_handler(RequestValidationError, validation_failure)
 
 
 @app.get("/health")

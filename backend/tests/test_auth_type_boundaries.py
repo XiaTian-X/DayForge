@@ -1,7 +1,7 @@
 """Behavior contracts for authentication and database-to-response type boundaries."""
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
@@ -17,8 +17,8 @@ from src.auth.service import (
 )
 from src.time_utils import utc_now
 from src.tokens.models import ApiToken
-from src.tokens.router import create_token
-from src.tokens.admin_router import create_user_token
+from src.tokens.grants import issue
+from src.v2.models import ClientDevice, ServerInstance
 from src.tokens.schemas import TokenCreate
 from src.tokens.service import hash_token
 from tests.account_fixtures import account_password_hash
@@ -69,54 +69,47 @@ async def test_auth_response_rejects_invalid_stored_uuid(public_id, async_sessio
 
 
 @pytest.mark.parametrize("assigned_id", [None, 91])
-@pytest.mark.parametrize("entry", ["user", "admin"])
-async def test_token_response_requires_generated_id_after_commit_and_refresh(
-    assigned_id,
-    entry,
+async def test_token_response_requires_generated_id_before_outer_commit(
+    assigned_id, monkeypatch
 ):
     user = User(id=17, username="boundary", password_hash="unused")
     session = AsyncMock()
-    session.execute.return_value = Mock(scalar=Mock(return_value=user))
-    timeline = []
+    session.get.return_value = ServerInstance(protocol_version=5)
+    device = ClientDevice(capability_revision=1)
+    monkeypatch.setattr(
+        "src.tokens.grants._target", AsyncMock(return_value=(device, object()))
+    )
+    rows: list[ApiToken] = []
+    session.add = rows.append
 
-    async def commit():
-        timeline.append("commit")
+    async def flush():
+        rows[0].id = assigned_id
 
-    async def refresh(token):
-        timeline.append("refresh")
-        token.id = assigned_id
-
-    # AsyncSession.add is synchronous; this test isolates response validation,
-    # while the HTTP/SQLite suites cover genuine persistence and commit failures.
-    session.add = lambda token: timeline.append("add")
-    session.commit.side_effect = commit
-    session.refresh.side_effect = refresh
-
-    async def create():
-        assert user.id is not None
-        if entry == "admin":
-            return await create_user_token(
-                user.id, TokenCreate(name="boundary"), user, session
-            )
-        return await create_token(TokenCreate(name="boundary"), user, session)
-
+    session.flush.side_effect = flush
+    body = TokenCreate(
+        name="boundary",
+        device_id=str(UUID(int=1)),
+        metric_uuid=str(UUID(int=2)),
+        source_type="automation",
+        expires_in_days=1,
+    )
     if assigned_id is None:
         with pytest.raises(ValidationError) as error:
-            await create()
+            await issue(session, user, body)
         assert error.value.errors()[0]["loc"] == ("id",)
         assert error.value.errors()[0]["type"] == "int_type"
     else:
-        response = await create()
-        assert response.id == assigned_id
-        assert response.name == "boundary"
+        response = await issue(session, user, body)
+        assert response.id == assigned_id and response.name == "boundary"
         assert response.prefix == response.token[:11]
-        assert response.expires_at is None
+        assert response.expires_at is not None
         assert response.model_dump(mode="json")["created_at"].endswith("Z")
-    assert timeline == ["add", "commit", "refresh"]
+    session.flush.assert_awaited_once()
+    session.commit.assert_not_awaited()
 
 
 @pytest.mark.parametrize("state", ["active", "inactive", "disabled"])
-async def test_jwt_refresh_and_api_token_resolve_the_same_account_status(
+async def test_jwt_refresh_require_active_account_and_legacy_api_token_always_denied(
     test_client, async_session, state
 ):
     user = User(
@@ -145,8 +138,9 @@ async def test_jwt_refresh_and_api_token_resolve_the_same_account_status(
         response = await test_client.get(
             "/api/v1/auth/users/me", headers={"Authorization": credentials}
         )
-        assert response.status_code == expected
-        if expected == 200:
+        wanted = expected if credentials.startswith("Bearer ") else 401
+        assert response.status_code == wanted
+        if wanted == 200:
             assert response.json()["id"] == 17
             assert response.json()["public_id"] == user.public_id
             assert "password_hash" not in response.json()

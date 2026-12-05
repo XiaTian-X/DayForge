@@ -50,16 +50,16 @@ def registration(version=5, installation="commit-primary-device"):
     )
 
 
-@pytest.fixture(params=["jwt", "api"])
-async def production_v5(runtime_http, request):
-    client, engine, bearer, api, device = runtime_http
+@pytest.fixture
+async def production_v5(runtime_http):
+    client, engine, bearer, _, device = runtime_http
     # ONLY this isolated migrated fixture activates metadata. Device proof is
     # obtained through actual production registration, never an UPDATE shortcut.
     async with engine.begin() as connection:
         await connection.execute(text("UPDATE server_instances SET protocol_version=5"))
     identity = await client.get("/api/v2/system/identity")
     assert identity.status_code == 200 and identity.json()["protocol_version"] == 5
-    headers = dict(bearer if request.param == "jwt" else api)
+    headers = dict(bearer)
     headers.update(
         {
             PROTOCOL_HEADER: "5",

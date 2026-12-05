@@ -31,6 +31,7 @@ from src.v2.next_sync_contract import (  # noqa: E402
 )
 from src.v2.schemas import (  # noqa: E402
     DeviceResponse,
+    DeviceEditingUpdate,
     ActiveTimerResponse,
     TimerCommandBatchRequest,
     TimerCommandBatchResponse,
@@ -62,6 +63,7 @@ MODELS = (
     NextSyncPushRequest,
     NextDeviceRegisterRequest,
     DeviceResponse,
+    DeviceEditingUpdate,
     ActiveTimerResponse,
     TimerCommandBatchRequest,
     TimerCommandBatchResponse,
@@ -120,7 +122,7 @@ def operation(
     )
     result = {
         "summary": summary,
-        "security": [{"BearerAuth": []}, {"ApiTokenAuth": []}],
+        "security": [{"BearerAuth": []}],
         "parameters": [
             parameter(
                 "X-DayForge-Protocol", "header", schema={"type": "integer", "enum": [5]}
@@ -331,6 +333,51 @@ def rendered_contract():
             ),
         },
     }
+    for suffix, method, summary, management_request in (
+        (
+            "/make-primary",
+            "post",
+            "Select an owned interactive device as primary",
+            None,
+        ),
+        (
+            "/editing",
+            "patch",
+            "Change editing permission on an owned device",
+            DeviceEditingUpdate,
+        ),
+        ("", "delete", "Revoke an owned device", None),
+    ):
+        management = operation(
+            summary,
+            DeviceResponse,
+            request=management_request,
+            parameters=[parameter("device_id", "path")],
+            replica=True,
+        )
+        responses = management["responses"]
+        for code in ("403", "413"):
+            responses.pop(code, None)
+        responses["400"] = {
+            "description": "Invalid replica context or requested permission change"
+        }
+        responses["409"] = {"description": "Server instance or recovery epoch mismatch"}
+        responses["404"] = {"description": "No active owned device"}
+        responses["422"] = {
+            "description": "Invalid path, ambiguous JSON or invalid permission value"
+        }
+        responses["503"] = {
+            "description": "Database busy. Recheck current permissions before retrying"
+        }
+        if method == "delete":
+            del responses["200"]
+            responses["204"] = {"description": "Device revoked"}
+        else:
+            responses["200"]["description"] = (
+                "Current permissions after the committed change"
+            )
+        paths["/api/v2/devices/{device_id}" + suffix] = {method: management}
+
     upload = operation(
         "Bounded validated bytes; requires structure.write; no database transaction across streaming/decode; reauthorize before finalization",
         AssetTransferReceipt,
@@ -470,12 +517,6 @@ def rendered_contract():
             "schemas": schemas["$defs"],
             "securitySchemes": {
                 "BearerAuth": {"type": "http", "scheme": "bearer"},
-                "ApiTokenAuth": {
-                    "type": "apiKey",
-                    "in": "header",
-                    "name": "Authorization",
-                    "description": "Token <account API token>",
-                },
             },
         },
     }

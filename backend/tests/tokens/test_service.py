@@ -78,8 +78,8 @@ class TestGetTokenPrefix:
 class TestVerifyTokenExpiry:
     """Test verify_token_expiry function."""
 
-    def test_none_expires_means_valid(self):
-        assert verify_token_expiry(None) is True
+    def test_none_expiry_is_invalid(self):
+        assert verify_token_expiry(None) is False
 
     def test_future_expiry_is_valid(self):
         future = datetime.now(timezone.utc) + timedelta(days=1)

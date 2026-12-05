@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.AdminApi
 import com.dayforge.data.api.dto.AdminUserResponse
+import com.dayforge.data.api.dto.ApiTokenListResponse
 import io.mockk.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
@@ -44,27 +45,36 @@ class AdminViewModelTest {
         } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
     }
 
-    @Test fun tokenCreationHasImmediateFeedbackAndKeepsCapturedUserUntilFinished() = runTest {
+    @Test fun tokenRevocationHasImmediateFeedbackAndKeepsCapturedUserUntilFinished() = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val api = mockk<AdminApi>()
         coEvery { api.listUsers() } returns emptyList()
-        coEvery { api.listUserTokens(any()) } returns emptyList()
+        val listed = ApiTokenListResponse(7, "synthetic", "prefix", created_at = "now",
+            active = true, revocation_id = "a".repeat(64))
+        coEvery { api.listUserTokens(1) } returns listOf(listed)
+        coEvery { api.listUserTokens(2) } returns emptyList()
         val model = AdminViewModel(api, ApplicationProvider.getApplicationContext<Context>())
         try {
             runCurrent()
             val first = mockk<AdminUserResponse>(relaxed = true) { every { id } returns 1 }
             val second = mockk<AdminUserResponse>(relaxed = true) { every { id } returns 2 }
             model.selectUser(first); runCurrent()
+            coEvery { api.deleteUserToken(1, 7, listed.revocation_id) } throws java.io.IOException("unconfirmed")
+            model.deleteUserToken(7, listed.revocation_id); runCurrent()
+            coVerify(exactly = 2) { api.listUserTokens(1) }
+            assertNotNull(model.errorMessage.value)
+            assertEquals(listOf(listed), model.userTokens.value)
             val release = CompletableDeferred<Unit>()
-            coEvery { api.createUserToken(1, any()) } coAnswers { release.await(); mockk(relaxed = true) }
-            repeat(20) { model.createUserToken("synthetic", 1) }
+            coEvery { api.deleteUserToken(1, 7, "a".repeat(64)) } coAnswers { release.await(); Unit }
+            repeat(20) { model.deleteUserToken(7, "a".repeat(64)) }
             assertTrue(model.tokensLoading.value)
             model.selectUser(second); model.dismissSelectedUser()
             assertSame(first, model.selectedUser.value)
-            runCurrent(); coVerify(exactly = 1) { api.createUserToken(1, any()) }
+            runCurrent(); coVerify(exactly = 2) { api.deleteUserToken(1, 7, "a".repeat(64)) }
             release.complete(Unit); runCurrent(); assertFalse(model.tokensLoading.value)
+            assertTrue(model.userTokens.value.isEmpty())
             model.selectUser(second); runCurrent(); assertSame(second, model.selectedUser.value)
-            coVerify(exactly = 0) { api.createUserToken(2, any()) }
+            coVerify(exactly = 0) { api.deleteUserToken(2, 7, "a".repeat(64)) }
         } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
     }
 }

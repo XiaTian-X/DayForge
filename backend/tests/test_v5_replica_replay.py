@@ -147,9 +147,9 @@ def test_valid_registration_does_not_default_or_change_device_shape():
     assert parsed.model_dump(mode="json")["installation_id"] == "replica-register-test"
 
 
-@pytest.fixture(params=["jwt", "api"])
-async def replica_http(runtime_http, request):
-    production, engine, bearer, api, device = runtime_http
+@pytest.fixture
+async def replica_http(runtime_http):
+    production, engine, bearer, _, device = runtime_http
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory.begin() as session:
         identity = await session.get(ServerInstance, 1)
@@ -159,7 +159,7 @@ async def replica_http(runtime_http, request):
         await session.execute(
             text("UPDATE client_devices SET registered_protocol_version=5")
         )
-    headers = dict(bearer if request.param == "jwt" else api)
+    headers = dict(bearer)
     headers.update(
         {
             PROTOCOL_HEADER: "5",

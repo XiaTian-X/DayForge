@@ -558,7 +558,7 @@ class DeviceResponse(ApiModel):
 
 
 class DeviceEditingUpdate(ApiModel):
-    structural_edit_enabled: bool
+    structural_edit_enabled: bool = Field(strict=True)
 
 
 class ServerIdentityResponse(ApiModel):

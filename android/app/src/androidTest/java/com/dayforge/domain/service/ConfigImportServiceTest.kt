@@ -139,7 +139,12 @@ class ConfigImportServiceTest {
             CREATE TRIGGER fail_test_import BEFORE INSERT ON habit_metric_links
             BEGIN SELECT RAISE(ABORT, 'test import link failure'); END
         """.trimIndent())
-        val result = service.importConfig(Json.encodeToString(config))
+        val result = try {
+            service.importConfig(Json.encodeToString(config))
+        } finally {
+            // Restore the schema bound to the command root before opening the file again.
+            database.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_test_import")
+        }
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull()?.cause is android.database.sqlite.SQLiteConstraintException)
         assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("test import link failure"))
@@ -147,7 +152,6 @@ class ConfigImportServiceTest {
         assertEquals(listOf("Original"), database.habitDao().getAllHabitsOnce().map { it.name })
         assertTrue(database.metricDao().getAllMetricsOnce().isEmpty())
         assertEquals(outbox, database.syncOutboxDao().getAll())
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_test_import")
         val retry = ConfigImportService(database.habitDao(), database.metricDao(), database.habitMetricLinkDao(), database)
         assertTrue(retry.importConfig(Json.encodeToString(config)).isSuccess)
         database = storage.reopen()
@@ -186,6 +190,9 @@ class ConfigImportServiceTest {
             valid.copy(metrics = listOf(metric.copy(targetDirection = "range", targetValue = 2.0, targetValueUpper = 1.0))),
             valid.copy(metrics = listOf(metric.copy(targetDirection = "range"))),
             valid.copy(metrics = listOf(metric.copy(decimalPlaces = 100))),
+            valid.copy(habits = listOf(habit.copy(name = "line\nbreak"))),
+            valid.copy(metrics = listOf(metric.copy(unit = "k\tg"))),
+            valid.copy(metrics = listOf(metric.copy(name = "line\nbreak"))),
             valid.copy(metrics = listOf(metric.copy(unit = "x".repeat(51)))),
             valid.copy(metrics = listOf(metric.copy(aggregationType = "unknown")))
         )
@@ -197,6 +204,28 @@ class ConfigImportServiceTest {
         val validBoundary = valid.copy(habits = listOf(habit.copy(name = "😀".repeat(100),
             type = "TIMER", targetValue = 35_791_394, schedule = "{\"type\":\"custom\",\"frequencyDays\":3650}")))
         assertTrue(service.importConfig(Json.encodeToString(validBoundary)).isSuccess)
+    }
+
+    @Test
+    fun original_metric_literals_are_checked_before_replacing_rows() = runBlocking {
+        val original = HabitEntity(name = "Original", habitType = HabitType.CHECK_IN,
+            iconResId = 1, colorHex = "#2196F3", schedule = HabitSchedule.Daily)
+        database.habitDao().insert(original)
+        val before = database.syncOutboxDao().getAll()
+        val habit = ConfigMapper.habitEntityToDto(original.copy(name = "Imported"))
+        val metric = ConfigMapper.metricEntityToDto(MetricEntity(name = "Weight", unit = "kg",
+            iconResId = 1, colorHex = "#2196F3", targetValue = 1.0, targetValueUpper = 2.0))
+        val valid = Json.encodeToString(ConfigExportDto(habits = listOf(habit), metrics = listOf(metric),
+            links = listOf(HabitMetricLinkConfigDto(java.util.UUID.randomUUID().toString(), habit.uuid, metric.uuid, 3.0))))
+        for ((old, replacement) in listOf("1.0" to "1.00000000000000001",
+            "2.0" to "2.00000000000000001", "3.0" to "1e-500")) {
+            val edited = valid.replace(":" + old, ":" + replacement)
+            assertTrue(edited != valid)
+            assertTrue(service.importConfig(edited).isFailure)
+            assertEquals(listOf("Original"), database.habitDao().getAllHabitsOnce().map { it.name })
+            assertEquals(before, database.syncOutboxDao().getAll())
+        }
+        assertTrue(service.importConfig(valid.replace(":1.0", ":1.0000000")).isSuccess)
     }
 
     @Test

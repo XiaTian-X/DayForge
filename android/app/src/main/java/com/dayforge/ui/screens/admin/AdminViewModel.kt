@@ -8,9 +8,7 @@ import com.dayforge.data.api.AdminApi
 import com.dayforge.data.api.dto.AdminPasswordReset
 import com.dayforge.data.api.dto.AdminUserResponse
 import com.dayforge.data.api.dto.AdminUserCreate
-import com.dayforge.data.api.dto.ApiTokenCreateRequest
 import com.dayforge.data.api.dto.ApiTokenListResponse
-import com.dayforge.data.api.dto.ApiTokenResponse
 import com.dayforge.data.api.dto.UserStatusUpdate
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -54,8 +52,6 @@ class AdminViewModel @Inject constructor(
     private val _tokensLoading = MutableStateFlow(false)
     val tokensLoading: StateFlow<Boolean> = _tokensLoading.asStateFlow()
 
-    private val _createdToken = MutableStateFlow<ApiTokenResponse?>(null)
-    val createdToken: StateFlow<ApiTokenResponse?> = _createdToken.asStateFlow()
 
     private val _event = MutableSharedFlow<AdminEvent>()
     val event: SharedFlow<AdminEvent> = _event.asSharedFlow()
@@ -149,45 +145,36 @@ class AdminViewModel @Inject constructor(
         _userTokens.value = emptyList()
     }
 
+    private val _tokenListAvailable = MutableStateFlow(false)
+    val tokenListAvailable = _tokenListAvailable.asStateFlow()
+
     fun loadUserTokens(userId: Int) {
         tokenOperation {
+            _tokenListAvailable.value = false
+            _userTokens.value = emptyList()
             val tokens = adminApi.listUserTokens(userId)
+            _tokenListAvailable.value = true
             if (_selectedUser.value?.id == userId) _userTokens.value = tokens
         }
     }
 
-    fun createUserToken(name: String, expiresInDays: Int?) {
-        val user = _selectedUser.value ?: return
-        tokenOperation {
-            val token = adminApi.createUserToken(
-                user.id,
-                ApiTokenCreateRequest(name = name, expires_in_days = expiresInDays)
-            )
-            _createdToken.value = token
-            _userTokens.value = adminApi.listUserTokens(user.id)
-        }
-    }
-
-    fun deleteUserToken(tokenId: Int) {
+    fun deleteUserToken(tokenId: Int, revocationId: String) {
         val user = _selectedUser.value ?: return
         tokenOperation {
             try {
-                adminApi.deleteUserToken(user.id, tokenId)
-                _userTokens.value = _userTokens.value.filter { it.id != tokenId }
+                adminApi.deleteUserToken(user.id, tokenId, revocationId)
+                _userTokens.value = _userTokens.value.filter { it.revocation_id != revocationId }
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 try { _userTokens.value = adminApi.listUserTokens(user.id) }
                 catch (refreshError: Exception) {
                     if (refreshError is kotlinx.coroutines.CancellationException) throw refreshError
-                    // Preserve the original visible failure if reconciliation is also unavailable.
+                    _tokenListAvailable.value = false
+                    _userTokens.value = emptyList()
                 }
-                throw error
+                _errorMessage.value = context.getString(R.string.token_revoke_unknown)
             }
         }
-    }
-
-    fun clearCreatedToken() {
-        _createdToken.value = null
     }
 
     private fun userOperation(action: suspend () -> Unit) = operation(_isLoading, action)

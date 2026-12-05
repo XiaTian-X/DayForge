@@ -18,6 +18,7 @@ from src.v2.change_log import append_change
 from src.v2.challenge_storage import capture_timer_birth, inherit_completed_timer_birth
 from src.v2.challenge_models import ActivityChallengeTimerBinding
 from src.v2.challenge_recovery import require_roundless_view, require_roundless_timer
+from src.v2.write_validation import require_portable_zone
 from src.v2.encoding import canonical_json, parse_json, timer_command_hash
 from src.v2.replica_context import ReplicaIdentity, replay_replica
 from src.v2.entity_snapshots import serialize_activity_event_with_allocations
@@ -210,6 +211,8 @@ async def _start(
     command: TimerCommandRequest,
     occurred_at: datetime,
 ) -> TimerSession:
+    if command.timezone is not None:
+        require_portable_zone(command.timezone)
     if (
         await _get_session(
             db, require_internal(user.id, "User.id"), str(command.session_id)

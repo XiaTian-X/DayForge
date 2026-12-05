@@ -1,8 +1,7 @@
 """Service-instance identity used to validate local/proxy endpoint failover."""
 
-from sqlalchemy.exc import IntegrityError
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, select
 
 from src.v2.models import ServerInstance, utc_now
 from src.v2.schemas import ServerIdentityResponse
@@ -19,26 +18,12 @@ CAPABILITIES = [
 ]
 
 
-async def get_or_create_server_identity(session: AsyncSession) -> ServerInstance:
-    identity = await session.get(ServerInstance, 1)
-    if identity is not None:
-        return identity
-
-    try:
-        async with session.begin_nested():
-            identity = ServerInstance(id=1)
-            session.add(identity)
-            await session.flush()
-    except IntegrityError:
-        result = await session.execute(
-            select(ServerInstance).where(col(ServerInstance.id) == 1)
-        )
-        identity = result.scalar_one()
-    return identity
-
-
 async def server_identity_response(session: AsyncSession) -> ServerIdentityResponse:
-    identity = await get_or_create_server_identity(session)
+    # Only migrations initialize identity. A missing row may mean corruption.
+    # Recreating it here would silently replace the replica and default to v4.
+    identity = await session.get(ServerInstance, 1)
+    if identity is None:
+        raise HTTPException(status_code=503, detail="SERVER_IDENTITY_UNAVAILABLE")
     return ServerIdentityResponse.model_validate(
         {
             "server_instance_id": identity.instance_uuid,
@@ -54,4 +39,4 @@ async def server_identity_response(session: AsyncSession) -> ServerIdentityRespo
     )
 
 
-__all__ = ["CAPABILITIES", "get_or_create_server_identity", "server_identity_response"]
+__all__ = ["CAPABILITIES", "server_identity_response"]

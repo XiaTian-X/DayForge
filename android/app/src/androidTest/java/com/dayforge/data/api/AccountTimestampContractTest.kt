@@ -36,7 +36,7 @@ class AccountTimestampContractTest(private val timestamp: String) {
     @Test
     fun user_token_creation_and_listing_preserve_timestamps_and_nullable_fields() = runBlocking {
         val api = retrofit().create(TokenApi::class.java)
-        val created = api.createToken(ApiTokenCreateRequest("fixture", 7))
+        val created = api.createToken(ApiTokenCreateRequest("fixture", 7, "source", "metric", "automation"))
         assertEquals(timestamp, created.created_at)
         assertEquals(timestamp, created.expires_at)
         assertNull(created.last_used_at)
@@ -51,10 +51,8 @@ class AccountTimestampContractTest(private val timestamp: String) {
     @Test
     fun admin_token_routes_accept_the_same_UTC_response_contract() = runBlocking {
         val api = retrofit().create(AdminApi::class.java)
-        val created = api.createUserToken(7, ApiTokenCreateRequest("fixture", 7))
-        assertEquals(timestamp, created.created_at)
-        assertEquals(timestamp, created.expires_at)
-        assertNull(created.last_used_at)
+        // Admins may inspect and revoke grants but cannot mint one for another account.
+        assertEquals(false, AdminApi::class.java.methods.any { it.name == "createUserToken" })
         val listed = api.listUserTokens(7).single()
         assertEquals(timestamp, listed.created_at)
         assertEquals(timestamp, listed.last_used_at)
@@ -79,10 +77,10 @@ class AccountTimestampContractTest(private val timestamp: String) {
             val request = chain.request()
             val path = request.url.encodedPath
             val response = when {
-                path == "/api/v1/auth/tokens" || path == "/api/v1/admin/users/7/tokens" -> {
+                path == "/api/v1/auth/tokens/grants" || path == "/api/v1/auth/tokens" || path == "/api/v1/admin/users/7/tokens" -> {
                     when (request.method) {
-                        "POST" -> """{"id":1,"name":"fixture","prefix":"public-part","token":"test-only-placeholder","created_at":"$timestamp","last_used_at":null,"expires_at":"$timestamp"}"""
-                        "GET" -> """[{"id":1,"name":"fixture","prefix":"public-part","created_at":"$timestamp","last_used_at":"$timestamp","expires_at":null}]"""
+                        "POST" -> """{"id":1,"active":true,"revocation_id":"${"a".repeat(64)}","name":"fixture","prefix":"public-part","token":"test-only-placeholder","created_at":"$timestamp","last_used_at":null,"expires_at":"$timestamp"}"""
+                        "GET" -> """[{"id":1,"active":true,"revocation_id":"${"a".repeat(64)}","name":"fixture","prefix":"public-part","created_at":"$timestamp","last_used_at":"$timestamp","expires_at":null}]"""
                         else -> error("Unexpected token method: ${request.method}")
                     }
                 }

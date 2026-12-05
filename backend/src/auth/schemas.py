@@ -9,6 +9,8 @@ from uuid import UUID
 class UserLogin(BaseModel):
     """Login request schema."""
 
+    model_config = ConfigDict(extra="forbid")
+
     username: str
     password: str
 
@@ -38,6 +40,8 @@ class TokenPayload(BaseModel):
 
 class TokenRefresh(BaseModel):
     """Refresh token request."""
+
+    model_config = ConfigDict(extra="forbid")
 
     refresh_token: str
 

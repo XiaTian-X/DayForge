@@ -45,15 +45,8 @@ def get_token_prefix(token: str) -> str:
     return token[:PREFIX_LENGTH]
 
 
-def verify_token_expiry(expires_at: datetime | None) -> bool:
-    """Check if a token has expired.
-
-    Args:
-        expires_at: Token expiration datetime, or None if no expiry.
-
-    Returns:
-        True if token is still valid (not expired), False if expired.
-    """
-    if expires_at is None:
-        return True
-    return utc_now() < as_utc(expires_at)
+def verify_token_expiry(
+    expires_at: datetime | None, *, now: datetime | None = None
+) -> bool:
+    """A missing expiry is never valid for an append grant."""
+    return expires_at is not None and (now or utc_now()) < as_utc(expires_at)

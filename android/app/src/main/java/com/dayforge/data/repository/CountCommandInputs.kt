@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import com.dayforge.domain.model.MetricWriteRules
 import android.database.Cursor
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.LocalDataSession
@@ -114,7 +115,7 @@ internal object CountCommandInputs {
                 put("metrics", JsonArray(values.map { value ->
                     val metric = expected.single { it.id == value.metricId }
                     val link = links.single { it.metricId == value.metricId }
-                    require(value.value.isFinite() && link.habitId == habit.id && link.habitUuid == habit.uuid &&
+                    require(MetricWriteRules.accepts(value.value) && link.habitId == habit.id && link.habitUuid == habit.uuid &&
                         link.metricUuid == metric.uuid && link.isActive && link.promptOnComplete)
                     buildJsonObject {
                         put("metric_uuid", metric.uuid); put("metric_id", metric.id)

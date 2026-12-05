@@ -5,6 +5,8 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from uuid import UUID
+from src.v2.models import ClientDevice, ServerInstance, TrackedMetric
 from src.auth.models import User
 from src.auth.service import get_password_hash
 from src.tokens.models import ApiToken
@@ -12,6 +14,41 @@ from src.tokens.service import hash_token
 
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
+
+
+def target(admin=False):
+    return dict(
+        device_id=str(UUID(int=3 if admin else 1)),
+        metric_uuid=str(UUID(int=4 if admin else 2)),
+        source_type="smart_device",
+        expires_in_days=30,
+    )
+
+
+async def provision(session, user):
+    ids = target(user.is_admin)
+    server = await session.get(ServerInstance, 1)
+    server.protocol_version = 5
+    session.add(
+        ClientDevice(
+            user_id=user.id,
+            public_id=ids["device_id"],
+            platform="hardware",
+            device_class="hardware",
+            installation_id="test-scale",
+            registered_protocol_version=5,
+        )
+    )
+    session.add(
+        TrackedMetric(
+            public_id=ids["metric_uuid"],
+            owner_user_id=user.id,
+            created_by_user_id=user.id,
+            name="Weight",
+            unit="kg",
+        )
+    )
+    await session.commit()
 
 
 @pytest.fixture
@@ -25,6 +62,7 @@ async def regular_user(async_session: AsyncSession) -> User:
     async_session.add(user)
     await async_session.commit()
     await async_session.refresh(user)
+    await provision(async_session, user)
     return user
 
 
@@ -40,6 +78,7 @@ async def admin_user(async_session: AsyncSession) -> User:
     async_session.add(user)
     await async_session.commit()
     await async_session.refresh(user)
+    await provision(async_session, user)
     return user
 
 
@@ -71,12 +110,12 @@ def auth_header(token: str) -> dict:
 
 
 class TestCreateUserToken:
-    """Test POST /api/v1/auth/tokens"""
+    """Test POST /api/v1/auth/tokens/grants"""
 
     async def test_create_token_returns_201(self, test_client, user_token):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "my-token"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "my-token"},
             headers=auth_header(user_token),
         )
         assert resp.status_code == 201
@@ -89,20 +128,20 @@ class TestCreateUserToken:
 
     async def test_create_token_with_expiry(self, test_client, user_token):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "expiring", "expires_in_days": 30},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "expiring", "expires_in_days": 30},
             headers=auth_header(user_token),
         )
         assert resp.status_code == 201
         data = resp.json()
         assert data["expires_at"] is not None
 
-    async def test_expiring_token_authenticates_after_sqlite_round_trip(
+    async def test_expiring_token_cannot_manage_grants_after_sqlite_round_trip(
         self, test_client, user_token
     ):
         create_resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "e2e-expiring", "expires_in_days": 30},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "e2e-expiring", "expires_in_days": 30},
             headers=auth_header(user_token),
         )
         assert create_resp.status_code == 201
@@ -113,24 +152,28 @@ class TestCreateUserToken:
             headers={"Authorization": f"Token {raw_token}"},
         )
 
-        assert authenticated_resp.status_code == 200
-        assert [token["name"] for token in authenticated_resp.json()] == [
-            "e2e-expiring"
-        ]
+        assert authenticated_resp.status_code == 401
+        rows = await test_client.get(
+            "/api/v1/auth/tokens", headers=auth_header(user_token)
+        )
+        assert [token["name"] for token in rows.json()] == ["e2e-expiring"]
+        assert rows.json()[0]["active"]
 
     async def test_create_token_without_expiry(self, test_client, user_token):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "no-expiry"},
+            "/api/v1/auth/tokens/grants",
+            json={
+                **{k: v for k, v in target().items() if k != "expires_in_days"},
+                "name": "no-expiry",
+            },
             headers=auth_header(user_token),
         )
-        assert resp.status_code == 201
-        assert resp.json()["expires_at"] is None
+        assert resp.status_code == 422
 
     async def test_create_token_requires_auth(self, test_client):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "unauthorized"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "unauthorized"},
         )
         assert resp.status_code == 401
 
@@ -138,8 +181,8 @@ class TestCreateUserToken:
         self, test_client, user_token, async_session
     ):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "hashed"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "hashed"},
             headers=auth_header(user_token),
         )
         raw_token = resp.json()["token"]
@@ -149,36 +192,37 @@ class TestCreateUserToken:
             select(ApiToken).where(ApiToken.id == token_id)
         )
         stored = result.scalar()
-        assert stored.token_hash == hash_token(raw_token)
+        assert stored.token_hash.startswith("g1." + hash_token(raw_token) + ".")
+        assert raw_token not in stored.token_hash
 
     async def test_create_token_name_too_long(self, test_client, user_token):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "x" * 101},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "x" * 101},
             headers=auth_header(user_token),
         )
         assert resp.status_code == 422
 
     async def test_create_token_empty_name(self, test_client, user_token):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": ""},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": ""},
             headers=auth_header(user_token),
         )
         assert resp.status_code == 422
 
     async def test_create_token_invalid_expiry_zero(self, test_client, user_token):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "bad", "expires_in_days": 0},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "bad", "expires_in_days": 0},
             headers=auth_header(user_token),
         )
         assert resp.status_code == 422
 
     async def test_create_token_invalid_expiry_too_large(self, test_client, user_token):
         resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "bad", "expires_in_days": 366},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "bad", "expires_in_days": 366},
             headers=auth_header(user_token),
         )
         assert resp.status_code == 422
@@ -197,13 +241,13 @@ class TestListUserTokens:
 
     async def test_list_returns_created_tokens(self, test_client, user_token):
         await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "t1"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "t1"},
             headers=auth_header(user_token),
         )
         await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "t2"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "t2"},
             headers=auth_header(user_token),
         )
         resp = await test_client.get(
@@ -218,14 +262,15 @@ class TestListUserTokens:
 
     async def test_list_does_not_expose_raw_token(self, test_client, user_token):
         await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "secret"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "secret"},
             headers=auth_header(user_token),
         )
         resp = await test_client.get(
             "/api/v1/auth/tokens",
             headers=auth_header(user_token),
         )
+        assert len(resp.json()) == 1
         for tok in resp.json():
             assert "token" not in tok
 
@@ -237,13 +282,13 @@ class TestListUserTokens:
         self, test_client, user_token, admin_token
     ):
         await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "user-tok"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "user-tok"},
             headers=auth_header(user_token),
         )
         await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "admin-tok"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(True), "name": "admin-tok"},
             headers=auth_header(admin_token),
         )
         resp = await test_client.get(
@@ -256,19 +301,20 @@ class TestListUserTokens:
 
 
 class TestDeleteUserToken:
-    """Test DELETE /api/v1/auth/tokens/{token_id}"""
+    """Test DELETE /api/v1/auth/tokens/grants/{token_id}"""
 
     async def test_delete_own_token(self, test_client, user_token):
         create_resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "to-delete"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "to-delete"},
             headers=auth_header(user_token),
         )
         token_id = create_resp.json()["id"]
 
         del_resp = await test_client.delete(
-            f"/api/v1/auth/tokens/{token_id}",
-            headers=auth_header(user_token),
+            f"/api/v1/auth/tokens/grants/{token_id}",
+            headers=auth_header(user_token)
+            | {"X-DayForge-Grant-ID": create_resp.json()["revocation_id"]},
         )
         assert del_resp.status_code == 204
 
@@ -281,8 +327,8 @@ class TestDeleteUserToken:
 
     async def test_delete_nonexistent_returns_404(self, test_client, user_token):
         resp = await test_client.delete(
-            "/api/v1/auth/tokens/99999",
-            headers=auth_header(user_token),
+            "/api/v1/auth/tokens/grants/99999",
+            headers=auth_header(user_token) | {"X-DayForge-Grant-ID": "0" * 64},
         )
         assert resp.status_code == 404
 
@@ -290,77 +336,46 @@ class TestDeleteUserToken:
         self, test_client, user_token, admin_token
     ):
         create_resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "admin-owned"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(True), "name": "admin-owned"},
             headers=auth_header(admin_token),
         )
         token_id = create_resp.json()["id"]
 
         resp = await test_client.delete(
-            f"/api/v1/auth/tokens/{token_id}",
-            headers=auth_header(user_token),
+            f"/api/v1/auth/tokens/grants/{token_id}",
+            headers=auth_header(user_token)
+            | {"X-DayForge-Grant-ID": create_resp.json()["revocation_id"]},
         )
         assert resp.status_code == 404
 
     async def test_delete_requires_auth(self, test_client):
-        resp = await test_client.delete("/api/v1/auth/tokens/1")
+        resp = await test_client.delete("/api/v1/auth/tokens/grants/1")
         assert resp.status_code == 401
 
 
 # ── Admin Token Tests (POST/GET/DELETE /admin/users/{uid}/tokens) ─────────────
 
 
-class TestAdminCreateToken:
-    """Test POST /api/v1/admin/users/{user_id}/tokens"""
-
-    async def test_admin_creates_token_for_user(
-        self, test_client, admin_token, regular_user
-    ):
-        resp = await test_client.post(
-            f"/api/v1/admin/users/{regular_user.id}/tokens",
-            json={"name": "admin-created"},
-            headers=auth_header(admin_token),
-        )
-        assert resp.status_code == 201
-        data = resp.json()
-        assert data["name"] == "admin-created"
-        assert data["token"].startswith("df_")
-
-    async def test_admin_create_token_with_expiry(
-        self, test_client, admin_token, regular_user
-    ):
-        resp = await test_client.post(
-            f"/api/v1/admin/users/{regular_user.id}/tokens",
-            json={"name": "expiring", "expires_in_days": 7},
-            headers=auth_header(admin_token),
-        )
-        assert resp.status_code == 201
-        assert resp.json()["expires_at"] is not None
-
-    async def test_admin_create_token_nonexistent_user(self, test_client, admin_token):
-        resp = await test_client.post(
-            "/api/v1/admin/users/99999/tokens",
-            json={"name": "ghost"},
-            headers=auth_header(admin_token),
-        )
-        assert resp.status_code == 404
-
-    async def test_admin_create_requires_admin(
-        self, test_client, user_token, regular_user
-    ):
-        resp = await test_client.post(
-            f"/api/v1/admin/users/{regular_user.id}/tokens",
-            json={"name": "nope"},
-            headers=auth_header(user_token),
-        )
-        assert resp.status_code == 403
-
-    async def test_admin_create_requires_auth(self, test_client, regular_user):
-        resp = await test_client.post(
-            f"/api/v1/admin/users/{regular_user.id}/tokens",
-            json={"name": "nope"},
-        )
-        assert resp.status_code == 401
+@pytest.mark.parametrize("actor", ["admin", "self", "anonymous", "unknown"])
+async def test_no_admin_mint_endpoint(
+    test_client, admin_token, user_token, regular_user, actor
+):
+    headers = (
+        {}
+        if actor == "anonymous"
+        else auth_header(user_token if actor == "self" else admin_token)
+    )
+    owner = 99999 if actor == "unknown" else regular_user.id
+    result = await test_client.post(
+        f"/api/v1/admin/users/{owner}/tokens",
+        json=dict(target(), name="forbidden"),
+        headers=headers,
+    )
+    assert result.status_code == 405
+    assert (
+        await test_client.get("/api/v1/auth/tokens", headers=auth_header(user_token))
+    ).json() == []
 
 
 class TestAdminListTokens:
@@ -371,8 +386,8 @@ class TestAdminListTokens:
     ):
         # User creates a token
         await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "my-api-key"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "my-api-key"},
             headers=auth_header(user_token),
         )
         # Admin lists that user's tokens
@@ -389,14 +404,15 @@ class TestAdminListTokens:
         self, test_client, admin_token, user_token, regular_user
     ):
         await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "key"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "key"},
             headers=auth_header(user_token),
         )
         resp = await test_client.get(
             f"/api/v1/admin/users/{regular_user.id}/tokens",
             headers=auth_header(admin_token),
         )
+        assert len(resp.json()) == 1
         for tok in resp.json():
             assert "token" not in tok
 
@@ -417,21 +433,22 @@ class TestAdminListTokens:
 
 
 class TestAdminDeleteToken:
-    """Test DELETE /api/v1/admin/users/{user_id}/tokens/{token_id}"""
+    """Test DELETE /api/v1/admin/users/{user_id}/tokens/grants/{token_id}"""
 
     async def test_admin_deletes_user_token(
         self, test_client, admin_token, user_token, regular_user
     ):
         create_resp = await test_client.post(
-            "/api/v1/auth/tokens",
-            json={"name": "delete-me"},
+            "/api/v1/auth/tokens/grants",
+            json={**target(), "name": "delete-me"},
             headers=auth_header(user_token),
         )
         token_id = create_resp.json()["id"]
 
         del_resp = await test_client.delete(
-            f"/api/v1/admin/users/{regular_user.id}/tokens/{token_id}",
-            headers=auth_header(admin_token),
+            f"/api/v1/admin/users/{regular_user.id}/tokens/grants/{token_id}",
+            headers=auth_header(admin_token)
+            | {"X-DayForge-Grant-ID": create_resp.json()["revocation_id"]},
         )
         assert del_resp.status_code == 204
 
@@ -439,8 +456,8 @@ class TestAdminDeleteToken:
         self, test_client, admin_token, regular_user
     ):
         resp = await test_client.delete(
-            f"/api/v1/admin/users/{regular_user.id}/tokens/99999",
-            headers=auth_header(admin_token),
+            f"/api/v1/admin/users/{regular_user.id}/tokens/grants/99999",
+            headers=auth_header(admin_token) | {"X-DayForge-Grant-ID": "0" * 64},
         )
         assert resp.status_code == 404
 
@@ -448,13 +465,13 @@ class TestAdminDeleteToken:
         self, test_client, user_token, regular_user
     ):
         resp = await test_client.delete(
-            f"/api/v1/admin/users/{regular_user.id}/tokens/1",
+            f"/api/v1/admin/users/{regular_user.id}/tokens/grants/1",
             headers=auth_header(user_token),
         )
         assert resp.status_code == 403
 
     async def test_admin_delete_requires_auth(self, test_client, regular_user):
         resp = await test_client.delete(
-            f"/api/v1/admin/users/{regular_user.id}/tokens/1",
+            f"/api/v1/admin/users/{regular_user.id}/tokens/grants/1",
         )
         assert resp.status_code == 401

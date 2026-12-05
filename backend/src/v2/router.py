@@ -30,6 +30,7 @@ from src.v2.schemas import (
     TimerHeartbeatRequest,
     TimerHeartbeatResponse,
 )
+from src.v2.write_validation import require_unambiguous_json
 from src.v2.encoding import canonical_json
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
@@ -70,7 +71,7 @@ router = APIRouter(prefix="/api/v2", tags=["v2-sync"])
 _LEGACY_PAGE_LIMIT: TypeAdapter[int] = TypeAdapter(Annotated[int, Field(ge=1, le=500)])
 
 
-def _next_contract(request_model: str | None, response_model: str) -> dict:
+def _next_contract(request_model: str | None, response_model: str | None) -> dict:
     """Document guarded alternatives without a permissive response-model union."""
     return {
         "x-dayforge-protocol-5": {
@@ -132,6 +133,7 @@ async def register_client_device(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> DeviceResponse:
+    require_unambiguous_json(await http.body())
     try:
         replica = await _request_replica(http, current_user, session, None)
         if replica is not None:
@@ -166,6 +168,15 @@ async def list_client_devices(
     ]
 
 
+async def _require_management_replica(
+    http: Request, user: User, session: AsyncSession
+) -> None:
+    try:
+        await _request_replica(http, user, session, None)
+    except DomainError as error:
+        raise _http_error(error) from error
+
+
 async def _owned_active_device(
     session: AsyncSession,
     user_id: int,
@@ -187,12 +198,20 @@ async def _owned_active_device(
     return device
 
 
-@router.post("/devices/{device_id}/make-primary", response_model=DeviceResponse)
+@router.post(
+    "/devices/{device_id}/make-primary",
+    response_model=DeviceResponse,
+    openapi_extra=_next_contract(None, "DeviceResponse"),
+)
 async def make_device_primary(
     device_id: UUID,
+    http: Request,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> DeviceResponse:
+    # The managed device can be an older registration, including one the
+    # owner needs to revoke. Validate the server generation, not its capability.
+    await _require_management_replica(http, current_user, session)
     device = await _owned_active_device(
         session, require_internal(current_user.id, "User.id"), device_id
     )
@@ -205,13 +224,22 @@ async def make_device_primary(
     return await to_device_response(session, device)
 
 
-@router.patch("/devices/{device_id}/editing", response_model=DeviceResponse)
+@router.patch(
+    "/devices/{device_id}/editing",
+    response_model=DeviceResponse,
+    openapi_extra=_next_contract("DeviceEditingUpdate", "DeviceResponse"),
+)
 async def update_device_editing(
     device_id: UUID,
+    http: Request,
     request: DeviceEditingUpdate,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> DeviceResponse:
+    require_unambiguous_json(await http.body())
+    # The managed device can be an older registration, including one the
+    # owner needs to revoke. Validate the server generation, not its capability.
+    await _require_management_replica(http, current_user, session)
     device = await _owned_active_device(
         session, require_internal(current_user.id, "User.id"), device_id
     )
@@ -224,12 +252,20 @@ async def update_device_editing(
     return await to_device_response(session, device)
 
 
-@router.delete("/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/devices/{device_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    openapi_extra=_next_contract(None, None),
+)
 async def revoke_client_device(
     device_id: UUID,
+    http: Request,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
+    # The managed device can be an older registration, including one the
+    # owner needs to revoke. Validate the server generation, not its capability.
+    await _require_management_replica(http, current_user, session)
     device = await _owned_active_device(
         session, require_internal(current_user.id, "User.id"), device_id
     )
@@ -247,6 +283,7 @@ async def push_sync_operations(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> SyncPushResponse | JSONResponse:
+    require_unambiguous_json(await http.body())
     if (
         len(canonical_json(request.model_dump(mode="json")).encode("utf-8"))
         > 1024 * 1024
@@ -364,6 +401,7 @@ async def submit_timer_commands(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> TimerCommandBatchResponse:
+    require_unambiguous_json(await http.body())
     try:
         replica = await _request_replica(
             http, current_user, session, str(request.device_id)
@@ -431,6 +469,7 @@ async def submit_timer_heartbeat(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> TimerHeartbeatResponse:
+    require_unambiguous_json(await http.body())
     try:
         await _request_replica(http, current_user, session, str(request.device_id))
         return await heartbeat_timer(

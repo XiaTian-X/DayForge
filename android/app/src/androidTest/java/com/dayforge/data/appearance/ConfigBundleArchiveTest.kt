@@ -6,6 +6,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.domain.appearance.SvgValidationException
 import com.dayforge.domain.model.ConfigSchedule
+import com.dayforge.data.export.ConfigImportTarget
+import com.dayforge.data.export.NextConfigImportPlan
+import java.time.Instant
+import java.util.UUID
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -103,6 +107,30 @@ class ConfigBundleArchiveTest {
                     else renderSvg(template.readBlob(hash(content)), descriptor)
                 try { assertEquals(expectedPixel, bitmap.getPixel(0, 0)) } finally { bitmap.recycle() }
             }
+        }
+    }
+
+    @Test fun originalMetricLiteralsGateNewAllocationsButHistoricalArchivesRemainReadable() = runBlocking {
+        val uuid = UUID.randomUUID().toString()
+        val target = ConfigImportTarget(uuid, uuid, uuid, uuid)
+        val original = manifest().toString()
+        val valid = read(zip(entries(original)))
+        val allocation = NextConfigImportPlan.allocate(valid, target, Instant.EPOCH)
+        for ((old, replacement) in listOf("70.5" to "70.50000000000000001", "90.25" to "90.25000000000000001",
+            "1.25" to "1e-500", "1.25" to "1.2345678")) {
+            val edited = original.replace(":" + old, ":" + replacement)
+            assertNotEquals(original, edited)
+            val bytes = zip(entries(edited))
+            val archive = read(bytes)
+            assertArrayEquals(bytes, archive.exportBytes())
+            assertThrows(IllegalArgumentException::class.java) {
+                NextConfigImportPlan.allocate(archive, target, Instant.EPOCH)
+            }
+            // Rebuilding an already allocated plan must still reproduce the old decoded values.
+            val historical = NextConfigImportPlan(archive, allocation.copy(archiveHash = hash(bytes)))
+            val links = historical.links(historical.habits.mapIndexed { i, row -> row.uuid to i + 1L }.toMap(),
+                mapOf(historical.metrics.single().uuid to 1L))
+            assertEquals(archive.manifest.links.single().coefficient, links.single().coefficient, 0.0)
         }
     }
 

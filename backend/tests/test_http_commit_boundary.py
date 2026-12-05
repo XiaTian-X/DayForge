@@ -92,7 +92,7 @@ async def test_commit_failure_never_acknowledges_and_same_request_can_retry(
     runtime_http, kind, authentication
 ):
     client, engine, bearer, api_token, device = runtime_http
-    headers = bearer if authentication == "jwt" else api_token
+    headers = bearer
     if kind == "push":
         path, table = "/api/v2/sync/push", "plan_nodes"
         body = {"device_id": device, "operations": [goal_operation()]}
@@ -127,6 +127,10 @@ async def test_commit_failure_never_acknowledges_and_same_request_can_retry(
             )
         )
     before = await database_state(engine)
+    if authentication == "api-token":
+        denied = await client.post(path, headers=api_token, json=body)
+        assert denied.status_code == 401
+        assert await database_state(engine) == before
     failed = await client.post(path, headers=headers, json=body)
     assert await database_state(engine) == before
     assert failed.status_code == 500, failed.text
@@ -150,7 +154,7 @@ async def test_commit_failure_never_acknowledges_and_same_request_can_retry(
 async def test_authentication_and_handler_share_one_committed_session_before_response(
     runtime_http,
 ):
-    client, engine, _, headers, device = runtime_http
+    client, engine, headers, legacy, device = runtime_http
     timeline = []
     operation = goal_operation()
 
@@ -176,7 +180,7 @@ async def test_authentication_and_handler_share_one_committed_session_before_res
                         await connection.execute(
                             text("SELECT last_used_at FROM api_tokens")
                         )
-                    ).scalar_one() is not None
+                    ).scalar_one() is None
             await send(message)
 
         await app(scope, receive, observed_send)
@@ -197,10 +201,10 @@ async def test_authentication_and_handler_share_one_committed_session_before_res
 
 
 @pytest.mark.parametrize("failure", ["request-validation", "device-not-found"])
-async def test_http_errors_roll_back_api_token_activity_without_committing(
+async def test_http_errors_and_legacy_credentials_leave_no_writes(
     runtime_http, failure
 ):
-    client, engine, _, headers, device = runtime_http
+    client, engine, headers, legacy, device = runtime_http
     from uuid import uuid4
 
     body = (
@@ -214,6 +218,8 @@ async def test_http_errors_roll_back_api_token_activity_without_committing(
     before = await database_state(engine)
     response = await client.post("/api/v2/sync/push", headers=headers, json=body)
     assert response.status_code == (422 if failure == "request-validation" else 404)
+    denied = await client.post("/api/v2/sync/push", headers=legacy, json=body)
+    assert denied.status_code == 401
     assert await database_state(engine) == before
 
 
