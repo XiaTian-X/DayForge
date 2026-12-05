@@ -16,7 +16,7 @@ internal object CountCommandV20Schema {
      */
     fun localTables(version: Int): Set<String> = when (version) {
         in 0..19 -> CountTrustSchema.LOCAL_TABLES
-        20 -> CountTrustSchema.LOCAL_TABLES + tables
+        20, 21 -> CountTrustSchema.LOCAL_TABLES + tables
         else -> error("COMMAND_UNKNOWN_DATABASE_VERSION")
     }
     val currentLocalTables: Set<String> get() = CountTrustSchema.LOCAL_TABLES + tables

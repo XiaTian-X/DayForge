@@ -37,9 +37,9 @@ import kotlinx.serialization.json.*
  * No marker is rendered and no production UI/authority or Compose idle state is changed. */
 @RequiresApi(29)
 @OptIn(ExperimentalComposeUiApi::class)
-internal class CountJourneyWindows(private val directory: File) {
+internal class CountJourneyWindows(private val directory: File, private val inspectTags: Boolean = false) {
     data class Node(val id: Int, val text: List<String>, val editable: String?, val state: String?,
-        val click: Boolean, val enabled: Boolean, val bounds: Rect, val descendants: Set<Int>, val fullyVisible: Boolean)
+        val click: Boolean, val enabled: Boolean, val bounds: Rect, val descendants: Set<Int>, val fullyVisible: Boolean, val window: Int, val tag: String? = null)
     data class Snapshot(val window: Int, val focused: Boolean, val nodes: List<Node>,
         val imeVisible: Boolean?, val imeBottom: Int?) {
         fun texts(): List<String> = nodes.flatMap { it.text }
@@ -68,6 +68,7 @@ internal class CountJourneyWindows(private val directory: File) {
         val busyBefore: Boolean, val busyAfter: Boolean, val window: Int, val rawX: Float, val rawY: Float, val handled: Boolean)
     private val inputCallbacks = IdentityHashMap<Window, Pair<Window.Callback, Window.Callback>>()
     private val dispatched = arrayListOf<Dispatch>()
+    private val pointerInput = JourneyWindowInput()
     /** Installed before setContent/first input. Transparent original Window dispatch, never
      * consumes an event or invokes a Compose callback; timestamps describe actual delivery. */
     fun observeInput(window: Window, busy: () -> Boolean) {
@@ -78,8 +79,10 @@ internal class CountJourneyWindows(private val directory: File) {
             override fun dispatchTouchEvent(event: MotionEvent): Boolean {
                 val entered = SystemClock.elapsedRealtimeNanos(); val before = busy()
                 val rawX = event.rawX; val rawY = event.rawY
-                val handled = original.dispatchTouchEvent(event)
-                dispatched += Dispatch(event.downTime, event.actionMasked, entered, SystemClock.elapsedRealtimeNanos(),
+                val windowId = System.identityHashCode(window.decorView)
+                val handled = pointerInput.observe(windowId, event) { original.dispatchTouchEvent(event) }
+                val returned = SystemClock.elapsedRealtimeNanos()
+                dispatched += Dispatch(event.downTime, event.actionMasked, entered, returned,
                     before, busy(), System.identityHashCode(window.decorView), rawX, rawY, handled)
                 return handled
             }
@@ -243,7 +246,8 @@ internal class CountJourneyWindows(private val directory: File) {
                         nodes += Node(node.id, config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text },
                             config.getOrNull(SemanticsProperties.EditableText)?.text,
                             config.getOrNull(SemanticsProperties.StateDescription),
-                            config.contains(SemanticsActions.OnClick), !off, visible, children, visible == bounds)
+                            config.contains(SemanticsActions.OnClick), !off, visible, children, visible == bounds, System.identityHashCode(window),
+                            if (inspectTags) config.getOrNull(SemanticsProperties.TestTag) else null)
                     }
                     return children
                 }
@@ -251,6 +255,17 @@ internal class CountJourneyWindows(private val directory: File) {
             }
             return Snapshot(System.identityHashCode(window), window.hasWindowFocus(), nodes.sortedBy { it.id }, ime?.first, ime?.second)
         } finally { android.os.Trace.endSection() }
+    }
+    /** Direct observation for a physical comparison. No screenshot, redraw or Compose idle wait. */
+    fun focusedSnapshot(): Snapshot? {
+        check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+        return WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() && it.isShown }?.let(::snapshot)
+    }
+    /** Inspect a specific owned activity even when the other half of a system split has focus. */
+    fun snapshotOf(window: Window): Snapshot? {
+        check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+        check(window.context.applicationInfo.uid == android.os.Process.myUid())
+        return snapshot(window.decorView)
     }
     private suspend fun current(window: Int): Snapshot? = withContext(Dispatchers.Main.immediate) {
         WindowInspector.getGlobalWindowViews().firstOrNull { System.identityHashCode(it) == window }?.let(::snapshot)
@@ -380,6 +395,14 @@ internal class CountJourneyWindows(private val directory: File) {
         return null
     }
 
+    fun focusedOwnedWindow(activities: Collection<android.app.Activity>): Window? {
+        check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+        val root = WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() && it.isShown &&
+            it.isAttachedToWindow && it.context.applicationInfo.uid == android.os.Process.myUid() } ?: return null
+        return (activities.firstOrNull { it.window.decorView === root }?.window ?: dialogOf(root))
+            ?.takeIf { it.decorView === root && it.context.applicationInfo.uid == android.os.Process.myUid() }
+    }
+
     @Suppress("DEPRECATION")
     private fun systemAllowsTouch(windows: List<AccessibilityWindowInfo>, point: Offset): Boolean = try {
         fun contains(window: AccessibilityWindowInfo): Boolean {
@@ -461,22 +484,42 @@ internal class CountJourneyWindows(private val directory: File) {
         }
     }
 
-    fun tap(node: Node): Input {
+    suspend fun tap(node: Node): Input {
         check(node.click && node.enabled)
-        return touch(node.bounds)
+        return touch(node.bounds, node.window)
     }
+
+    suspend fun preparePointerWindow(windowId: Int) = withContext(Dispatchers.Main.immediate) {
+        val root = WindowInspector.getGlobalWindowViews().single { System.identityHashCode(it) == windowId &&
+            it.isAttachedToWindow && it.isShown && it.hasWindowFocus() }
+        check(root.display?.displayId == android.view.Display.DEFAULT_DISPLAY &&
+            root.context.applicationInfo.uid == android.os.Process.myUid())
+        if (inputCallbacks.keys.none { it.decorView === root }) {
+            val dialog = requireNotNull(dialogOf(root)) { "Original focused app window has no input witness" }
+            check(dialog.decorView === root)
+            observeInput(dialog) { false }
+        }
+    }
+
+    fun <T> withPointer(windowId: Int, down: MotionEvent, label: String, body: ((MotionEvent) -> Unit) -> T): T =
+        pointerInput.gesture(windowId, down, label, body)
+
     /** A second actual input at the original coordinates may be ignored by the disabled
      * button. Do not invoke its callback or simulate a successful queued command. */
-    fun touch(bounds: Rect): Input {
-        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        val uptime = SystemClock.uptimeMillis(); val started = SystemClock.elapsedRealtimeNanos()
-        val down = MotionEvent.obtain(uptime, uptime, MotionEvent.ACTION_DOWN, bounds.center.x, bounds.center.y, 0)
-        val up = MotionEvent.obtain(uptime, uptime + 1, MotionEvent.ACTION_UP, bounds.center.x, bounds.center.y, 0)
+    suspend fun touch(bounds: Rect, windowId: Int): Input {
+        preparePointerWindow(windowId)
+        val uptime = SystemClock.uptimeMillis()
+        val down = journeyFinger(uptime, MotionEvent.ACTION_DOWN, bounds.center.x, bounds.center.y)
         try {
-            check(automation.injectInputEvent(down, true)); val returned = SystemClock.elapsedRealtimeNanos()
-            check(automation.injectInputEvent(up, true))
-            return Input(uptime, started, returned, SystemClock.elapsedRealtimeNanos())
-        } finally { down.recycle(); up.recycle() }
+            return withPointer(windowId, down, "tap") { inject ->
+                val started = SystemClock.elapsedRealtimeNanos()
+                inject(down)
+                val returned = SystemClock.elapsedRealtimeNanos()
+                val up = journeyFinger(uptime, MotionEvent.ACTION_UP, bounds.center.x, bounds.center.y)
+                try { inject(up) } finally { up.recycle() }
+                Input(uptime, started, returned, SystemClock.elapsedRealtimeNanos())
+            }
+        } finally { down.recycle() }
     }
     suspend fun close() = withContext(Dispatchers.Main.immediate) {
         closed = true
@@ -486,5 +529,23 @@ internal class CountJourneyWindows(private val directory: File) {
             if (window.callback === callbacks.second) window.callback = callbacks.first
         }
         inputCallbacks.clear()
+        if (pointerInput.attempts.isNotEmpty()) File(directory, "original-window-input.json").writeText(
+            JsonArray(pointerInput.attempts.map { attempt -> buildJsonObject {
+                put("gesture", attempt.label); put("window", attempt.window); put("action", attempt.action)
+                put("device_id", -1); put("source", android.view.InputDevice.SOURCE_TOUCHSCREEN)
+                put("tool_type", MotionEvent.TOOL_TYPE_FINGER); put("pointer_id", 0)
+                put("down_time_ms", attempt.downTime); put("event_time_ms", attempt.sampleTime)
+                put("screen_x", attempt.x); put("screen_y", attempt.y); put("requested_ns", attempt.requestedAt)
+                put("injection_returned_ns", attempt.injectionReturnedAt?.let(::JsonPrimitive) ?: JsonNull)
+                put("matching_receipts", attempt.matchingReceipts)
+                put("observed_sample", attempt.receipt?.let { r -> buildJsonObject {
+                    put("window", r.window); put("action", r.action); put("event_time_ms", r.eventTime)
+                    put("raw_x", r.rawX); put("raw_y", r.rawY); put("source", r.source); put("device_id", r.deviceId)
+                    put("tool_type", r.tool); put("pointer_id", r.pointerId)
+                } } ?: JsonNull)
+                put("window_entered_ns", attempt.receipt?.entered?.let(::JsonPrimitive) ?: JsonNull)
+                put("window_returned_ns", attempt.receipt?.returned?.let(::JsonPrimitive) ?: JsonNull)
+                put("handled", attempt.receipt?.handled?.let(::JsonPrimitive) ?: JsonNull)
+            } }).toString())
     }
 }

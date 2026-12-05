@@ -21,7 +21,11 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 open class G0InteractionContentionScreenTest : G0InteractionFixture() {
     @get:Rule val activity=ActivityScenarioRule(ComponentActivity::class.java)
-    override fun installScreen() { activity.scenario.onActivity { it.setContent { G0InteractionScreen(interaction,observation) } } }
+    override fun installScreen() {
+        activity.scenario.onActivity { owner ->
+            owner.setContent { G0InteractionScreen(interaction, observation, originWindow = owner.window) }
+        }
+    }
     protected open val sampleCount=20
     protected open val seedHistory=8
     protected open val immediateFirstEdit=false

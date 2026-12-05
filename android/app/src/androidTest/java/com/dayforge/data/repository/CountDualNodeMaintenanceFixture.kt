@@ -84,7 +84,7 @@ internal class CountDualMaintenanceNative(
             .addMigrations(FactTimeMigration, OneTimePreparationMigration, CompletionFollowUpMigration, OneTimeTransmissionMigration,
                 ObjectAppearanceMigration, PlanMetadataMigration, NextRecoveryMigration, NextRequestMigration, NextAcceptanceMigration,
                 NextStructuralCausalMigration, NextSyncStateMigration, CountDayMigration, NextChallengeMigration, NextRestartMigration,
-                NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration)
+                NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, com.dayforge.data.local.TimerMetricStopMigration)
             .openHelperFactory(owner).addCallback(SyncSchemaCallback).build().also { CountTrustRuntime.attach(it, owner) }
     }
 }

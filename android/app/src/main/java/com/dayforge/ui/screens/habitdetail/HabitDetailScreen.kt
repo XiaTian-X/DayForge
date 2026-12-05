@@ -116,6 +116,7 @@ fun HabitDetailScreen(
     countPrompt?.takeIf { it.habitId == habitId && it.show && it.linkedMetrics.isNotEmpty() }?.let { prompt ->
         com.dayforge.ui.components.PostCheckInDialog(
             habitName = prompt.habitName, linkedMetrics = prompt.linkedMetrics,
+            allowNeverAsk = prompt.timerStop?.supportsNeverAsk != false,
             countInputDraft = prompt.countInputDraft,
             submissionProgress = prompt.factPrompt?.submissionPhase,
             savedSubmission = { prompt.factPrompt?.savedSubmissionForDisplay() },
@@ -169,6 +170,7 @@ fun HabitDetailScreen(
                     }
                 },
                 actions = {
+                    com.dayforge.ui.companion.QuietCompanion()
                     IconButton(enabled = state.habit != null && !state.readError, onClick = {
                         if (state.habit?.habitType == HabitType.GOAL) {
                             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
@@ -194,7 +196,7 @@ fun HabitDetailScreen(
         }
     ) { paddingValues ->
         if (state.readError) com.dayforge.ui.components.DataReadFailure({ viewModel.retryRead(state) },
-            Modifier.fillMaxSize().padding(paddingValues))
+            Modifier.fillMaxSize().padding(paddingValues), hint = stringResource(R.string.detail_read_reopen))
         else Surface(
             modifier = Modifier
                 .fillMaxSize()

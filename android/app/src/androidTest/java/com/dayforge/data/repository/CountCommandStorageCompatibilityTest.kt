@@ -28,9 +28,15 @@ class CountCommandStorageCompatibilityTest : NextObjectEditorFixture() {
     private suspend fun proof() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction() }
     @Test(timeout = 150_000) fun enrolledPreparedIsRetainedInRawSourceAndNeverProjectsTo19Or18() = runBlocking<Unit> {
         val reference = prepared(); val before = proof()
-        assertEquals(45, NextReplicaRecoveryReader.TABLES.size)
+        assertEquals(46, NextReplicaRecoveryReader.TABLES.size)
         assertTrue(before.contents.getValue("tables").jsonObject.keys.containsAll(CountCommandV20Schema.tables))
-        assertNull(NextReplicaV19StorageView.project(before)); assertTrue(NextReplicaCompatibilityViews.projected(before).isEmpty())
+        assertNull(projectCountFixtureToV19(before)); run {
+            val previous = NextReplicaCompatibilityViews.projected(before).single()
+            assertEquals(JsonPrimitive(20), previous.contents.getValue("user_version"))
+            for (table in com.dayforge.data.local.CountCommandV20Schema.tables)
+                assertEquals(before.contents.getValue("tables").jsonObject.getValue(table),
+                    previous.contents.getValue("tables").jsonObject.getValue(table))
+        }
         val count = db.withTransaction { CountCommandRecoveryInventory(db, tokens).pendingInTransaction(access()) }
         assertEquals(1L, count); assertEquals(before.contents, proof().contents)
         val store = CountCommandStore(db, tokens, sessions)
@@ -44,13 +50,13 @@ class CountCommandStorageCompatibilityTest : NextObjectEditorFixture() {
         } }
         val damaged = proof()
         assertNotNull(runCatching { CountCommandStore(db, tokens, sessions).resolve(reference.native()) }.exceptionOrNull())
-        assertNull(NextReplicaV19StorageView.project(damaged)) // Still enrolled, never strip it to satisfy an old hash.
+        assertNull(projectCountFixtureToV19(damaged)) // Still enrolled, never strip it to satisfy an old hash.
         assertEquals(damaged.contents, proof().contents)
         db.withTransaction { CountTrustRuntime.maintenance(db) {
             db.openHelper.writableDatabase.execSQL("UPDATE count_command_recovery_roots SET mac=zeroblob(32)")
         } }
         val badMac = proof()
-        assertNotNull(runCatching { NextReplicaV19StorageView.project(badMac) }.exceptionOrNull())
+        assertNotNull(runCatching { projectCountFixtureToV19(badMac) }.exceptionOrNull())
         assertNotNull(runCatching { db.withTransaction { CountCommandRecoveryInventory(db, tokens).pendingInTransaction(access()) } }.exceptionOrNull())
         assertEquals(badMac.contents, proof().contents)
     }

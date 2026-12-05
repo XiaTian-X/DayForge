@@ -1,5 +1,6 @@
 package com.dayforge.ui.components
 
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -10,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -100,6 +102,7 @@ fun ChildHabitRow(
     )
 
     // Menu state
+    var titleClipped by remember(habit.name) { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
@@ -120,14 +123,15 @@ fun ChildHabitRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp).testTag("nested-child-${habit.uuid}")
+            .companionBounds(cardUuid = habit.uuid, name = habit.name, publication = childHabit.sourceEpoch)
             .graphicsLayer { alpha = if (childHabit.habit.isActive && isCheckInAllowed) 1f else 0.5f }
     ) {
         // Row 1: Icon + Name + Type labels + Menu button (menu fixed right)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onClick() },
+                .clickable { onClick() }.companionBounds(),
             verticalAlignment = Alignment.CenterVertically
         ) {
             // Icon + Name + Type labels (takes remaining space)
@@ -146,6 +150,7 @@ fun ChildHabitRow(
                     style = MaterialTheme.typography.bodyMedium,
                     color = resolvedColors.textColor,
                     maxLines = 1,
+                    onTextLayout = { titleClipped = it.hasVisualOverflow },
                     overflow = TextOverflow.Ellipsis,
                     fontSize = 14.sp
                 )
@@ -261,6 +266,8 @@ fun ChildHabitRow(
 
         // Row 3: Check-in button (left aligned, compact)
         // GOAL 类型不需要打卡按钮
+        // A CHECK receipt must not move the button under a second tap.
+        if (habit.habitType != HabitType.CHECK_IN) com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
         if (habit.habitType != HabitType.GOAL) {
             Row(
                 modifier = Modifier
@@ -272,6 +279,8 @@ fun ChildHabitRow(
                 CompletionButton(
                     busy = habit.id in com.dayforge.ui.LocalInFlightHabitIds.current,
                     countCommandModel = com.dayforge.ui.LocalCountButtonModels.current[habit.uuid],
+                    countHabitUuid = habit.uuid,
+                    clippedCountName = if (titleClipped && com.dayforge.ui.companion.currentCompanionVisit() != null) habit.name else null,
                     completed = childHabit.completedForDisplay,
                     actionsEnabled = childHabit.oneTimeStatus?.canChange ?: true,
                     undoAvailable = childHabit.completedForDisplay && childHabit.lastCompletionId != null,
@@ -298,10 +307,12 @@ fun ChildHabitRow(
                     isGoalCompleted = isGoalCompleted,
                     onReactivation = onReactivation,
                     textColor = resolvedColors.textColor,
-                    modifier = Modifier
+                    modifier = Modifier.companionBounds()
                 )
             }
         }
+
+        if (habit.habitType == HabitType.CHECK_IN) com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
 
         // Linked metrics section (if any)
         if (linkedMetrics.isNotEmpty()) {

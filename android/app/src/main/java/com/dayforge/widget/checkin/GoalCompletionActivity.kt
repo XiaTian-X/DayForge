@@ -9,6 +9,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import com.dayforge.widget.base.WidgetActivityTheme
 import androidx.compose.runtime.*
+import com.dayforge.domain.model.TimerStopOrigin
+import com.dayforge.data.companion.CompanionBinding
+import com.dayforge.data.companion.companionBinding
+import com.dayforge.data.companion.CompanionLibrary
+import com.dayforge.data.companion.CompanionMode
 import com.dayforge.R
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.repository.WidgetFactClaim
@@ -43,6 +48,7 @@ import javax.inject.Inject
 @AndroidEntryPoint
 class GoalCompletionActivity : ComponentActivity() {
 
+    @Inject internal lateinit var companionLibrary: CompanionLibrary
     @Inject internal lateinit var host: DatabaseRuntimeHost
     @Inject lateinit var tokens: TokenManager
     private val factReader get() = host.boundGraph().widgetFactReader
@@ -54,6 +60,7 @@ class GoalCompletionActivity : ComponentActivity() {
         val legacyIdentity: LegacyWidgetRestartClaim? = null,
         val timerCompletion: TimerCompletionFollowUpClaim? = null,
         val publication: com.dayforge.data.local.DatabaseEpochPublication,
+        val stopSessionUuid: String? = null, val timerOrigin: TimerStopOrigin = TimerStopOrigin.EXTERNAL,
         val command: com.dayforge.data.repository.CountCommandReceipt? = null,
         val completionSource: WidgetFactClaim? = null)
 
@@ -61,6 +68,7 @@ class GoalCompletionActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val habitId = intent.getLongExtra(EXTRA_HABIT_ID, -1L)
+        val stopSessionUuid = intent.getStringExtra(EXTRA_STOP_SESSION)
         val claim = try { WidgetFactClaim.read(intent) } catch (error: Exception) { finish(); return }
         val legacy = try { LegacyWidgetIdentityIntent.read(intent) } catch (error: Exception) { finish(); return }
         val timer = try { TimerCompletionFollowUpClaim.read(intent) } catch (error: Exception) { finish(); return }
@@ -71,6 +79,10 @@ class GoalCompletionActivity : ComponentActivity() {
             (countFollowUp != null && (timer != null || legacy != null && countFollowUp.completionSource != null))) { finish(); return }
         if (claim != null && claim.habitId != habitId) { finish(); return }
 
+        if (stopSessionUuid != null && (!com.dayforge.domain.model.isContractUuid(stopSessionUuid) ||
+                timer == null && legacy == null || countFollowUp != null || timer != null && timer.source.sessionUuid != stopSessionUuid)) {
+            finish(); return
+        }
         if (habitId == -1L) {
             finish()
             return
@@ -100,8 +112,8 @@ class GoalCompletionActivity : ComponentActivity() {
                         habitName = value.name,
                         progress = value.progress,
                         target = value.target,
-                        onConfirm = { submitGoal(claim, value.legacyIdentity, value.timerCompletion, value.publication, value.command, value.completionSource, true) },
-                        onDismiss = { submitGoal(claim, value.legacyIdentity, value.timerCompletion, value.publication, value.command, value.completionSource, false) }
+                        onConfirm = { submitGoal(claim, value, true) },
+                        onDismiss = { submitGoal(claim, value, false) }
                     )
                 }
             }
@@ -120,6 +132,10 @@ class GoalCompletionActivity : ComponentActivity() {
                         check(receipt.factUuid == source.completionUuid && source.habitUuid == claim.habitUuid) { "COMMAND_FOLLOWUP_SOURCE_CHANGED" }
                     }
                 } }
+                val stop = (stopSessionUuid ?: timer?.source?.sessionUuid)?.let { timerWriter.metricStop(habitId, it) }
+                if (stopSessionUuid != null) requireNotNull(stop) { "TIMER_GOAL_CHANGED" }
+                if (stop != null) check(stop.goalPending && stop.goal == timer && stop.legacy == legacy &&
+                    (stopSessionUuid == null || stop.origin == TimerStopOrigin.read(intent).name)) { "TIMER_GOAL_CHANGED" }
                 val value = withContext(Dispatchers.IO) {
                     if (timer != null) {
                         val view = timerWriter.goalDisplay(timer)
@@ -131,7 +147,8 @@ class GoalCompletionActivity : ComponentActivity() {
                         val view = if (command == null) factReader.goalDisplay(requireNotNull(claim)) else factReader.goalDisplayForCommand(requireNotNull(claim), command)
                         DialogDisplay(view.habit.name, view.progress, requireNotNull(view.habit.targetCycles), publication = publication)
                     }
-                }.copy(command = command, completionSource = countFollowUp?.completionSource)
+                }.copy(command = command, completionSource = countFollowUp?.completionSource,
+                    stopSessionUuid = stop?.sessionUuid, timerOrigin = stop?.origin?.let(TimerStopOrigin::valueOf) ?: TimerStopOrigin.EXTERNAL)
                 var delivered = false
                 if (value.timerCompletion != null) timerWriter.publishGoal(value.timerCompletion) {
                     delivered = publication.publish { display.value = value }
@@ -156,26 +173,30 @@ class GoalCompletionActivity : ComponentActivity() {
         }
     }
 
-    private fun submitGoal(claim: WidgetFactClaim?, legacy: LegacyWidgetRestartClaim?, timer: TimerCompletionFollowUpClaim?,
-        publication: com.dayforge.data.local.DatabaseEpochPublication,
-        command: com.dayforge.data.repository.CountCommandReceipt?, completionSource: WidgetFactClaim?, complete: Boolean) {
+    private fun submitGoal(claim: WidgetFactClaim?, value: DialogDisplay, complete: Boolean) {
+        val timer = value.timerCompletion
+        val legacy = value.legacyIdentity
+        val publication = value.publication
+        val command = value.command
         if (actionPending) return
         actionPending = true
         lifecycleScope.launch {
             try {
                 host.withSourceGraph(publication) {
                 withContext(Dispatchers.IO) {
-                    if (timer != null) habitRepository.applyTimerGoal(applicationContext, timer, complete)
+                    if (timer != null) habitRepository.applyTimerGoal(applicationContext, timer, complete, value.stopSessionUuid)
                     else if (claim != null) {
                         if (command == null) habitRepository.applyWidgetGoal(applicationContext, claim, complete)
                         else habitRepository.applyWidgetGoalWithCommand(applicationContext, claim, complete, command)
                     } else {
-                        if (command == null) legacyWidgets.applyGoal(applicationContext, requireNotNull(legacy), complete)
+                        if (value.stopSessionUuid != null) legacyWidgets.applyTimerGoal(applicationContext, requireNotNull(legacy),
+                            complete, value.stopSessionUuid, timerWriter)
+                        else if (command == null) legacyWidgets.applyGoal(applicationContext, requireNotNull(legacy), complete)
                         else legacyWidgets.applyGoalWithCommand(applicationContext, requireNotNull(legacy), complete, command)
                     }
                 }
                 if (complete) Toast.makeText(this@GoalCompletionActivity, getString(R.string.goal_completion_toast), Toast.LENGTH_SHORT).show()
-                followUp(claim, legacy, timer, command, completionSource)
+                followUp(claim, legacy, timer, command, value.completionSource, value)
                 }
                 finish()
             } catch (error: Exception) {
@@ -190,9 +211,23 @@ class GoalCompletionActivity : ComponentActivity() {
     }
 
     private suspend fun followUp(claim: WidgetFactClaim?, legacy: LegacyWidgetRestartClaim?, timer: TimerCompletionFollowUpClaim?,
-        command: com.dayforge.data.repository.CountCommandReceipt?, completionSource: WidgetFactClaim?) {
+        command: com.dayforge.data.repository.CountCommandReceipt?, completionSource: WidgetFactClaim?, value: DialogDisplay) {
         try {
-            if (command != null) {
+            if (value.stopSessionUuid != null) {
+                if (value.timerOrigin != TimerStopOrigin.EXTERNAL) {
+                    val session = timer?.source?.session() ?: requireNotNull(legacy).session()
+                    val mode = if (session.companionBinding() != CompanionBinding.ACCOUNT) null else try {
+                        val access = companionLibrary.capture(session) { value.publication.isCurrentInMemory() }
+                        companionLibrary.catalog(access).selection?.mode
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        null
+                    }
+                    if (mode == CompanionMode.FULL || mode == CompanionMode.COMPACT) return
+                }
+                startActivity(MetricPromptActivity.createIntent(this, timer?.habitId ?: requireNotNull(legacy).habitId,
+                    value.name, timerAuthority = timer?.source, legacyIdentity = legacy, stopSessionUuid = value.stopSessionUuid))
+            } else if (command != null) {
                 if (!command.requiresMetricFollowUp) return
                 if (claim != null) {
                     val source = requireNotNull(factReader.afterCountCommand(requireNotNull(completionSource), command.factUuid).completionSource)
@@ -223,6 +258,7 @@ class GoalCompletionActivity : ComponentActivity() {
         const val EXTRA_HABIT_NAME = "habitName"
         const val EXTRA_PROGRESS = "progress"
         const val EXTRA_TARGET = "target"
+        private const val EXTRA_STOP_SESSION = "com.dayforge.timer.goal_stop_session"
         private const val EXTRA_RESTORE_COUNT = "com.dayforge.count.restore_form"
 
         /**
@@ -246,7 +282,9 @@ class GoalCompletionActivity : ComponentActivity() {
             timerCompletion: TimerCompletionFollowUpClaim? = null,
             countCommand: com.dayforge.data.repository.CountCommandReference? = null,
             countCompletionSource: WidgetFactClaim? = null,
-            restoreCount: Boolean = false
+            restoreCount: Boolean = false,
+            timerOrigin: TimerStopOrigin = TimerStopOrigin.EXTERNAL,
+            stopSessionUuid: String? = null
         ): Intent {
             return Intent(context, GoalCompletionActivity::class.java).apply {
                 putExtra(EXTRA_HABIT_ID, habitId)
@@ -254,6 +292,8 @@ class GoalCompletionActivity : ComponentActivity() {
                 putExtra(EXTRA_PROGRESS, progress)
                 putExtra(EXTRA_TARGET, target)
                 putExtra(EXTRA_RESTORE_COUNT, restoreCount)
+                timerOrigin.attach(this)
+                stopSessionUuid?.let { putExtra(EXTRA_STOP_SESSION, it) }
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
                 claim?.attach(this)

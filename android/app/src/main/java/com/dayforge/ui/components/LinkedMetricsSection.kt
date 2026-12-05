@@ -1,5 +1,7 @@
 package com.dayforge.ui.components
 
+import com.dayforge.ui.companion.companionBounds
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -84,7 +86,7 @@ fun LinkedMetricsSection(
 
     var isExpanded by remember { mutableStateOf(false) }
 
-    Column(modifier = modifier) {
+    Column(modifier = modifier.companionBounds()) {
         // Header row with label and expand/collapse icon
         Row(
             modifier = Modifier

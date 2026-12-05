@@ -36,6 +36,12 @@ internal class SourceWindowNativeSpy(private val utf16: Boolean = false, private
     private var active = false
     private var overflow = false
     @Volatile private var native: SupportSQLiteDatabase? = null
+    @Volatile private var registration: CountSourceRegistrationWitness? = null
+    fun observeSourceRegistration() = CountSourceRegistrationWitness(requireNotNull(native)).also {
+        check(registration == null)
+        registration = it
+    }
+    fun stopObservingSourceRegistration() { registration = null }
     /** Fixed faults used only by the closed COUNT-add gate. They run below the production
      * wrapper after the ACTUAL original origin INSERT, never from expected journal values. */
     enum class CountAddFault { HEADER_OPERATION, SOURCE_SIDE, SOURCE_PADDING, SOURCE_CELL_TYPE,
@@ -293,6 +299,7 @@ internal class SourceWindowNativeSpy(private val utf16: Boolean = false, private
         }
         check(changed == 1) { "SOURCE_SPY_LATE_SOURCE_NOT_TOUCHED" }
         rateInjected = true
+        registration?.injected(db)
     }
     @Synchronized fun armFinalWindowSequenceRegression() {
         check(!regressSequence); regressSequence = true; sequenceRegressionTouched = false
@@ -439,10 +446,15 @@ internal class SourceWindowNativeSpy(private val utf16: Boolean = false, private
                     override fun beginTransactionWithListenerReadOnly(transactionListener: android.database.sqlite.SQLiteTransactionListener) =
                         beginCountAddTransaction { raw.beginTransactionWithListenerReadOnly(transactionListener) }
                     override fun execSQL(sql: String) { raw.execSQL(sql); countAddDml(sql) }
-                    override fun execSQL(sql: String, bindArgs: Array<out Any?>) { raw.execSQL(sql, bindArgs); countAddDml(sql) }
+                    override fun execSQL(sql: String, bindArgs: Array<out Any?>) {
+                        raw.execSQL(sql, bindArgs)
+                        countAddDml(sql)
+                        registration?.inserted(sql, bindArgs, raw)
+                    }
                     override fun endTransaction() {
                         try { raw.endTransaction() } catch (error: Throwable) { endCountAddTransaction(false); throw error }
                         if (!raw.inTransaction()) endCountAddTransaction(true)
+                        registration?.ended(raw)
                         if (preparationEndThread === Thread.currentThread() && !raw.inTransaction()) {
                             preparationEndThread = null
                             synchronized(this@SourceWindowNativeSpy) { preparationEndTouched = true }

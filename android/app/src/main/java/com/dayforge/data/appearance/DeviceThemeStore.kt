@@ -6,7 +6,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.dayforge.domain.appearance.DeviceThemeSelection
 import com.dayforge.domain.appearance.LoadedDeviceTheme
-import com.dayforge.domain.appearance.ResolvedTheme
 import com.dayforge.domain.appearance.SavedThemeSelection
 import com.dayforge.domain.model.ContractIntegerSerializer
 import com.dayforge.domain.model.ContractLongSerializer
@@ -72,7 +71,7 @@ internal class DeviceThemeStore(
     suspend fun load(): LoadedDeviceTheme? = snapshots().first().let { (saved, catalog) -> saved?.let { load(it, catalog) } }
 
     /** expectedRevision=0 means explicitly uninitialized. Even a no-op must validate both files. */
-    suspend fun select(expectedRevision: Long, selection: DeviceThemeSelection): LoadedDeviceTheme {
+    suspend fun select(expectedRevision: Long, selection: DeviceThemeSelection): LoadedDeviceTheme = withContext(Dispatchers.Default) {
         require(expectedRevision >= 0)
         currentCoroutineContext().ensureActive()
         com.dayforge.data.local.ReplicaSwitchGuard.requireOpen(preferences)
@@ -96,16 +95,16 @@ internal class DeviceThemeStore(
         }
         // edit returns this transaction's committed value, not a later writer's current preference.
         val saved = checkNotNull(decode(committed[KEY]))
-        return LoadedDeviceTheme(saved, ResolvedTheme.from(light.definition, false), ResolvedTheme.from(dark.definition, true))
+        LoadedDeviceTheme(saved, light.lightPalette, dark.darkPalette)
     }
 
-    private suspend fun load(saved: SavedThemeSelection, catalog: ThemeCatalogState?): LoadedDeviceTheme {
+    private suspend fun load(saved: SavedThemeSelection, catalog: ThemeCatalogState?): LoadedDeviceTheme = withContext(Dispatchers.Default) {
         val choice = saved.selection
         val light = themes.read(choice.light.themeId, choice.light.revision)
         val dark = if (choice.light == choice.dark) light else themes.read(choice.dark.themeId, choice.dark.revision)
         catalog?.verify(light)
         catalog?.verify(dark)
-        return LoadedDeviceTheme(saved, ResolvedTheme.from(light.definition, false), ResolvedTheme.from(dark.definition, true))
+        LoadedDeviceTheme(saved, light.lightPalette, dark.darkPalette)
     }
 
     private suspend fun decode(value: String?): SavedThemeSelection? = withContext(Dispatchers.Default) {

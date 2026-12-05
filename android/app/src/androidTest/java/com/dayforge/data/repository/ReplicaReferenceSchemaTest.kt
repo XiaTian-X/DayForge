@@ -251,8 +251,8 @@ class ReplicaReferenceSchemaTest {
             } finally { release.complete(Unit) }
             val values = calls.awaitAll()
             values.forEach { assertSame(values.first(), it) }
-            assertEquals(1, builds.get()); assertEquals(20, values.first().version)
-            assertEquals(NextReplicaV19StorageView.CURRENT_ROOM_IDENTITY, values.first().roomIdentity)
+            assertEquals(1, builds.get()); assertEquals(21, values.first().version)
+            assertEquals(NextReplicaV20StorageView.ROOM_IDENTITY, values.first().roomIdentity)
             assertTrue(values.first().objects.containsKey("table.count_trust_control"))
         }
     }

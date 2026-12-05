@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.room.Room
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
@@ -25,8 +26,12 @@ import com.dayforge.data.model.HabitType
 import com.dayforge.data.api.dto.SyncV2Change
 import com.dayforge.data.repository.SyncV2Merger
 import kotlinx.serialization.json.Json
+import com.dayforge.sync.AutoSyncCoordinator
+import dagger.hilt.android.testing.BindValue
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import io.mockk.mockk
+import io.mockk.every
 import java.util.UUID
 import javax.inject.Inject
 import com.dayforge.data.local.TokenManager
@@ -40,6 +45,11 @@ import com.dayforge.domain.model.IconReference
 import com.dayforge.domain.model.ObjectAppearance
 import com.dayforge.domain.model.TimerActionAuthority
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.flow.first
+import com.dayforge.data.repository.TimerTerminalFeedback
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -50,12 +60,20 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
 import org.junit.runner.RunWith
+
+@Target(AnnotationTarget.FUNCTION)
+@Retention(AnnotationRetention.RUNTIME)
+private annotation class UsePlatformWidgetFrames(val minApi: Int = 26)
 
 /** Real Android service lifecycle, foreground notifications, Room and outbox transactions. */
 @HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
 class TimerServicePersistenceTest {
+    // These synthetic accounts keep the original commands pending for inspection. Capture the
+    // service's scheduling signal here; its network retry would otherwise outlive the fixture.
+    @BindValue @JvmField val syncWake: AutoSyncCoordinator = mockk(relaxUnitFun = true)
     @get:Rule(order = 0) val widgetRefresh = com.dayforge.widget.IsolatedWidgetRefreshRule()
     @get:Rule(order = 1) val epochs = com.dayforge.data.local.PhysicalDatabaseEpochFixture().apply {
         queryCallback = object : androidx.room.RoomDatabase.QueryCallback {
@@ -72,7 +90,12 @@ class TimerServicePersistenceTest {
         }
     }
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
-    @get:Rule(order = 3) val compose = createEmptyComposeRule()
+    private val compose by lazy { createEmptyComposeRule() }
+    @get:Rule(order = 3) val windowFrames = TestRule { test, description ->
+        val platform = description.getAnnotation(UsePlatformWidgetFrames::class.java)
+        if (platform != null && android.os.Build.VERSION.SDK_INT >= platform.minApi) test
+        else compose.apply(test, description)
+    }
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = ApplicationProvider.getApplicationContext()
     private lateinit var database: HabitDatabase
@@ -253,6 +276,9 @@ class TimerServicePersistenceTest {
         }
         assertEquals(first.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
         assertEquals(2, database.timeLogDao().getPendingTimerCommands().size)
+        val switched = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == first.uuid } }
+        }
         ActivityScenario.launch<com.dayforge.widget.timer.TimerConfirmationActivity>(switchIntent(legacyClaim(second))).use { scenario ->
             ready(R.string.action_confirm)
             compose.onNodeWithText(context.getString(R.string.action_confirm)).performClick()
@@ -262,6 +288,9 @@ class TimerServicePersistenceTest {
         val current = requireNotNull(database.timeLogDao().getActiveTimeLog())
         assertEquals(second, current.habitId)
         assertNull(database.timeLogDao().getById(first.id))
+        val switchReceipt = switched.await()
+        assertEquals(3, switchReceipt.sequence)
+        assertSame(TimerTerminalFeedback.Abandoned, switchReceipt.outcome)
         val unknown = com.dayforge.widget.timer.CountdownDiscardActivity.createIntent(context, second, 1, 59)
         ActivityScenario.launch<com.dayforge.widget.timer.CountdownDiscardActivity>(unknown).use { scenario ->
             awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
@@ -269,8 +298,14 @@ class TimerServicePersistenceTest {
         assertEquals(current, database.timeLogDao().getActiveTimeLog())
         assertNull(epochs.host.withGraph { timerManager.stopTimer(second, 1, legacyClaim = legacyClaim(second)) }) // The legitimate App path captures a new dialog identity once.
         ready(R.string.action_discard)
+        val discarded = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == current.uuid } }
+        }
         compose.onNodeWithText(context.getString(R.string.action_discard)).performClick()
         awaitCommands(5); awaitServiceStopped()
+        val discardReceipt = discarded.await()
+        assertEquals(2, discardReceipt.sequence)
+        assertSame(TimerTerminalFeedback.Abandoned, discardReceipt.outcome)
         assertNull(database.timeLogDao().getActiveTimeLog())
         assertEquals(listOf("start", "pause", "cancel", "start", "cancel"),
             database.timeLogDao().getPendingTimerCommands().map { it.commandType })
@@ -336,6 +371,9 @@ class TimerServicePersistenceTest {
         awaitState { widgetRefresh.requestCount == 4 }
         delay(1_100)
         val stopInput = legacyClaim()
+        val stopped = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == started.uuid } }
+        }
         val stopBefore = SystemClock.elapsedRealtime()
         send(TimerService.ACTION_STOP, legacy = stopInput)
         awaitCommands(4)
@@ -345,6 +383,11 @@ class TimerServicePersistenceTest {
         val completed = database.timeLogDao().getById(started.id)!!
         assertNotNull(completed.endTime)
         assertTrue(completed.durationSeconds >= 60)
+        val receipt = stopped.await()
+        assertEquals(stopInput.nextSequence, receipt.sequence)
+        assertEquals(TimerTerminalFeedback.Saved(completed.durationSeconds), receipt.outcome)
+        assertTrue(receipt.matches(com.dayforge.domain.model.ActiveTimerState(habitId, 0, false, 1, legacyClaim = stopInput)))
+        assertFalse(receipt.matches(com.dayforge.domain.model.ActiveTimerState(habitId, 0, false, 1, legacyClaim = startInput)))
         // Independent monotonic observations bound each active interval. Do not derive the
         // only duration oracle from the service's own stored duration, segments or commands.
         val minimumActiveMillis = pauseBefore - startAfter + stopBefore - resumeAfter
@@ -401,6 +444,9 @@ class TimerServicePersistenceTest {
         assertEquals(started, database.timeLogDao().getActiveTimeLog())
         assertEquals(1, database.timeLogDao().getTimerSegments(started.uuid).size)
         // Observe the real one-minute automatic completion; never fabricate a stop/fact.
+        val automatic = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(75_000) { timerWriter.terminalResults.first { it.sessionUuid == started.uuid } }
+        }
         withTimeout(75_000) {
             while (database.timeLogDao().getPendingTimerCommands().size < 2) delay(100)
         }
@@ -409,6 +455,9 @@ class TimerServicePersistenceTest {
         val completed = requireNotNull(database.timeLogDao().getById(started.id))
         assertEquals(60, completed.durationSeconds)
         assertEquals(60_000L, completed.timerActiveElapsedMillis)
+        val terminal = automatic.await()
+        assertEquals(2, terminal.sequence)
+        assertEquals(TimerTerminalFeedback.Saved(60), terminal.outcome)
         // Start and completed stop invalidate once each, never each of the real minute's ticks.
         assertEquals(2, widgetRefresh.requestCount)
         assertNotNull(completed.endTime)
@@ -429,15 +478,48 @@ class TimerServicePersistenceTest {
         assertEquals(allocations, database.timeLogDao().getDayAllocations(started.uuid))
     }
 
+    @Test fun visibleTimerCompanionUsesOnlyItsCapturedSessionAndConfirmedCancel() = runBlocking<Unit> {
+        send(TimerService.ACTION_START, legacy = legacyClaim())
+        awaitCommands(1)
+        val claim = legacyClaim()
+        val selection = epochs.habitSelection(habitId)
+        val visit = com.dayforge.ui.companion.CompanionVisit { true }
+        val subscribed = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val results = epochs.host.observe { graph -> graph.nextTimerWriter.terminalResults.onSubscription { subscribed.complete(Unit) } }
+        val active = com.dayforge.domain.model.ActiveTimerState(habitId, 0, false, 1, legacyClaim = claim)
+        activity.onActivity { screen -> screen.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(com.dayforge.ui.companion.LocalCompanionPresentation provides visit) {
+                com.dayforge.ui.companion.ObserveTimerCompanion(visit, active, selection, "Focus", results) { }
+                com.dayforge.ui.companion.CompanionCardStatus(selection.uuid)
+            }
+        } }
+        withTimeout(5_000) { subscribed.await() }
+        compose.runOnIdle { assertNull(visit.current) }
+        send(TimerService.ACTION_DISCARD, legacy = claim)
+        awaitCommands(2)
+        compose.waitUntil(5_000) { visit.current?.phase == com.dayforge.ui.companion.CompanionPhase.ABANDONED }
+        compose.onNodeWithText(context.getString(R.string.companion_abandoned)).assertExists()
+        compose.runOnIdle {
+            assertNull(visit.current?.durationSeconds)
+            assertEquals(selection.uuid, visit.current?.selection?.uuid)
+        }
+        awaitServiceStopped()
+    }
+
     @Test fun runningRecoveryAndStaleCommandsCannotCreateASecondSession() = runBlocking {
         val originalStart = legacyClaim()
         send(TimerService.ACTION_START, legacy = originalStart)
         awaitCommands(1)
         val original = database.timeLogDao().getActiveTimeLog()!!
         stopService()
-        send(TimerService.ACTION_PAUSE, habitId + 100, legacy = legacyClaim())
-        send(TimerService.ACTION_START, legacy = originalStart)
-        send(TimerService.ACTION_PAUSE, legacy = legacyClaim())
+        val running = legacyClaim()
+        // Queue the stale and valid controls while the first account check is waiting.
+        // Rejection must not stop the Android service or cancel the later valid PAUSE.
+        sessions.exclusive {
+            send(TimerService.ACTION_PAUSE, habitId + 100, legacy = running)
+            send(TimerService.ACTION_START, legacy = originalStart)
+            send(TimerService.ACTION_PAUSE, legacy = running)
+        }
         awaitCommands(2)
         assertEquals(original.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
         assertEquals(listOf("start", "pause"), database.timeLogDao().getPendingTimerCommands().map { it.commandType })
@@ -476,6 +558,31 @@ class TimerServicePersistenceTest {
             creationAuthority = creator.capture())
     }
 
+    /** Complete an original START/STOP chain at a fixed business date through the real writer. */
+    private suspend fun completeTypedStop(habit: HabitEntity, day: java.time.LocalDate, seconds: Int): TimerActionAuthority {
+        val zone = java.time.ZoneId.systemDefault()
+        val elapsedMillis = seconds * 1_000L
+        val began = day.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val session = UUID.randomUUID().toString()
+        val logId = timerWriter.write(habitId, timerWriter.capture(habitId)) {
+            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Start(
+                com.dayforge.data.local.entity.TimeLogEntity(habitId = habitId, uuid = session, startTime = began,
+                    date = day.atStartOfDay(zone).toInstant().toEpochMilli(), endTime = null, durationSeconds = 0,
+                    timerNextCommandSequence = 2, timerControlGeneration = 1, timerLastCommandAt = began,
+                    timerTimezone = zone.id, createdAt = began, updatedAt = began),
+                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 1, commandType = "start",
+                    occurredAt = began, expectedControlGeneration = 0, activityUuid = habit.uuid, timezone = zone.id),
+                com.dayforge.data.local.entity.TimerSegmentEntity(sessionUuid = session, sequence = 1, startedAt = began)))
+        }
+        val source = requireNotNull(timerWriter.capture(habitId))
+        timerWriter.write(habitId, source) {
+            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(logId, began + elapsedMillis, seconds, 0, 3, elapsedMillis,
+                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 2, commandType = "stop",
+                    occurredAt = began + elapsedMillis, expectedControlGeneration = 1, activeElapsedMillis = elapsedMillis), false))
+        }
+        return source
+    }
+
     @Test(timeout = 150_000) fun typedManagerAndServiceKeepSeparateWarmStartGuardsAndRecoveryStillWins() = runBlocking<Unit> {
         typed(false)
         val habit = requireNotNull(database.habitDao().getHabitById(habitId))
@@ -510,24 +617,8 @@ class TimerServicePersistenceTest {
         // A complete original writer chain is the fixture for daily rejection. It does not
         // claim Service elapsed-clock proof; the earlier real Service start/recovery/cancel
         // above and the existing real-minute tests retain that separate responsibility.
-        val today = java.time.LocalDate.now(); val zone = java.time.ZoneId.systemDefault()
-        val began = today.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
-        val session = UUID.randomUUID().toString()
-        val logId = timerWriter.write(habitId, timerWriter.capture(habitId)) {
-            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Start(
-                com.dayforge.data.local.entity.TimeLogEntity(habitId = habitId, uuid = session, startTime = began,
-                    date = today.atStartOfDay(zone).toInstant().toEpochMilli(), endTime = null, durationSeconds = 0,
-                    timerNextCommandSequence = 2, timerControlGeneration = 1, timerLastCommandAt = began,
-                    timerTimezone = zone.id, createdAt = began, updatedAt = began),
-                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 1, commandType = "start",
-                    occurredAt = began, expectedControlGeneration = 0, activityUuid = habit.uuid, timezone = zone.id),
-                com.dayforge.data.local.entity.TimerSegmentEntity(sessionUuid = session, sequence = 1, startedAt = began)))
-        }
-        timerWriter.write(habitId, timerWriter.capture(habitId)) {
-            timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(logId, began + 60_000, 60, 0, 3, 60_000,
-                com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session, sequence = 2, commandType = "stop",
-                    occurredAt = began + 60_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), false))
-        }
+        val today = java.time.LocalDate.now()
+        completeTypedStop(habit, today, 60)
         val full = reader.read(habit)
         assertEquals(60L, full.todaySeconds); assertTrue(full.completedToday)
         val completedRoot = cleanRoot(); val commands = database.timeLogDao().getPendingTimerCommands()
@@ -619,13 +710,17 @@ class TimerServicePersistenceTest {
         val editMetric = metrics.getMetricForEditing(metricId)
         metrics.updateMetric(requireNotNull(editMetric.value).copy(unit = "g"), editMetric.authority)
         val inputs = listOf(com.dayforge.ui.components.MetricValueInput(metricId, 1.25, "widget completed timer"))
-        assertFalse(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+        assertFalse(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             epochs.host.withGraph { metricCoordinator.recordMetricValues(habitId, inputs, expectedTimerPrompt = metricProof, frame = promptFrame) }
         })
+        assertNull(metricCoordinator.postCheckInFrames.value)
+        assertEquals("pending", database.timerMetricStopDao().get(started.uuid)?.metricStage)
         assertTrue(database.metricLogDao().getAllLogsForMetric(metricId).isEmpty())
         epochs.host.withGraph { metricCoordinator.showPromptAfterTimerStop(habitId, stopAuthority) }
         val refreshedFrame = requireNotNull(metricCoordinator.postCheckInFrames.value)
         val refreshed = requireNotNull(refreshedFrame.value?.timerPrompt)
+        assertNotSame(metricProof, refreshed)
+        assertEquals("g", requireNotNull(refreshedFrame.value).linkedMetrics.single().unit)
         val link = requireNotNull(database.habitMetricLinkDao().getLink(habitId, metricId))
         assertTrue(epochs.host.withGraph { metricCoordinator.recordMetricValues(habitId, inputs, expectedTimerPrompt = refreshed, frame = refreshedFrame) })
         assertTrue(epochs.host.withGraph { metricCoordinator.recordMetricValues(habitId, inputs, expectedTimerPrompt = refreshed, frame = refreshedFrame) }) // exact UI retry, not another observation
@@ -633,8 +728,15 @@ class TimerServicePersistenceTest {
         assertEquals("g", metricLog.unit); assertEquals(1.25, metricLog.value, 0.0)
         val recordQueue = database.syncOutboxDao().getAll().single { it.recordType == "metric_log" }
         assertNotNull(database.nextRequestDao().origin(com.dayforge.data.repository.NEXT_OPERATION, recordQueue.operationId))
-        // A fresh, unsubmitted prompt is a new write, unlike the successful exact retry above.
+        // A delivered STOP cannot open another editable form. A separate unfilled STOP still
+        // exercises the original link-removal and account-change checks below.
+        epochs.host.withGraph { metricCoordinator.closePrompt(refreshedFrame.value, refreshedFrame) }
         epochs.host.withGraph { metricCoordinator.showPromptAfterTimerStop(habitId, stopAuthority) }
+        assertNull(metricCoordinator.postCheckInFrames.value)
+        val currentHabit = requireNotNull(database.habitDao().getHabitById(habitId))
+        val secondStop = completeTypedStop(currentHabit, java.time.LocalDate.now().plusDays(1), currentHabit.targetValue * 60)
+        assertNotEquals(stopAuthority.sessionUuid, secondStop.sessionUuid)
+        epochs.host.withGraph { metricCoordinator.showPromptAfterTimerStop(habitId, secondStop) }
         val unsubmittedFrame = requireNotNull(metricCoordinator.postCheckInFrames.value)
         val unsubmitted = requireNotNull(unsubmittedFrame.value?.timerPrompt)
         assertNotSame(refreshed, unsubmitted)
@@ -667,6 +769,7 @@ class TimerServicePersistenceTest {
         assertEquals(listOf(metricLog), database.metricLogDao().getAllLogsForMetric(metricId))
     }
 
+    @UsePlatformWidgetFrames
     @Test fun actualWidgetActivityStartsPausesResumesAndDiscardsOriginalSessionWithoutFallback() = runBlocking {
         typed(false)
         suspend fun claim() = com.dayforge.widget.timer.WidgetTimerAction.from(requireNotNull(timerWriter.widgetSnapshot(
@@ -691,11 +794,12 @@ class TimerServicePersistenceTest {
         launch("resume", claim())
         awaitCommands(3)
         val beforeStop = database.timeLogDao().getPendingTimerCommands()
-        launch("stop", claim())
-        compose.waitUntil(5000) { compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.action_discard))).fetchSemanticsNodes().isNotEmpty() }
-        assertEquals(beforeStop, database.timeLogDao().getPendingTimerCommands())
-        assertNull(metricCoordinator.postCheckInState.value)
-        compose.onNodeWithText(context.getString(R.string.action_discard)).performClick()
+        val stop = claim()
+        launch("stop", stop)
+        discardFromOriginalWidgetWindow(instrumentation, stop.authority) {
+            assertEquals(beforeStop, database.timeLogDao().getPendingTimerCommands())
+            assertNull(metricCoordinator.postCheckInState.value)
+        }
         awaitCommands(4)
         awaitServiceStopped()
         assertNull(database.timeLogDao().getActiveTimeLog())
@@ -713,12 +817,21 @@ class TimerServicePersistenceTest {
     }
 
     @Test fun widgetSwitchConfirmationCannotAdoptChangedIncumbentAndFreshConfirmationSwitchesExactlyOnce() = runBlocking {
+        // START, PAUSE and even a heartbeat can request the same no-argument wake. Record only
+        // START handoffs so an unrelated tick cannot satisfy the successful switch assertion.
+        val startWakes = AtomicInteger()
+        every { syncWake.enqueueNow() } answers {
+            val caller = Throwable().stackTrace.firstOrNull { it.className == TimerService::class.java.name }
+            if (caller?.methodName == "handleStart") startWakes.incrementAndGet()
+            Unit
+        }
         typed(false)
         val secondId = habits.createHabit("Second widget timer", "", HabitType.TIMER, 0, "#123456", HabitSchedule.Daily,
             targetValue = 1, isCountdown = true, completionPolicy = "recurring",
             appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#123456", "theme"), creationAuthority = creator.capture())
         send(TimerService.ACTION_START, authority = timerWriter.capture(habitId))
         awaitCommands(1)
+        awaitState { startWakes.get() == 1 }
         val first = requireNotNull(database.timeLogDao().getActiveTimeLog())
         suspend fun switchClaim() = com.dayforge.widget.timer.WidgetTimerAction.from(requireNotNull(timerWriter.widgetSnapshot(
             requireNotNull(database.habitDao().getHabitById(secondId)))))
@@ -739,6 +852,7 @@ class TimerServicePersistenceTest {
         assertEquals(first.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
         assertTrue(database.timeLogDao().getActiveTimeLog()!!.isPaused)
         assertEquals(2, database.timeLogDao().getPendingTimerCommands().size)
+        assertEquals(1, startWakes.get())
         val fresh = switchClaim()
         ActivityScenario.launch<com.dayforge.widget.timer.TimerConfirmationActivity>(fresh.intent(context, "start", confirmation = true)).use { scenario ->
             awaitDialog()
@@ -746,6 +860,7 @@ class TimerServicePersistenceTest {
             awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
         }
         awaitCommands(4)
+        awaitState { startWakes.get() == 2 }
         assertEquals(secondId, database.timeLogDao().getActiveTimeLog()!!.habitId)
         assertNull(database.timeLogDao().getById(first.id))
         assertEquals(listOf("start", "pause", "cancel", "start"), database.timeLogDao().getPendingTimerCommands().map { it.commandType })
@@ -786,6 +901,7 @@ class TimerServicePersistenceTest {
         assertEquals(5, habits.getHabitById(habitId)!!.targetValue); assertFalse(habits.getHabitById(habitId)!!.isCountdown)
     }
 
+    @UsePlatformWidgetFrames(minApi = 29)
     @Test fun recoveredTypedCountdownPublishesOriginalGoalBeforeExplicitMetricsAndRejectsItsLateIntent() = runBlocking {
         typed(true)
         val edit = habits.getHabitForEditing(habitId)
@@ -829,43 +945,58 @@ class TimerServicePersistenceTest {
             send(null)
             awaitCommands(2); awaitServiceStopped()
             val confirm = context.getString(R.string.action_confirm_complete)
-            compose.waitUntil(5000) {
-                compose.onAllNodes(androidx.compose.ui.test.hasText(confirm)).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
-            }
-            var displayed: com.dayforge.data.repository.TimerCompletionFollowUpClaim? = null
-            instrumentation.runOnMainSync {
-                val goal = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
-                    .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+            val title = context.getString(R.string.post_checkin_title)
+            val windows = TimerFollowUpWindow { compose }
+            windows.awaitVisible(confirm)
+            val (goal, displayed) = withContext(Dispatchers.Main.immediate) {
+                check(followUps.none { it is com.dayforge.widget.checkin.MetricPromptActivity })
+                val owner = monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
                     .filterIsInstance<com.dayforge.widget.checkin.GoalCompletionActivity>().single()
-                displayed = com.dayforge.data.repository.TimerCompletionFollowUpClaim.read(goal.intent)
+                check(owner in followUps)
+                owner to requireNotNull(com.dayforge.data.repository.TimerCompletionFollowUpClaim.read(owner.intent))
             }
-            assertEquals(originalStop, requireNotNull(displayed).source)
-            assertTrue(compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
-                .fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty())
+            assertEquals(originalStop, displayed.source)
+            windows.absent(title)
             val completed = requireNotNull(database.timeLogDao().getTimeLogByUuid(session))
             assertEquals(60_000L, completed.timerActiveElapsedMillis)
             assertEquals(listOf("start", "stop"), database.timeLogDao().getPendingTimerCommands().map { it.commandType })
-            compose.onNodeWithText(confirm).performClick()
-            compose.waitUntil(5000) {
-                compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
-                    .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            android.util.Log.i("TimerGoalJourney", "Verified original stop and goal before confirmation")
+            if (android.os.Build.VERSION.SDK_INT >= 29) withContext(Dispatchers.Main.immediate) {
+                check(followUps.none { it is com.dayforge.widget.checkin.MetricPromptActivity })
+                windows.tap(confirm, goal)
+            } else windows.tap(confirm, goal)
+            windows.awaitVisible(title)
+            val metricWindow = withContext(Dispatchers.Main.immediate) {
+                monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+                    .filterIsInstance<com.dayforge.widget.checkin.MetricPromptActivity>().single()
+                    .also {
+                        check(it in followUps)
+                        assertEquals(originalStop, TimerActionAuthority.read(it.intent))
+                    }
             }
+            val obligation = requireNotNull(timerWriter.metricStop(habitId, session))
+            assertFalse(obligation.goalPending)
+            assertEquals("pending", obligation.metricStage)
             assertFalse(requireNotNull(habits.getHabitById(habitId)).isActive)
             assertEquals(completed, database.timeLogDao().getTimeLogByUuid(session))
-            compose.onNodeWithText(context.getString(R.string.post_checkin_skip)).performClick()
-            compose.waitUntil(5000) {
-                compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(R.string.post_checkin_title)))
-                    .fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()
-            }
+            android.util.Log.i("TimerGoalJourney", "Verified metric invitation after the original goal decision")
+            windows.tap(context.getString(R.string.post_checkin_skip), metricWindow)
+            windows.awaitDismissal(title, metricWindow)
+            assertEquals("skipped", requireNotNull(timerWriter.metricStop(habitId, session)).metricStage)
             val queues = database.syncOutboxDao().getAll()
+            android.util.Log.i("TimerGoalJourney", "Verified skip before reopening the old intent")
             val late = com.dayforge.widget.checkin.GoalCompletionActivity.createIntent(context, habitId, "ignored", 1, 1,
-                timerCompletion = requireNotNull(displayed))
+                timerCompletion = displayed)
             ActivityScenario.launch<com.dayforge.widget.checkin.GoalCompletionActivity>(late).use { scenario ->
                 awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
             }
             assertEquals(queues, database.syncOutboxDao().getAll())
             assertEquals(completed, database.timeLogDao().getTimeLogByUuid(session))
             assertEquals(0, database.metricLogDao().countAll())
+        } catch (failure: Throwable) {
+            // Preserve the first failing assertion even if Android crashes while destroying a window.
+            android.util.Log.e("TimerGoalJourney", "Failed before follow-up cleanup", failure)
+            throw failure
         } finally {
             // Stop the producer before closing only this session's follow-up Activities. A failed
             // wait must not leave their lifecycle coroutines alive when @After closes this Room DB.

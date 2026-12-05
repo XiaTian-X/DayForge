@@ -3,13 +3,52 @@ package com.dayforge.domain.service
 import android.content.Context
 import com.dayforge.data.local.dao.CompletionDao
 import com.dayforge.data.local.dao.TimeLogDao
+import com.dayforge.data.model.CheckFactChange
 import com.dayforge.data.model.CheckInResult
 import com.dayforge.data.repository.HabitRepository
+import com.dayforge.data.repository.CountCommandOutcome
+import com.dayforge.data.repository.CountCommandReceipt
+import com.dayforge.data.repository.CountCommandRecords
+import com.dayforge.data.repository.CountCommandStore
 import com.dayforge.data.repository.CompletionActionSnapshot
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+/** An add-only control encountered an existing completion before this request wrote anything. */
+internal class CheckAlreadyRecorded : IllegalStateException("CHECK_ALREADY_RECORDED")
+
+/** Transient evidence from the original T1 writer, before the ordinary progress read. */
+class CountLocalFact private constructor(internal val commandId: String, internal val habitUuid: String,
+    internal val undone: Boolean) {
+    internal companion object {
+        fun observe(observer: ((CountLocalFact) -> Unit)?, receipt: CountCommandReceipt?, habitUuid: String,
+            action: CountCommandRecords.Action) {
+            if (observer == null) return
+            val end = receipt?.committed as? CountCommandStore.Committed ?: return
+            val outcome = end.outcome
+            if (outcome.kind != CountCommandOutcome.Kind.APPLIED || outcome.action != action ||
+                outcome.commandId != end.reference.commandId || outcome.inputHash != end.reference.inputHash ||
+                outcome.namespaceHash != end.reference.namespaceHash) return
+            val effect = outcome.effects.singleOrNull() ?: return
+            if (effect.objectUuid != habitUuid || effect.factUuid != outcome.primaryFactUuid) return
+            val undone = when (action) {
+                CountCommandRecords.Action.COUNT_ADD -> if (effect.factKind == CountCommandOutcome.FactKind.COUNT_ADD) false else return
+                CountCommandRecords.Action.COUNT_UNDO -> if (effect.factKind == CountCommandOutcome.FactKind.COUNT_REVERT ||
+                    effect.factKind == CountCommandOutcome.FactKind.LOCAL_COUNT_DELETE) true else return
+                else -> return
+            }
+            try {
+                observer(CountLocalFact(outcome.commandId, habitUuid, undone))
+            } catch (error: Exception) {
+                // An optional display listener must not interrupt the original read or delivery.
+                android.util.Log.w("CountLocalFact", "Transient count feedback unavailable (${error.javaClass.simpleName})")
+            }
+        }
+    }
+}
 
 /** Current result retains original Widget math. Historical source is a separate product
  * used only when this command actually created a completion; it never replaces current day.
@@ -48,13 +87,13 @@ class CheckInService @Inject constructor(
                     if (projectChecks) habitRepository.prepareCheckCompletionProjected(id, includeHistory)
                     else habitRepository.prepareCompletion(id, includeHistory)
                 }
-                if (captured.edit.value == null) CheckInResult.Error("Habit not found") else block(captured)
+                if (captured.edit.value == null) CheckInResult.Error("Habit not found", rejectedBeforeWrite = true) else block(captured)
             } finally { lock.unlock() }
         }
         val snapshot = CompletionActionTiming.measure(CompletionActionTiming.Stage.PREPARE) {
             habitRepository.getHabitForEditing(id)
         }
-        if (snapshot.value == null) return CheckInResult.Error("Habit not found")
+        if (snapshot.value == null) return CheckInResult.Error("Habit not found", rejectedBeforeWrite = true)
         return lock.withLock { block(CompletionActionSnapshot(snapshot, null)) }
     }
 
@@ -151,24 +190,47 @@ class CheckInService @Inject constructor(
      * Per TARGET-03/08: Undo operations do NOT trigger goalReached.
      * @param context Context for scheduling widget refresh
      * @param habitId The ID of the habit
+     * @param onlyIfIncomplete Preserve an ordinary CHECK button's add intent when its display is stale.
+     * @param onLocalCheck Optional observer of the original captured CHECK result, before
+     * progress is read. It receives no milestone, goal, or permission to write again.
      * @return CheckInResult.Success with completed, progress, goalReached; or CheckInResult.Error
      */
     suspend fun toggleCheckIn(context: Context, habitId: Long, expectedHabitUuid: String? = null,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
-        identity: com.dayforge.domain.model.CheckActionIdentity? = null): CheckInResult =
-        withHabitAction(habitId, includeHistory = true, projectChecks = true) { toggleCheckInLocked(context, habitId, expectedHabitUuid, oneTimeAuthority, it, identity) }
+        identity: com.dayforge.domain.model.CheckActionIdentity? = null, captureChange: Boolean = false,
+        onlyIfIncomplete: Boolean = false,
+        onLocalCheck: ((CheckFactChange) -> Unit)? = null): CheckInResult =
+        withHabitAction(habitId, includeHistory = true, projectChecks = true) {
+            toggleCheckInLocked(context, habitId, expectedHabitUuid, oneTimeAuthority, it, identity,
+                captureChange, onlyIfIncomplete, onLocalCheck)
+        }
+
+    private fun observeCheck(change: CheckFactChange?, observer: ((CheckFactChange) -> Unit)?) {
+        if (change == null || observer == null) return
+        try {
+            observer(change)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            // Keep the original progress and follow-up reads available if optional feedback fails.
+            android.util.Log.w("CheckInService", "Transient check feedback unavailable (${error.javaClass.simpleName})")
+        }
+    }
 
     private suspend fun toggleCheckInLocked(context: Context, habitId: Long, expectedHabitUuid: String?,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority?, captured: CompletionActionSnapshot,
-        identity: com.dayforge.domain.model.CheckActionIdentity?): CheckInResult {
+        identity: com.dayforge.domain.model.CheckActionIdentity?, captureChange: Boolean, onlyIfIncomplete: Boolean,
+        onLocalCheck: ((CheckFactChange) -> Unit)?): CheckInResult {
         val habit = captured.evidence?.habit ?: currentHabit(requireNotNull(captured.edit.value))
-        if (expectedHabitUuid != null && habit.uuid != expectedHabitUuid) return CheckInResult.Error("Habit changed")
+        if (expectedHabitUuid != null && habit.uuid != expectedHabitUuid) return CheckInResult.Error("Habit changed", rejectedBeforeWrite = true)
         identity?.let {
             check(habit.id == it.habitId && habit.uuid == it.habitUuid &&
                 habit.habitType == com.dayforge.data.model.HabitType.CHECK_IN) { "CHECK_ACTION_EXPIRED" }
             it.requireAuthority(requireNotNull(captured.edit.authority))
         }
 
+        // A captured add intent cannot turn into a toggle if the plan changed while queued.
+        check(!onlyIfIncomplete || (habit.habitType == com.dayforge.data.model.HabitType.CHECK_IN &&
+            habit.completionPolicy != "one_and_done" && !habit.isLegacyTemporaryTask())) { "CHECK_ACTION_EXPIRED" }
         if (habit.completionPolicy == "one_and_done") {
             return CheckInResult.Success(habitRepository.toggleOneTime(context, habitId, habit.uuid, oneTimeAuthority), 0, false)
         }
@@ -181,8 +243,13 @@ class CheckInService @Inject constructor(
                 captured.evidence?.checkHistory != null -> captured.evidence.checkHistory.todayCompletions.maxByOrNull { it.id }?.id
                 else -> readCurrentHabitSnapshot { habitRepository.getCheckProjection(habit).todayLatestCompletionId }
             }
+            if (onlyIfIncomplete && lastId != null) throw CheckAlreadyRecorded()
+            var change: CheckFactChange? = null
             val recordedId = CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
-                if (lastId != null) {
+                if (captureChange) {
+                    change = habitRepository.applyCheckChange(context, habit, captured.edit.authority, identity, lastId)
+                    change?.factId?.takeIf { lastId == null }
+                } else if (lastId != null) {
                     habitRepository.undoCompletion(context, lastId, authority = captured.edit.authority, checkIdentity = identity)
                     null
                 }
@@ -191,7 +258,8 @@ class CheckInService @Inject constructor(
             }
             // Undo may legitimately become a no-op if an independent entry already removed it.
             if (lastId == null) CompletionActionTiming.mark(CompletionActionTiming.Stage.COMMIT_OBSERVED)
-            return afterCommittedAction { readCurrentHabitSnapshot {
+            observeCheck(change, onLocalCheck)
+            return afterCommittedAction(change) { readCurrentHabitSnapshot {
                 val view = CompletionActionTiming.measure(CompletionActionTiming.Stage.AFTER_READ) {
                     habitRepository.readCompletionAfterProjected(captured, allowActivation = lastId == null,
                         recordedCompletionId = recordedId)
@@ -202,42 +270,45 @@ class CheckInService @Inject constructor(
                 check(after != null || original != null) { "CHECK_READ_REQUIRED" }
                 val progress = after?.qualifiedDayCount ?: requireNotNull(original).qualifiedDates.size
                 val completed = after?.completedToday ?: requireNotNull(original).completedToday
+                val originalChange = change
+                val before = captured.evidence?.followUp
+                val checkedChange = if (originalChange?.kind == CheckFactChange.Kind.ADDED &&
+                    before != null && projection?.sixDaysBeforeToday == true && !projection.completedToday &&
+                    projection.todayQuantity == 0L && after?.sixDaysBeforeToday == true && after.todayQuantity == 1L &&
+                    after.todayLatestCompletionId == originalChange.factId && after.today == projection.today &&
+                    after.zoneId == projection.zoneId && before.claim.completionUuid == null &&
+                    view.followUp.claim.completionUuid != null && view.followUp.claim.date == after.today.toString() &&
+                    view.followUp.claim.timezone == after.zoneId &&
+                    before.claim.copy(completionUuid = view.followUp.claim.completionUuid) == view.followUp.claim)
+                    originalChange.copy(reachedFirstWeek = true) else originalChange
                 CheckInResult.Success(completed, progress,
-                    lastId == null && current.targetCycles != null && progress >= current.targetCycles, followUp = view.followUp)
+                    lastId == null && current.targetCycles != null && progress >= current.targetCycles, followUp = view.followUp, checkChange = checkedChange)
             } }
         }
 
         val todayCount = readCurrentHabitSnapshot { habitRepository.getTodayCompletionCount(habitId) }
-        val completed: Boolean
-        val isUndo: Boolean
-
-        if (todayCount > 0) {
-            // Undo: delete most recent completion
-            val completionId = readCurrentHabitSnapshot { habitRepository.getTodayCompletionId(habitId) }
-            if (completionId != null) {
-                habitRepository.undoCompletion(context, completionId, authority = captured.edit.authority)
-                completed = afterCommittedAction { readCurrentHabitSnapshot {
-                    habitRepository.getTodayCompletionCount(habitId) > 0
-                } }
-                isUndo = true
-            } else {
-                completed = true // Edge case: no completion ID found
-                isUndo = false
-            }
+        if (onlyIfIncomplete && todayCount > 0) throw CheckAlreadyRecorded()
+        val removeId = if (todayCount > 0) readCurrentHabitSnapshot { habitRepository.getTodayCompletionId(habitId) } else null
+        val change = if (captureChange) {
+            // An undo whose target disappeared must never turn into an addition.
+            if (todayCount > 0 && removeId == null) CheckFactChange(CheckFactChange.Kind.NO_CHANGE, null)
+            else habitRepository.applyCheckChange(context, habit, captured.edit.authority, identity, removeId)
         } else {
-            // Check in: create completion
-            habitRepository.logCompletion(context, habitId, 1, captured.edit.authority, habit.uuid)
-            completed = true
-            isUndo = false
+            if (removeId != null) habitRepository.undoCompletion(context, removeId, authority = captured.edit.authority)
+            else if (todayCount <= 0) habitRepository.logCompletion(context, habitId, 1, captured.edit.authority, habit.uuid)
+            null
         }
-
-        // Calculate progress and goal detection
-        return afterCommittedAction { readCurrentHabitSnapshot {
-            val current = currentHabit(habit)
-            val progress = getDistinctDayCountForTarget(current)
-            // Undo never triggers goalReached; do not combine a new history with an old target.
-            CheckInResult.Success(completed, progress, !isUndo && current.targetCycles != null && progress >= current.targetCycles)
-        } }
+        observeCheck(change, onLocalCheck)
+        return afterCommittedAction(change) {
+            val completed = removeId == null || readCurrentHabitSnapshot { habitRepository.getTodayCompletionCount(habitId) > 0 }
+            readCurrentHabitSnapshot {
+                val current = currentHabit(habit)
+                val progress = getDistinctDayCountForTarget(current)
+                // Undo never triggers goalReached; do not combine a new history with an old target.
+                CheckInResult.Success(completed, progress, removeId == null && change?.kind != CheckFactChange.Kind.NO_CHANGE &&
+                    current.targetCycles != null && progress >= current.targetCycles, checkChange = change)
+            }
+        }
     }
 
     /**
@@ -247,11 +318,11 @@ class CheckInService @Inject constructor(
      * @return CheckInResult.Success with completed (today count status), progress, goalReached
      */
     suspend fun incrementCount(context: Context, habitId: Long,
-        identity: com.dayforge.domain.model.CountActionIdentity? = null): CheckInResult =
-        withHabitAction(habitId) { incrementCountLocked(context, habitId, it, identity) }
+        identity: com.dayforge.domain.model.CountActionIdentity? = null, onLocal: ((CountLocalFact) -> Unit)? = null): CheckInResult =
+        withHabitAction(habitId) { incrementCountLocked(context, habitId, it, identity, onLocal) }
 
     private suspend fun incrementCountLocked(context: Context, habitId: Long, captured: CompletionActionSnapshot,
-        identity: com.dayforge.domain.model.CountActionIdentity?): CheckInResult {
+        identity: com.dayforge.domain.model.CountActionIdentity?, onLocal: ((CountLocalFact) -> Unit)?): CheckInResult {
         val habit = currentHabit(requireNotNull(captured.edit.value))
 
         val mutation = CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
@@ -260,6 +331,7 @@ class CheckInService @Inject constructor(
         val id = mutation.value
         if (id == 0L) return countResult(captured, allowGoal = false, identity).copy(recorded = false, command = mutation.command)
         CompletionActionTiming.mark(CompletionActionTiming.Stage.COMMIT_OBSERVED)
+        if (id > 0) CountLocalFact.observe(onLocal, mutation.command, habit.uuid, CountCommandRecords.Action.COUNT_ADD)
         return afterCommittedAction { countResult(captured, allowGoal = true, identity, allowActivation = true,
             recordedCompletionId = id).copy(command = mutation.command) }
     }
@@ -273,11 +345,11 @@ class CheckInService @Inject constructor(
      * @return CheckInResult.Success with completed (today count status), progress, goalReached=false
      */
     suspend fun decrementCount(context: Context, habitId: Long,
-        identity: com.dayforge.domain.model.CountActionIdentity? = null): CheckInResult =
-        withHabitAction(habitId, includeHistory = true) { decrementCountLocked(context, habitId, it, identity) }
+        identity: com.dayforge.domain.model.CountActionIdentity? = null, onLocal: ((CountLocalFact) -> Unit)? = null): CheckInResult =
+        withHabitAction(habitId, includeHistory = true) { decrementCountLocked(context, habitId, it, identity, onLocal) }
 
     private suspend fun decrementCountLocked(context: Context, habitId: Long, captured: CompletionActionSnapshot,
-        identity: com.dayforge.domain.model.CountActionIdentity?): CheckInResult {
+        identity: com.dayforge.domain.model.CountActionIdentity?, onLocal: ((CountLocalFact) -> Unit)?): CheckInResult {
         val habit = captured.evidence?.habit ?: currentHabit(requireNotNull(captured.edit.value))
 
         val before = if (habit.appearance != null) captured.evidence?.countSummary
@@ -299,6 +371,7 @@ class CheckInService @Inject constructor(
                 CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
                     command = habitRepository.undoCompletionWithReceipt(context, completionId, authority = captured.edit.authority, countIdentity = identity).command
                 }
+                CountLocalFact.observe(onLocal, command, habit.uuid, CountCommandRecords.Action.COUNT_UNDO)
                 committed = true
             }
         }

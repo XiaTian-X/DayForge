@@ -50,7 +50,8 @@ fun SettingsScreen(
     onNavigateToAdmin: () -> Unit = {},
     onNavigateToToken: () -> Unit = {},
     modifier: Modifier = Modifier,
-    onNavigateToIcons: () -> Unit = {}
+    onNavigateToIcons: () -> Unit = {},
+    onNavigateToCompanion: () -> Unit = {}
 ) {
     val openReplicaRecovery = LocalReplicaRecoveryEntry.current
     val syncProgress by viewModel.syncProgress.collectAsState()
@@ -134,6 +135,7 @@ fun SettingsScreen(
     var showCardColorStyleDialog by remember { mutableStateOf(false) }
 
     // Global notifications enabled state (NOTIFY-04)
+    val legacyCompanion = viewModel.legacyCompanionSession.collectAsState().value
     val countCompanionEnabled by viewModel.countCompanionEnabled.collectAsState(initial = false)
     val globalNotificationsEnabled by viewModel.globalNotificationsEnabled.collectAsState()
 
@@ -285,6 +287,7 @@ fun SettingsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                actions = { com.dayforge.ui.companion.QuietCompanion() },
                 title = { Text(stringResource(R.string.settings_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
@@ -457,10 +460,16 @@ fun SettingsScreen(
             }
 
             item {
-                Card(modifier = Modifier.fillMaxWidth()) {
+                if (legacyCompanion == null) Card(onClick = onNavigateToCompanion,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-companion-library")) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(stringResource(R.string.companion_title), style = MaterialTheme.typography.bodyLarge)
+                        Text(stringResource(R.string.companion_entry_summary), style = MaterialTheme.typography.bodySmall)
+                    }
+                } else Card(modifier = Modifier.fillMaxWidth()) {
                     Row(modifier = Modifier.fillMaxWidth().testTag("settings-count-companion")
                         .toggleable(value = countCompanionEnabled, role = Role.Switch,
-                            onValueChange = viewModel::setCountCompanionEnabled).padding(16.dp),
+                            onValueChange = { viewModel.setLegacyCompanion(legacyCompanion, it) }).padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(stringResource(R.string.settings_count_companion_title), style = MaterialTheme.typography.bodyLarge)

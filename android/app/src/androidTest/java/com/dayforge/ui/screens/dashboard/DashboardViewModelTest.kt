@@ -214,6 +214,27 @@ class DashboardViewModelTest {
             viewModel.incrementCount(id)
             awaitCondition { messages.size == 2 && id !in viewModel.busyHabitIds.value }
             assertEquals(context.getString(com.dayforge.R.string.metric_error_record_failed, "WRITE_DENIED"), messages.last())
+            val habit = requireNotNull(repository.getHabitById(id))
+            val publication = com.dayforge.data.local.DatabaseEpochPublication(Any(), { true }, { it(); true }, { it() })
+            val selection = com.dayforge.data.local.DatabaseObjectSelection.habit(habit, publication)
+            val screen = com.dayforge.ui.companion.CompanionVisit { true }
+            val attempt = requireNotNull(screen.request(selection, habit.name, com.dayforge.ui.companion.CompanionActivity.COUNT) {})
+            // An unavailable optional form route does not revoke the originating dashboard.
+            viewModel.companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Unavailable
+            val before = messages.toList()
+            viewModel.incrementCount(id, selection, null, attempt)
+            awaitCondition { attempt in screen.problems && id !in viewModel.busyHabitIds.value }
+            assertEquals(com.dayforge.ui.companion.CompanionPhase.UNKNOWN, attempt.phase)
+            assertEquals(before, messages)
+            viewModel.incrementCount(id, selection)
+            awaitCondition { messages.size == before.size + 1 && id !in viewModel.busyHabitIds.value }
+            assertEquals(context.getString(com.dayforge.R.string.companion_verify), messages.last())
+
+            val missing = id + 1_000
+            viewModel.incrementCount(missing, com.dayforge.data.local.DatabaseObjectSelection.habit(missing,
+                java.util.UUID.randomUUID().toString(), publication))
+            assertEquals(context.getString(com.dayforge.R.string.companion_not_recorded), messages.last())
+            io.mockk.coVerify(exactly = 0) { checkInService.incrementCount(context, missing) }
             subscription.cancel()
         } finally { io.mockk.unmockkStatic(Toast::class) }
     }
@@ -222,7 +243,9 @@ class DashboardViewModelTest {
         val metricId = metricDao.insert(MetricEntity(name = "Linked", unit = "kg", iconResId = 1, colorHex = "#123456"))
         val habitId = repository.createHabit(name = "Offscreen count", description = "", habitType = HabitType.COUNTING,
             iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily, targetValue = 1,
-            targetCycles = 1, selectedMetricIds = setOf(metricId))
+            targetCycles = 1, failMode = FailMode.STRICT, selectedMetricIds = setOf(metricId))
+        val source = requireNotNull(habitDao.getHabitById(habitId))
+        assertEquals(false, viewModel.companionMetricRouting.invitations())
         val release = kotlinx.coroutines.CompletableDeferred<Unit>()
         val actual = CheckInService(repository, completionDao, timeLogDao)
         coEvery { checkInService.incrementCount(context, habitId) } coAnswers {
@@ -244,12 +267,31 @@ class DashboardViewModelTest {
         assertTrue(viewModel.showGoalDialog.value)
         assertEquals(habitId, viewModel.goalHabitId.value)
         assertEquals(1, viewModel.goalTarget.value)
-        assertEquals(metricId, viewModel.postCheckInState.value?.linkedMetrics?.single()?.metricId)
+        assertEquals(source.uuid, viewModel.fixedGoalState.value?.habitUuid)
+        assertNull(viewModel.postCheckInState.value)
+        assertTrue(viewModel.fixedInvitations.value.isEmpty())
         viewModel.habitsWithStats.test {
             while (awaitItem().none { it.habit.id == habitId && it.completedToday }) { }
             cancelAndIgnoreRemainingEvents()
         }
         assertTrue(viewModel.showGoalDialog.value)
+        testDispatcher.scheduler.advanceTimeBy(1_001)
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(viewModel.habitsWithStats.value.isEmpty())
+
+        // OFF and the original panda keep the automatic form once the required goal decision succeeds.
+        viewModel.dismissGoalDialog()
+        awaitGoalDialogVisibility(visible = false)
+        awaitCondition { habitId !in viewModel.busyHabitIds.value }
+        assertEquals(FailMode.LOOSE, habitDao.getHabitById(habitId)?.failMode)
+        val form = requireNotNull(viewModel.postCheckInState.value)
+        assertTrue(form.show)
+        assertEquals(habitId, form.habitId)
+        assertEquals(source.uuid, form.habitUuid)
+        assertEquals(metricId, form.linkedMetrics.single().metricId)
+        assertEquals(requireNotNull(metricDao.getMetricById(metricId)).uuid, form.linkedMetrics.single().metricUuid)
+        assertTrue(viewModel.fixedInvitations.value.isEmpty())
+        assertEquals(1, completionDao.getByHabitOnce(habitId).size)
     }
 
     @Test

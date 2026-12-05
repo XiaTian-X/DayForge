@@ -243,9 +243,10 @@ private class CountTrustGcRoots(private val database: HabitDatabase, private val
         val sql = database.openHelper.writableDatabase
         check(database.inTransaction()); owner.requireUsable()
         val version = sql.version
-        if (version !in setOf(19, CountCommandV20Schema.VERSION)) throw Deferred("COUNT_GC_UNSUPPORTED_LAYOUT")
+        if (version !in 19..21) throw Deferred("COUNT_GC_UNSUPPORTED_LAYOUT")
         val localTables = if (version == 19) CountTrustSchema.LOCAL_TABLES else CountCommandV20Schema.currentLocalTables
-        val expectedTables = CountTrustSchema.BUSINESS_TABLES + localTables +
+        val stop = if (version == 21) setOf(com.dayforge.data.local.TimerMetricStopMigration.TABLE) else emptySet()
+        val expectedTables = CountTrustSchema.BUSINESS_TABLES + localTables + stop +
             setOf("android_metadata", "room_master_table", "sqlite_sequence")
         val optional = setOf("sqlite_stat1", "sqlite_stat4")
         val tables = sql.query("SELECT CASE WHEN length(name)<=128 THEN name ELSE NULL END FROM main.sqlite_master " +
@@ -253,7 +254,7 @@ private class CountTrustGcRoots(private val database: HabitDatabase, private val
             while (c.moveToNext()) { check(c.getType(0) == Cursor.FIELD_TYPE_STRING); add(c.getString(0)) }
         } }
         if (tables - optional != expectedTables) throw Deferred("COUNT_GC_UNKNOWN_ROOT_PROVIDER")
-        val names = (CountTrustSchema.BUSINESS_TABLES + localTables).toList()
+        val names = (CountTrustSchema.BUSINESS_TABLES + localTables + stop).toList()
         sql.query("SELECT 1 FROM temp.sqlite_master WHERE lower(name) IN (${names.joinToString(",") { "?" }}) LIMIT 1",
             names.toTypedArray()).use { check(!it.moveToFirst()) { "COUNT_GC_SHADOWED_MAIN" } }
         sql.query("PRAGMA database_list").use { c -> while (c.moveToNext()) {
@@ -292,12 +293,12 @@ private class CountTrustGcRoots(private val database: HabitDatabase, private val
             if (reference.version != version || !ApprovedBusinessSchema.matches(actual, reference.objects))
                 throw Deferred("COUNT_GC_UNSUPPORTED_SCHEMA")
             val rows = owner.schemaSnapshot()
-            Triple(schemaHash(rows), if (version == CountCommandV20Schema.VERSION)
-                schemaHash(CountCommandV20Schema.previousSchema(rows)) else null,
-                if (version == CountCommandV20Schema.VERSION) com.dayforge.data.local.CountCommandPrimarySchema.hash(rows) else null)
+            val v20 = if (version in 20..21) TimerMetricStopV21Schema.commandSchema(version, rows) else null
+            Triple(schemaHash(rows), v20?.let { schemaHash(CountCommandV20Schema.previousSchema(it)) },
+                v20?.let(com.dayforge.data.local.CountCommandPrimarySchema::hash))
         }
         val hash = schema.first
-        val command = if (version == CountCommandV20Schema.VERSION) {
+        val command = if (version in 20..21) {
             val token = owner.capturePrimaryReadToken(database)
             val caller = currentCoroutineContext()
             CountCommandGcOwnership.read(sql, control.storage, requireNotNull(schema.third), access) {
@@ -316,11 +317,14 @@ private class CountTrustGcRoots(private val database: HabitDatabase, private val
                 com.dayforge.data.local.CountCommandPrimarySchema.requireStatisticsPreflight(sql)
                 val currentRows = owner.schemaSnapshot()
                 check(schemaHash(currentRows) == hash) { "COUNT_GC_SCHEMA_CHANGED" }
+                val v20 = TimerMetricStopV21Schema.commandSchema(version, currentRows)
                 val statisticsChanged = control.dirty == 1L &&
                     (header.schemaHash in com.dayforge.data.local.CountCommandPrimarySchema.completeSchemaVariants(currentRows) ||
+                    version == 21 && header.schemaHash in com.dayforge.data.local.CountCommandPrimarySchema.completeSchemaVariants(v20) ||
                     primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 && header.schemaHash != schema.second &&
-                    header.schemaHash in com.dayforge.data.local.CountCommandPrimarySchema.completeSchemaVariants(CountCommandV20Schema.previousSchema(currentRows)))
-                val exactMigration = header.schemaHash == schema.second && primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 &&
+                    header.schemaHash in com.dayforge.data.local.CountCommandPrimarySchema.completeSchemaVariants(CountCommandV20Schema.previousSchema(v20)))
+                val exactMigration = version == 21 && header.schemaHash == schemaHash(v20) ||
+                    header.schemaHash == schema.second && primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 &&
                     primary.mode in setOf(CountCommandRootCodec.Mode.EMPTY, CountCommandRootCodec.Mode.LEGACY_UNENROLLED) &&
                     primary.revision == 1L
                 check(exactMigration || statisticsChanged) { "COUNT_GC_SEAL_INVALID" }

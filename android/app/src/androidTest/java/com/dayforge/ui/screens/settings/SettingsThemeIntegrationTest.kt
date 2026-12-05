@@ -2,6 +2,7 @@ package com.dayforge.ui.screens.settings
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.SideEffect
@@ -10,6 +11,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.datastore.core.DataStore
@@ -39,13 +42,16 @@ import io.mockk.mockk
 import java.io.File
 import java.util.UUID
 import javax.inject.Inject
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -73,6 +79,11 @@ class SettingsThemeIntegrationTest {
     private val app = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = app.targetContext
     private val models = ViewModelStore()
+    private val authScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    private val sessions = AccountSessionCoordinator()
+    private lateinit var authPreferences: DataStore<Preferences>
+    private lateinit var authDir: File
+    private lateinit var tokens: TokenManager
     private lateinit var model: SettingsViewModel
     private lateinit var original: DeviceThemeSelection
     private var imported: ThemeVersionRef? = null
@@ -88,9 +99,56 @@ class SettingsThemeIntegrationTest {
         compose.onNodeWithTag("settings-list").performScrollToNode(entry)
         compose.onNode(entry).performClick()
     }
-    private fun awaitChoice(check: (DeviceThemeSelection) -> Boolean) {
-        compose.waitUntil(5000) {
-            (controller.state.value as? DeviceThemeLoadState.Ready)?.theme?.saved?.selection?.let(check) == true
+
+    private suspend fun awaitDeviceSwitch(reader: PreferencesManager, enabled: Boolean): SemanticsNodeInteraction {
+        val deadline = SystemClock.elapsedRealtime() + 5_000
+        withTimeout(5_000) { reader.countCompanionEnabled.first { it == enabled } }
+        val state = if (enabled) ToggleableState.On else ToggleableState.Off
+        val rendered = hasTestTag("settings-count-companion") and
+            SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, state)
+        val remaining = deadline - SystemClock.elapsedRealtime()
+        assertTrue("Device preference consumed the entire 5 s switch deadline", remaining > 0)
+        compose.waitUntil(remaining) { compose.onAllNodes(rendered).fetchSemanticsNodes().size == 1 }
+        val toggle = compose.onNode(rendered).assertIsDisplayed()
+        assertTrue("The $state switch was not visible within 5 s", SystemClock.elapsedRealtime() <= deadline)
+        return toggle
+    }
+    private fun awaitChoice(expected: String, check: (DeviceThemeSelection) -> Boolean) = runBlocking<Unit> {
+        val observed = withTimeoutOrNull(5_000) {
+            combine(controller.state, model.themeActionError) { status, error ->
+                error?.let { throw AssertionError("Changing theme to $expected failed", it) }
+                when (status) {
+                    is DeviceThemeLoadState.Ready -> check(status.theme.saved.selection)
+                    is DeviceThemeLoadState.Failed -> throw AssertionError("Resolving theme for $expected failed", status.error)
+                    DeviceThemeLoadState.Loading -> false
+                }
+            }.first { it }
+        }
+        if (observed == null) {
+            val status = controller.state.value
+            val saved = (status as? DeviceThemeLoadState.Ready)?.theme?.saved
+            val requestsAtTimeout = widgets.requestCount
+            val committed = withTimeoutOrNull(1_000) {
+                DeviceThemeStore(preferences, ThemeFileRepository(context.filesDir)).read()
+            }
+            val pickerOpen = compose.onAllNodesWithTag("theme-selection-list").fetchSemanticsNodes().isNotEmpty()
+            throw AssertionError("Theme $expected was not observed within 5000 ms. " +
+                "Observed=$saved, status=${status.javaClass.simpleName}, widgetRequestsAtTimeout=$requestsAtTimeout. " +
+                "Committed after timeout=$committed, pickerOpen=$pickerOpen, widgetRequestsAfterTimeout=${widgets.requestCount}")
+        }
+    }
+
+    private fun awaitEditor(action: String, check: (ThemeEditorState) -> Boolean): ThemeEditorState = runBlocking {
+        withTimeoutOrNull(5_000) {
+            model.themeEditorState.first { state ->
+                state.error?.let { throw AssertionError("Theme editor $action failed", it) }
+                check(state)
+            }
+        } ?: model.themeEditorState.value.let { state ->
+            val slot = withTimeoutOrNull(1_000) { controller.catalog()?.slots?.singleOrNull { it.ref == imported } }
+            throw AssertionError("Theme editor $action was not observed within 5000 ms. " +
+                "Open=${state.open}, busy=${state.busy}, preview=${state.preview != null}, locked=${state.locked}, " +
+                "saved=${state.saved}. Catalog phase after timeout=${slot?.phase}")
         }
     }
 
@@ -118,14 +176,18 @@ class SettingsThemeIntegrationTest {
         coEvery { sync.readProblems() } throws IllegalStateException("Synthetic unavailable problem scan")
         val network = mockk<NetworkMonitor>()
         every { network.state } returns MutableStateFlow(NetworkMonitor.Snapshot())
+        authDir = java.nio.file.Files.createTempDirectory(context.filesDir.toPath(), "theme-auth-").toFile()
+        authPreferences = androidx.datastore.preferences.core.PreferenceDataStoreFactory.create(scope = authScope,
+            produceFile = { File(authDir, "session.preferences_pb") })
+        tokens = TokenManager(authPreferences)
         val db = storage.database
         val config = SettingsConfigWorkflow(context, db.habitDao(), db.metricDao(), db.timeLogDao(),
             db.completionDao(), db.metricLogDao(), ConfigExportService(db.habitDao(), db.metricDao(), db.habitMetricLinkDao()),
             ConfigImportService(db.habitDao(), db.metricDao(), db.habitMetricLinkDao(), db))
         withContext(Dispatchers.Main) {
-            model = SettingsViewModel(context, sync, TokenManager(preferences), PreferencesManager(preferences),
+            model = SettingsViewModel(context, sync, tokens, PreferencesManager(preferences),
                 network, HabitRepository(db.habitDao(), db.completionDao(), db.timeLogDao(), db),
-                db.habitDao(), db.timeLogDao(), config, appearance, AccountSessionCoordinator())
+                db.habitDao(), db.timeLogDao(), config, appearance, sessions)
             models.put("settings", model)
         }
         compose.setContent {
@@ -143,6 +205,8 @@ class SettingsThemeIntegrationTest {
 
     @After fun finish() = runBlocking<Unit> {
         if (::model.isInitialized) withContext(Dispatchers.Main) { models.clear() }
+        authScope.coroutineContext[kotlinx.coroutines.Job]!!.cancelAndJoin()
+        if (::authDir.isInitialized) assertTrue(authDir.deleteRecursively())
         if (::original.isInitialized) {
             val current = controller.current().saved
             controller.select(current.revision, original)
@@ -159,31 +223,101 @@ class SettingsThemeIntegrationTest {
         val key = androidx.datastore.preferences.core.booleanPreferencesKey("count_companion_enabled")
         val old = preferences.data.first()[key]
         try {
+            tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", UUID.randomUUID().toString(), false)
+            assertNull(tokens.localFactAccess()?.session?.serverInstanceId)
+            assertNull(tokens.localFactAccess()?.session?.syncEpoch)
             preferences.edit { it.remove(key) }
+            compose.waitUntil(5_000) { model.legacyCompanionSession.value != null }
             val reader = PreferencesManager(preferences)
             assertFalse(reader.countCompanionEnabled.first())
             val switch = compose.onNodeWithTag("settings-count-companion")
             compose.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("settings-count-companion"))
             switch.assertIsOff().performClick()
-            withTimeout(5_000) { reader.countCompanionEnabled.first { it } }
-            switch.assertIsOn().performClick()
-            withTimeout(5_000) { PreferencesManager(preferences).countCompanionEnabled.first { !it } }
-            switch.assertIsOff()
+            awaitDeviceSwitch(reader, true).assertIsOn().performClick()
+            awaitDeviceSwitch(PreferencesManager(preferences), false).assertIsOff()
         } finally {
             preferences.edit { if (old == null) it.remove(key) else it[key] = old }
         }
     }
 
+    private suspend fun displayForDeviceTest(): com.dayforge.ui.companion.CompanionDisplayModel {
+        val library = com.dayforge.data.companion.CompanionLibrary(authDir, tokens, sessions) { _, _ ->
+            error("Device-only session must not open a companion document")
+        }
+        return withContext(Dispatchers.Main) {
+            com.dayforge.ui.companion.CompanionDisplayModel(tokens, library).also { models.put("companion", it) }
+        }
+    }
+
+    @Test fun authenticatedOpaqueBindingsKeepTheOriginalHomeCountOptionAndNeverOpenAnAccountLibrary() = runBlocking<Unit> {
+        val key = androidx.datastore.preferences.core.booleanPreferencesKey("count_companion_enabled")
+        val old = preferences.data.first()[key]
+        try {
+            preferences.edit { it[key] = true }
+            val display = displayForDeviceTest()
+            val reader = PreferencesManager(preferences)
+            for ((user, server, epoch) in listOf(
+                Triple("account-a", UUID.randomUUID().toString(), UUID.randomUUID().toString()),
+                Triple(UUID.randomUUID().toString(), "server-a", "epoch-a"))) {
+                tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", user, false)
+                tokens.saveServerIdentity(server, epoch)
+                tokens.saveDeviceRegistration("old-device", setOf("sync.read"), false, 1)
+                val expected = requireNotNull(tokens.currentOrdinaryDisplaySession())
+                assertFalse(requireNotNull(tokens.localFactAccess()).canAppend)
+                compose.waitUntil(5_000) { model.legacyCompanionSession.value == expected && display.display.value?.live?.invoke() == true }
+                assertTrue(requireNotNull(display.display.value).legacyAllowed)
+                assertNull(requireNotNull(display.display.value).access)
+                assertNull(requireNotNull(display.display.value).mode)
+                compose.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("settings-count-companion"))
+                awaitDeviceSwitch(reader, true).assertIsOn().performClick()
+                awaitDeviceSwitch(reader, false).assertIsOff().performClick()
+                awaitDeviceSwitch(reader, true).assertIsOn()
+                val denied = try { display.library.capture(expected) { true }; false }
+                    catch (error: IllegalStateException) { error.message == "COMPANION_BINDING_REQUIRED" }
+                assertTrue(denied)
+            }
+            assertFalse(File(authDir, "companion-library-v1").exists())
+        } finally { preferences.edit { if (old == null) it.remove(key) else it[key] = old } }
+    }
+
+    @Test fun partialBlankAndSignedOutBindingsDoNotEnableTheOldSwitchOrAcceptItsStaleTap() = runBlocking<Unit> {
+        val key = androidx.datastore.preferences.core.booleanPreferencesKey("count_companion_enabled")
+        val old = preferences.data.first()[key]
+        try {
+            preferences.edit { it[key] = true }
+            tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", "account-a", false)
+            tokens.saveServerIdentity("server-a", "epoch-a")
+            val expected = requireNotNull(tokens.currentOrdinaryDisplaySession())
+            val display = displayForDeviceTest()
+            compose.waitUntil(5_000) { model.legacyCompanionSession.value == expected && display.display.value?.legacyAllowed == true }
+            val epoch = androidx.datastore.preferences.core.stringPreferencesKey("sync_epoch")
+            authPreferences.edit { it.remove(epoch) }
+            suspend fun denied() {
+                compose.waitUntil(5_000) { model.legacyCompanionSession.value == null && display.display.value == null }
+                withContext(Dispatchers.Main.immediate) { model.setLegacyCompanion(expected, false) }
+                sessions.exclusive { assertTrue(PreferencesManager(preferences).countCompanionEnabled.first()) }
+            }
+            denied()
+            tokens.saveServerIdentity("server-a", "")
+            denied()
+            tokens.saveServerIdentity(" ", "epoch-a")
+            denied()
+            tokens.clearAuthenticationTokens()
+            denied()
+            assertFalse(File(authDir, "companion-library-v1").exists())
+        } finally { preferences.edit { if (old == null) it.remove(key) else it[key] = old } }
+    }
+
     @Test fun settingsTouchesPersistCompleteChoicesAndShareTheHiltWidgetSource() {
         settingsClick(R.string.settings_theme)
         click(R.string.settings_theme_dark)
-        awaitChoice { it.mode == DeviceThemeMode.DARK }
+        awaitChoice("dark mode") { it.mode == DeviceThemeMode.DARK }
         settingsClick(R.string.settings_dark_theme)
         click(R.string.theme_name_oled)
-        awaitChoice { it.dark.themeId == BuiltInTheme.OLED.themeId }
+        awaitChoice("OLED dark palette") { it.dark.themeId == BuiltInTheme.OLED.themeId }
         settingsClick(R.string.card_color_style_title)
         click(R.string.card_color_style_personalized)
-        awaitChoice { it.cardStyle == DeviceCardStyle.PERSONALIZED }
+        awaitChoice("personalized card style") { it.cardStyle == DeviceCardStyle.PERSONALIZED }
         compose.runOnIdle { assertEquals(0xff000000.toInt(), renderedBackground) }
         runBlocking {
             val cold = DeviceThemeRepository(preferences, ThemeFileRepository(context.filesDir), BuiltInThemes(context.assets)).load()
@@ -259,12 +393,15 @@ class SettingsThemeIntegrationTest {
         }
         input("theme-edit-name").performTextReplacement("Personal complete palette")
         input("theme-edit-color-light.material.primary").performTextReplacement("#112233")
-        compose.onNodeWithTag("theme-edit-save").assertIsEnabled().performClick()
-        compose.waitUntil(5000) { model.themeEditorState.value.preview != null }
-        val candidate = model.themeEditorState.value.preview!!
+        fun tapEditorAction(label: Int) {
+            val button = hasTestTag("theme-edit-save") and hasText(text(label)) and hasClickAction() and isEnabled()
+            compose.onNode(button).assertIsDisplayed().performTouchInput { click(center) }
+        }
+        tapEditorAction(R.string.theme_editor_preview)
+        val candidate = checkNotNull(awaitEditor("preview") { it.preview != null && !it.busy }.preview)
         assertEquals(selected, runBlocking { controller.current().saved })
-        compose.onNodeWithTag("theme-edit-save").performClick()
-        compose.waitUntil(5000) { model.themeEditorState.value.saved == imported }
+        tapEditorAction(R.string.theme_editor_save)
+        assertEquals(imported, awaitEditor("save") { it.saved != null }.saved)
         val exported = runBlocking { controller.export(checkNotNull(imported)) }
         assertEquals(candidate.definition, exported.definition)
         assertEquals("#112233", exported.definition.light.material["primary"])
@@ -292,10 +429,12 @@ class SettingsThemeIntegrationTest {
         fun select(ref: ThemeVersionRef) {
             settingsClick(R.string.settings_light_theme)
             compose.onNodeWithTag("theme-selection-list").performScrollToNode(hasTestTag("theme-choice-${ref.choiceKey()}"))
+            compose.onNodeWithTag("theme-choice-${ref.choiceKey()}").assertIsEnabled().assertIsNotSelected()
             compose.onNodeWithTag("theme-label-${ref.choiceKey()}", useUnmergedTree = true)
-                .performTouchInput { click(center) }
-            awaitChoice { it.light == ref }
-            compose.onNodeWithTag("theme-selected-light-identity", useUnmergedTree = true)
+                .performScrollTo().assertIsDisplayed().performTouchInput { click(center) }
+            awaitChoice(ref.choiceKey()) { it.light == ref }
+            compose.onNodeWithTag("theme-selection-list").assertDoesNotExist()
+            compose.onNodeWithTag("theme-selected-light-identity", useUnmergedTree = true).assertIsDisplayed()
                 .assertTextEquals(context.getString(R.string.theme_custom_version, ref.revision, id.replace("-", "").takeLast(8)))
         }
         select(refs[1])

@@ -11,27 +11,33 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.cash.turbine.test
+import com.dayforge.data.repository.NextReplicaCompatibilityViews
+import com.dayforge.data.repository.NextReplicaStorageProof
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Library upgrade regression: fixtures use the committed old schema, not new Room-generated DDL. */
 @RunWith(AndroidJUnit4::class)
 class RoomUpgradeCompatibilityTest {
+    @get:Rule val storage = PhysicalDatabaseRule()
     private lateinit var context: Context
-    private var room: HabitDatabase? = null
-    private val databaseName = "habit_database"
+    private val seedName = "room-upgrade-v2-${UUID.randomUUID()}.db"
     private val instant = 1789129800456L
-    private val schema by lazy {
+    private fun committedSchema(version: Int): JsonObject {
         val text = InstrumentationRegistry.getInstrumentation().context.assets
-            .open("com.dayforge.data.local.HabitDatabase/2.json").bufferedReader().use { it.readText() }
-        Json.parseToJsonElement(text).jsonObject.getValue("database").jsonObject
+            .open("com.dayforge.data.local.HabitDatabase/$version.json").bufferedReader().use { it.readText() }
+        return Json.parseToJsonElement(text).jsonObject.getValue("database").jsonObject
     }
+    private val schema by lazy { committedSchema(2) }
     private val tables get() = schema.getValue("entities").jsonArray.map {
         it.jsonObject.getValue("tableName").jsonPrimitive.content
     }
@@ -39,24 +45,16 @@ class RoomUpgradeCompatibilityTest {
     @Before fun setup() {
         context = ApplicationProvider.getApplicationContext()
         check(context.packageName == "com.dayforge.testbed")
-        HabitDatabaseProvider.clearInstanceForTesting()
-        context.deleteDatabase(databaseName)
         // Deliberately pin the pre-upgrade identity: regenerating a changed schema cannot bless this fixture.
         assertEquals("62d3fb801611543fbe1062b9713ffd2c", schema.getValue("identityHash").jsonPrimitive.content)
     }
 
-    @After fun cleanup() {
-        room?.close()
-        if (::context.isInitialized && context.packageName == "com.dayforge.testbed") {
-            HabitDatabaseProvider.clearInstanceForTesting()
-            context.deleteDatabase(databaseName)
-        }
-    }
+    private fun open(): HabitDatabase = storage.reopen()
 
-    private fun open(): HabitDatabase {
-        room?.close()
-        HabitDatabaseProvider.clearInstanceForTesting()
-        return HabitDatabaseProvider.getInstance(context).also { room = it }
+    @After fun releaseSeed() {
+        if (::context.isInitialized && context.packageName == "com.dayforge.testbed") {
+            check(context.deleteDatabase(seedName) || !context.getDatabasePath(seedName).exists())
+        }
     }
 
     private fun rows(db: SupportSQLiteDatabase, query: String): List<List<String?>> = db.query(query).use { cursor ->
@@ -82,6 +80,23 @@ class RoomUpgradeCompatibilityTest {
             "AND name NOT LIKE 'replica_fence_%' AND tbl_name NOT IN ('next_replica_fence','next_recovery_audits','next_abandoned_requests','next_recovery_audit_payloads','next_config_imports','next_config_import_payloads','next_restart_materializations','next_restart_plan_proofs','next_challenge_state','next_challenge_rounds','next_challenge_births','count_days','next_sync_state','next_rejections','next_structural_dependencies','next_structural_supersessions','local_fact_submissions', 'completion_metric_prompts', 'one_time_transmissions', 'next_recovery_state', 'next_request_origins', 'next_transmissions', 'next_acceptances') " +
             "AND NOT (type = 'table' AND name IN ('habits', 'completions', 'metrics')) " +
             "AND name NOT IN ('sync_habits_update','sync_metrics_update') ORDER BY type, name")
+
+    private suspend fun historicalDdl(database: HabitDatabase, sql: SupportSQLiteDatabase): List<List<String?>> {
+        val raw = database.withTransaction { NextReplicaStorageProof(database).readInTransaction() }
+        val historical = NextReplicaCompatibilityViews.projected(raw)
+        val versions = historical.map { it.contents.getValue("user_version").jsonPrimitive.int }
+        assertEquals(listOf(20, 19, 18), versions)
+        for ((version, view) in versions.zip(historical)) {
+            val master = view.contents.getValue("tables").jsonObject.getValue("room_master_table").jsonArray.single().jsonObject
+            assertEquals(committedSchema(version).getValue("identityHash"), master.getValue("identity_hash").jsonObject.getValue("value"))
+        }
+        val retainedNames = historical.last().contents.getValue("schema").jsonArray.mapTo(mutableSetOf()) {
+            it.jsonObject.getValue("name").jsonObject.getValue("value").jsonPrimitive.content
+        }
+        // Each compatibility edge validates its added objects. Compare the actual SQL
+        // of the retained objects against the original, independently observed v2 DDL.
+        return structure(sql).filter { it[1] in retainedNames }
+    }
 
     private fun insert(db: SupportSQLiteDatabase, table: String, overrides: Map<String, Any?>) {
         val entity = schema.getValue("entities").jsonArray.first {
@@ -109,7 +124,7 @@ class RoomUpgradeCompatibilityTest {
     /** Synthetic stored-state fixture; this does not claim that a timer ran for real time. */
     private fun seed(assertSeed: (SupportSQLiteDatabase) -> Unit = {}) {
         val helper = FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(context)
-            .name(databaseName).callback(object : SupportSQLiteOpenHelper.Callback(2) {
+            .name(seedName).callback(object : SupportSQLiteOpenHelper.Callback(2) {
                 override fun onConfigure(db: SupportSQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
                 override fun onCreate(db: SupportSQLiteDatabase) {
                     schema.getValue("entities").jsonArray.forEach { element ->
@@ -160,6 +175,11 @@ class RoomUpgradeCompatibilityTest {
             SyncSchemaCallback.onOpen(db)
             assertSeed(db)
         }
+        val file = context.getDatabasePath(seedName)
+        val wal = File(file.path + "-wal")
+        check(file.isFile && file.length() in 1..67_108_864L)
+        check(!wal.exists() || wal.length() == 0L)
+        storage.restoreClosedDatabase(file.readBytes())
     }
 
     @Test fun committedSchemaAndEveryStoredTableSurviveOpenAndReopen() = runBlocking {
@@ -171,19 +191,14 @@ class RoomUpgradeCompatibilityTest {
         repeat(2) {
             val db = open()
             val sql = db.openHelper.writableDatabase
-            assertEquals(18, sql.version)
+            assertCurrentHabitSchema(sql)
             assertEquals(before, snapshot(sql))
-            assertEquals(ddl, structure(sql))
+            assertEquals(ddl, historicalDdl(db, sql))
             assertEquals(listOf(listOf(null, null, null, null), listOf(null, null, null, null)),
                 rows(sql, "SELECT completionPolicy, oneTimeConfirmedVersion, oneTimeConfirmedHeadEventUuid, " +
                     "oneTimeConfirmedCompletionEventUuid FROM habits ORDER BY id"))
             assertEquals(listOf(listOf(null, null, null, null)), rows(sql,
                 "SELECT oneTimeAction, oneTimeExpectedVersion, oneTimeExpectedHeadEventUuid, oneTimeRevertsEventUuid FROM completions"))
-            val currentSchema = InstrumentationRegistry.getInstrumentation().context.assets
-                .open("com.dayforge.data.local.HabitDatabase/18.json").bufferedReader().use { it.readText() }
-            assertEquals(listOf(listOf(Json.parseToJsonElement(currentSchema).jsonObject.getValue("database")
-                .jsonObject.getValue("identityHash").jsonPrimitive.content)),
-                rows(sql, "SELECT identity_hash FROM room_master_table WHERE id = 42"))
             assertEquals(listOf(listOf("ok")), rows(sql, "PRAGMA integrity_check"))
             assertTrue(rows(sql, "PRAGMA foreign_key_check").isEmpty())
             val completion = db.completionDao().getCompletionByUuid("completion")!!

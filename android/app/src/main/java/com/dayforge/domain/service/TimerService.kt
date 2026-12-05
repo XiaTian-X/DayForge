@@ -33,6 +33,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.sync.Mutex
@@ -85,7 +86,6 @@ class TimerService : Service() {
     @Inject internal lateinit var databaseHost: com.dayforge.data.local.DatabaseRuntimeHost
     private val timeLogDao get() = databaseHost.boundGraph().timeLogDao
     private val habitDao get() = databaseHost.boundGraph().habitDao
-    private val habitMetricLinkDao get() = databaseHost.boundGraph().habitMetricLinkDao
 
     @Inject
     lateinit var preferencesManager: PreferencesManager
@@ -106,6 +106,7 @@ class TimerService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val widgetTicker by lazy { com.dayforge.widget.timer.TimerWidgetTicker(this, serviceScope) }
     private val commandMutex = Mutex()
+    @Volatile private var handlingStartId = 0
     private var tickerJob: Job? = null  // Periodic check for target notification
 
     // Timer state (persisted to TimeLogEntity for process recovery)
@@ -239,56 +240,61 @@ class TimerService : Service() {
         val hasActionAuthority = TimerActionAuthority.isPresent(intent)
         val unclaimedSystemRecovery = action == null && !hasLegacyWidgetClaim && !hasActionAuthority
         val expectedHabitId = intent?.getLongExtra(EXTRA_HABIT_ID, 0L)?.takeIf { it > 0 }
-        serviceScope.launch {
+        // Enter the mutex in Android delivery order. Execute the command on IO afterward;
+        // two commands delivered together must not race each other to the mutex on Dispatchers.IO.
+        serviceScope.launch(Dispatchers.Main.immediate) {
             commandMutex.withLock {
-                if (unclaimedSystemRecovery) pendingPreparationRecovery = true
-                // Only the original null-action persisted-state recovery is CONTROL.
-                // Explicit user/OS commands, threshold stops and heartbeat are ordinary work.
-                withTimerGraph(if (action == null) com.dayforge.data.local.DatabaseRuntimeHost.Work.CONTROL
-                    else com.dayforge.data.local.DatabaseRuntimeHost.Work.COMMAND) {
-                runCatching {
-                    val knownAction = action in setOf(ACTION_START, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP, ACTION_DISCARD)
-                    // A malformed or misrouted explicit claim is never a system recovery entry.
-                    require(!hasLegacyWidgetClaim || knownAction) { "LEGACY_WIDGET_TIMER_ACTION_REQUIRED" }
-                    require(action != null || !hasActionAuthority) { "TIMER_ACTION_REQUIRED" }
-                    actionAuthority = TimerActionAuthority.read(intent)
-                    actionLegacyWidget = LegacyWidgetTimerClaim.read(intent)
-                    require(!hasLegacyWidgetClaim || actionLegacyWidget != null) { "LEGACY_WIDGET_TIMER_CLAIM_REQUIRED" }
-                    require(actionAuthority == null || actionLegacyWidget == null)
-                    if (knownAction) {
-                        // Old unbound notification formats are rejected, never converted to
-                        // a new current-owner command. The explicit null-action system recovery
-                        // below is a separate read/republication entry.
-                        require(actionAuthority != null || actionLegacyWidget != null) { "TIMER_ACTION_SOURCE_REQUIRED" }
-                        timerWriter.requireAction(requireNotNull(expectedHabitId), actionAuthority, actionLegacyWidget)
+                handlingStartId = startId
+                withContext(Dispatchers.IO) {
+                    if (unclaimedSystemRecovery) pendingPreparationRecovery = true
+                    // Only the original null-action persisted-state recovery is CONTROL.
+                    // Explicit user/OS commands, threshold stops and heartbeat are ordinary work.
+                    withTimerGraph(if (action == null) com.dayforge.data.local.DatabaseRuntimeHost.Work.CONTROL
+                        else com.dayforge.data.local.DatabaseRuntimeHost.Work.COMMAND) {
+                    runCatching {
+                        val knownAction = action in setOf(ACTION_START, ACTION_PAUSE, ACTION_RESUME, ACTION_STOP, ACTION_DISCARD)
+                        // A malformed or misrouted explicit claim is never a system recovery entry.
+                        require(!hasLegacyWidgetClaim || knownAction) { "LEGACY_WIDGET_TIMER_ACTION_REQUIRED" }
+                        require(action != null || !hasActionAuthority) { "TIMER_ACTION_REQUIRED" }
+                        actionAuthority = TimerActionAuthority.read(intent)
+                        actionLegacyWidget = LegacyWidgetTimerClaim.read(intent)
+                        require(!hasLegacyWidgetClaim || actionLegacyWidget != null) { "LEGACY_WIDGET_TIMER_CLAIM_REQUIRED" }
+                        require(actionAuthority == null || actionLegacyWidget == null)
+                        if (knownAction) {
+                            // Old unbound notification formats are rejected, never converted to
+                            // a new current-owner command. The explicit null-action system recovery
+                            // below is a separate read/republication entry.
+                            require(actionAuthority != null || actionLegacyWidget != null) { "TIMER_ACTION_SOURCE_REQUIRED" }
+                            timerWriter.requireAction(requireNotNull(expectedHabitId), actionAuthority, actionLegacyWidget)
+                        }
+                        when (action) {
+                            ACTION_START -> handleStart(intent)
+                            ACTION_PAUSE -> handlePause(expectedHabitId)
+                            ACTION_RESUME -> handleResume(expectedHabitId)
+                            ACTION_STOP -> handleStop(expectedHabitId, com.dayforge.domain.model.TimerStopOrigin.read(intent))
+                            ACTION_DISCARD -> handleDiscard(expectedHabitId)
+                            null -> { pendingPreparationRecovery = false; recoverPersistedTimer() }
+                            else -> stopIfNoPersistedTimer()
+                        }
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                        Log.e(TAG, "Timer command failed: $action", error)
+                        // A rejected widget command does not become the owner of a different persisted timer.
+                        actionAuthority = null
+                        actionLegacyWidget = null
+                        if (graphOutcomeIsUnknown()) {
+                            // Do not queue a new SQLite writer behind an uncertain original END.
+                            // The Host's actual native drain and original persistent recovery own it.
+                            clearState(); stopServiceAndClearNotification()
+                        } else if (action != null) {
+                            preserveRunningTimerAfterRejectedWidgetCommand()
+                        } else {
+                            // Failed current-owner recovery must not fall through to an unbound recovery.
+                            clearState()
+                            stopServiceAndClearNotification()
+                        }
                     }
-                    when (action) {
-                        ACTION_START -> handleStart(intent)
-                        ACTION_PAUSE -> handlePause(expectedHabitId)
-                        ACTION_RESUME -> handleResume(expectedHabitId)
-                        ACTION_STOP -> handleStop(expectedHabitId)
-                        ACTION_DISCARD -> handleDiscard(expectedHabitId)
-                        null -> { pendingPreparationRecovery = false; recoverPersistedTimer() }
-                        else -> stopIfNoPersistedTimer()
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                    Log.e(TAG, "Timer command failed: $action", error)
-                    // A rejected widget command does not become the owner of a different persisted timer.
-                    actionAuthority = null
-                    actionLegacyWidget = null
-                    if (graphOutcomeIsUnknown()) {
-                        // Do not queue a new SQLite writer behind an uncertain original END.
-                        // The Host's actual native drain and original persistent recovery own it.
-                        clearState(); stopServiceAndClearNotification()
-                    } else if (action != null) {
-                        preserveRunningTimerAfterRejectedWidgetCommand()
-                    } else {
-                        // Failed current-owner recovery must not fall through to an unbound recovery.
-                        clearState()
-                        stopServiceAndClearNotification()
-                    }
-                }
                 }
             }
         }
@@ -389,7 +395,7 @@ class TimerService : Service() {
                 actionLegacyWidget = capturedLegacy
                 runCatching {
                     timerWriter.requireAction(capturedHabitId, capturedAuthority, capturedLegacy)
-                    handleStop(capturedHabitId.takeIf { it > 0 })
+                    handleStop(capturedHabitId.takeIf { it > 0 }, com.dayforge.domain.model.TimerStopOrigin.AUTOMATIC)
                 }
                     .onFailure { if (it is CancellationException) throw it; Log.e(TAG, "Automatic timer stop failed", it); stopServiceAndClearNotification() }
                 }
@@ -701,7 +707,7 @@ class TimerService : Service() {
         } else {
             maxOf(System.currentTimeMillis(), (log.timerLastCommandAt ?: log.startTime) + 1)
         }
-        timerWriter.write(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(
+        timerWriter.writeServiceTerminal(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget, transition = com.dayforge.data.repository.TimerTransition.Stop(
             id = log.id,
             endTime = endTime,
             durationSeconds = durationSeconds,
@@ -717,7 +723,7 @@ class TimerService : Service() {
                 activeElapsedMillis = durationSeconds * 1_000L
             ),
             wasPaused = log.isPaused
-        )) }
+        ))
     }
 
     private suspend fun cancelInterruptedTimer(log: TimeLogEntity, legacySwitchTarget: LegacyWidgetTimerClaim? = null) {
@@ -725,7 +731,7 @@ class TimerService : Service() {
             System.currentTimeMillis(),
             (log.timerLastCommandAt ?: log.startTime) + 1
         )
-        timerWriter.write(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Cancel(
+        timerWriter.writeServiceTerminal(log.habitId, actionAuthority, actionLegacyWidget, legacySwitchTarget, transition = com.dayforge.data.repository.TimerTransition.Cancel(
             log,
             timerCommand(
                 log.uuid,
@@ -734,7 +740,7 @@ class TimerService : Service() {
                 commandAt,
                 log.timerControlGeneration
             )
-        )) }
+        ))
     }
 
     private fun nextCommandTime(): Long {
@@ -852,7 +858,7 @@ class TimerService : Service() {
         updateNotification()
     }
 
-    private suspend fun handleStop(expectedHabitId: Long?) {
+    private suspend fun handleStop(expectedHabitId: Long?, origin: com.dayforge.domain.model.TimerStopOrigin) {
         if (!ensureRestoredState(expectedHabitId)) {
             stopIfNoPersistedTimer()
             return
@@ -922,7 +928,7 @@ class TimerService : Service() {
 
             val sessionUuid = requireNotNull(timerSessionUuid)
             val sequence = nextCommandSequence
-            timerWriter.write(habitId, actionAuthority, actionLegacyWidget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(
+            timerWriter.writeServiceTerminal(habitId, actionAuthority, actionLegacyWidget, stopOrigin = origin, transition = com.dayforge.data.repository.TimerTransition.Stop(
                 id = logIdToStop,
                 endTime = endTime,
                 durationSeconds = durationSeconds,
@@ -934,43 +940,38 @@ class TimerService : Service() {
                     activeElapsedMillis = activeElapsedMillis
                 ),
                 wasPaused = isPaused
-            )) }
+            ))
             nextCommandSequence = sequence + 1
+            val stopLegacy = if (actionAuthority == null) timerWriter.metricStop(stoppedHabitId, sessionUuid)?.legacy else null
             timerWriter.publishCompletion(stoppedHabitId, actionAuthority, actionLegacyWidget) { habit, progress ->
             autoSyncCoordinator.enqueueNow()
-
-            // Check if this habit has linked metrics with promptOnComplete=true
-            // If so, add to pending metric habits set
-            if (stoppedHabitId != 0L) {
-                val links = habitMetricLinkDao.getLinksByHabitSync(stoppedHabitId)
-                if (links.any { it.promptOnComplete }) {
-                    Log.d(TAG, "Habit $stoppedHabitId has prompt metrics, adding to pending set")
-                    val currentHabit = requireNotNull(habit)
-                    val preferenceSession = actionAuthority?.session() ?: actionLegacyWidget?.identity?.session()
-                        ?: requireNotNull(tokenManager.localFactAccess()).session
-                    preferencesManager.addPendingMetricHabit(preferenceSession, currentHabit.uuid)
-                }
-            }
 
             // Check for goal reached (TARGET-08, TARGET-13)
             // TIMER habits use timelogs for progress calculation
             // Only count days where duration target was met
             if (stoppedHabitId != 0L) {
                 if (habit?.targetCycles != null && progress != null) {
-                    if (progress >= habit.targetCycles) {
-                        startActivity(
-                            GoalCompletionActivity.createIntent(
-                                this@TimerService,
-                                stoppedHabitId,
-                                habit.name,
-                                progress,
-                                habit.targetCycles,
-                                legacyIdentity = actionLegacyWidget?.identity,
-                                timerCompletion = actionAuthority?.let {
-                                    com.dayforge.data.repository.TimerCompletionFollowUpClaim.displayed(habit, it)
-                                }
-                            )
-                        )
+                    if (progress >= habit.targetCycles && (actionAuthority != null || stopLegacy != null)) {
+                        val claim = actionAuthority?.let {
+                            com.dayforge.data.repository.TimerCompletionFollowUpClaim.displayed(habit, it)
+                        }
+                        val session = claim?.source?.session() ?: requireNotNull(stopLegacy).session()
+                        val goalIntent = GoalCompletionActivity.createIntent(this@TimerService, stoppedHabitId,
+                            habit.name, progress, habit.targetCycles, timerOrigin = origin, stopSessionUuid = sessionUuid,
+                            legacyIdentity = stopLegacy, timerCompletion = claim)
+                        if (origin == com.dayforge.domain.model.TimerStopOrigin.EXTERNAL) startActivity(goalIntent)
+                        else ForegroundMetricEditors.launchUnlessEditing(session, canReopen = {
+                            // publishCompletion owns the account lock. Verify the original named Stop without reacquiring it.
+                            val pending = try {
+                                timerWriter.metricStopWhileAccountLocked(stoppedHabitId, sessionUuid)
+                            } catch (error: Exception) {
+                                if (error is CancellationException) throw error
+                                Log.w(TAG, "Could not verify the pending Stop for a foreground metric editor", error)
+                                null
+                            }
+                            pending != null && pending.goalPending && pending.ownerSession == session &&
+                                pending.goal == claim && pending.legacy == stopLegacy && pending.origin == origin.name
+                        }) { startActivity(goalIntent) }
                     }
                 }
             }
@@ -1011,7 +1012,7 @@ class TimerService : Service() {
                     System.currentTimeMillis(),
                     (logToDelete.timerLastCommandAt ?: logToDelete.startTime) + 1
                 )
-                timerWriter.write(habitId, actionAuthority, actionLegacyWidget) { timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Cancel(
+                timerWriter.writeServiceTerminal(habitId, actionAuthority, actionLegacyWidget, transition = com.dayforge.data.repository.TimerTransition.Cancel(
                     logToDelete,
                     timerCommand(
                         logToDelete.uuid,
@@ -1020,7 +1021,7 @@ class TimerService : Service() {
                         commandAt,
                         logToDelete.timerControlGeneration
                     )
-                )) }
+                ))
             }
             autoSyncCoordinator.enqueueNow()
         }
@@ -1075,11 +1076,17 @@ class TimerService : Service() {
     }
 
     private fun stopServiceAndClearNotification() {
+        val completedStart = handlingStartId
         tickerJob?.cancel()
         tickerJob = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        notificationManager.cancel(NOTIFICATION_ID)
-        stopSelf()
+        serviceScope.launch(Dispatchers.Main.immediate) {
+            // A rejected cold command owns only its own start ID. Android may already
+            // have delivered another validated control whose coroutine is waiting on the mutex.
+            if (completedStart != 0 && stopSelfResult(completedStart)) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                notificationManager.cancel(NOTIFICATION_ID)
+            }
+        }
     }
 
     private fun clearState() {

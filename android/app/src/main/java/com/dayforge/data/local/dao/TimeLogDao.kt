@@ -26,6 +26,9 @@ interface TimeLogDao {
     @Query("SELECT * FROM timer_command_outbox WHERE id=:id")
     suspend fun getTimerCommand(id: Long): TimerCommandEntity?
 
+    @Query("SELECT * FROM timer_command_outbox WHERE commandId = :commandId")
+    suspend fun terminalCommand(commandId: String): TimerCommandEntity?
+
     @Query("SELECT * FROM timer_command_outbox WHERE id IN (:ids)")
     suspend fun getTimerCommands(ids: List<Long>): List<TimerCommandEntity>
 

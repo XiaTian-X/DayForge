@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="timer_metrics_definition_changed">A metric changed. Reopen the timer’s metrics to review the updated definition.</string>
+    <string name="timer_metrics_saved_message">These metrics were saved. Finish this follow-up without recording them again.</string>
+    <string name="timer_review_old_reminder">Review old reminder · %1$s</string>
+    <string name="timer_metrics_historical_message">This older reminder does not identify a timer session. Check the recent records below before clearing it. For the full history, close this reminder and open the metric in Metrics. If a value is missing, choose Record Value there to add a separate measurement.</string>
+    <string name="timer_metrics_no_history">No recent records for the current linked metrics.</string>
+    <string name="timer_metrics_finish_time">Finish saved metrics · %1$s</string>
+    <string name="timer_metrics_fill_time">Enter metrics · %1$s</string>
+    <string name="timer_metrics_finish">Finish</string>
+    <string name="timer_metrics_review_done">I checked the history · clear reminder</string>
+    <string name="timer_goal_review_choice">This timer met its goal. Finish the habit, or keep tracking in relaxed mode.</string>
+    <string name="timer_goal_review_editor">The timer met its goal. This device has no verified permission to edit the original plan. Open the habit to review its records and settings.</string>
+    <string name="timer_goal_review_plan">The timer met its goal when it stopped. Its original plan or qualifying history can no longer be verified. Open the habit to review its records.</string>
+    <string name="timer_goal_review_details">View habit details</string>
+    <string name="timer_review_previous_stop">Review earlier timer · %1$s</string>
+    <string name="timer_review_previous_login">This timer ended during an earlier sign-in. You can review its history in the habit details. Its earlier actions have expired.</string>
+</resources>

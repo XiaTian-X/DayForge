@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -42,21 +43,32 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.toColorInt
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.dayforge.R
+import com.dayforge.ui.companion.CompanionAttempt
+import com.dayforge.ui.companion.CompanionVisit
 import com.dayforge.ui.components.MetricValueInput
 import com.dayforge.ui.components.TrendChart
 import java.text.SimpleDateFormat
@@ -104,6 +116,51 @@ fun MetricDetailScreen(
     val observedUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val uiState = observedUiState // Every callback retains this exact rendered frame.
 
+    val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    var confirmedMetric by remember(visit, metricId) { mutableStateOf<Pair<com.dayforge.data.local.DatabaseObjectSelection, String>?>(null) }
+    var confirmedAttempt by remember(visit, metricId) { mutableStateOf<CompanionAttempt?>(null) }
+    val foreground = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val ownerState by owner.lifecycle.currentStateAsState()
+    var resumedVisit by remember(visit, metricId) { mutableStateOf<Any?>(null) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(visit, metricId) {
+        resumedVisit = Any()
+        onPauseOrDispose {
+            resumedVisit = null
+            confirmedMetric = null
+            confirmedAttempt?.let { visit?.dismiss(it) }
+            confirmedAttempt = null
+        }
+    }
+    val sourceResume = resumedVisit
+    val selection = uiState.sourceSelection
+    val sourceMetric = uiState.metric
+    val confirmForVisit: ((String) -> Unit)? = if (visit != null && sourceResume != null && selection != null && sourceMetric?.uuid == selection.uuid)
+        { fact ->
+            if (resumedVisit === sourceResume && owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                selection.publication.isCurrentInMemory()) confirmedMetric = selection to fact
+        } else null
+    val otherDialog = uiState.showDeleteConfirm || uiState.showUnlinkConfirm != null || uiState.showLinkHabit
+    LaunchedEffect(visit, confirmedMetric, foreground, ownerState, uiState.showValueInput, otherDialog) {
+        val (source, fact) = confirmedMetric ?: return@LaunchedEffect
+        if (otherDialog) { confirmedMetric = null; return@LaunchedEffect }
+        if (foreground && ownerState == androidx.lifecycle.Lifecycle.State.RESUMED && !uiState.showValueInput) {
+            confirmedMetric = null
+            if (visit != null && sourceMetric != null && source.uuid == sourceMetric.uuid && !uiState.sourceExpired) {
+                visit.request(source, sourceMetric.name, com.dayforge.ui.companion.CompanionActivity.METRIC) { }?.let { attempt ->
+                    attempt.metricSaved(fact)
+                    if (visit.current === attempt) confirmedAttempt = attempt
+                }
+            }
+        }
+    }
+    val confirmation = visit?.current?.takeIf {
+        it === confirmedAttempt && it.phase == com.dayforge.ui.companion.CompanionPhase.SAVED &&
+            it.selection.uuid == sourceMetric?.uuid && visit.accepts(it) && uiState.metricSaved &&
+            !uiState.metricSavePendingDelivery && foreground && ownerState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+            !uiState.showValueInput && !otherDialog
+    }
+
     // Navigate back after delete
     LaunchedEffect(uiState.isDeleted) {
         if (uiState.isDeleted && viewModel.isTerminalCurrent(uiState)) {
@@ -129,6 +186,7 @@ fun MetricDetailScreen(
                     }
                 },
                 actions = {
+                    com.dayforge.ui.companion.QuietCompanion(confirmation?.phase?.pose ?: "idle")
                     if (uiState.isMutating) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     IconButton(enabled = !uiState.isMutating && !uiState.isRecording, onClick = { com.dayforge.ui.navigateRenderedDatabaseInput(context, !viewModel.usesSourceEpoch,
                         metricId, uiState.sourceSelection.takeIf { uiState.metric != null && !uiState.sourceExpired },
@@ -283,8 +341,10 @@ fun MetricDetailScreen(
                     }
 
                     if (uiState.metricSaved) {
-                        Text(stringResource(if (uiState.metricSavePendingDelivery) R.string.independent_metric_pending_delivery
-                            else R.string.independent_metric_saved))
+                        if (confirmation != null) {
+                            key(confirmation) { RecordedMetricConfirmation(visit, confirmation) }
+                        } else Text(stringResource(if (uiState.metricSavePendingDelivery)
+                            R.string.independent_metric_pending_delivery else R.string.independent_metric_saved))
                         Text(stringResource(R.string.independent_metric_saved_value,
                             requireNotNull(uiState.metricSavedValue).toString(), uiState.metricSavedUnit.orEmpty()),
                             modifier = Modifier.onGloballyPositioned { viewModel.deliveredIndependentResult(uiState) })
@@ -299,7 +359,7 @@ fun MetricDetailScreen(
                         }
                     }
                     if ((uiState.metricSaveUnknown && uiState.metricSaveReference != null) || uiState.metricSavePendingDelivery) {
-                        TextButton(enabled = !uiState.isRecording, onClick = { viewModel.continueIndependentValue(uiState) }) {
+                        TextButton(enabled = !uiState.isRecording, onClick = { viewModel.continueIndependentValue(uiState, confirmForVisit) }) {
                             Text(stringResource(R.string.action_continue))
                         }
                     }
@@ -508,7 +568,7 @@ fun MetricDetailScreen(
                     targetDirection = metric.targetDirection,
                     targetValueUpper = metric.targetValueUpper,
                     onConfirm = { value, note ->
-                        viewModel.recordValue(value, note, uiState)
+                        viewModel.recordValue(value, note, uiState, confirmForVisit)
                     },
                     onDismiss = { viewModel.toggleValueInput(uiState) }
                 )
@@ -659,6 +719,23 @@ fun MetricDetailScreen(
     }
 }
 
+
+@Composable
+private fun RecordedMetricConfirmation(visit: CompanionVisit, confirmation: CompanionAttempt) {
+    var readable by remember { mutableStateOf(false) }
+    Text(stringResource(R.string.companion_metric_recorded), Modifier
+        .semantics { liveRegion = LiveRegionMode.Polite }
+        .onGloballyPositioned { layout ->
+            val visible = layout.boundsInWindow()
+            readable = !visible.isEmpty && visible.width >= layout.size.width - 1f &&
+                visible.height >= layout.size.height - 1f
+        })
+    val accessibility = LocalAccessibilityManager.current
+    if (readable) LaunchedEffect(confirmation) {
+        kotlinx.coroutines.delay(accessibility?.calculateRecommendedTimeoutMillis(1800L, containsText = true) ?: 1800L)
+        visit.dismiss(confirmation)
+    }
+}
 
 /**
  * Formats a metric value according to its decimal places setting.

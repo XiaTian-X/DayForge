@@ -27,16 +27,26 @@ import org.junit.runner.RunWith
 /** Compare the production schema against an owned reference, preserving physical old file/DS. */
 @RunWith(AndroidJUnit4::class)
 class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
-    private val nativeFault = RestartConstraintFault()
+    private val nativeFault = NativeSchemaFault()
     init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, nativeFault) } }
 
-    /** Exactly the two original empty-table constraint faults, below the unchanged gate. */
-    private class RestartConstraintFault : SupportSQLiteOpenHelper.Factory {
+    private companion object {
+        const val EXTRA_IDENTITY_SQL = "INSERT INTO room_master_table(id,identity_hash) VALUES(43,'unreviewed')"
+        const val READ_IDENTITIES = "SELECT id,identity_hash FROM main.room_master_table ORDER BY id"
+    }
+
+    /** Only named physical test faults are available below the controlled SQL gate. */
+    private class NativeSchemaFault : SupportSQLiteOpenHelper.Factory {
         enum class Kind { LOST_DEFERRAL, NULLABLE_REVISION }
         private var native: SupportSQLiteDatabase? = null
         private var originalSql: String? = null
         private var originalIndices: List<String> = emptyList()
         private var originalTriggers: List<String> = emptyList()
+        fun addExtraIdentity() {
+            val raw = requireNotNull(native)
+            check(raw.isOpen && !raw.inTransaction())
+            raw.execSQL(EXTRA_IDENTITY_SQL)
+        }
         fun rewrite(kind: Kind): String {
             val raw = requireNotNull(native); check(raw.isOpen && !raw.inTransaction())
             raw.query("SELECT COUNT(*) FROM main.next_restart_plan_proofs").use { check(it.moveToFirst() && it.getLong(0) == 0L) }
@@ -126,7 +136,7 @@ class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
         } finally { storage.reopen() }
     }
 
-    private suspend fun rewriteRestartConstraint(kind: RestartConstraintFault.Kind) {
+    private suspend fun rewriteRestartConstraint(kind: NativeSchemaFault.Kind) {
         check(!db.inTransaction())
         val sql = db.openHelper.writableDatabase
         val identity = sql.query("SELECT identity_hash FROM main.room_master_table WHERE id=42").use {
@@ -148,19 +158,28 @@ class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
     /** First reach the original validator while its actual owner is open. Then separately
      * prove the stricter cold mandatory Root rejects the same physical schema with zero change.
      */
-    private suspend fun schemaRejectedWarmAndCold(original: LocalSyncAccess, restore: (SQLiteDatabase) -> Unit) {
+    private suspend fun schemaRejectedWarmAndCold(
+        original: LocalSyncAccess,
+        coldReason: String = "COMMAND_PRIMARY_BINDING_CHANGED",
+        inspectClosed: ((SQLiteDatabase) -> Unit)? = null,
+        restore: (SQLiteDatabase) -> Unit
+    ) {
         val before = db.withTransaction { NextReplicaStorageProof(db).readInTransaction() }
         val prefs = dataStore.data.first()
         assertEquals("SYNC_RECOVERY_SCHEMA_INVALID", rejected { verify(before.hash, original) }.message)
         val after = db.withTransaction { NextReplicaStorageProof(db).readInTransaction() }
         assertEquals(before.contents, after.contents); assertEquals(before.hash, after.hash)
         assertEquals(prefs, dataStore.data.first()); assertEquals(original, access())
+        assertSame(db, HabitDatabaseProvider.getInstance(app))
         val image = storage.snapshotClosedDatabase()
         val cold = runCatching { db.openHelper.writableDatabase }.exceptionOrNull()
-        assertTrue("Cold mandatory primary binding must reject before the validator", cold is IllegalArgumentException)
-        assertEquals("COMMAND_PRIMARY_BINDING_CHANGED", cold?.message)
+        assertTrue("The controlled cold open must reject before the validator", cold is IllegalArgumentException)
+        assertEquals(coldReason, cold?.message)
         db.close(); HabitDatabaseProvider.clearInstanceForTesting()
         val file = app.getDatabasePath("habit_database")
+        if (inspectClosed != null) {
+            SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use(inspectClosed)
+        }
         assertArrayEquals("Cold rejection cannot alter the closed native image", image, file.readBytes())
         assertEquals(prefs, dataStore.data.first()); assertEquals(original, access())
         corruptClosedTestbed(restore)
@@ -208,7 +227,7 @@ class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
             val file = app.getDatabasePath(name)
             require(file.isFile && file.length() in 1..67_108_864L)
             storage.restoreClosedDatabase(file.readBytes()) // Only the owned testbed DB; production migrates 1→19.
-            assertEquals(20, db.openHelper.writableDatabase.version)
+            com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
             val point = hash(); val original = access()
             unchanged { assertEquals(point, verify(point, original).storageHash) }
         } finally { assertTrue(app.deleteDatabase(name)) }
@@ -216,9 +235,9 @@ class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
 
     @Test fun unchangedRoomHashCannotHideLostDeferredForeignKeyOrNullableConstraint() = runBlocking<Unit> {
         register(); val original = access()
-        for (fault in RestartConstraintFault.Kind.entries) {
+        for (fault in NativeSchemaFault.Kind.entries) {
             rewriteRestartConstraint(fault)
-            schemaRejectedWarmAndCold(original, nativeFault::restoreClosed)
+            schemaRejectedWarmAndCold(original, restore = nativeFault::restoreClosed)
         }
     }
 
@@ -285,15 +304,26 @@ class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
             assertTrue(it.moveToFirst()); assertTrue(it.getString(0).contains("SELECT * FROM metrics")); assertFalse(it.moveToNext())
         }
         schemaRejectedWarmAndCold(original) { it.execSQL("DROP VIEW unreviewed_archive_data") }
-        val corruptIdentity = "INSERT INTO room_master_table(id,identity_hash) VALUES(43,'unreviewed')"
-        requireControlledRejection(corruptIdentity, "COUNT_TRUST_SYSTEM_WRITE_DENIED")
-        corruptClosedTestbed { it.execSQL(corruptIdentity) }
-        db.openHelper.writableDatabase.query("SELECT identity_hash FROM room_master_table WHERE id=43").use {
-            assertTrue("The original extra-identity fault must reach the real validator", it.moveToFirst())
-            assertEquals("unreviewed", it.getString(0)); assertFalse(it.moveToNext())
+        val validHash = hash()
+        requireControlledRejection(EXTRA_IDENTITY_SQL, "COUNT_TRUST_SYSTEM_WRITE_DENIED")
+        check(app.packageName == "com.dayforge.testbed")
+        nativeFault.addExtraIdentity()
+        fun assertIdentities(rows: Cursor) = rows.use {
+            assertTrue(it.moveToFirst())
+            assertEquals(Cursor.FIELD_TYPE_INTEGER, it.getType(0)); assertEquals(42L, it.getLong(0))
+            assertEquals(Cursor.FIELD_TYPE_STRING, it.getType(1)); assertEquals(NextReplicaV20StorageView.ROOM_IDENTITY, it.getString(1))
+            assertTrue("The original extra-identity fault is present", it.moveToNext())
+            assertEquals(Cursor.FIELD_TYPE_INTEGER, it.getType(0)); assertEquals(43L, it.getLong(0))
+            assertEquals(Cursor.FIELD_TYPE_STRING, it.getType(1)); assertEquals("unreviewed", it.getString(1))
+            assertFalse(it.moveToNext())
         }
-        val identity = hash()
-        unchanged { assertEquals("SYNC_RECOVERY_SCHEMA_INVALID", rejected { verify(identity, original) }.message) }
+        assertIdentities(db.openHelper.writableDatabase.query(READ_IDENTITIES))
+        schemaRejectedWarmAndCold(original, coldReason = "TIMER_STOP_ROOM_IDENTITY",
+            inspectClosed = { assertIdentities(it.rawQuery(READ_IDENTITIES, null)) }) {
+            assertEquals(1, it.delete("room_master_table", "id=? AND identity_hash=?", arrayOf("43", "unreviewed")))
+        }
+        assertEquals(validHash, hash())
+        assertSame(db, HabitDatabaseProvider.getInstance(app))
     }
 
     @Test fun changedContentsOrAccountAuthorityCannotReuseOldProof() = runBlocking<Unit> {

@@ -40,7 +40,8 @@ internal object CountCommandStorageInitialization {
                 "COMMAND_RESET_SCHEMA_CHANGED"
             }
         }
-        val previous = CountCommandV20Schema.previousSchema(expected)
+        val canonical = TimerMetricStopV21Schema.commandSchema(permit.targetVersion, expected)
+        val previous = CountCommandV20Schema.previousSchema(canonical)
         permit.previousSchema()?.let { original ->
             require(previous == original) { "COMMAND_MIGRATION_CHANGED_OLD_SCHEMA" }
             require(CountCommandMigrationRows.fingerprint(sql, original, v20Control = true) == requireNotNull(permit.previousContents())) {
@@ -54,7 +55,7 @@ internal object CountCommandStorageInitialization {
         val dataset = UUID.randomUUID().toString()
         val header = CountCommandRootCodec.Header(
             if (legacy.first == 0L) CountCommandRootCodec.Mode.EMPTY else CountCommandRootCodec.Mode.LEGACY_UNENROLLED,
-            storage, dataset, CountCommandRootCodec.Source.valueOf(source.name), CountCommandPrimarySchema.hash(expected), null, null,
+            storage, dataset, CountCommandRootCodec.Source.valueOf(source.name), CountCommandPrimarySchema.hash(canonical), null, null,
             CountCommandPendingRules.Frontier(null, null, 0), legacy.first.takeIf { it > 0 }, legacy.second.takeIf { legacy.first > 0 }, 1)
         val oldControl = CountCommandRootAnchor.read(sql)
         require(oldControl.hash == null) { "COMMAND_INITIALIZATION_ANCHOR_NOT_EMPTY" }
@@ -77,9 +78,9 @@ internal object CountCommandStorageInitialization {
             sql.execSQL(requireNotNull(definition.declaredSql))
         }
         require(schema(sql) == expected) { "COMMAND_INITIALIZATION_FINAL_SCHEMA_CHANGED" }
-        verifyMandatory(sql)
+        verifyMandatory(sql, permit.targetVersion)
         permit.previousSchema()?.let { original ->
-            require(CountCommandV20Schema.previousSchema(schema(sql)) == original) { "COMMAND_MIGRATION_CHANGED_OLD_SCHEMA" }
+            require(CountCommandV20Schema.previousSchema(TimerMetricStopV21Schema.commandSchema(permit.targetVersion, schema(sql))) == original) { "COMMAND_MIGRATION_CHANGED_OLD_SCHEMA" }
             require(CountCommandMigrationRows.fingerprint(sql, original, v20Control = true) == permit.previousContents()) {
                 "COMMAND_MIGRATION_CHANGED_OLD_ROWS"
             }
@@ -90,8 +91,8 @@ internal object CountCommandStorageInitialization {
     /** Safe at normal opening as well as inside a protected transaction. No result object is
      * retained as an execution/presentation permission; primary operations read their own root.
      */
-    fun verifyMandatory(sql: SupportSQLiteDatabase) {
-        val authenticated = verifyRootAnchor(sql)
+    fun verifyMandatory(sql: SupportSQLiteDatabase, version: Int = sql.version) {
+        val authenticated = verifyRootAnchor(sql, version = version)
         when (authenticated.header.mode) {
             CountCommandRootCodec.Mode.EMPTY, CountCommandRootCodec.Mode.LEGACY_UNENROLLED -> {
                 for (table in listOf("count_command_intents", "count_command_status", "count_command_nodes")) {
@@ -109,8 +110,8 @@ internal object CountCommandStorageInitialization {
 
     /** SELECT-only final envelope check; does not scan legacy business results or publish a capability. */
     fun verifyRootAnchor(sql: SupportSQLiteDatabase,
-        costs: CountCommandCostTiming.Frame? = null): CountCommandSeal.Authenticated {
-        val actual = CountCommandCostTiming.measure(costs, Step.NATIVE_SCHEMA) { schema(sql) }
+        costs: CountCommandCostTiming.Frame? = null, version: Int = sql.version): CountCommandSeal.Authenticated {
+        val actual = CountCommandCostTiming.measure(costs, Step.NATIVE_SCHEMA) { TimerMetricStopV21Schema.commandSchema(version, schema(sql)) }
         CountCommandCostTiming.measure(costs, Step.NATIVE_SCHEMA_SHAPE) { CountCommandV20Schema.previousSchema(actual) }
         val root = CountCommandCostTiming.measure(costs, Step.NATIVE_ROOT) { CountCommandNativeRows(sql) { check(sql.isOpen) }.root() }
         val originalStorage = storage(sql)

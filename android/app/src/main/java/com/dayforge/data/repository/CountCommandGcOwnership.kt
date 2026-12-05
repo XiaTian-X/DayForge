@@ -19,7 +19,7 @@ internal object CountCommandGcOwnership {
     fun read(sql: SupportSQLiteDatabase, storage: String, schemaHash: String,
         access: LocalCoreWriteAccess, lifetime: () -> Unit): Checked {
         lifetime()
-        require(sql.version == CountCommandV20Schema.VERSION && sql.inTransaction()) {
+        require(sql.version in 20..21 && sql.inTransaction()) {
             "COUNT_GC_COMMAND_LAYOUT_INVALID"
         }
         // Scalar native type/size checks precede reading the mandatory root or its MAC.

@@ -415,7 +415,7 @@ class CountFormalVisibleJourneyTest {
         }
         // The precheck is not evidence. Actual Window ACTION_DOWN/UP and the native END
         // timestamps below classify this optional second touch, including a lost race.
-        val ignoredBusy = if (mayTouchBusy) observed.touch(button.bounds) else null
+        val ignoredBusy = if (mayTouchBusy) observed.touch(button.bounds, button.window) else null
         stage("count_feedback_visible_wait")
         val busy = observed.seen("count_feedback", click.started) {
             it.state(app.getString(R.string.widget_count_processing)) ||

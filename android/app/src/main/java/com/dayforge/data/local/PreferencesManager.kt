@@ -344,6 +344,14 @@ class PreferencesManager @Inject constructor(
 
     internal val habitPreferenceChanges: Flow<Unit> = dataStore.data.map { Unit }
 
+    /** Scheduling hint only. A caller must verify each actual Room row and read its original
+     * account/server/epoch key before publishing anything, including a habit name. */
+    internal val possiblePendingHabitUuids: Flow<Set<String>> = dataStore.data.map { values ->
+        values.asMap().filterKeys { it.name.startsWith(HabitDevicePreferences.PREFIX) }.values.filterIsInstance<String>()
+    }.distinctUntilChanged().map { records ->
+        records.mapNotNullTo(mutableSetOf()) { HabitDevicePreferences.decode(it)?.takeIf { record -> record.pending }?.binding?.habitUuid }
+    }.distinctUntilChanged()
+
     /** One promotion/read for fields consumed together; still authenticates the actor snapshot. */
     internal suspend fun readHabitPreferences(session: LocalDataSession, uuid: String): HabitDevicePreferences =
         habitPreference(session, uuid).first()

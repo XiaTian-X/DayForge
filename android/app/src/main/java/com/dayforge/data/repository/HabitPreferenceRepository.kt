@@ -6,6 +6,8 @@ import com.dayforge.data.local.LocalDataSession
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.HabitEntity
+import com.dayforge.data.model.HabitType
+import com.dayforge.domain.model.isContractUuid
 import com.dayforge.domain.service.AccountSessionCoordinator
 import com.dayforge.domain.service.CompletionActionTiming
 import javax.inject.Inject
@@ -14,7 +16,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
@@ -23,8 +28,16 @@ class HabitPreferenceClaim internal constructor(internal val session: LocalDataS
     val habitId: Long, val habitUuid: String,
     internal val widgetIdentity: LegacyWidgetRestartClaim? = null)
 
+/** The stable format can promote a provisional login and stores pending epochs as contract UUIDs. */
+internal fun LocalDataSession.supportsHabitPreferences(habitUuid: String): Boolean =
+    (serverInstanceId == null) == (syncEpoch == null) &&
+        listOfNotNull(authentication.userId, authentication.generation, serverInstanceId, syncEpoch, habitUuid).all(::isContractUuid)
+
 data class HabitPreferenceSnapshot(val claim: HabitPreferenceClaim, val notificationEnabled: Boolean,
     val neverAsk: Boolean)
+
+/** v20 stores a habit/epoch flag. It supplies neither a Stop identity nor an observation identity. */
+internal data class LegacyTimerReminder(val session: LocalDataSession, val habitId: Long, val habitUuid: String, val name: String)
 
 /** Resolves current UUIDs under the existing account/read fence; never upgrades an old Long preference. */
 @Singleton
@@ -34,28 +47,52 @@ class HabitPreferenceRepository @Inject constructor(private val database: HabitD
     private val widgetVerifier: LegacyWidgetIdentityVerifier? = null) {
     val changes: Flow<Unit> = combine(preferences.habitPreferenceChanges, replica.changes) { _, _ -> Unit }
 
-    val pendingHabitIds: Flow<Set<Long>> = combine(changes, database.habitDao().getAllHabits()) { _, _ -> Unit }
-        .map {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val pendingRows: Flow<List<Pair<LocalDataSession, HabitEntity>>> = preferences.possiblePendingHabitUuids.flatMapLatest { candidates ->
+        if (candidates.isEmpty()) return@flatMapLatest flowOf(emptyList())
+        val rowChanges = database.habitDao().getAllHabits().map { rows -> rows.filter { it.uuid in candidates } }.distinctUntilChanged()
+        combine(changes, rowChanges) { _, _ ->
             try {
                 withContext(Dispatchers.IO) { sessions.exclusive {
-                    if (!replica.isOpenWhileAccountLocked()) return@exclusive emptySet()
-                    val session = tokens.localFactAccess()?.session ?: return@exclusive emptySet()
+                    if (!replica.isOpenWhileAccountLocked()) return@exclusive emptyList()
+                    val session = tokens.localFactAccess()?.session ?: return@exclusive emptyList()
                     val rows = database.withTransaction {
                         if (CompletionActionTiming.enabled) CompletionActionTiming.markReadCaller(CompletionActionTiming.ReadCaller.PENDING_LEGACY)
-                        database.habitDao().getVisibleHabitsOnce()
+                        database.habitDao().getVisibleHabitsOnce().filter { it.uuid in candidates && session.supportsHabitPreferences(it.uuid) }
                     }
                     val pending = preferences.pendingMetricHabitUuids(session, rows.map { it.uuid }.toSet()).first()
                     check(tokens.localFactAccess()?.session == session) { "HABIT_PREFERENCE_SESSION_CHANGED" }
-                    rows.filter { it.uuid in pending }.mapTo(mutableSetOf()) { it.id }
+                    rows.filter { it.uuid in pending }.map { session to it }
                 } }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                emptySet() // A hint is not permission; unavailable/frozen sources publish no identity.
+                emptyList() // A hint is not permission; unavailable/frozen sources publish no identity.
             }
         }
+    }
+    val pendingHabitIds: Flow<Set<Long>> = pendingRows.map { rows -> rows.mapTo(mutableSetOf()) { it.second.id } }
+    internal val pendingTimerReminders: Flow<List<LegacyTimerReminder>> = pendingRows.map { rows ->
+        rows.mapNotNull { (session, habit) ->
+            if (habit.habitType == HabitType.TIMER) LegacyTimerReminder(session, habit.id, habit.uuid, habit.name) else null
+        }
+    }.distinctUntilChanged()
 
     internal suspend fun read(expected: HabitEntity, expectedSession: LocalDataSession? = null,
-        widgetIdentity: LegacyWidgetRestartClaim? = null): HabitPreferenceSnapshot = withContext(Dispatchers.IO) {
+        widgetIdentity: LegacyWidgetRestartClaim? = null): HabitPreferenceSnapshot =
+        withCurrentClaim(expected, expectedSession, widgetIdentity) { claim ->
+            val values = preferences.readHabitPreferences(claim.session, claim.habitUuid)
+            HabitPreferenceSnapshot(claim, values.notifications, values.neverAsk)
+        }
+
+    /** The original visible row and live login suffice to review a stop. No persistent preference is created. */
+    internal suspend fun timerReviewClaim(expected: HabitEntity, expectedSession: LocalDataSession?,
+        widgetIdentity: LegacyWidgetRestartClaim?): HabitPreferenceClaim {
+        require(expected.habitType == com.dayforge.data.model.HabitType.TIMER)
+        return withCurrentClaim(expected, expectedSession, widgetIdentity) { it }
+    }
+
+    private suspend fun <T> withCurrentClaim(expected: HabitEntity, expectedSession: LocalDataSession?,
+        widgetIdentity: LegacyWidgetRestartClaim?, read: suspend (HabitPreferenceClaim) -> T): T = withContext(Dispatchers.IO) {
         sessions.exclusive(AccountSessionCoordinator.Work.PROMPT_PREFERENCE_READ) {
             check(replica.isOpenWhileAccountLocked()) { "HABIT_PREFERENCE_RECOVERY_PENDING" }
             val session = requireNotNull(tokens.localFactAccess()?.session) { "HABIT_PREFERENCE_LOGIN_REQUIRED" }
@@ -65,9 +102,9 @@ class HabitPreferenceRepository @Inject constructor(private val database: HabitD
                 database.withTransaction { requireNotNull(widgetVerifier).requireIdentity(it, requirePlan = false) }
             }
             requireRow(expected.id, expected.uuid)
-            val values = preferences.readHabitPreferences(session, expected.uuid)
+            val result = read(HabitPreferenceClaim(session, expected.id, expected.uuid, widgetIdentity))
             check(tokens.localFactAccess()?.session == session) { "HABIT_PREFERENCE_SESSION_CHANGED" }
-            HabitPreferenceSnapshot(HabitPreferenceClaim(session, expected.id, expected.uuid, widgetIdentity), values.notifications, values.neverAsk)
+            result
         }
     }
 
@@ -84,15 +121,28 @@ class HabitPreferenceRepository @Inject constructor(private val database: HabitD
     }
 
     /** Only for callers outside an existing account lock (UI/legacy prompt boundaries). */
-    internal suspend fun <T> publish(claim: HabitPreferenceClaim, block: suspend () -> T): T = withContext(Dispatchers.IO) {
+    internal suspend fun <T> publish(claim: HabitPreferenceClaim, block: suspend () -> T): T = withLiveRow(claim) { block() }
+
+    internal suspend fun <T> withPendingTimerReminder(claim: HabitPreferenceClaim, block: suspend (HabitEntity) -> T): T =
+        withLiveRow(claim) { habit ->
+            check(habit.habitType == HabitType.TIMER && claim.session.supportsHabitPreferences(habit.uuid) &&
+                habit.uuid in preferences.pendingMetricHabitUuids(claim.session, setOf(habit.uuid)).first()) { "TIMER_LEGACY_REMINDER_CHANGED" }
+            block(habit)
+        }
+
+    internal suspend fun clearPendingTimerReminder(claim: HabitPreferenceClaim) = withPendingTimerReminder(claim) {
+        preferences.removePendingMetricHabit(claim.session, claim.habitUuid)
+    }
+
+    private suspend fun <T> withLiveRow(claim: HabitPreferenceClaim, block: suspend (HabitEntity) -> T): T = withContext(Dispatchers.IO) {
         sessions.exclusive {
             check(replica.isOpenWhileAccountLocked()) { "HABIT_PREFERENCE_RECOVERY_PENDING" }
             check(tokens.localFactAccess()?.session == claim.session) { "HABIT_PREFERENCE_SESSION_CHANGED" }
-            requireRow(claim.habitId, claim.habitUuid)
+            val habit = requireRow(claim.habitId, claim.habitUuid)
             claim.widgetIdentity?.let {
                 database.withTransaction { requireNotNull(widgetVerifier).requireIdentity(it, requirePlan = false) }
             }
-            block()
+            block(habit)
         }
     }
 
@@ -105,6 +155,8 @@ class HabitPreferenceRepository @Inject constructor(private val database: HabitD
     }
 
     private suspend fun requireRow(id: Long, uuid: String) = database.withTransaction {
-        check(database.habitDao().getVisibleHabitByIdSync(id)?.uuid == uuid) { "HABIT_PREFERENCE_IDENTITY_CHANGED" }
+        val habit = database.habitDao().getVisibleHabitByIdSync(id)
+        check(habit != null && habit.uuid == uuid) { "HABIT_PREFERENCE_IDENTITY_CHANGED" }
+        habit
     }
 }

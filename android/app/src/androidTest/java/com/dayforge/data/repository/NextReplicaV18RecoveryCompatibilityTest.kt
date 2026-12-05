@@ -264,7 +264,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
             tokens.persistReplicaStage(stage, frozen)
             Legacy(frozen, observed(sql), schemaHash(sql))
         }.also { legacy ->
-            assertEquals(20, db.openHelper.writableDatabase.version)
+            com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
             assertEquals(legacy.storage.contents, projected18(storageProof())!!.contents)
             assertEquals(legacy.stage, tokens.activeReplicaStage())
             assertNull(tokens.localCoreWriteAccess())
@@ -410,7 +410,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
             assertEquals(stage, tokens.activeReplicaStage())
             observed(sql)
         }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
         assertEquals(old.contents, requireNotNull(projected18(storageProof())).contents)
         assertEquals(projection, ReplicaProjection.capture(db).hash)
         assertEquals(fence, db.nextReplicaFenceDao().state())
@@ -575,8 +575,8 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
         timed(Stage.INITIALIZE) { initialize() }
         previousDatabase { assertEquals(18, it.version) }
         val current = storageProof()
-        // The current public compatibility chain must contain both exact old versions.
-        assertEquals(setOf(18, 19), NextReplicaCompatibilityViews.projected(current).map {
+        // v21 adds an empty-STOP projection to v20; the exact v19 and v18 views must still follow.
+        assertEquals(setOf(18, 19, 20), NextReplicaCompatibilityViews.projected(current).map {
             it.contents.getValue("user_version").jsonPrimitive.int
         }.toSet())
         // Preserve the original single19->18 negative matrix on its actual supported input.
@@ -598,7 +598,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
         val wrong = JsonObject(master + ("identity_hash" to JsonObject(master.getValue("identity_hash").jsonObject + ("value" to JsonPrimitive("unknown")))))
         assertNotNull(rejected { NextReplicaV18StorageView.project(changed(proof, JsonObject(proof.contents +
             ("tables" to JsonObject(tables + ("room_master_table" to JsonArray(listOf(wrong)))))))) })
-        for (version in listOf(17, 18, 20)) assertNull(NextReplicaV18StorageView.project(changed(proof,
+        for (version in listOf(17, 18, 20, 21)) assertNull(NextReplicaV18StorageView.project(changed(proof,
             JsonObject(proof.contents + ("user_version" to JsonPrimitive(version))))))
         val legacy = frozen18()
         previousDatabase(beforeCurrentUpgrade = { sql ->
@@ -618,7 +618,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
             } finally { sql.execSQL("DROP INDEX replica_compat_unowned_index") }
             assertEquals(before.contents, observed(sql).contents)
         }) { assertEquals(18, it.version) }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
         db.openHelper.writableDatabase.execSQL("CREATE INDEX replica_compat_unowned_index ON habits(name)")
         db.openHelper.writableDatabase.query("SELECT sql FROM main.sqlite_master WHERE type='index' AND name='replica_compat_unowned_index'").use {
             assertTrue(it.moveToFirst()); assertTrue(it.getString(0).contains("habits(name)")); assertFalse(it.moveToNext())

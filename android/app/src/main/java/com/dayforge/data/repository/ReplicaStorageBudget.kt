@@ -29,8 +29,10 @@ internal object ReplicaStorageBudget {
         // A complete schema approval remains a separate recovery gate.
         if (rawBytes <= BUSINESS_LIMIT) return rawBytes
         val version = contents.getValue("user_version")
-        val v19 = if (version == JsonPrimitive(20)) requireNotNull(
-            NextReplicaV19StorageView.accountingContents(ReplicaStorageProof(contents, ""))) else contents
+        val hasCommands = version == JsonPrimitive(20) || version == JsonPrimitive(21)
+        val v20 = if (version == JsonPrimitive(21)) NextReplicaV20StorageView.forAccounting(contents) else contents
+        val v19 = if (hasCommands) requireNotNull(
+            NextReplicaV19StorageView.accountingContents(ReplicaStorageProof(v20, ""))) else v20
         val previous = requireNotNull(NextReplicaV18StorageView.projectContents(ReplicaStorageProof(v19, ""))) {
             "SYNC_RECOVERY_PREVIEW_TOO_LARGE"
         }
@@ -39,8 +41,8 @@ internal object ReplicaStorageBudget {
         require(controls.size == 1) { "SYNC_RECOVERY_PREVIEW_TOO_LARGE" }
         val control = controls.single().jsonObject
         require(control.keys == setOf("__recovery_rowid", "id", "storageId", "generation", "dirty") +
-            if (version == JsonPrimitive(20)) setOf("commandRootHash") else emptySet())
-        if (version == JsonPrimitive(20)) {
+            if (hasCommands) setOf("commandRootHash") else emptySet())
+        if (hasCommands) {
             val anchor = control.getValue("commandRootHash").jsonObject
             require(anchor.keys == setOf("sqlite_type", "value") && anchor["sqlite_type"] == JsonPrimitive(Cursor.FIELD_TYPE_STRING) &&
                 anchor.getValue("value").jsonPrimitive.isString && anchor.getValue("value").jsonPrimitive.content.matches(Regex("[0-9a-f]{64}")))
@@ -58,8 +60,9 @@ internal object ReplicaStorageBudget {
         require(integer("__recovery_rowid") == 1L && integer("id") == 1L && integer("generation") >= 0 &&
             integer("dirty") in 0L..1L && storage.length == 36 && UUID.fromString(storage).toString() == storage)
         val dataTables = (CountTrustSchema.LOCAL_TABLES - "count_trust_control") +
-            if (version == JsonPrimitive(20)) CountCommandV20Schema.tables - "count_command_recovery_roots" else emptySet()
-        val extraData = dataTables.mapNotNull { table ->
+            if (hasCommands) CountCommandV20Schema.tables - "count_command_recovery_roots" else emptySet()
+        val chargedTables = if (version == JsonPrimitive(21)) dataTables + com.dayforge.data.local.TimerMetricStopMigration.TABLE else dataTables
+        val extraData = chargedTables.mapNotNull { table ->
             val rows = currentTables.getValue(table).jsonArray
             if (rows.isEmpty()) null else table to rows
         }.toMap()

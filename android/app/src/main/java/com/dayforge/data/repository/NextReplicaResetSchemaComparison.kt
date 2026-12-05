@@ -9,6 +9,11 @@ import kotlinx.serialization.json.*
  * escapes. Native fresh index metadata is checked before any owned object is filtered out. */
 internal object NextReplicaResetSchemaComparison {
     fun matches(raw: ReplicaStorageProof, fresh: Map<String, ReplicaSqlSchema.SchemaObject>, expected: String): Boolean {
+        if (raw.contents.getValue("user_version") == JsonPrimitive(21)) {
+            val old = NextReplicaV20StorageView.project(raw) ?: return false
+            val parsed = NextReplicaV20StorageView.parsedPrevious(raw, fresh) ?: return false
+            return matches(old, parsed, expected)
+        }
         val previous = NextReplicaV19StorageView.resetSchemaRows(raw) ?: return false
         val current = raw.contents.getValue("schema").jsonArray
         fun text(row: JsonObject, key: String) = row.getValue(key).jsonObject.getValue("value").jsonPrimitive.content

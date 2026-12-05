@@ -51,7 +51,7 @@ class ReplicaReferenceSourceBoundaryTest {
             val cold = reader.read(app) // This reader's private cache is necessarily empty.
             assertSame(frame, DatabaseOperationSource.current()); assertSame(caller, currentCoroutineContext()[Job])
             frame.requireLive()
-            assertEquals(20, cold.version); assertEquals(currentHabitIdentity(), cold.roomIdentity)
+            assertEquals(21, cold.version); assertEquals(currentHabitIdentity(), cold.roomIdentity)
             assertTrue(cold.objects.containsKey("table.habits"))
             assertTrue(cold.objects.containsKey("table.count_trust_control"))
             val definition = cold.objects.getValue("table.habits").definition

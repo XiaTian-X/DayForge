@@ -35,7 +35,8 @@ abstract class CountNodeGcFixture : NextCoreRequestFixture() {
     /** v20 retains a real committed command result rather than injecting an unauthenticated
      * row into the new mandatory EMPTY catalog. Original COUNT-only GC assertions stay full.
      */
-    internal suspend fun retainedCommandResult(): String {
+    internal suspend fun retainedCommandResult(): String = retainedNoEffectReceipt().outcome.text()
+    internal suspend fun retainedNoEffectReceipt(): CountCommandStore.Committed {
         tokens.getOrCreateInstallationId()
         val identity = requireNotNull(CountHistoryReader(db, tokens, sessions).readSummary(habit, DateTimeUtils.today()).actionIdentity)
         assertNull(db.completionDao().getCompletionById(Long.MAX_VALUE))
@@ -44,7 +45,7 @@ abstract class CountNodeGcFixture : NextCoreRequestFixture() {
         val registered = store.register(input)
         val committed = store.completeCapturedNoEffect(requireNotNull(registered.ticket))
         assertEquals(CountCommandOutcome.Kind.NO_EFFECT, committed.outcome.kind)
-        return committed.outcome.text()
+        return committed
     }
     internal suspend fun orphan(number: Int, rowid: Long? = null, bytes: ByteArray = "unreachable-$number".toByteArray()): String {
         val digest = CountTrustIndex.hash(bytes)

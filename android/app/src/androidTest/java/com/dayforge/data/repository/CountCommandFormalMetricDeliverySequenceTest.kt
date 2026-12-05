@@ -122,10 +122,8 @@ class CountCommandFormalMetricDeliverySequenceTest : NextObjectEditorFixture() {
             promptFact = source.claim, promptCompletionSource = true, parentCommand = parent).command)
         preferences.addPendingMetricHabit(source.claim.session(), habit.uuid)
         assertEquals(2, count("metric_logs")); assertEquals(1, count("completions")); assertTrue(pending())
-        // Original display qualification may persist its COUNT root before its SELECT-only
-        // phase. Establish that legitimate source state before the later cancellation/T2
-        // full-image baseline; the tested delivery still performs its own fresh source read.
-        // This stays inside each original 150-second method, with no preference callback.
+        // Exercise cold source publication, then establish the real history-display root before
+        // the cancellation/T2 baseline. Delivery must still perform its own fresh source read.
         prepareOriginalSourceForDelivery()
         // Executes in the original DataStore transform, after the original source read returned.
         actor.beforeNextReturn = { CountCommandEntryBoundary.requireTopLevel(db); assertFalse(db.inTransaction()) }
@@ -137,10 +135,16 @@ class CountCommandFormalMetricDeliverySequenceTest : NextObjectEditorFixture() {
         assertEquals(1, coldControl.getValue("dirty").jsonObject.getValue("value").jsonPrimitive.int)
         assertTrue(coldTables.getValue("count_trust_root").jsonArray.isEmpty())
         assertTrue(coldTables.getValue("count_trust_nodes").jsonArray.isEmpty())
-        // Existing publisher only: complete its real qualification/read transaction and END.
-        // The empty callback cannot remove preferences or acknowledge either command.
         val preferencesBefore = prefImage()
-        reader().publishCompletion(source) { }
+        var published = false
+        reader().publishCompletion(source) { published = true }
+        assertTrue("The cold original source must reach its publication callback", published)
+        assertImageUnchanged(cold, image())
+        assertEquals(preferencesBefore, prefImage())
+
+        // History display may qualify a dirty COUNT root before its SELECT-only read.
+        val summary = CountHistoryReader(db, tokens, sessions).readSummary(source.habit)
+        assertEquals(1L, summary.totalQuantity)
         val prepared = image()
         val preparedTables = prepared.getValue("tables").jsonObject
         assertEquals(cold.getValue("user_version"), prepared.getValue("user_version"))
@@ -151,13 +155,13 @@ class CountCommandFormalMetricDeliverySequenceTest : NextObjectEditorFixture() {
         assertEquals(expectedControl, preparedTables.getValue("count_trust_control").jsonArray.single())
         assertEquals(1, preparedTables.getValue("count_trust_root").jsonArray.size)
         assertTrue(preparedTables.getValue("count_trust_nodes").jsonArray.isNotEmpty())
-        // Explicit original command and business evidence, including all native columns.
-        // These checks do not replace the later complete-schema/all-table equality oracle.
-        for (table in listOf("count_command_intents", "count_command_status", "count_command_results",
-            "count_command_nodes", "count_command_recovery_roots", "habits", "metrics", "habit_metric_links",
-            "count_days", "completions", "metric_logs", "sync_outbox", "next_request_origins", "local_fact_submissions")) {
-            assertEquals("Original source preparation changed $table", coldTables.getValue(table), preparedTables.getValue(table))
-        }
+        // All other native tables and cells, including T1/command metadata and the Room schema, stay exact.
+        val expectedTables = JsonObject(coldTables + mapOf(
+            "count_trust_control" to JsonArray(listOf(expectedControl)),
+            "count_trust_root" to preparedTables.getValue("count_trust_root"),
+            "count_trust_nodes" to preparedTables.getValue("count_trust_nodes")
+        ))
+        assertImageUnchanged(JsonObject(cold + ("tables" to expectedTables)), prepared)
         assertEquals(preferencesBefore, prefImage())
     }
 

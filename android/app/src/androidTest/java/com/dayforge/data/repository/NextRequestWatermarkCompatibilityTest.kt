@@ -51,7 +51,7 @@ class NextRequestWatermarkCompatibilityTest {
         requireNotNull(CountTrustRuntime.forDatabase(db))
         db.withTransaction {
             val sql = db.openHelper.writableDatabase
-            assertEquals(CountCommandV20Schema.VERSION, sql.version)
+            com.dayforge.data.local.assertCurrentHabitSchema(sql)
             observe(sql, "production_fresh")
             assertEmptyWatermarks(sql)
         }

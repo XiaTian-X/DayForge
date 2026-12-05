@@ -55,11 +55,12 @@ class G0ProductionWitnessTest : G0SealedDomainFixture() {
         }
     }
 
-    @Test fun triggerSideEffectsOnAllNineTablesAreCapturedAndCannotBeCertified() = runBlocking<Unit> {
+    @Test fun triggerSideEffectsOnAllLocalWitnessTablesAreCapturedAndCannotBeCertified() = runBlocking<Unit> {
         val originalMetric = requireNotNull(db.metricDao().getMetricById(metric.id))
         val originalOutbox = db.syncOutboxDao().getAll()
         val tables = G0ProductionWitnessColumns.tableNames
-        assertEquals(9, tables.size)
+        assertEquals(10, tables.size)
+        assertTrue(com.dayforge.data.local.TimerMetricStopMigration.TABLE in tables)
         val handle = sql()
         val fields = tables.associateWith { table ->
             handle.query("PRAGMA main.table_info(`$table`)").use { cursor -> buildList {

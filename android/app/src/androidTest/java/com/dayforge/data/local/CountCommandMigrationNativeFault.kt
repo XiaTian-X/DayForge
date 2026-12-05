@@ -33,7 +33,7 @@ internal class CountCommandMigrationNativeFault(private val fault: Fault) : Supp
         check(context.packageName == "com.dayforge.testbed")
         val owner = CountTrustOpenHelperFactory(context, this)
         return Room.databaseBuilder(context, HabitDatabase::class.java, "habit_database")
-            .addMigrations(CountTrustMigration, CountCommandMigration).openHelperFactory(owner)
+            .addMigrations(CountTrustMigration, CountCommandMigration, com.dayforge.data.local.TimerMetricStopMigration).openHelperFactory(owner)
             .addCallback(SyncSchemaCallback).build().also { CountTrustRuntime.attach(it, owner) }
     }
     override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
@@ -68,7 +68,7 @@ internal class CountCommandMigrationNativeFault(private val fault: Fault) : Supp
                 refuseFaultOwnerRetry()
                 parent.onConfigure(wrap(db))
                 if (fault in setOf(Fault.AFTER_COMMITTED_REOPEN, Fault.AFTER_COMMITTED_REOPEN_ONCE) &&
-                    migrated && db.version == 20 && hits == 0) {
+                    migrated && db.version == 21 && hits == 0) {
                     check(!db.inTransaction()); hits++
                     val failure = IllegalStateException("FIXED_AFTER_COMMITTED_MIGRATION_REOPEN")
                     check(originalFailure == null); originalFailure = failure

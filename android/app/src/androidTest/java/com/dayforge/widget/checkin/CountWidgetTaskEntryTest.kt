@@ -1,17 +1,12 @@
 package com.dayforge.widget.checkin
 
-import android.app.Activity
-import android.app.ActivityManager
-import android.app.Application
 import android.app.PendingIntent
 import android.content.Intent
-import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.core.app.ActivityScenario
-import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.data.local.LocalReplicaIdentity
 import com.dayforge.data.local.PhysicalDatabaseEpochFixture
 import com.dayforge.data.local.entity.HabitEntity
@@ -21,15 +16,10 @@ import com.dayforge.data.repository.LegacyWidgetRestartClaim
 import com.dayforge.widget.IsolatedWidgetRefreshRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
-import java.util.Collections
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonArray
@@ -47,59 +37,17 @@ import org.junit.runner.RunWith
  */
 @HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
-class CountWidgetTaskEntryTest {
+class CountWidgetTaskEntryTest : CountWidgetTaskObserver() {
     @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
     @get:Rule(order = 1) val fixture = PhysicalDatabaseEpochFixture()
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
     @javax.inject.Inject lateinit var countGate: com.dayforge.domain.service.CountActionGate
-    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
-    private val app get() = instrumentation.targetContext
-    private data class Seen(val activity: ComponentActivity, val intent: Intent, val task: Int,
-        val systemBase: Intent?, val job: Job, val destroyed: AtomicBoolean = AtomicBoolean())
-    private val seen = Collections.synchronizedList(arrayListOf<Seen>())
-    private val changed = MutableStateFlow(0)
-    private val callbacks = object : Application.ActivityLifecycleCallbacks {
-        override fun onActivityCreated(activity: Activity, state: Bundle?) {
-            if (activity !is CountWidgetActionActivity && activity !is WidgetFactActionActivity &&
-                activity !is MetricPromptActivity && activity !is GoalCompletionActivity) return
-            val component = activity as ComponentActivity
-            val task = activity.getSystemService(ActivityManager::class.java).appTasks.map { it.taskInfo }
-                .singleOrNull { taskId(it) == activity.taskId }
-            seen += Seen(component, Intent(activity.intent), activity.taskId, task?.baseIntent?.let(::Intent),
-                requireNotNull(component.lifecycleScope.coroutineContext[Job]))
-            changed.value++
-        }
-        override fun onActivityDestroyed(activity: Activity) {
-            synchronized(seen) { seen.singleOrNull { it.activity === activity } }?.destroyed?.set(true)
-            changed.value++
-        }
-        override fun onActivityStarted(activity: Activity) = Unit
-        override fun onActivityResumed(activity: Activity) = Unit
-        override fun onActivityPaused(activity: Activity) = Unit
-        override fun onActivityStopped(activity: Activity) = Unit
-        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-    }
-    @Suppress("DEPRECATION")
-    private fun taskId(info: ActivityManager.RecentTaskInfo) = if (android.os.Build.VERSION.SDK_INT >= 29) info.taskId else info.id
+
     @Before fun setup() = runBlocking<Unit> {
         hilt.inject(); fixture.connect(); fixture.login()
-        (app.applicationContext as Application).registerActivityLifecycleCallbacks(callbacks)
+        observeTasks()
     }
-    @After fun finishActivities() = runBlocking<Unit> {
-        val all = synchronized(seen) { seen.toList() }
-        withContext(Dispatchers.Main) { all.forEach { if (!it.activity.isFinishing) it.activity.finish() } }
-        for (item in all) withTimeout(5_000) { item.job.join() }
-        (app.applicationContext as Application).unregisterActivityLifecycleCallbacks(callbacks)
-    }
-    private suspend fun awaitSeen(predicate: (Seen) -> Boolean): Seen = withTimeout(30_000) {
-        var result: Seen? = null
-        changed.first { synchronized(seen) { seen.firstOrNull(predicate) }.also { result = it } != null }
-        requireNotNull(result)
-    }
-    private suspend fun ended(item: Seen) {
-        withTimeout(30_000) { changed.first { item.destroyed.get() } }
-        withTimeout(5_000) { item.job.join() }
-    }
+    @After fun finishActivities() = runBlocking<Unit> { finishObservedTasks() }
     private suspend fun seed() = fixture.current { graph ->
         val habit = HabitEntity(name = "Legacy stable task", habitType = HabitType.COUNTING, iconResId = 0,
             colorHex = "#123456", schedule = HabitSchedule.Daily, targetValue = 10, targetCycles = null)
@@ -111,32 +59,12 @@ class CountWidgetTaskEntryTest {
         } }
         graph.legacyWidgetFactWorkflow.capture(identity).forAction("increment")
     }
-    private fun launch(intent: Intent) = instrumentation.runOnMainSync { app.startActivity(intent) }
-    private fun after(index: Int): List<Seen> = synchronized(seen) { seen.drop(index) }
-    private fun size() = synchronized(seen) { seen.size }
     private suspend fun countImage(): Triple<Int, Int, Int> = fixture.current { graph -> graph.database.withTransaction {
         fun count(table: String) = graph.database.openHelper.writableDatabase.query("SELECT count(*) FROM `$table`").use {
             assertTrue(it.moveToFirst()); it.getInt(0)
         }
         Triple(count("completions"), count("count_command_intents"), count("count_command_results"))
     } }
-    private suspend fun completeFresh(intent: Intent, expectPrompt: Boolean = true): Seen {
-        val initial = size(); launch(intent)
-        val known = awaitSeen { item -> after(initial).any { it === item } && item.activity is CountWidgetActionActivity &&
-            item.intent.data?.scheme == "dayforge-count-known" }
-        assertEquals(known.intent.component, known.systemBase?.component)
-        assertEquals(known.intent.data, known.systemBase?.data)
-        val raw = awaitSeen { item -> after(initial).any { it === item } && item.activity is CountWidgetActionActivity &&
-            item.intent.data?.scheme == "dayforge-count-raw" }
-        assertEquals(raw.task, known.task)
-        ended(raw); ended(known)
-        if (expectPrompt) {
-            val prompt = awaitSeen { item -> after(initial).any { it === item } && item.activity is MetricPromptActivity }
-            ended(prompt)
-        } else assertTrue(after(initial).none { it.activity is MetricPromptActivity || it.activity is GoalCompletionActivity })
-        return known
-    }
-
     @Test(timeout = 150_000) fun actualSystemHandoffCommitsOnceKnownReplayDoesNotWriteAndFreshSecondTapIsIndependent() = runBlocking<Unit> {
         val input = seed()
         val first = completeFresh(CountWidgetActionActivity.legacyIntent(app, input))

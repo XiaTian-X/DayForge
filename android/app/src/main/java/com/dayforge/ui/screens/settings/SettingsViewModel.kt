@@ -1,6 +1,8 @@
 package com.dayforge.ui.screens.settings
 
 import android.content.Context
+import com.dayforge.data.companion.CompanionBinding
+import com.dayforge.data.companion.companionBinding
 import com.dayforge.data.api.NetworkMonitor
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
@@ -232,8 +235,19 @@ class SettingsViewModel private constructor(
     val themeActionError = appearanceWorkflow.themeActionError
 
     internal val countCompanionEnabled = preferencesManager.countCompanionEnabled
-    internal fun setCountCompanionEnabled(enabled: Boolean) {
-        viewModelScope.launch { appearanceWorkflow.setCountCompanionEnabled(enabled) }
+    internal val legacyCompanionSession = tokenManager.ordinaryDisplaySessions.map { session ->
+        session?.takeIf { it.companionBinding() == CompanionBinding.DEVICE_ONLY }
+    }.catch { emit(null) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(0), null)
+
+    internal fun setLegacyCompanion(expected: com.dayforge.data.local.LocalDataSession, enabled: Boolean) {
+        viewModelScope.launch {
+            accountSessionCoordinator.exclusive {
+                appearanceWorkflow.setCountCompanionEnabled(enabled) {
+                    expected.companionBinding() == CompanionBinding.DEVICE_ONLY &&
+                        tokenManager.currentOrdinaryDisplaySession() == expected
+                }
+            }
+        }
     }
 
     // Global notifications enabled state (NOTIFY-04)

@@ -44,6 +44,8 @@ require(!releaseCalibration.get() || !deviceTestCoverageCalibration.get()) {
 }
 
 android {
+    // The local companion preview can switch between both bundled languages while offline.
+    bundle { language { enableSplit = false } }
     namespace = "com.dayforge"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
@@ -129,6 +131,7 @@ android {
         }
         getByName("androidTest").assets.srcDir("$projectDir/schemas")
         getByName("androidTest").assets.srcDir(rootProject.file("../contracts"))
+        getByName("androidTest").assets.srcDir(rootProject.file("../docs/designs/examples"))
     }
 }
 
@@ -263,6 +266,20 @@ val physicalDeviceTestTimeoutSeconds = providers.gradleProperty("dayforge.device
     when (scope) {
         "full" -> 10800L
         "targeted" -> targetedDeviceTestTimeoutSeconds.get()
+        "companion-full" -> {
+            val prefix = "android.testInstrumentationRunnerArguments."
+            require(calibrationMode.get() == "none" && !deviceTestCoverageCalibration.get())
+            require(providers.gradleProperty(prefix + "notClass").orNull == "com.dayforge.widget.RealWidgetRefreshLifecycleTest")
+            require(providers.gradleProperty(prefix + "numShards").orNull == "3")
+            require(providers.gradleProperty(prefix + "log").orNull == "false")
+            require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
+            when (providers.gradleProperty(prefix + "shardIndex").orNull) {
+                "0" -> 51300L
+                "1" -> 57000L
+                "2" -> 47100L
+                else -> error("Companion full verification requires a fixed shard index from 0 to 2")
+            }
+        }
         else -> error("Unknown DayForge device test scope")
     }
 }.orElse(2700L)

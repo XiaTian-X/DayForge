@@ -1,0 +1,723 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckButtonPhysicalTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckButtonPhysicalTest.kt
+new file mode 100644
+index 00000000..27561b0b
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckButtonPhysicalTest.kt
+@@ -0,0 +1,434 @@
++package com.dayforge.ui
++
++import android.os.Process
++import android.os.SystemClock
++import androidx.activity.ComponentActivity
++import androidx.activity.compose.setContent
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.NavigationBarDefaults
++import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
++import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
++import androidx.compose.ui.geometry.Offset
++import androidx.lifecycle.ViewModelStore
++import androidx.lifecycle.viewModelScope
++import androidx.room.withTransaction
++import androidx.test.core.app.ActivityScenario
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SdkSuppress
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.MainNavigationBar
++import com.dayforge.data.companion.CompanionLibrary
++import com.dayforge.data.companion.CompanionMode
++import com.dayforge.data.local.PhysicalDatabaseEpochFixture
++import com.dayforge.data.local.PreferencesManager
++import com.dayforge.data.local.entity.CompletionEntity
++import com.dayforge.data.local.entity.NextRequestOriginEntity
++import com.dayforge.data.local.entity.SyncOutboxEntity
++import com.dayforge.data.model.HabitDraft
++import com.dayforge.data.model.HabitSchedule
++import com.dayforge.data.model.HabitType
++import com.dayforge.data.repository.NEXT_OPERATION
++import com.dayforge.domain.model.IconReference
++import com.dayforge.domain.model.ObjectAppearance
++import com.dayforge.domain.service.*
++import com.dayforge.sync.AutoSyncCoordinator
++import com.dayforge.ui.companion.CompanionDisplayModel
++import com.dayforge.ui.companion.CompanionHost
++import com.dayforge.ui.metrics.LinkedMetricCoordinator
++import com.dayforge.ui.screens.dashboard.*
++import com.dayforge.ui.screens.nested.*
++import com.dayforge.ui.theme.DayForgeWindow
++import com.dayforge.widget.IsolatedWidgetRefreshRule
++import dagger.hilt.android.testing.BindValue
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import io.mockk.mockk
++import java.io.File
++import java.util.UUID
++import java.util.concurrent.atomic.AtomicInteger
++import javax.inject.Inject
++import kotlinx.coroutines.*
++import kotlinx.coroutines.android.awaitFrame
++import kotlinx.coroutines.flow.*
++import kotlinx.serialization.json.*
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TestName
++import org.junit.runner.RunWith
++
++/** Run the same external instrument against each ordinary application. Actual pages,
++ * production view models, real Room and Android window input. Only navigation away from
++ * the test page is observed instead of opening a destination, and must never be requested. */
++@HiltAndroidTest
++@SdkSuppress(minSdkVersion = 31)
++@RunWith(AndroidJUnit4::class)
++class StaleCheckButtonPhysicalTest {
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val app get() = instrumentation.targetContext
++    private fun id() = UUID.randomUUID().toString()
++    private fun now() = SystemClock.elapsedRealtimeNanos()
++    private val account = id()
++    private val server = id()
++    private val epoch = id()
++    private val parent = id()
++    private val target = id()
++    private val title = "Stale check"
++    private val projection = StaleCheckProjection(target)
++    @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
++    @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = projection }
++    @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
++    @get:Rule(order = 3) val method = TestName()
++    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
++    @Inject lateinit var preferences: PreferencesManager
++    @Inject internal lateinit var library: CompanionLibrary
++    @Inject lateinit var completion: HabitCompletionCoordinator
++    @Inject lateinit var deletion: HabitDeletionCoordinator
++    @Inject lateinit var ticker: DashboardTimeWindowTicker
++    @Inject lateinit var lifecycle: HabitLifecycleCoordinator
++    @Inject lateinit var timers: HabitTimerCoordinator
++    @Inject lateinit var metrics: LinkedMetricCoordinator
++    @Inject lateinit var counts: CountActionGate
++
++    private var habit = 0L
++    private val models = ViewModelStore()
++    private lateinit var display: CompanionDisplayModel
++    private lateinit var dashboard: DashboardViewModel
++    private lateinit var goals: NestedViewModel
++    private lateinit var busy: StateFlow<Set<Long>>
++    private val edges = MutableStateFlow<List<Pair<Boolean, Long>>>(emptyList())
++    private val navigation = AtomicInteger()
++    private var scenario: ActivityScenario<ComponentActivity>? = null
++    private lateinit var activity: ComponentActivity
++    private lateinit var window: StaleCheckWindow
++    private var oldFilter: String? = null
++    private var oldExpanded: Set<String>? = null
++    private var directory: File? = null
++    private lateinit var output: File
++    private val events = mutableListOf<JsonObject>()
++
++    private fun record(stage: String, extra: JsonObjectBuilder.() -> Unit = {}) {
++        events += buildJsonObject {
++            put("stage", stage); put("time_ns", now()); put("navigation_requests", navigation.get())
++            put("projection_release_ns", projection.releasedNs)
++            extra()
++        }
++        File(output, "journey.json").writeText(buildJsonObject {
++            put("method", method.methodName); put("pid", Process.myPid()); put("account", account)
++            put("habit", target); put("habit_id", habit); put("events", JsonArray(events))
++            put("busy_edges", JsonArray(edges.value.map { (active, time) ->
++                buildJsonObject { put("active",active); put("time_ns",time) }
++            }))
++        }.toString())
++    }
++
++    // The old application lacks the guarded state. Inspect and press its actual enabled
++    // control before judging the result. Never link to a newer app's numeric string IDs.
++    @Suppress("DiscouragedApi")
++    private fun optional(name: String): String? {
++        val res = activity.resources
++        val key = res.getIdentifier(name, "string", app.packageName)
++        if (key == 0) return null
++        check(res.getResourcePackageName(key) == app.packageName && res.getResourceEntryName(key) == name)
++        return res.getString(key)
++    }
++    private fun text(name: String) = requireNotNull(optional(name)) { name }
++    private val checkLabel get() = text("action_check_in")
++    private val completed get() = text("habit_card_status_completed")
++    private val waiting get() = optional("companion_check_waiting_for_card")
++    private fun status(name: String) = "$title · ${text(name)}"
++
++    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
++    private suspend fun open(child: Boolean, full: Boolean) {
++        hilt.inject()
++        epochs.connect()
++        epochs.login(account)
++        epochs.sessions.exclusive {
++            epochs.tokens.saveServerIdentity(server, epoch)
++            epochs.tokens.getOrCreateInstallationId()
++            epochs.tokens.saveDeviceRegistration(id(), setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
++        }
++        habit = epochs.current { graph ->
++            val create = graph.nextObjectCreator.capture()
++            fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#476476", "object")
++            if (child) graph.habitRepository.createGoal(
++                HabitDraft(id = parent, name = "Books", habitType = HabitType.GOAL, appearance = art("goal.custom")),
++                listOf(HabitDraft(id = target, name = title, habitType = HabitType.CHECK_IN,
++                    appearance = art("habit.custom"), completionPolicy = "recurring")), creationAuthority = create)
++            else graph.habitRepository.createHabit(title, "", HabitType.CHECK_IN, 0, "#476476", HabitSchedule.Daily,
++                predefinedUuid = target, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = create)
++            requireNotNull(graph.habitDao.getHabitByUuid(target)).id
++        }
++        oldFilter = preferences.filterMode.first()
++        preferences.setFilterMode("all")
++        if (child) {
++            oldExpanded = preferences.expandedParentUuids.first()
++            preferences.setExpandedParentUuids(requireNotNull(oldExpanded) + parent)
++        }
++        val access = library.capture(requireNotNull(epochs.tokens.localFactAccess()).session) { true }
++        directory = File(File(app.noBackupFilesDir, "companion-library-v1"),access.owner).also { check(!it.exists()) }
++        val mode = if (full) CompanionMode.FULL else CompanionMode.OFF
++        library.apply(access, 0, null, null, mode)
++        withContext(Dispatchers.Main.immediate) {
++            display = CompanionDisplayModel(epochs.tokens,library).also { models.put("display",it) }
++            if (child) {
++                goals = NestedViewModel(app,epochs.host,completion,deletion,preferences,metrics,lifecycle,timers,counts)
++                    .also { models.put("goals",it) }
++                busy = goals.busyHabitIds
++            } else {
++                dashboard = DashboardViewModel(app,epochs.host,completion,deletion,ticker,lifecycle,timers,preferences,metrics,counts)
++                    .also { models.put("dashboard",it) }
++                busy = dashboard.busyHabitIds
++            }
++        }
++        withTimeout(12_000) { display.display.first { it?.mode == mode && it.access?.session == access.session && it.live() } }
++        scenario = ActivityScenario.launch(ComponentActivity::class.java)
++        requireNotNull(scenario).onActivity { owner ->
++            activity = owner
++            window = StaleCheckWindow(owner.window, output) { habit in busy.value }
++            fun navigate() { navigation.incrementAndGet() }
++            owner.setContent {
++                MaterialTheme {
++                    DayForgeWindow(owner, NavigationBarDefaults.containerColor, bottomBar = {
++                        MainNavigationBar(if (child) 1 else 0) { navigate() }
++                    }) { modifier ->
++                        CompanionHost(display, if (child) "goals" else "habits", owner, { true }, modifier) {
++                            val size = calculateWindowSizeClass(owner)
++                            if (child) NestedScreen(goals,size,{ navigate() },onHabitSelection = { navigate() })
++                            else DashboardScreen(dashboard,size,{ navigate() },::navigate,::navigate,{ navigate() },
++                                onHabitSelection = { navigate() })
++                        }
++                    }
++                }
++            }
++        }
++        record("opened") { put("mode",mode.name); put("page",if (child) "goals" else "habits") }
++    }
++
++    private data class Ledger(val facts: List<CompletionEntity>, val queue: List<SyncOutboxEntity>,
++        val origins: List<NextRequestOriginEntity>)
++
++    private suspend fun ledger(stage: String): Ledger {
++        // This is a separate authorized reader. In particular a successful read here before
++        // release proves that the held list has not monopolized account or transaction admission.
++        val value = withTimeout(12_000) { epochs.current { graph -> epochs.sessions.exclusive {
++            graph.database.withTransaction {
++                val queue = graph.syncOutboxDao.getAll().filter { it.recordType == "completion" }.sortedBy { it.id }
++                val origins = queue.map { row ->
++                    requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION,row.operationId)).also {
++                        check(it.queueId == row.id && it.accountId == account && it.serverInstanceId == server && it.syncEpoch == epoch)
++                    }
++                }
++                Ledger(graph.completionDao.getAllCompletionsOnce(),queue,origins)
++            }
++        } } }
++        record(stage) {
++            put("facts",JsonArray(value.facts.map { row -> buildJsonObject {
++                put("id",row.id); put("uuid",row.uuid); put("habit",row.habitUuid); put("value",row.value)
++            } }))
++            put("outbox",JsonArray(value.queue.zip(value.origins).map { (row, origin) -> buildJsonObject {
++                put("id",row.id); put("action",row.action); put("fact",row.entityUuid)
++                put("request",row.operationId); put("source_hash",origin.sourceHash)
++            } }))
++        }
++        return value
++    }
++
++    private fun checkList(expectedId: Long?) {
++        val (done,id) = if (::dashboard.isInitialized) {
++            val row = dashboard.habitsWithStats.value.single { it.habit.uuid == target }
++            check(row.sourceEpoch?.isCurrentInMemory() == true)
++            row.completedToday to row.lastCompletionId
++        } else {
++            val row = goals.topLevelHabitsWithChildren.value.flatMap { it.children }.single { it.habit.uuid == target }
++            check(row.sourceEpoch?.isCurrentInMemory() == true)
++            row.completedToday to row.lastCompletionId
++        }
++        record("actual_list") { put("completed_today",done); put("last_id",id) }
++        check(done == (expectedId != null) && id == expectedId)
++    }
++
++    private suspend fun action(label: String, frame: StaleCheckWindow.Frame, text: String) {
++        val button = requireNotNull(frame.action(text))
++        check(button.enabled)
++        val before = edges.value.size
++        window.touch(label,button.bounds.center) { current ->
++            current.action(text)?.let { it.enabled && it.id == button.id && it.bounds.contains(button.bounds.center) } == true
++        }
++        val changed = withTimeout(35_000) { edges.first { it.size >= before + 2 } }.drop(before)
++        check(changed.map { it.first } == listOf(true,false))
++        record("${label}_job_finished")
++    }
++
++    private suspend fun guardTap(label: String, point: Offset) {
++        val before = edges.value.size
++        window.touch(label,point) { frame ->
++            frame.named(waiting).singleOrNull()?.let { !it.enabled && it.bounds.contains(point) } == true &&
++                frame.named(checkLabel).isEmpty()
++        }
++        withContext(Dispatchers.Main.immediate) { awaitFrame(); awaitFrame() }
++        record("${label}_returned")
++        check(edges.value.size == before && navigation.get() == 0) { "The saved marker triggered an action or card navigation" }
++    }
++
++    private suspend fun repeatWhileStale(full: Boolean, firstPoint: Offset, saved: Ledger) {
++        val receipt = window.await("after-first-job") { frame ->
++            !frame.busy && (!full || frame.named(status("companion_confirmed")).isNotEmpty()) &&
++                (frame.action(checkLabel)?.enabled == true || frame.named(waiting).isNotEmpty())
++        }
++        window.image("after-first-job")
++        checkList(null)
++        val marker = receipt.named(waiting).singleOrNull()
++        if (marker != null) {
++            check(full && !marker.enabled && receipt.named(checkLabel).isEmpty())
++            guardTap("same-point",firstPoint)
++            guardTap("marker-center",marker.bounds.center)
++            assertEquals(saved,ledger("after-marker-touches"))
++        }
++
++        // Also exercise the old, still enabled CHECK once the transient receipt has left.
++        // On the original app there is no marker at all: take this path BEFORE requiring
++        // the marker, so an accidental deletion remains in the independent SQL evidence.
++        val stale = window.await("enabled-stale") { frame ->
++            !frame.busy && frame.action(checkLabel)?.enabled == true && frame.named(waiting).isEmpty()
++        }
++        checkList(null)
++        action("repeat-check",stale,checkLabel)
++        val repeated = ledger("after-repeat")
++        window.image("after-repeat")
++        assertEquals("A second press of the stale CHECK must preserve the exact original row and request",saved,repeated)
++        assertEquals(0,navigation.get())
++        if (full) {
++            assertNotNull("Expected the visible saved receipt to guard its old button",marker)
++            window.await("already-recorded") { it.named(status("companion_check_already_recorded")).isNotEmpty() }
++        }
++        checkList(null)
++        check(projection.releasedNs == 0L)
++    }
++
++    private suspend fun exercise(full: Boolean, child: Boolean) {
++        val initial = window.await("original") { !it.busy && it.action(checkLabel)?.enabled == true }
++        val point = requireNotNull(initial.action(checkLabel)).bounds.center
++        window.image("original")
++        assertEquals(Ledger(emptyList(),emptyList(),emptyList()),ledger("empty"))
++        checkList(null)
++        lateinit var saved: Ledger
++        projection.hold(child,epochs.sessions) {
++            record("holding-list")
++            action("first-check",initial,checkLabel)
++            if (child) {
++                val held = withTimeout(12_000) { projection.childRead.await() }
++                record("child_cursor_closed") {
++                    put("fact",held.fact); put("caller",held.caller); put("thread",held.thread); put("closed_ns",held.cursorClosedNs)
++                }
++            }
++            saved = ledger("after-first")
++            val fact = saved.facts.single()
++            check(fact.habitId == habit && fact.habitUuid == target && fact.value == 1)
++            check(saved.queue.single().let { it.action == "upsert" && it.entityUuid == fact.uuid })
++            if (child) check(projection.childRead.await().fact == fact.uuid)
++            repeatWhileStale(full,point,saved)
++
++            val lastAdd = window.await("before-replacement") { !it.busy && it.action(checkLabel)?.enabled == true }
++            val oldPoint = requireNotNull(lastAdd.action(checkLabel)).bounds.center
++            val before = edges.value.size
++            window.acrossReplacement(oldPoint, { frame ->
++                !frame.busy && frame.action(checkLabel)?.let { it.enabled && it.bounds.contains(oldPoint) } == true
++            }) {
++                checkList(null)
++                projection.release()
++                record("released-with-original-finger-down")
++                awaitDrawnUndo(saved,oldPoint)
++            }
++            withContext(Dispatchers.Main.immediate) { awaitFrame(); awaitFrame() }
++            record("old-finger-up")
++            check(edges.value.size == before && navigation.get() == 0) { "An old add gesture triggered the replacement" }
++        }
++        val fresh = window.await("before-explicit-undo") { !it.busy && it.named(completed).size == 1 && it.action(completed)?.enabled == true }
++        checkList(saved.facts.single().id)
++        assertEquals(saved,ledger("before-explicit-undo"))
++        action("explicit-undo",fresh,completed)
++        window.await("after-undo") { !it.busy && it.action(checkLabel)?.enabled == true && it.named(completed).isEmpty() }
++        checkList(null)
++        val undone = ledger("after-explicit-undo")
++        check(undone.facts.isEmpty() && undone.queue.map { it.action } == listOf("upsert","delete"))
++        check(undone.queue.first() == saved.queue.single() && undone.origins.first() == saved.origins.single())
++        check(undone.queue.last().entityUuid == saved.facts.single().uuid && undone.queue.last().operationId != undone.queue.first().operationId)
++        assertEquals(0,navigation.get())
++        window.image("after-undo")
++    }
++
++    private suspend fun awaitDrawnUndo(saved: Ledger, oldPoint: Offset) {
++        window.await("list-updated") { !it.busy && it.named(completed).size == 1 && it.action(completed)?.enabled == true }
++        // Require an actual committed window frame with the updated control before offering
++        // any undo input. The screenshot and touch are both re-anchored to that same window.
++        val drawn = CompletableDeferred<Unit>()
++        withContext(Dispatchers.Main.immediate) {
++            val view = activity.window.decorView
++            check(view.isHardwareAccelerated)
++            view.viewTreeObserver.registerFrameCommitCallback { drawn.complete(Unit) }
++            view.invalidate()
++        }
++        withTimeout(5_000) { drawn.await() }
++        record("updated-window-frame-committed")
++        val fresh = window.await("drawn-undo") { !it.busy && it.named(completed).size == 1 && it.action(completed)?.enabled == true }
++        check(requireNotNull(fresh.action(completed)).bounds.contains(oldPoint))
++        checkList(saved.facts.single().id)
++        assertEquals(saved,ledger("before-old-finger-up"))
++        window.image("drawn-undo")
++    }
++
++    @Suppress("DEPRECATION")
++    private fun run(child: Boolean, full: Boolean) = runBlocking<Unit> {
++        val root = File(requireNotNull(InstrumentationRegistry.getArguments().getString("additionalTestOutputDir"))).canonicalFile
++        check(app.packageName == "com.dayforge.testbed" && app.externalMediaDirs.filterNotNull().any {
++            root == File(it,"additional_test_output").canonicalFile
++        })
++        output = File(root,"companion-stale-check/${method.methodName}").also { check(it.mkdirs()) }
++        try {
++            open(child,full)
++            val timeline = launch(Dispatchers.Main.immediate) {
++                busy.map { habit in it }.distinctUntilChanged().collect { active -> edges.update { it + (active to now()) } }
++            }
++            try {
++                withTimeout(5_000) { edges.first { it.isNotEmpty() } }
++                check(edges.value.single().first == false)
++                exercise(full,child)
++                record("verified")
++            } finally { timeline.cancelAndJoin() }
++        } catch (failure: Throwable) {
++            record("failed") { put("error",failure.toString()) }
++            if (::window.isInitialized) {
++                try { ledger("failure_rows") } catch (e: Exception) { failure.addSuppressed(e) }
++                try { window.image("failure") } catch (e: Exception) { failure.addSuppressed(e) }
++            }
++            throw failure
++        }
++    }
++
++    @Test(timeout = 150_000) fun homeFull() = run(child = false,full = true)
++    @Test(timeout = 150_000) fun homeOff() = run(child = false,full = false)
++    @Test(timeout = 150_000) fun goalsFull() = run(child = true,full = true)
++    @Test(timeout = 150_000) fun goalsOff() = run(child = true,full = false)
++
++    @After fun close() = runBlocking<Unit> {
++        projection.release()
++        try {
++            if (::window.isInitialized) window.close()
++            scenario?.close()
++            val jobs = withContext(Dispatchers.Main.immediate) {
++                val active = listOfNotNull(if (::dashboard.isInitialized) dashboard else null,
++                    if (::goals.isInitialized) goals else null, if (::display.isInitialized) display else null)
++                    .map { requireNotNull(it.viewModelScope.coroutineContext[Job]) }
++                models.clear()
++                active
++            }
++            withTimeout(5_000) { jobs.joinAll() }
++        } finally {
++            oldFilter?.let { preferences.setFilterMode(it) }
++            oldExpanded?.let { preferences.setExpandedParentUuids(it) }
++            directory?.let { assertTrue(it.deleteRecursively()) }
++        }
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckProjection.kt b/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckProjection.kt
+new file mode 100644
+index 00000000..74264622
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckProjection.kt
+@@ -0,0 +1,117 @@
++package com.dayforge.ui
++
++import android.database.Cursor
++import android.database.CursorWrapper
++import android.os.CancellationSignal
++import android.os.Looper
++import android.os.SystemClock
++import androidx.sqlite.db.SupportSQLiteDatabase
++import androidx.sqlite.db.SupportSQLiteOpenHelper
++import androidx.sqlite.db.SupportSQLiteQuery
++import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
++import com.dayforge.domain.service.AccountSessionCoordinator
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withTimeout
++
++/** Delay only list delivery. Neither branch supplies a list, a result, a click or a write.
++ * The test independently takes the same account lock and reads a committed Room snapshot
++ * while the delay is still in force. The original button job must have finished by then. */
++internal class StaleCheckProjection(private val habit: String) : SupportSQLiteOpenHelper.Factory {
++    data class ChildRead(val fact: String, val caller: String, val thread: String, val cursorClosedNs: Long)
++    val childRead = CompletableDeferred<ChildRead>()
++    private val deliverChildren = CountDownLatch(1)
++    private val finishInteraction = CompletableDeferred<Unit>()
++    @Volatile private var watching = false
++    @Volatile var releasedNs = 0L
++        private set
++
++    fun release() {
++        if (releasedNs == 0L) releasedNs = SystemClock.elapsedRealtimeNanos()
++        watching = false
++        deliverChildren.countDown()
++        finishInteraction.complete(Unit)
++    }
++
++    suspend fun hold(child: Boolean, sessions: AccountSessionCoordinator, body: suspend () -> Unit) = coroutineScope {
++        try {
++            if (child) watching = true
++            else {
++                // Only ordinary DASHBOARD_READ yields to this concurrent scheduling hint.
++                // It unlocks before awaiting. Never run a button in this coroutine's context.
++                val ready = CompletableDeferred<Unit>()
++                launch {
++                    sessions.withInteractiveReadPriority {
++                        ready.complete(Unit)
++                        finishInteraction.await()
++                    }
++                }
++                withTimeout(5_000) { ready.await() }
++            }
++            body()
++        } finally { release() }
++    }
++
++    // NestedHabitTreeBuilder first collects the visible child rows on IO. Park the return
++    // from that exact DAO flow's close, after both real cursors have been closed. The next
++    // child projection cannot be published yet. Do not hold an account or Room transaction.
++    private fun observe(db: SupportSQLiteDatabase, sql: String, result: Cursor): Cursor {
++        if (!watching || !sql.startsWith("SELECT * FROM habits WHERE parentHabitId = ? AND", true)) return result
++        return object : CursorWrapper(result) {
++            override fun close() {
++                if (isClosed) return
++                super.close()
++                if (!watching || db.inTransaction()) return
++                val caller = Thread.currentThread().stackTrace.firstOrNull {
++                    it.className == "com.dayforge.data.local.dao.HabitDao_Impl" &&
++                        "getChildrenByParentUuid" in it.methodName && "Once" !in it.methodName
++                } ?: return
++                check(Looper.myLooper() != Looper.getMainLooper())
++                val fact = db.query("SELECT uuid FROM completions WHERE habitUuid=?", arrayOf(habit)).use {
++                    if (!it.moveToFirst()) return
++                    it.getString(0).also { _ -> check(!it.moveToNext()) }
++                }
++                check(result.isClosed && !db.inTransaction())
++                childRead.complete(ChildRead(fact, caller.toString(), Thread.currentThread().name, SystemClock.elapsedRealtimeNanos()))
++                check(deliverChildren.await(65, TimeUnit.SECONDS)) { "Timed out holding the original child projection" }
++            }
++        }
++    }
++
++    override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
++        check(configuration.context.packageName == "com.dayforge.testbed")
++        var previous: SupportSQLiteDatabase? = null
++        var wrapped: SupportSQLiteDatabase? = null
++        fun wrap(db: SupportSQLiteDatabase): SupportSQLiteDatabase = synchronized(this) {
++            if (previous !== db) {
++                previous = db
++                wrapped = object : SupportSQLiteDatabase by db {
++                    override fun query(query: SupportSQLiteQuery) = observe(db, query.sql, db.query(query))
++                    override fun query(query: SupportSQLiteQuery, cancellationSignal: CancellationSignal?) =
++                        observe(db, query.sql, db.query(query, cancellationSignal))
++                }
++            }
++            requireNotNull(wrapped)
++        }
++        val parent = configuration.callback
++        val callback = object : SupportSQLiteOpenHelper.Callback(parent.version) {
++            override fun onConfigure(db: SupportSQLiteDatabase) = parent.onConfigure(wrap(db))
++            override fun onCreate(db: SupportSQLiteDatabase) = parent.onCreate(wrap(db))
++            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) =
++                parent.onUpgrade(wrap(db), oldVersion, newVersion)
++            override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) =
++                parent.onDowngrade(wrap(db), oldVersion, newVersion)
++            override fun onOpen(db: SupportSQLiteDatabase) = parent.onOpen(wrap(db))
++            override fun onCorruption(db: SupportSQLiteDatabase) = parent.onCorruption(wrap(db))
++        }
++        val helper = FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(configuration.context)
++            .name(configuration.name).callback(callback).noBackupDirectory(configuration.useNoBackupDirectory).build())
++        return object : SupportSQLiteOpenHelper by helper {
++            override val writableDatabase get() = wrap(helper.writableDatabase)
++            override val readableDatabase get() = wrap(helper.readableDatabase)
++        }
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckWindow.kt b/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckWindow.kt
+new file mode 100644
+index 00000000..5dfc3051
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/StaleCheckWindow.kt
+@@ -0,0 +1,154 @@
++package com.dayforge.ui
++
++import android.graphics.Bitmap
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.view.MotionEvent
++import android.view.PixelCopy
++import android.view.View
++import android.view.ViewGroup
++import android.view.Window
++import androidx.compose.ui.ExperimentalComposeUiApi
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.geometry.Rect
++import androidx.compose.ui.platform.ViewRootForTest
++import androidx.compose.ui.semantics.SemanticsActions
++import androidx.compose.ui.semantics.SemanticsNode
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.semantics.getOrNull
++import java.io.File
++import kotlinx.coroutines.*
++import kotlinx.coroutines.android.awaitFrame
++import kotlinx.serialization.json.*
++
++/** Read original unmerged semantics, including non-clickable descriptions. All gestures
++ * still go through Android and must reach this same application's original window. */
++@OptIn(ExperimentalComposeUiApi::class)
++internal class StaleCheckWindow(private val window: Window, private val output: File,
++    private val busy: () -> Boolean) {
++    private val observer = CountJourneyWindows(output)
++    private val id = System.identityHashCode(window.decorView)
++    init { observer.observeInput(window, busy) }
++    suspend fun close() = observer.close()
++
++    data class Item(val id: Int, val labels: List<String>, val enabled: Boolean, val click: Boolean,
++        val bounds: Rect, val descendants: Set<Int>) {
++        fun json() = buildJsonObject {
++            put("id", id); put("labels", JsonArray(labels.map(::JsonPrimitive)))
++            put("enabled", enabled); put("click", click)
++            put("bounds", buildJsonArray { add(bounds.left); add(bounds.top); add(bounds.right); add(bounds.bottom) })
++        }
++    }
++
++    data class Frame(val time: Long, val window: Int, val busy: Boolean, val items: List<Item>) {
++        fun named(label: String?) = items.filter { label != null && label in it.labels }
++        fun action(label: String): Item? {
++            val text = named(label).singleOrNull() ?: return null
++            // Never substitute a clickable enclosing card for a missing button. Each
++            // of these cards has its own independent overflow action.
++            return items.singleOrNull { control ->
++                control.click && text.id in control.descendants &&
++                    items.none { it.id != control.id && it.click && it.id in control.descendants }
++            }
++        }
++        fun json() = buildJsonObject {
++            put("time_ns", time); put("window", window); put("busy", busy)
++            put("nodes", JsonArray(items.filter { it.labels.isNotEmpty() || it.click }.map { it.json() }))
++        }
++    }
++
++    private fun snapshot(): Frame? {
++        val decor = window.decorView
++        if (!decor.hasWindowFocus() || !decor.isAttachedToWindow || !decor.isShown || System.identityHashCode(decor) != id) return null
++        val items = mutableListOf<Item>()
++        fun visit(view: View) {
++            if (view is ViewRootForTest) {
++                val screen = IntArray(2).also(view::getLocationOnScreen)
++                val local = IntArray(2).also(view::getLocationInWindow)
++                fun read(node: SemanticsNode, parentEnabled: Boolean): Set<Int> {
++                    val config = node.config
++                    val enabled = parentEnabled && !config.contains(SemanticsProperties.Disabled)
++                    val children = node.children.flatMap { read(it, enabled) }.toSet() + node.id
++                    val bounds = node.boundsInWindow.translate((screen[0]-local[0]).toFloat(), (screen[1]-local[1]).toFloat())
++                    val labels = config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } +
++                        config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
++                    if (!bounds.isEmpty && !config.contains(SemanticsProperties.InvisibleToUser))
++                        items += Item(node.id, labels.distinct(), enabled, config.contains(SemanticsActions.OnClick), bounds, children)
++                    return children
++                }
++                read(view.semanticsOwner.unmergedRootSemanticsNode, true)
++            } else if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
++        }
++        visit(decor)
++        return Frame(SystemClock.elapsedRealtimeNanos(), id, busy(), items)
++    }
++
++    suspend fun await(label: String, ready: (Frame) -> Boolean): Frame {
++        var last: Frame? = null
++        try {
++            return withTimeout(15_000) {
++                var frame: Frame
++                while (true) {
++                    val next = withContext(Dispatchers.Main.immediate) { awaitFrame(); snapshot() }
++                    last = next
++                    if (next != null && ready(next)) { frame = next; break }
++                }
++                frame
++            }
++        } finally { last?.let { File(output, "$label.json").writeText(it.json().toString()) } }
++    }
++
++    suspend fun image(label: String) {
++        val copied = CompletableDeferred<Int>()
++        val bitmap = withContext(Dispatchers.Main.immediate) {
++            check(window.decorView.hasWindowFocus())
++            Bitmap.createBitmap(window.decorView.width, window.decorView.height, Bitmap.Config.ARGB_8888).also {
++                PixelCopy.request(window, it, { result -> copied.complete(result) }, Handler(Looper.getMainLooper()))
++            }
++        }
++        try {
++            check(withTimeout(3_000) { copied.await() } == PixelCopy.SUCCESS)
++            File(output, "$label.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++        } finally { bitmap.recycle() }
++    }
++
++    suspend fun touch(label: String, point: Offset, accepts: (Frame) -> Boolean) {
++        val before = withContext(Dispatchers.Main.immediate) { requireNotNull(snapshot()) }
++        File(output, "$label-before.json").writeText(before.json().toString())
++        check(!before.busy && accepts(before)) { "The intended control was no longer current at $label" }
++        val input = observer.touch(Rect(point.x - 1f, point.y - 1f, point.x + 1f, point.y + 1f), id)
++        val events = observer.dispatches(input)
++        File(output, "$label-input.json").writeText(JsonArray(events.map { event -> buildJsonObject {
++            put("window",event.window); put("action",event.action); put("handled",event.handled)
++            put("x",event.rawX); put("y",event.rawY); put("entered_ns",event.enteredAt); put("returned_ns",event.returnedAt)
++            put("busy_before",event.busyBefore); put("busy_after",event.busyAfter)
++        } }).toString())
++        check(events.map { it.action } == listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP))
++        check(events.all { it.window == id && it.handled && (Offset(it.rawX,it.rawY)-point).getDistance() < 1f })
++    }
++
++    /** One Android pointer, not two semantics actions. The old control receives DOWN.
++     * Only release after the replacement has really been drawn under that same point.
++     * A cancelled Compose click need not handle UP, but the original window must receive it. */
++    suspend fun acrossReplacement(point: Offset, before: (Frame) -> Boolean, drawn: suspend () -> Unit) {
++        observer.preparePointerWindow(id)
++        check(withContext(Dispatchers.Main.immediate) { snapshot()?.let(before) == true })
++        val downTime = SystemClock.uptimeMillis()
++        val down = journeyFinger(downTime, MotionEvent.ACTION_DOWN, point.x, point.y)
++        val started = SystemClock.elapsedRealtimeNanos()
++        val input = try {
++            observer.withPointer(id, down, "old-add-to-new-undo") { send ->
++                send(down)
++                val accepted = SystemClock.elapsedRealtimeNanos()
++                runBlocking { drawn() }
++                val up = journeyFinger(downTime, MotionEvent.ACTION_UP, point.x, point.y)
++                try { send(up) } finally { up.recycle() }
++                CountJourneyWindows.Input(downTime, started, accepted, SystemClock.elapsedRealtimeNanos())
++            }
++        } finally { down.recycle() }
++        val events = observer.dispatches(input)
++        check(events.map { it.action } == listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP))
++        check(events.first().handled && events.all { it.window == id })
++    }
++}

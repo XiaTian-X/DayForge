@@ -11,10 +11,15 @@ import com.dayforge.data.model.HabitType
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.dao.LinkedMetricSnapshot
 import com.dayforge.data.repository.HabitRepository
+import com.dayforge.data.repository.HabitPreferenceClaim
+import com.dayforge.data.repository.LegacyTimerReminder
 import com.dayforge.data.repository.MetricRepository
+import com.dayforge.data.repository.MetricDefinitionChanged
 import com.dayforge.data.repository.MetricValueDraft
 import com.dayforge.data.repository.OneTimeRepository
 import com.dayforge.data.repository.OneTimeMetricPrompt
+import com.dayforge.data.repository.TimerMetricStop
+import com.dayforge.data.repository.StopMetricSubmission
 import com.dayforge.data.repository.NextTimerWriter
 import com.dayforge.data.repository.ObjectEditSnapshot
 import com.dayforge.data.local.entity.HabitEntity
@@ -24,7 +29,10 @@ import com.dayforge.ui.components.LinkedMetricInfo
 import com.dayforge.ui.components.MetricValueInput
 import com.dayforge.ui.components.MetricSubmissionPhase
 import dagger.hilt.android.qualifiers.ApplicationContext
+import com.dayforge.data.repository.supportsHabitPreferences
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -73,8 +82,26 @@ class FactMetricPrompt internal constructor(
     internal fun showSubmissionPhase(phase: MetricSubmissionPhase?) { submissionState?.value = phase }
 }
 
+/** Page-local presentation only. The original fact and read authority are checked separately. */
+internal class PageMetricRouting(val current: () -> Boolean, val reading: () -> Boolean = { false },
+    val launch: ((suspend () -> Unit) -> Unit)? = null, private val choice: suspend () -> Boolean?) {
+    suspend fun invitations(): Boolean? = if (current()) choice().takeIf { current() } else null
+    companion object {
+        val Direct = PageMetricRouting({ true }) { false }
+        val Invitation = PageMetricRouting({ true }) { true }
+        val Unavailable = PageMetricRouting({ false }) { null }
+    }
+}
+
 /** Captured at the initiating click. Never a credential or a persisted command receipt. */
-class CompletionPromptRequest internal constructor(internal val generation: Long, internal val eligible: Boolean)
+class CompletionPromptRequest internal constructor(internal val generation: Long, internal val eligible: Boolean,
+    internal val page: Boolean = false, internal val routing: PageMetricRouting = PageMetricRouting.Direct)
+
+/** Names a specific prepared business input, independent of filters or card visibility. */
+class MetricInvitation internal constructor(internal val prompt: LinkedMetricPromptState,
+    internal val publication: com.dayforge.data.local.DatabaseEpochPublication?) {
+    val habitName: String get() = prompt.habitName
+}
 
 /** A regular screen prompt retains original metric identity, not just reused numeric IDs. */
 class HabitMetricPrompt internal constructor(
@@ -101,6 +128,8 @@ data class LinkedMetricPromptState(
     val habitPrompt: HabitMetricPrompt? = null,
     val habitUuid: String? = null,
     val restoredChildId: String? = null,
+    val timerStop: TimerMetricStop? = null,
+    val timerReview: TimerStopReview? = null,
     val restoredInputs: Map<Long, Pair<String, String>> = emptyMap()
 ) {
     // This instance belongs to one published account/command/metric proof. Never look it up by local ID.
@@ -179,7 +208,9 @@ class LinkedMetricCoordinator private constructor(
             fixedOneTimeRepository?.pendingHabitIds ?: kotlinx.coroutines.flow.flowOf(emptySet())) { old, once -> old + once }
     }
     internal val pendingMetricHabitFrames: Flow<DatabaseEpochValue<Set<Long>>> get() = requireNotNull(databases).observe { graph ->
-        combine(graph.habitPreferenceRepository.pendingHabitIds, graph.oneTimeRepository.pendingHabitIds) { old, once -> old + once }
+        combine(graph.habitPreferenceRepository.pendingHabitIds, graph.oneTimeRepository.pendingHabitIds,
+            graph.nextTimerWriter.pendingStopChanges.map { graph.nextTimerWriter.pendingMetricStops().filterNot { it.goalPending }.map { it.habitId } }
+        ) { old, once, timers -> old + once + timers }
     }
     private val promptWrites = Mutex()
 
@@ -240,12 +271,147 @@ class LinkedMetricCoordinator private constructor(
             if (activeMetricSubmission === attempt) activeMetricSubmission = null
         }
     }
+    private var openedInvitation: MetricInvitation? = null
+
     private fun clearPublishedPrompt() {
+        openedInvitation = null
         _postCheckInState.value?.countInputDraft?.retire()
         clearMetricSubmission()
         _postCheckInState.value = null
         _postCheckInFrames.value = null
     }
+    private val _invitations = MutableStateFlow<List<MetricInvitation>>(emptyList())
+    internal val invitations = _invitations.asStateFlow()
+    private val _invitationFrames = MutableStateFlow<DatabaseEpochValue<List<MetricInvitation>>?>(null)
+    internal val invitationFrames = _invitationFrames.asStateFlow()
+    @Volatile private var pageGeneration = 0L
+
+    internal fun publishInvitationFrame(frame: DatabaseEpochValue<List<MetricInvitation>>?, assignment: () -> Unit): Boolean {
+        fun assign() = synchronized(presentationMonitor) {
+            if (_invitationFrames.value !== frame || frame != null && presentationBlocked) false
+            else if (frame == null) { assignment(); true } else frame.publication.publish(assignment)
+        }
+        return if (frame == null) assign() else frame.publication.withSourceFence(::assign)
+    }
+
+    private fun replaceInvitations(items: List<MetricInvitation>) {
+        _invitations.value = items
+        _invitationFrames.value = items.firstOrNull()?.publication?.let { DatabaseEpochValue(items, it) }
+    }
+
+    private fun invalidatePage() {
+        pageGeneration++
+        _invitations.value.forEach { it.prompt.countInputDraft?.retire() }
+        replaceInvitations(emptyList())
+    }
+
+    /** List-screen actions capture independent tickets. Arrival of B never revokes A's decision. */
+    internal fun capturePagePrompt(invite: Boolean) = capturePagePrompt(if (invite) PageMetricRouting.Invitation else PageMetricRouting.Direct)
+
+    internal fun capturePagePrompt(routing: PageMetricRouting) = synchronized(presentationMonitor) {
+        CompletionPromptRequest(pageGeneration, !presentationBlocked, page = true, routing = routing)
+    }
+
+    /** The optional index wait never owns the source graph, checked habit or COUNT action gate.
+     * Re-enter the exact original graph and its normal read/identity checks before publication. */
+    private suspend fun routeOptional(request: CompletionPromptRequest?, deliver: suspend (Boolean) -> Unit) {
+        if (request == null || !request.page) { deliver(false); return }
+        val route = request.routing
+        val launch = route.launch
+        if (launch != null && route.reading()) {
+            val source = databases?.currentPublication()
+            launch {
+                val invite = route.invitations() ?: return@launch
+                if (!isCurrentCompletionPrompt(request) || !route.current()) return@launch
+                try {
+                    if (databases == null) deliver(invite)
+                    else databases.withSourceGraph(source) { deliver(invite) }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) { Log.w(TAG, "Original optional metric presentation unavailable", error) }
+            }
+        } else {
+            val invite = route.invitations() ?: return
+            if (isCurrentCompletionPrompt(request)) deliver(invite)
+        }
+    }
+
+    private fun deliverPagePrompt(state: LinkedMetricPromptState, request: CompletionPromptRequest, invite: Boolean) {
+        synchronized(presentationMonitor) {
+            if (!isCurrentCompletionPrompt(request)) return
+            val originalRoute = state.oneTimePrompt != null || state.isTempTask
+            if (!originalRoute && !request.routing.current()) return
+            if (_postCheckInState.value == null && (!invite || originalRoute)) {
+                publishPrepared(state, promptGeneration.incrementAndGet())
+            } else {
+                val invitation = MetricInvitation(state, databases?.currentPublication())
+                replaceInvitations(_invitations.value + invitation)
+            }
+        }
+    }
+
+    internal suspend fun openInvitation(invitation: MetricInvitation) {
+        val open = suspend {
+            promptWrites.withLock {
+                fun available() = synchronized(presentationMonitor) {
+                    !presentationBlocked && _postCheckInState.value == null && invitation in _invitations.value
+                }
+                if (!available()) return@withLock
+                var eligible = false
+                revalidateInvitation(invitation.prompt) {
+                    synchronized(presentationMonitor) {
+                        eligible = true
+                        if (available()) {
+                            replaceInvitations(_invitations.value - invitation)
+                            publishPrepared(invitation.prompt, promptGeneration.incrementAndGet())
+                            openedInvitation = invitation
+                        }
+                    }
+                }
+                // Never-ask or removed links can retire an invitation while it is visible.
+                if (!eligible) synchronized(presentationMonitor) {
+                    if (invitation in _invitations.value) {
+                        invitation.prompt.countInputDraft?.retire()
+                        replaceInvitations(_invitations.value - invitation)
+                    }
+                }
+            }
+        }
+        if (databases == null) open() else databases.withSourceGraph(invitation.publication) { open() }
+    }
+
+    private suspend fun revalidateInvitation(state: LinkedMetricPromptState, open: () -> Unit) {
+        val fact = state.factPrompt
+        val completion = fact?.completion
+        val timer = state.timerPrompt
+        val habit = state.habitPrompt
+        val parent = fact?.command ?: habit?.command
+        if (databases != null && parent != null && !databases.boundGraph().countCommandPendingRepository.isPending(parent.reference)) return
+        when {
+            fact != null && completion != null -> {
+                if (preferencesManager.getNeverAskAgain(fact.source.session(), fact.habit.uuid).first()) return
+                metricRepository.publishCompletionPrompt(completion) { fresh ->
+                    check(fresh.metrics.map { it.value } == fact.metrics.map { it.value }) { "FACT_PROMPT_STALE_METRIC" }
+                    open()
+                }
+            }
+            state.oneTimePrompt != null -> requireNotNull(oneTimeRepository).publish(state.oneTimePrompt) { open() }
+            timer != null || habit != null -> {
+                val expected = timer?.metrics ?: requireNotNull(habit).metrics
+                val ids = metricRepository.getLinkedMetricSnapshots(state.habitId).filter { it.promptOnComplete }.map { it.metricId }
+                check(ids.toSet() == expected.map { requireNotNull(it.value).id }.toSet() &&
+                    metricRepository.getMetricsForEditing(expected.map { requireNotNull(it.value).id }).map { it.value } == expected.map { it.value }) {
+                    "METRIC_PROMPT_METADATA_CHANGED"
+                }
+                if (timer != null) requireNotNull(timerWriter).publishPrompt(state.habitId, timer.source) {
+                    if (!preferencesManager.getNeverAskAgain(timer.source.session(), timer.habit.uuid).first()) open()
+                } else requireNotNull(habitPreferences).publish(requireNotNull(habit).source) {
+                    if (!preferencesManager.getNeverAskAgain(habit.source.session, habit.habit.uuid).first()) open()
+                }
+            }
+            else -> { check(databases == null) { "METRIC_PROMPT_EXPIRED" }; open() }
+        }
+    }
+
     private val promptGeneration = java.util.concurrent.atomic.AtomicLong()
     private val presentationMonitor = Any()
     @Volatile private var presentationBlocked = false
@@ -253,6 +419,7 @@ class LinkedMetricCoordinator private constructor(
         override fun authenticationTransition(blocked: Boolean) {
             synchronized(presentationMonitor) {
                 presentationBlocked = blocked
+                invalidatePage()
                 promptGeneration.incrementAndGet()
                 clearPublishedPrompt()
             }
@@ -273,7 +440,7 @@ class LinkedMetricCoordinator private constructor(
     private val graphRegistration = databases?.observeMemory(object : DatabaseRuntimeHost.MemoryListener {
         override fun transition(blocked: Boolean) {
             if (blocked) synchronized(presentationMonitor) {
-                promptGeneration.incrementAndGet(); clearPublishedPrompt(); _postCheckInFrames.value = null
+                invalidatePage(); promptGeneration.incrementAndGet(); clearPublishedPrompt(); _postCheckInFrames.value = null
             }
         }
     })
@@ -283,8 +450,10 @@ class LinkedMetricCoordinator private constructor(
         // A rejected new prompt must not invalidate an open durable draft's save/refresh.
         CompletionPromptRequest(if (eligible) promptGeneration.incrementAndGet() else promptGeneration.get(), eligible)
     }
-    fun isCurrentCompletionPrompt(request: CompletionPromptRequest) = !presentationBlocked && request.eligible &&
-        request.generation == promptGeneration.get() && _postCheckInState.value == null
+    // This predicate is also called while the goal coordinator holds its own display monitor.
+    fun isCurrentCompletionPrompt(request: CompletionPromptRequest) =
+        !presentationBlocked && request.eligible && if (request.page) request.generation == pageGeneration
+        else request.generation == promptGeneration.get() && _postCheckInState.value == null
 
     private fun publishPrepared(state: LinkedMetricPromptState, generation: Long) = synchronized(presentationMonitor) {
         if (!presentationBlocked && generation == promptGeneration.get()) {
@@ -328,19 +497,24 @@ class LinkedMetricCoordinator private constructor(
             return@measure
         }
         if (!owns()) return@measure
-        // Preflight is only a scheduling hint; publication uses one freshly verified read plan.
-        metricRepository.publishCompletionPrompt(snapshot) { prepared ->
-            val source = prepared.source
-            val proof = FactMetricPrompt(source.claim, source.habit, prepared.metrics, source, command, restored?.reference)
-            val state = LinkedMetricPromptState(source.habit.id, source.habit.name, prepared.metrics.map { entry ->
-                val metric = requireNotNull(entry.value)
-                val latest = prepared.links.single { it.metricId == metric.id }
-                LinkedMetricInfo(metric.name, metric.id, latest.latestValue, metric.unit, metric.decimalPlaces,
-                    metricUuid = metric.uuid, latestUnit = latest.latestUnit.orEmpty())
-            }, factPrompt = proof, habitUuid = proof.habit.uuid, restoredChildId = restored?.reference?.commandId,
-                restoredInputs = restored?.inputs(prepared.metrics.map { requireNotNull(it.value) }).orEmpty())
-            synchronized(presentationMonitor) {
-                if (owns()) publishPrepared(state, request.generation)
+        routeOptional(request) { invite ->
+            if (!owns()) return@routeOptional
+            // Preflight is only a scheduling hint; publication uses one freshly verified read plan.
+            metricRepository.publishCompletionPrompt(snapshot) { prepared ->
+                val source = prepared.source
+                val proof = FactMetricPrompt(source.claim, source.habit, prepared.metrics, source, command, restored?.reference)
+                val state = LinkedMetricPromptState(source.habit.id, source.habit.name, prepared.metrics.map { entry ->
+                    val metric = requireNotNull(entry.value)
+                    val latest = prepared.links.single { it.metricId == metric.id }
+                    LinkedMetricInfo(metric.name, metric.id, latest.latestValue, metric.unit, metric.decimalPlaces,
+                        metricUuid = metric.uuid, latestUnit = latest.latestUnit.orEmpty())
+                }, factPrompt = proof, habitUuid = proof.habit.uuid, restoredChildId = restored?.reference?.commandId,
+                    restoredInputs = restored?.inputs(prepared.metrics.map { requireNotNull(it.value) }).orEmpty())
+                synchronized(presentationMonitor) {
+                    if (owns()) {
+                        if (request.page) deliverPagePrompt(state, request, invite) else publishPrepared(state, request.generation)
+                    }
+                }
             }
         }
     }
@@ -382,25 +556,40 @@ class LinkedMetricCoordinator private constructor(
     suspend fun showPromptIfNeeded(
         habitId: Long,
         habitName: String,
-        isTempTask: Boolean = false
+        isTempTask: Boolean = false,
+        page: CompletionPromptRequest? = null, expectedUuid: String? = null
     ) {
-        val generation = beginPrompt()
+        val generation = if (page == null) beginPrompt() else page.generation
         val habit = habitRepository.getHabitById(habitId) ?: return
+        check(expectedUuid == null || expectedUuid == habit.uuid) { "METRIC_PROMPT_EXPIRED" }
+        if (page == null && _invitations.value.isNotEmpty()) {
+            val retained = synchronized(presentationMonitor) { _invitations.value.firstOrNull { it.prompt.habitUuid == habit.uuid } }
+            if (retained != null) { openInvitation(retained); return }
+        }
+        if (habit.habitType == HabitType.TIMER) {
+            showTimerReview(habit)
+            return
+        }
         showPromptForPolicy(habitId, habitName, isTempTask,
-            habit.completionPolicy, initialHabit = habit, generation = generation)
+            habit.completionPolicy, initialHabit = habit, generation = generation, page = page)
     }
 
     suspend fun showLegacyWidgetPrompt(identity: com.dayforge.data.repository.LegacyWidgetRestartClaim,
         command: com.dayforge.data.repository.CountCommandReceipt? = null, restorePending: Boolean = false) {
         val generation = beginPrompt(clear = true)
         val habit = requireNotNull(legacyWidgets).requireCurrent(identity)
+        if (habit.habitType == HabitType.TIMER) {
+            showTimerReview(habit, identity)
+            return
+        }
         showPromptForPolicy(habit.id, habit.name, false, habit.completionPolicy, legacyIdentity = identity, generation = generation, command = command, restorePending = restorePending)
     }
 
     suspend fun showCountPrompt(identity: com.dayforge.domain.model.CountActionIdentity, habitName: String,
-        command: com.dayforge.data.repository.CountCommandReceipt? = null, restorePending: Boolean = false) {
-        val generation = beginPrompt(clear = true)
-        showPromptForPolicy(identity.habitId, habitName, false, "recurring", countIdentity = identity, generation = generation, command = command, restorePending = restorePending)
+        command: com.dayforge.data.repository.CountCommandReceipt? = null, restorePending: Boolean = false,
+        page: CompletionPromptRequest? = null) {
+        val generation = if (page == null) beginPrompt(clear = true) else page.generation
+        showPromptForPolicy(identity.habitId, habitName, false, "recurring", countIdentity = identity, generation = generation, command = command, restorePending = restorePending, page = page)
     }
 
     suspend fun showWidgetFactPrompt(claim: com.dayforge.data.repository.WidgetFactClaim,
@@ -455,14 +644,21 @@ class LinkedMetricCoordinator private constructor(
         initialHabit: HabitEntity? = null,
         generation: Long = promptGeneration.get(),
         command: com.dayforge.data.repository.CountCommandReceipt? = null,
-        restorePending: Boolean = false
+        restorePending: Boolean = false,
+        page: CompletionPromptRequest? = null,
+        stop: TimerMetricStop? = null
     ) {
+        fun current() = page?.let(::isCurrentCompletionPrompt) ?: (!presentationBlocked && generation == promptGeneration.get())
+        fun deliver(state: LinkedMetricPromptState, invite: Boolean) {
+            if (stop != null) publishTimerReview(state, generation, page)
+            else if (page != null) deliverPagePrompt(state, page, invite) else publishPrepared(state, generation)
+        }
         val restored = if (restorePending && command != null) metricRepository.restoredMetricInput(command) else null
         if (completionPolicy == "one_and_done") {
             promptWrites.withLock {
                 val owner = requireNotNull(oneTimeRepository)
                 val prompt = owner.prompt(habitId) ?: return@withLock
-                owner.publish(prompt) { publishPrepared(prompt.toState(), generation) }
+                owner.publish(prompt) { deliver(prompt.toState(), false) }
             }
             return
         }
@@ -474,16 +670,19 @@ class LinkedMetricCoordinator private constructor(
         } }
         command?.let { require(actualHabit.appearance == null && it.recorded && it.requiresMetricFollowUp &&
             it.sourceHabitUuid == actualHabit.uuid) { "COMMAND_PROMPT_SOURCE_CHANGED" } }
-        val preference = if (timerAuthority == null) habitPreferences?.read(actualHabit,
-            expectedSession = countIdentity?.session ?: legacyIdentity?.session(), widgetIdentity = legacyIdentity) else null
-        if (legacyIdentity != null) requireNotNull(preference) { "LEGACY_WIDGET_PROMPT_OWNER_REQUIRED" }
+        val sessionOnly = if (stop != null && !stop.supportsNeverAsk)
+            requireNotNull(habitPreferences).timerReviewClaim(actualHabit, stop.ownerSession, legacyIdentity) else null
+        val preference = if (timerAuthority == null && sessionOnly == null) habitPreferences?.read(actualHabit,
+            expectedSession = countIdentity?.session ?: legacyIdentity?.session() ?: stop?.ownerSession, widgetIdentity = legacyIdentity) else null
+        val preferenceClaim = sessionOnly ?: preference?.claim
+        if (legacyIdentity != null) requireNotNull(preferenceClaim) { "LEGACY_WIDGET_PROMPT_OWNER_REQUIRED" }
         if (countIdentity != null) requireNotNull(preference) { "COUNT_PROMPT_OWNER_REQUIRED" }
         if (timerAuthority != null) {
             check(actualHabit.uuid == timerAuthority.habitUuid)
             if (preferencesManager.getNeverAskAgain(timerAuthority.session(), actualHabit.uuid).first()) return
         } else if (preference?.neverAsk == true && restored == null) {
             command?.let { metricRepository.finishLegacyCommandWhenNoPrompt(preference.claim, it,
-                requireNotNull(habitPreferences), preferencesManager) { !presentationBlocked && generation == promptGeneration.get() } }
+                requireNotNull(habitPreferences), preferencesManager, ::current) }
             return
         }
 
@@ -509,16 +708,16 @@ class LinkedMetricCoordinator private constructor(
                 }
                 TimerMetricPrompt(ticket, habit, metrics)
             }
-            val habitProof = preference?.let { captured ->
+            val habitProof = preferenceClaim?.let { captured ->
                 val metrics = metricRepository.getMetricsForEditing(metricInfos.map { it.metricId }).onEach {
                     val metric = requireNotNull(it.value) { "METRIC_PROMPT_METADATA_CHANGED" }
                     if (actualHabit.appearance == null) check(metric.appearance == null && it.authority == null) {
                         "METRIC_PROMPT_MIXED_PROTOCOL"
-                    } else check(metric.appearance != null && it.authority?.session == captured.claim.session) {
+                    } else check(metric.appearance != null && it.authority?.session == captured.session) {
                         "METRIC_PROMPT_STALE_METRIC"
                     }
                 }
-                HabitMetricPrompt(captured.claim, actualHabit, metrics, command, restored?.reference)
+                HabitMetricPrompt(captured, actualHabit, metrics, command, restored?.reference)
             }
             val state = LinkedMetricPromptState(
                 habitId = habitId,
@@ -531,46 +730,145 @@ class LinkedMetricCoordinator private constructor(
                 } ?: metricInfos,
                 show = true,
                 isTempTask = isTempTask,
-                timerPrompt = timerProof,
-                preferenceClaim = preference?.claim,
+                timerPrompt = timerProof, timerStop = stop,
+                preferenceClaim = preferenceClaim,
                 habitPrompt = habitProof,
                 habitUuid = actualHabit.uuid,
                 restoredChildId = restored?.reference?.commandId,
                 restoredInputs = restored?.inputs(requireNotNull(habitProof).metrics.map { requireNotNull(it.value) }).orEmpty()
             )
-            fun publish() { publishPrepared(state, generation) }
-            if (timerAuthority != null) requireNotNull(timerWriter).publishPrompt(habitId, timerAuthority) { publish() }
-            else if (preference != null) requireNotNull(habitPreferences).publish(preference.claim) { publish() }
-            else publish()
+            routeOptional(page.takeUnless { isTempTask }) { invite ->
+                fun publish() { deliver(state, invite) }
+                if (stop != null) requireNotNull(timerWriter).publishStop(stop) { publish() }
+                else if (timerAuthority != null) requireNotNull(timerWriter).publishPrompt(habitId, timerAuthority) { publish() }
+                else if (preference != null) requireNotNull(habitPreferences).publish(preference.claim) { publish() }
+                else publish()
+            }
         } else command?.let { parent ->
             // A failed preflight is not proof of absence. This independent original-scope
             // recheck must succeed before metadata delivery can close the obligation.
             metricRepository.finishLegacyCommandWhenNoPrompt(requireNotNull(preference).claim, parent,
-                requireNotNull(habitPreferences), preferencesManager) { !presentationBlocked && generation == promptGeneration.get() }
+                requireNotNull(habitPreferences), preferencesManager, ::current)
         }
     }
 
     /** Explicit pending-card entry verifies the display identity before capturing metric tickets. */
     suspend fun showPendingTimerWidgetPrompt(habitId: Long, authority: TimerActionAuthority) {
-        val generation = beginPrompt()
         require(authority.sessionUuid == null)
         requireNotNull(timerWriter).requireAction(habitId, authority)
-        if (authority.habitUuid !in preferencesManager.pendingMetricHabitUuids(authority.session(), setOf(authority.habitUuid)).first()) return
         val habit = habitRepository.getHabitById(habitId) ?: return
-        showPromptForPolicy(habitId, habit.name, false, habit.completionPolicy, authority, generation = generation)
+        check(habit.uuid == authority.habitUuid)
+        showTimerReview(habit, expectedSession = authority.session())
+    }
+
+    private suspend fun showTimerReview(habit: HabitEntity,
+        widget: com.dayforge.data.repository.LegacyWidgetRestartClaim? = null,
+        expectedSession: com.dayforge.data.local.LocalDataSession? = null, page: CompletionPromptRequest? = null) {
+        val generation = if (page == null) beginPrompt() else page.generation
+        val preferences = requireNotNull(habitPreferences)
+        val claim = preferences.timerReviewClaim(habit, expectedSession ?: widget?.session(), widget)
+        val options = requireNotNull(timerWriter).pendingMetricStops(habit.id).filter { !it.goalPending && it.metricStage in setOf("pending", "saved") }
+        val legacy = claim.session.supportsHabitPreferences(habit.uuid) &&
+            habit.uuid in preferencesManager.pendingMetricHabitUuids(claim.session, setOf(habit.uuid)).first()
+        if (!legacy && options.size == 1) {
+            showTimerStopEntry(habit.id, options.single().sessionUuid, page)
+            return
+        }
+        if (options.isEmpty() && !legacy) return
+        val history = if (legacy) metricRepository.recentLinkedMetricHistory(claim) else emptyList()
+        preferences.publish(claim) {
+            val state = LinkedMetricPromptState(habit.id, habit.name, emptyList(), preferenceClaim = claim, habitUuid = habit.uuid,
+                timerReview = TimerStopReview(options, legacy, history))
+            publishTimerReview(state, generation, page)
+        }
+    }
+
+    internal suspend fun showLegacyTimerReminder(reminder: LegacyTimerReminder) {
+        val claim = HabitPreferenceClaim(reminder.session, reminder.habitId, reminder.habitUuid)
+        requireNotNull(habitPreferences).withPendingTimerReminder(claim) { habit ->
+            val generation = beginPrompt()
+            val history = metricRepository.recentLinkedMetricHistory(claim)
+            publishPrepared(LinkedMetricPromptState(habit.id, habit.name, emptyList(), preferenceClaim = claim, habitUuid = habit.uuid,
+                timerReview = TimerStopReview(emptyList(), true, history)), generation)
+        }
+    }
+
+    internal suspend fun showTimerStopEntry(habitId: Long, sessionUuid: String, page: CompletionPromptRequest? = null) {
+        val writer = requireNotNull(timerWriter)
+        val current = writer.metricStop(habitId, sessionUuid)
+        if (current == null) {
+            habitRepository.getHabitById(habitId)?.let { showTimerReview(it, page = page) }
+            return
+        }
+        showVerifiedTimerStop(current, page)
+    }
+
+    /** The standalone Activity already verified the exact stop and matched its incoming ticket.
+     * Preparing metadata and publishing still use the original source validation below. */
+    internal suspend fun showVerifiedTimerStop(current: TimerMetricStop, page: CompletionPromptRequest? = null) {
+        val writer = requireNotNull(timerWriter)
+        val habitId = current.habitId
+        if (current.goalPending || current.metricStage in setOf("skipped", "delivered")) return
+        val generation = if (page == null) beginPrompt() else page.generation
+        if (current.metricStage == "saved") {
+            val receipts = kotlinx.serialization.json.Json.decodeFromString<StopMetricSubmission>(requireNotNull(current.row.submission))
+            writer.publishStop(current) {
+                publishTimerReview(LinkedMetricPromptState(habitId, current.habit.name, emptyList(), habitUuid = current.habitUuid,
+                    timerStop = current, timerReview = TimerStopReview(emptyList(), false, receipts.entries.map {
+                        "${it.name}  ${it.value} ${it.unit}  ${it.note}"
+                    })), generation, page)
+            }
+        } else showPromptForPolicy(habitId, current.habit.name, false, current.habit.completionPolicy,
+            timerAuthority = current.source, legacyIdentity = current.legacy, initialHabit = current.habit,
+            generation = generation, stop = current, page = page)
+    }
+
+    private fun publishTimerReview(state: LinkedMetricPromptState, generation: Long, page: CompletionPromptRequest?) {
+        synchronized(presentationMonitor) {
+            if (page == null) publishPrepared(state, generation)
+            else if (isCurrentCompletionPrompt(page) && page.routing.current() && _postCheckInState.value == null)
+                publishPrepared(state, promptGeneration.incrementAndGet())
+        }
+    }
+
+    private suspend fun deliverStop(stop: TimerMetricStop) {
+        requireNotNull(timerWriter).deliverMetricStop(stop) { never ->
+            if (never) {
+                check(stop.supportsNeverAsk) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
+                preferencesManager.setNeverAskAgain(stop.ownerSession, stop.habitUuid, true)
+            }
+        }
+    }
+
+    internal suspend fun chooseTimerStop(state: LinkedMetricPromptState, frame: DatabaseEpochValue<LinkedMetricPromptState?>?, sessionUuid: String) {
+        requirePromptFrame(frame)
+        check(state === _postCheckInState.value && state.timerReview?.stops?.any { it.sessionUuid == sessionUuid } == true)
+        showTimerStopEntry(state.habitId, sessionUuid)
+    }
+    internal suspend fun finishSavedTimer(state: LinkedMetricPromptState, frame: DatabaseEpochValue<LinkedMetricPromptState?>?) {
+        requirePromptFrame(frame)
+        check(state === _postCheckInState.value && state.timerStop?.metricStage == "saved" && state.timerReview != null)
+        deliverStop(requireNotNull(state.timerStop))
+        closePrompt(state, frame)
+    }
+    internal suspend fun resolveLegacyTimer(state: LinkedMetricPromptState, frame: DatabaseEpochValue<LinkedMetricPromptState?>?) {
+        requirePromptFrame(frame)
+        check(state === _postCheckInState.value && state.timerReview?.legacy == true)
+        requireNotNull(habitPreferences).clearPendingTimerReminder(requireNotNull(state.preferenceClaim))
+        closePrompt(state, frame)
     }
 
     /** Waits for TimerService persistence; dispatch alone never creates a prompt. */
-    suspend fun showPromptAfterTimerStop(stoppedHabitId: Long?, authority: TimerActionAuthority? = null) =
-        showTimerCompletionPrompt(stoppedHabitId, authority, afterGoal = false)
+    suspend fun showPromptAfterTimerStop(stoppedHabitId: Long?, authority: TimerActionAuthority? = null,
+        page: CompletionPromptRequest? = null) =
+        showTimerCompletionPrompt(stoppedHabitId, authority, afterGoal = false, page = page)
 
     /** Explicit follow-up skips only dialog priority, never the original completion proof. */
     suspend fun showPromptAfterTimerGoal(habitId: Long, authority: TimerActionAuthority) =
         showTimerCompletionPrompt(habitId, authority, afterGoal = true)
 
-    private suspend fun showTimerCompletionPrompt(stoppedHabitId: Long?, authority: TimerActionAuthority?, afterGoal: Boolean) {
+    private suspend fun showTimerCompletionPrompt(stoppedHabitId: Long?, authority: TimerActionAuthority?, afterGoal: Boolean, page: CompletionPromptRequest? = null) {
         stoppedHabitId ?: return
-        val generation = beginPrompt()
         if (authority != null) {
             var confirmed: com.dayforge.data.local.entity.HabitEntity? = null
             requireNotNull(timerWriter).afterCompletion(stoppedHabitId, authority) { view ->
@@ -579,15 +877,20 @@ class LinkedMetricCoordinator private constructor(
             // afterCompletion publishes under the non-reentrant account lock. Metric tickets are
             // captured only after releasing it, then the final prompt publication rechecks ownership.
             confirmed?.let { habit ->
-                showPromptForPolicy(stoppedHabitId, habit.name, false, habit.completionPolicy, authority, generation = generation)
+                routeOptional(page) { invite ->
+                    if (!invite && _postCheckInState.value == null)
+                        showTimerStopEntry(habit.id, requireNotNull(authority.sessionUuid), page)
+                }
             }
             return
         }
-        // The inactive legacy path retains its existing behavior until coordinated v5 activation.
         delay(POST_TIMER_STOP_PROMPT_DELAY_MS)
         val habit = habitRepository.getHabitById(stoppedHabitId) ?: return
         if (habit.targetCycles != null && requireNotNull(timerWriter).legacyGoalReached(stoppedHabitId)) return
-        showPromptForPolicy(stoppedHabitId, habit.name, false, habit.completionPolicy, generation = generation)
+        routeOptional(page) { invite ->
+            if (!invite && _postCheckInState.value == null) showTimerReview(habit, page = page)
+        }
+
     }
 
     suspend fun recordMetricValues(habitId: Long, values: List<MetricValueInput>, expectedEventUuid: String? = null,
@@ -612,7 +915,45 @@ class LinkedMetricCoordinator private constructor(
         frame: DatabaseEpochValue<LinkedMetricPromptState?>?, neverAskAgain: Boolean, continuationOnly: Boolean): Boolean {
         return try {
             requirePromptFrame(frame)
-            if (expectedFactPrompt != null) {
+            val displayed = _postCheckInState.value
+            val stop = displayed?.timerStop
+            if (stop != null) {
+                val state = requireNotNull(displayed)
+                promptWrites.withLock {
+                    requirePromptFrame(frame)
+                    check(state === _postCheckInState.value && state.habitId == habitId && state.timerReview == null &&
+                        ((expectedTimerPrompt != null && state.timerPrompt === expectedTimerPrompt) ||
+                        (expectedPreferenceClaim != null && state.preferenceClaim === expectedPreferenceClaim)))
+                    val writer = requireNotNull(timerWriter)
+                    val current = requireNotNull(writer.metricStop(habitId, stop.sessionUuid))
+                    check(!neverAskAgain || current.supportsNeverAsk) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
+                    val snapshots = requireNotNull(state.timerPrompt?.metrics ?: state.habitPrompt?.metrics)
+                    require(values.isNotEmpty() && values.distinctBy { it.metricId }.size == values.size)
+                    val targets = values.map { input -> requireNotNull(snapshots.single { it.value?.id == input.metricId }.value) }
+                    val drafts = values.map { MetricValueDraft(it.metricId, it.value, it.note) }
+                    if (current.metricStage in setOf("saved", "delivered")) {
+                        val saved = kotlinx.serialization.json.Json.decodeFromString<StopMetricSubmission>(requireNotNull(current.row.submission))
+                        check(saved.entries.map { it.metricUuid } == targets.map { it.uuid } &&
+                            saved.entries.map { it.value to it.note } == values.map { it.value to it.note } &&
+                            saved.neverAskAgain == neverAskAgain) { "TIMER_PROMPT_ALREADY_SUBMITTED" }
+                    } else if (current.source != null) {
+                        val owner = snapshots.first { it.value?.id == targets.first().id }.authority
+                        metricRepository.recordValuesWithReceipt(drafts, System.currentTimeMillis(), authority = requireNotNull(owner),
+                            expectedMetrics = targets, promptHabit = stop.habit, promptTimer = current.source,
+                            timerStop = current, timerNeverAsk = neverAskAgain)
+                    } else {
+                        metricRepository.recordLegacyPromptValues(drafts, System.currentTimeMillis(), requireNotNull(state.preferenceClaim),
+                            requireNotNull(habitPreferences), stop.habit, targets, current, neverAskAgain)
+                    }
+                    state.timerPrompt?.submitted = values.toList()
+                    try {
+                        com.dayforge.domain.service.afterCommittedAction { deliverStop(stop) }
+                    } catch (error: com.dayforge.domain.service.CommittedActionRefreshFailed) {
+                        if (state === _postCheckInState.value) showTimerStopEntry(habitId, stop.sessionUuid)
+                        throw error
+                    }
+                }
+            } else if (expectedFactPrompt != null) {
                 promptWrites.withLock {
                     requirePromptFrame(frame)
                     check(expectedFactPrompt.habit.id == habitId && _postCheckInState.value?.factPrompt === expectedFactPrompt) {
@@ -772,11 +1113,16 @@ class LinkedMetricCoordinator private constructor(
         } catch (error: Exception) {
             if (error is CancellationException) throw error
             Log.e(TAG, "Failed to record linked metrics", error)
-            Toast.makeText(
-                context,
-                com.dayforge.ui.actionFailureMessage(context, error),
-                Toast.LENGTH_LONG
-            ).show()
+            val staleTimer = error is MetricDefinitionChanged && expectedTimerPrompt != null
+            if (staleTimer) synchronized(presentationMonitor) {
+                // Retire only the rejected editor. Its STOP is still pending in Room.
+                if (_postCheckInState.value?.timerPrompt === expectedTimerPrompt) dismissActivePrompt()
+            }
+            withContext(Dispatchers.Main.immediate) {
+                val message = if (staleTimer) context.getString(R.string.timer_metrics_definition_changed)
+                    else com.dayforge.ui.actionFailureMessage(context, error)
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            }
             false
         }
     }
@@ -787,6 +1133,7 @@ class LinkedMetricCoordinator private constructor(
         frame: DatabaseEpochValue<LinkedMetricPromptState?>? = null) {
         promptWrites.withLock {
             requirePromptFrame(frame)
+            check(_postCheckInState.value?.timerStop?.supportsNeverAsk != false) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
             if (expectedFactPrompt != null) {
                 check(expectedFactPrompt.habit.id == habitId && _postCheckInState.value?.factPrompt === expectedFactPrompt)
                 publishFact(expectedFactPrompt) {
@@ -824,6 +1171,26 @@ class LinkedMetricCoordinator private constructor(
         synchronized(presentationMonitor) {
             promptGeneration.incrementAndGet()
             clearPublishedPrompt()
+        }
+    }
+
+    internal suspend fun deferPrompt(expected: LinkedMetricPromptState,
+        frame: DatabaseEpochValue<LinkedMetricPromptState?>?) = promptWrites.withLock {
+        requirePromptFrame(frame)
+        synchronized(presentationMonitor) {
+            requirePromptFrame(frame, requireLease = false)
+            if (_postCheckInState.value === expected) {
+                val item = openedInvitation
+                if (item == null) dismissActivePrompt()
+                else {
+                    promptGeneration.incrementAndGet()
+                    clearMetricSubmission()
+                    _postCheckInState.value = null
+                    _postCheckInFrames.value = null
+                    openedInvitation = null
+                    replaceInvitations(_invitations.value + item)
+                }
+            }
         }
     }
 
@@ -871,6 +1238,13 @@ class LinkedMetricCoordinator private constructor(
         val displayed = _postCheckInState.value
         promptWrites.withLock {
             requirePromptFrame(frame)
+            displayed?.timerStop?.let { stop ->
+                check(displayed.timerReview == null && stop.habitId == habitId && displayed === _postCheckInState.value &&
+                    (expectedTimerPrompt != null && displayed.timerPrompt === expectedTimerPrompt ||
+                        expectedPreferenceClaim != null && displayed.preferenceClaim === expectedPreferenceClaim))
+                requireNotNull(timerWriter).skipMetricStop(stop)
+                return@withLock
+            }
             if (expectedFactPrompt != null) {
                 check(expectedFactPrompt.habit.id == habitId && _postCheckInState.value?.factPrompt === expectedFactPrompt)
                 val completion = expectedFactPrompt.completion

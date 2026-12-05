@@ -3,7 +3,6 @@ package com.dayforge.data.repository
 import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dayforge.data.local.CountCommandStorageInitialization
-import com.dayforge.data.local.CountCommandV20Schema
 import com.dayforge.data.local.entity.CountCommandRecoveryRootEntity
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.LocalSyncAccess
@@ -75,7 +74,7 @@ internal object NextProtocolAdmission {
      * the original empty scan. Unowned and older databases retain that original scan exactly.
      */
     private fun emptyGenesis(sql: SupportSQLiteDatabase, control: CountTrustRecoveryControl?): EmptyGenesis? {
-        if (control == null || sql.version != CountCommandV20Schema.VERSION) return null
+        if (control == null || sql.version !in 20..21) return null
         val fullControl = CountCommandRootAnchor.read(sql)
         require(fullControl.storage == control.storageId && fullControl.generation == control.generation &&
             fullControl.dirty == control.dirty) { "SYNC_CONTROLLED_REBUILD_REQUIRED" }

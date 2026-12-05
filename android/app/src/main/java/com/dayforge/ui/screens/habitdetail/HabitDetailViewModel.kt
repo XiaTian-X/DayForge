@@ -261,6 +261,7 @@ class HabitDetailViewModel internal constructor(
             val frame = actionFrame(rendered) ?: return
             // An old error's retry must not close a later dialog or restart a newer page.
             if (frame !== _uiState.value || !frame.readError) return
+            databaseHost.requestRebuild()
         }
         val id = currentHabitId ?: return
         clearReactivationDialog()

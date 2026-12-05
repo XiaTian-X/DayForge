@@ -18,6 +18,7 @@ import io.mockk.mockk
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.runBlocking
@@ -72,12 +73,33 @@ class CalendarConsumerRefreshTest : NextObjectEditorFixture() {
         producer().write(local()) { db.habitDao().update(requireNotNull(db.habitDao().getHabitById(habit.id)).copy(parentHabitId = goal.id)) }
         creatingHabits().logCompletion(app, habit.id, 6)
     }
-    private suspend fun Models.ready() {
-        withTimeout(5000) {
+    private suspend fun Models.awaitReaders(phase: String, checkReaders: suspend ((String) -> Unit) -> Unit) {
+        var waiting = "Dashboard"
+        try {
+            withTimeout(5_000) { checkReaders { waiting = it } }
+        } catch (timeout: TimeoutCancellationException) {
+            val home = dashboard.habitsWithStats.value
+            val children = nested.topLevelHabitsWithChildren.value.flatMap { it.children }
+            val state = detail.uiState.value
+            throw AssertionError("$phase timed out waiting for $waiting. " +
+                "Dashboard initialized=${dashboard.isInitialized.value}, error=${dashboard.readError.value}, " +
+                "rows=${home.size}, quantity=${home.singleOrNull { it.habit.id == habit.id }?.actualTodayCount}; " +
+                "goals initialized=${nested.isInitialized.value}, error=${nested.readError.value}, " +
+                "children=${children.size}, quantity=${children.singleOrNull { it.habit.id == habit.id }?.actualTodayCount}; " +
+                "profile initialized=${profile.isInitialized.value}, error=${profile.readError.value}, progress=${profile.todayProgress.value}; " +
+                "detail loading=${state.isLoading}, error=${state.readError}, reason=${state.errorMessage}, " +
+                "quantity=${state.countHistory?.todayQuantity}", timeout)
+        }
+    }
+    private suspend fun Models.ready(phase: String = "Initial calendar read") {
+        awaitReaders(phase) { waiting ->
             dashboard.habitsWithStats.first { rows -> rows.any { it.habit.id == habit.id && it.actualTodayCount == 6L } }
+            waiting("Goals")
             nested.topLevelHabitsWithChildren.first { rows -> rows.flatMap { it.children }.any { it.habit.id == habit.id && it.actualTodayCount == 6L } }
             // The fixture also contains an unstarted timer; both eligible habits remain visible.
+            waiting("Profile")
             profile.todayProgress.first { it == (0 to 2) }
+            waiting("Habit detail")
             detail.uiState.first { !it.isLoading && it.countHistory?.todayQuantity == 6L }
             assertFalse(dashboard.readError.value); assertFalse(nested.readError.value); assertFalse(profile.readError.value)
             assertFalse(detail.uiState.value.readError)
@@ -91,10 +113,15 @@ class CalendarConsumerRefreshTest : NextObjectEditorFixture() {
             assertFalse(main.completedToday); assertFalse(child.completedToday) // participation does not qualify six of ten
         }
     }
-    private suspend fun Models.failed() = withTimeout(5000) {
-        dashboard.readError.first { it }; nested.readError.first { it }; profile.readError.first { it }
+    private suspend fun Models.failed() = awaitReaders("Invalid day rule") { waiting ->
+        dashboard.readError.first { it }
+        waiting("Goals error"); nested.readError.first { it }
+        waiting("Profile error"); profile.readError.first { it }
+        waiting("Habit detail error")
         detail.uiState.first { it.readError }
-        dashboard.habitsWithStats.first { it.isEmpty() }; nested.topLevelHabitsWithChildren.first { it.isEmpty() }
+        waiting("Dashboard invalidation"); dashboard.habitsWithStats.first { it.isEmpty() }
+        waiting("Goal invalidation"); nested.topLevelHabitsWithChildren.first { it.isEmpty() }
+        waiting("Profile invalidation")
         profile.todayProgress.first { it == (0 to 0) }
         assertNull(detail.uiState.value.habit); assertNull(detail.uiState.value.writeAuthority)
     }
@@ -114,14 +141,14 @@ class CalendarConsumerRefreshTest : NextObjectEditorFixture() {
         withContext(Dispatchers.Main) {
             models.dashboard.retryRead(); models.nested.retryRead(); models.profile.retryRead(); models.detail.retryRead()
         }
-        models.ready()
+        models.ready("Explicit retry")
         assertEquals(facts, db.completionDao().getByHabitOnce(habit.id)); assertEquals(queue, db.syncOutboxDao().getAll())
     }
 
     @Test fun sameDateZoneAndMidnightSignalsRereadAllConsumersWithoutDatabaseNotifications() = runBlocking<Unit> {
         setupCount()
         var now = ZonedDateTime.of(2026, 10, 8, 12, 0, 0, 0, ZoneId.of("UTC"))
-        val calendar = DeviceCalendar { now }; val prefs = PreferencesManager(dataStore, calendar)
+        val calendar = DeviceCalendar { now }; val prefs = PreferencesManager(dataStore, calendar, tokens)
         val models = models(prefs); models.ready()
         val day = db.countDayDao().forHabit(habit.id).single(); val facts = db.completionDao().getByHabitOnce(habit.id)
         val queue = db.syncOutboxDao().getAll()
@@ -131,7 +158,7 @@ class CalendarConsumerRefreshTest : NextObjectEditorFixture() {
         models.failed()
         peerRule(10)
         now = now.toLocalDate().plusDays(1).atStartOfDay(now.zone); calendar.refresh()
-        models.ready()
+        models.ready("Midnight refresh")
         assertEquals(day, db.countDayDao().forHabit(habit.id).single())
         assertEquals(facts, db.completionDao().getByHabitOnce(habit.id)); assertEquals(queue, db.syncOutboxDao().getAll())
     }

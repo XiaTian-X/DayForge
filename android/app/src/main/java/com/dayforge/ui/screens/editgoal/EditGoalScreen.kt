@@ -88,6 +88,7 @@ fun EditGoalScreen(
                     }
                 },
                 actions = {
+                    com.dayforge.ui.companion.QuietCompanion()
                     IconButton(enabled = !uiState.sourceExpired && uiState.goalId != null && !uiState.isDeleting && !uiState.isSaving, onClick = { viewModel.toggleDeleteDialog(uiState) }) {
                         Icon(
                             Icons.Default.Delete,

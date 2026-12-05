@@ -216,10 +216,26 @@ class CiCapacityTest(unittest.TestCase):
         self.assertEqual((TARGETED_TIMEOUT_SECONDS, TARGETED_MAX_TIMEOUT_SECONDS, TARGETED_TIMEOUT_SECONDS),
                          tuple(map(int, targeted.groups())))
         self.assertEqual(1, gradle.count('gradleProperty("dayforge.targetedTimeoutSeconds")'))
+        # The explicitly authorized companion path must match its complete bounded contract.
+        companion_scope = '''"companion-full" -> {
+            val prefix = "android.testInstrumentationRunnerArguments."
+            require(calibrationMode.get() == "none" && !deviceTestCoverageCalibration.get())
+            require(providers.gradleProperty(prefix + "notClass").orNull == "com.dayforge.widget.RealWidgetRefreshLifecycleTest")
+            require(providers.gradleProperty(prefix + "numShards").orNull == "3")
+            require(providers.gradleProperty(prefix + "log").orNull == "false")
+            require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
+            when (providers.gradleProperty(prefix + "shardIndex").orNull) {
+                "0" -> 51300L
+                "1" -> 57000L
+                "2" -> 47100L
+                else -> error("Companion full verification requires a fixed shard index from 0 to 2")
+            }
+        }'''
         capacity = re.search(
             r'val physicalDeviceTestTimeoutSeconds = providers\.gradleProperty\("dayforge.deviceTestScope"\)'
             r'\.map \{ scope ->\s*when \(scope\) \{\s*"full" -> (\d+)L\s*'
-            r'"targeted" -> targetedDeviceTestTimeoutSeconds\.get\(\)\s*else -> error\("Unknown DayForge device test scope"\)\s*'
+            r'"targeted" -> targetedDeviceTestTimeoutSeconds\.get\(\)\s*'
+            + re.escape(companion_scope) + r'\s*else -> error\("Unknown DayForge device test scope"\)\s*'
             r'\}\s*\}\.orElse\((\d+)L\)', gradle,
         )
         self.assertIsNotNone(capacity, "missing explicit full/targeted native capacities")
@@ -261,6 +277,9 @@ class CiCapacityTest(unittest.TestCase):
             ),
             gradle.replace("timeout.set(physicalDeviceTestTimeoutSeconds.map { Duration.ofSeconds(it) })", ""),
             gradle.replace('= "150000"', '= "180000"'),
+            gradle.replace('"companion-full" ->', '"all-runs" ->'),
+            gradle.replace("51300L", "90000L"),
+            gradle.replace('== "150000"', '== "300000"'),
             gradle + "\ntimeout.set(Duration.ofSeconds(900))\n",
         ):
             with self.subTest(broken=broken[-240:]), self.assertRaises(AssertionError):

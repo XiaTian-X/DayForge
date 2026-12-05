@@ -13,12 +13,13 @@ import kotlinx.coroutines.CompletableDeferred
 /** Observation only, below the unchanged production controlled factory. No SQL is added,
  * no transaction is paused and no trace is an authority/receipt. Terminal original readers
  * independently bind each recorded native phase to the one synthetic parent/child group. */
-internal class CountJourneyNativeTrace : SupportSQLiteOpenHelper.Factory {
+internal class CountJourneyNativeTrace(private val observeCountPair: Boolean = false) : SupportSQLiteOpenHelper.Factory {
     enum class Kind { T0, COUNT_T1, METRIC_T1, T2, ACK }
     data class End(val sequence: Long, val nativeIdentity: Int, val kind: Kind, val beginAt: Long, val acquiredAt: Long,
         val endAt: Long, val facts: Int, val metrics: Int, val outcomes: Int, val statusUpdates: Int,
-        val acceptances: Int, val acceptedRequests: List<String>)
+        val acceptances: Int, val acceptedRequests: List<String>, val outcomeCommandId: String?)
     private class Tx(val sequence: Long, val native: SupportSQLiteDatabase, val beginAt: Long) {
+        var outcomeCommandId: String? = null
         var acquiredAt = 0L
         val successful = arrayListOf(false)
         var rolledBackChild = false
@@ -37,7 +38,7 @@ internal class CountJourneyNativeTrace : SupportSQLiteOpenHelper.Factory {
     private fun completeOnce(signal: CompletableDeferred<End>, end: End, failure: String) {
         if (!signal.complete(end)) observationFailures.addIfAbsent(failure)
     }
-    private fun executed(sql: String, acceptedRequest: String? = null) {
+    private fun executed(sql: String, acceptedRequest: String? = null, firstArgument: Any? = null) {
         if (!armed) return
         val tx = current.get() ?: return
         val text = sql.trim().lowercase(java.util.Locale.ROOT).replace("`", "").replace("\"", "")
@@ -46,7 +47,12 @@ internal class CountJourneyNativeTrace : SupportSQLiteOpenHelper.Factory {
             "count_command_intents" -> tx.intents++
             "completions" -> tx.facts++
             "metric_logs" -> tx.metrics++
-            "count_command_results" -> tx.outcomes++
+            "count_command_results" -> {
+                tx.outcomes++
+                // CountCommandNativeRows inserts OUTCOME with commandId as its first bound column.
+                if (observeCountPair && text.substringAfter('(').substringBefore(',').trim() == "commandid")
+                    tx.outcomeCommandId = firstArgument as? String
+            }
             "next_acceptances" -> {
                 tx.acceptances++
                 if (acceptedRequest == null) observationFailures.addIfAbsent("missing_acceptance_request")
@@ -84,7 +90,7 @@ internal class CountJourneyNativeTrace : SupportSQLiteOpenHelper.Factory {
                     override fun beginTransactionWithListenerReadOnly(transactionListener: SQLiteTransactionListener) = begin { raw.beginTransactionWithListenerReadOnly(transactionListener) }
                     override fun execSQL(sql: String) { raw.execSQL(sql); executed(sql) }
                     override fun execSQL(sql: String, bindArgs: Array<out Any?>) {
-                        raw.execSQL(sql, bindArgs); executed(sql, bindArgs.getOrNull(1) as? String)
+                        raw.execSQL(sql, bindArgs); executed(sql, bindArgs.getOrNull(1) as? String, bindArgs.firstOrNull())
                     }
                     override fun compileStatement(sql: String): SupportSQLiteStatement {
                         val statement = raw.compileStatement(sql)
@@ -122,12 +128,14 @@ internal class CountJourneyNativeTrace : SupportSQLiteOpenHelper.Factory {
                                 }
                                 if (kind != null) {
                                     val end = End(tx.sequence, System.identityHashCode(raw), kind, tx.beginAt, tx.acquiredAt, SystemClock.elapsedRealtimeNanos(),
-                                        tx.facts, tx.metrics, tx.outcomes, tx.statuses, tx.acceptances, tx.acceptedRequests.toList())
+                                        tx.facts, tx.metrics, tx.outcomes, tx.statuses, tx.acceptances, tx.acceptedRequests.toList(), tx.outcomeCommandId)
                                     if (ends.size < 128) ends.add(end) else observationFailures.addIfAbsent("trace_capacity")
                                     when (kind) {
-                                        Kind.COUNT_T1 -> completeOnce(countCommitted, end, "second_count_t1")
+                                        Kind.COUNT_T1 -> if (observeCountPair) {
+                                            if (end.outcomeCommandId == null) observationFailures.addIfAbsent("missing_count_command")
+                                        } else completeOnce(countCommitted, end, "second_count_t1")
                                         Kind.METRIC_T1 -> completeOnce(metricsCommitted, end, "second_metric_t1")
-                                        Kind.T2 -> completeOnce(delivered, end, "second_delivery_t2")
+                                        Kind.T2 -> if (!observeCountPair) completeOnce(delivered, end, "second_delivery_t2") else Unit
                                         else -> Unit
                                     }
                                 }

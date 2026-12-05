@@ -13,6 +13,20 @@ import org.junit.runner.RunWith
 class FormattedStringResourceTest {
 
     @Test
+    fun aReadFailureDoesNotClaimThatAnEarlierWriteWasRolledBack() {
+        val english = localizedContext("en")
+        val chinese = localizedContext("zh-CN")
+        assertEquals("Could not load your data. Reload and check your records before trying the action again.",
+            english.getString(R.string.data_read_failed))
+        assertEquals("暂时无法读取数据。请重新读取，核对记录后再操作。",
+            chinese.getString(R.string.data_read_failed))
+        assertEquals("You can also go back and reopen the details to check your records.",
+            english.getString(R.string.detail_read_reopen))
+        assertEquals("也可以返回上一页，重新打开详情核对记录。",
+            chinese.getString(R.string.detail_read_reopen))
+    }
+
+    @Test
     fun englishFormatArgumentsPreserveTheirMeaning() {
         val context = localizedContext("en")
 

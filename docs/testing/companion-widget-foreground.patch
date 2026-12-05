@@ -1,0 +1,239 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/data/repository/LegacyWidgetCallbackMigrationTest.kt b/android/app/src/androidTest/java/com/dayforge/data/repository/LegacyWidgetCallbackMigrationTest.kt
+--- a/android/app/src/androidTest/java/com/dayforge/data/repository/LegacyWidgetCallbackMigrationTest.kt
++++ b/android/app/src/androidTest/java/com/dayforge/data/repository/LegacyWidgetCallbackMigrationTest.kt
+@@ -1,6 +1,20 @@
+ package com.dayforge.data.repository
+
++import android.app.ActivityManager
++import android.app.NotificationManager
++import android.app.UiAutomation
++import android.content.Intent
++import android.os.Build
++import android.os.Process
++import android.os.SystemClock
++import android.util.Log
+ import android.view.accessibility.AccessibilityEvent
++import android.view.accessibility.AccessibilityManager
++import android.widget.Toast
++import androidx.activity.ComponentActivity
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.lifecycleScope
++import androidx.test.core.app.ActivityScenario
+ import androidx.glance.action.ActionParameters
+ import androidx.glance.action.actionParametersOf
+ import androidx.glance.appwidget.GlanceAppWidgetManager
+@@ -9,7 +23,14 @@
+ import androidx.test.platform.app.InstrumentationRegistry
+ import com.dayforge.data.local.LocalReplicaIdentity
+ import com.dayforge.widget.checkin.CheckInActionCallback
++import java.util.UUID
++import java.util.concurrent.TimeoutException
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withTimeout
++import kotlinx.coroutines.withTimeoutOrNull
+ import org.junit.Assert.*
+ import org.junit.Test
+ import org.junit.runner.RunWith
+@@ -35,27 +56,189 @@
+             if (countdown) "decrement" else "increment")
+     }
+     private suspend fun image() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
++    private val target = "com.dayforge.testbed"
++    private val notification = AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED
++    private fun mark(detail: String) {
++        Log.i("LegacyWidgetToast", "pid=${Process.myPid()} uptime=${SystemClock.uptimeMillis()} $detail")
++    }
++
++    private suspend fun foreground(screen: ActivityScenario<ComponentActivity>) {
++        withTimeout(5_000) {
++            var ready = false
++            while (!ready) {
++                screen.onActivity { owner ->
++                    check(owner.packageName == target && owner.applicationInfo.uid == Process.myUid())
++                    val process = ActivityManager.RunningAppProcessInfo()
++                    ActivityManager.getMyMemoryState(process)
++                    ready = !owner.isFinishing && !owner.isDestroyed &&
++                        owner.lifecycle.currentState == Lifecycle.State.RESUMED &&
++                        owner.window.decorView.hasWindowFocus() &&
++                        process.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
++                }
++                if (!ready) delay(25)
++            }
++        }
++    }
++
++    // Limit delivery at the instrumentation service before enabling any wait. Never
++    // inspect or stringify unexpected content, even in the platform timeout diagnostic.
++    private fun requireOwnEvents(ui: UiAutomation) {
++        val info = requireNotNull(ui.serviceInfo)
++        check(info.packageNames?.toList() == listOf(target) && info.eventTypes == notification)
++    }
++
++    private fun awaitToast(ui: UiAutomation, expected: String, after: Long, dispatch: () -> Unit): Long {
++        requireOwnEvents(ui)
++        var started = Long.MAX_VALUE
++        // Android 15 calls command.run() before its event-queue finally. Preserve any
++        // exception until that finally has reset collection, even on a failed dispatch.
++        var dispatchFailure: Throwable? = null
++        val event = try {
++            ui.executeAndWaitForEvent({
++                started = SystemClock.uptimeMillis()
++                try { dispatch() } catch (error: Throwable) { dispatchFailure = error }
++            }, {
++                check(it.packageName?.toString() == target) { "Unexpected event outside target subscription" }
++                it.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
++                    it.eventTime >= started && it.eventTime > after &&
++                    it.text.any { part -> part.toString() == expected }
++            }, 5_000)
++        } catch (waitFailure: Throwable) {
++            val error = dispatchFailure ?: throw waitFailure
++            if (error !== waitFailure) error.addSuppressed(waitFailure)
++            throw error
++        }
++        return try {
++            dispatchFailure?.let { throw it }
++            check(event.packageName?.toString() == target)
++            assertEquals(AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED, event.eventType)
++            assertTrue(event.text.any { it.toString() == expected })
++            event.eventTime
++        } finally { releaseEvent(event) }
++    }
++
++    // A fresh, differently worded real toast orders this case after an earlier replay.
++    // It can never satisfy the production predicate. On API 30+ also wait for it to hide
++    // before starting the independent, unchanged 5 s production event wait.
++    private suspend fun separatePriorDispatch(ui: UiAutomation, expected: String): Long {
++        val marker = "DayForge ${UUID.randomUUID()}"
++        check(marker != expected)
++        val hidden = CompletableDeferred<Unit>()
++        val at = awaitToast(ui, marker, -1L) {
++            InstrumentationRegistry.getInstrumentation().runOnMainSync {
++                val toast = Toast.makeText(app, marker, Toast.LENGTH_SHORT)
++                if (Build.VERSION.SDK_INT >= 30) toast.addCallback(object : Toast.Callback() {
++                    override fun onToastHidden() { hidden.complete(Unit) }
++                })
++                toast.show()
++            }
++        }
++        mark("control_event_ms=$at")
++        if (Build.VERSION.SDK_INT >= 30) {
++            if (withTimeoutOrNull(5_000) { hidden.await() } == null)
++                throw TimeoutException("Separate foreground control did not hide within 5000 ms")
++            mark("control_hidden=true")
++        }
++        return at
++    }
++
+     private suspend fun runCase(countdown: Boolean) {
++        check(app.packageName == target && app.applicationInfo.uid == Process.myUid())
+         val input = oldInput(countdown)
+         val before = image(); val requested = widgetRefresh.requestCount
+         val parameters = actionParametersOf(ActionParameters.Key<Long>("habitId") to habit.id,
+             ActionParameters.Key<String>("action") to requireNotNull(input.action), CheckInActionCallback.LEGACY_PROOF to input.encode())
+         val expected = app.getString(com.dayforge.R.string.widget_count_action_refresh_required)
+-        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
++        check(input == LegacyWidgetFactClaim.decode(requireNotNull(parameters[CheckInActionCallback.LEGACY_PROOF])))
++        assertEquals(habit.id, requireNotNull(parameters[ActionParameters.Key<Long>("habitId")]))
++        assertEquals(input.action, parameters[ActionParameters.Key<String>("action")])
++        mark("countdown=$countdown proof_round_trip=true")
+         // Public library factory creates the Glance locator; no restricted AppWidgetId
+         // constructor and no claim that a physical launcher widget is installed here.
+         val glanceId = requireNotNull(GlanceAppWidgetManager(app).getGlanceIdBy(android.content.Intent()
+             .putExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 73)))
+-        val event = automation.executeAndWaitForEvent({ runBlocking {
++        val ui = InstrumentationRegistry.getInstrumentation().uiAutomation
++        val original = requireNotNull(ui.serviceInfo)
++        val names = original.packageNames?.clone()
++        val types = original.eventTypes
++        var screen: ActivityScenario<ComponentActivity>? = null
++        var ownerJob: Job? = null
++        var primary: Throwable? = null
++        var controlFailure: TimeoutException? = null
++        fun retain(error: Throwable) {
++            val prior = primary
++            if (prior == null) primary = error else if (prior !== error) prior.addSuppressed(error)
++        }
++        try {
++            ui.serviceInfo = requireNotNull(ui.serviceInfo).apply {
++                packageNames = arrayOf(target)
++                eventTypes = notification
++            }
++            requireOwnEvents(ui)
++            val intent = Intent(app, ComponentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            check(intent.component?.packageName == target)
++            val owner = ActivityScenario.launch<ComponentActivity>(intent)
++            screen = owner
++            owner.onActivity { ownerJob = requireNotNull(it.lifecycleScope.coroutineContext[Job]) }
++            foreground(owner)
++            val notifications = requireNotNull(app.getSystemService(NotificationManager::class.java)).areNotificationsEnabled()
++            val accessibility = requireNotNull(app.getSystemService(AccessibilityManager::class.java)).isEnabled
++            mark("foreground=true notifications=$notifications accessibility=$accessibility")
++            val after = try { separatePriorDispatch(ui, expected) } catch (error: TimeoutException) {
++                // The missing control makes a positive result ambiguous. Still exercise the
++                // original callback, keeping its own timeout as the primary failure if both fail.
++                controlFailure = error
++                mark("control_timeout=true")
++                -1L
++            }
++            foreground(owner)
++            var returned = false
++            try {
++                val at = awaitToast(ui, expected, after) {
++                    mark("dispatch=1 foreground=true")
++                    runBlocking { CheckInActionCallback().onAction(app, glanceId, parameters) }
++                    returned = true
++                }
++                mark("first_event_ms=$at isolated=${controlFailure == null}")
++            } catch (error: TimeoutException) {
++                if (!returned) throw error
++                retain(error)
++                mark("first_event_timeout=true callback_returned=true")
++            }
++            assertEquals(before, image()); assertEquals(requested + 1, widgetRefresh.requestCount)
++            mark("dispatch=1 full_image_equal=true refresh_delta=1")
++            // The exact old params remain reusable, but a second dispatch cannot mint a new ID.
++            foreground(owner)
++            requireOwnEvents(ui)
++            mark("dispatch=2 foreground=true")
+             CheckInActionCallback().onAction(app, glanceId, parameters)
+-        } }, { it.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && it.text.any { part -> part.toString() == expected } }, 5_000)
+-        try { assertTrue(event.text.any { it.toString() == expected }) } finally { releaseEvent(event) }
+-        assertEquals(before, image()); assertEquals(requested + 1, widgetRefresh.requestCount)
+-        // The exact old params remain reusable, but a second dispatch cannot mint a new ID.
+-        CheckInActionCallback().onAction(app, glanceId, parameters)
+-        assertEquals(before, image()); assertEquals(requested + 2, widgetRefresh.requestCount)
+-        assertTrue(db.completionDao().getAllCompletionsOnce().isEmpty())
+-        assertEquals(0, db.syncOutboxDao().getAll().count { it.recordType == "completion" })
++            assertEquals(before, image()); assertEquals(requested + 2, widgetRefresh.requestCount)
++            assertTrue(db.completionDao().getAllCompletionsOnce().isEmpty())
++            assertEquals(0, db.syncOutboxDao().getAll().count { it.recordType == "completion" })
++            mark("dispatch=2 full_image_equal=true refresh_delta=2 completions=0 completion_outbox=0")
++        } catch (failure: Throwable) {
++            retain(failure)
++        } finally {
++            controlFailure?.let(::retain)
++            try { screen?.close() } catch (failure: Throwable) { retain(failure) }
++            try {
++                ownerJob?.let { withTimeout(5_000) { it.join() } }
++                screen?.let {
++                    check(it.state == Lifecycle.State.DESTROYED && ownerJob?.isCompleted == true)
++                    mark("host_closed=true")
++                }
++            } catch (failure: Throwable) { retain(failure) }
++            try {
++                ui.serviceInfo = requireNotNull(ui.serviceInfo).apply {
++                    packageNames = names
++                    eventTypes = types
++                }
++                val restored = requireNotNull(ui.serviceInfo)
++                check(restored.packageNames?.toList() == names?.toList() && restored.eventTypes == types)
++                mark("subscription_restored=true")
++            } catch (failure: Throwable) { retain(failure) }
++        }
++        primary?.let { throw it }
+     }
+     @Suppress("DEPRECATION") // API26-32 event pooling; SDK33+ retains this compatibility method.
+     private fun releaseEvent(event: AccessibilityEvent) { event.recycle() }

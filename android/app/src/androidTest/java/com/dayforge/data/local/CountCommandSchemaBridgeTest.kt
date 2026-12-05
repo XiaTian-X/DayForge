@@ -23,7 +23,7 @@ class CountCommandSchemaBridgeTest : CountCommandMigrationFixture() {
         val before = source { old = oldCountRoot(it, access, dirty, validator) }
         val current = openCurrent(); val sql = current.openHelper.writableDatabase
         val migrated = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(migrated)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(migrated)).contents)
         CountCommandStore(current, tokens, sessions).bindEmptyNamespace()
         val changed = requireNotNull(CountTrustSeal.read(sql)); val original = requireNotNull(old)
         assertEquals(original.root, changed.root); assertEquals(original.binding, changed.binding)
