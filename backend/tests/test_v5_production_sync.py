@@ -9,7 +9,6 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import OperationalError
 
 from src.main import app
 from src.auth.models import User
@@ -23,7 +22,6 @@ from src.v2.next_sync_contract import (
     NextSyncPushResponse,
 )
 from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
-from src.storage.database_adapter import is_sqlite_busy
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
 from tests.test_next_structural_sync import goal, metric, node, operation
 from tests.test_one_time_mutations import operation as task_operation
@@ -213,11 +211,10 @@ async def test_identity_discovery_does_not_authorize_request_after_epoch_changes
     assert current.json()["sync_epoch"] != headers[EPOCH_HEADER]
     before = await database_state(engine)
     response = await call_path(client, path, headers, device)
-    if headers["Authorization"].startswith("Bearer "):
-        assert response.status_code == 401
-        assert await database_state(engine) == before
-        authenticated = await relogin_runtime_headers(client, headers)
-        response = await call_path(client, path, authenticated, device)
+    assert response.status_code == 401
+    assert await database_state(engine) == before
+    authenticated = await relogin_runtime_headers(client, headers)
+    response = await call_path(client, path, authenticated, device)
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "SYNC_EPOCH_MISMATCH"
     assert await database_state(engine) == before
@@ -542,25 +539,22 @@ async def test_start_policy_rejection_is_durable_without_timer_or_fact(
     replay = await client.post(PATHS[4], headers=headers, json=body)
     assert replay.status_code == 200 and replay.json()["results"][0] == result
     replayed_state = await database_state(engine)
-    # Authenticated admission legitimately updates visit metadata, not command/business history.
+    # Replay may update the device visit time. Token usage must remain unchanged.
+    assert replayed_state.keys() == state.keys()
     for table in state:
-        visit_column = {
-            "client_devices": "last_seen_at",
-            "api_tokens": "last_used_at",
-        }.get(table)
-        if visit_column is None:
+        if table != "client_devices":
             assert replayed_state[table] == state[table]
-        else:
-            assert len(replayed_state[table]) == len(state[table])
-            for before, after in zip(state[table], replayed_state[table], strict=True):
-                original, current = dict(before._mapping), dict(after._mapping)
-                assert current[visit_column] == original[visit_column] or (
-                    current[visit_column] is not None
-                    and original[visit_column] is not None
-                    and current[visit_column] >= original[visit_column]
-                )
-                del original[visit_column], current[visit_column]
-                assert current == original
+            continue
+        for before, after in zip(state[table], replayed_state[table], strict=True):
+            original, current = dict(before._mapping), dict(after._mapping)
+            previous_visit = original.pop("last_seen_at")
+            latest_visit = current.pop("last_seen_at")
+            assert latest_visit == previous_visit or (
+                latest_visit is not None
+                and previous_visit is not None
+                and latest_visit >= previous_visit
+            )
+            assert current == original
     async with engine.connect() as connection:
         for table in (
             "timer_sessions",
@@ -1001,13 +995,12 @@ async def test_actual_epoch_transition_does_not_relabel_or_reexecute_receipt(
     old = await client.post(
         PATHS[1], headers=headers, json=dict(device_id=device, operations=[queued])
     )
-    if headers["Authorization"].startswith("Bearer "):
-        assert old.status_code == 401
-        assert await database_state(engine) == before
-        headers = await relogin_runtime_headers(client, headers)
-        old = await client.post(
-            PATHS[1], headers=headers, json=dict(device_id=device, operations=[queued])
-        )
+    assert old.status_code == 401
+    assert await database_state(engine) == before
+    headers = await relogin_runtime_headers(client, headers)
+    old = await client.post(
+        PATHS[1], headers=headers, json=dict(device_id=device, operations=[queued])
+    )
     assert (
         old.status_code == 409 and old.json()["detail"]["code"] == "SYNC_EPOCH_MISMATCH"
     )
@@ -1077,55 +1070,35 @@ async def test_epoch_writer_after_admission_cannot_acknowledge_a_stale_snapshot(
     client, engine, headers, device = production_v5
     real_gate = admission.require_next_replica
     new_epoch = str(uuid4())
-    outcome: list[str] = []
     committed_state = None
 
     async def concurrent_epoch(*args, **kwargs):
         nonlocal committed_state
         captured = await real_gate(*args, **kwargs)
-        if not outcome:
-            try:
-                # An actual independent connection, not an injected COMMIT error.
-                # JWT starts read-only; API-token usage already holds a write lock.
-                async with engine.begin() as writer:
-                    await writer.execute(
-                        text("UPDATE server_instances SET sync_epoch=:epoch"),
-                        {"epoch": new_epoch},
-                    )
-            except OperationalError as error:
-                assert is_sqlite_busy(error)
-                outcome.append("writer-blocked")
-            else:
-                outcome.append("writer-committed")
-                committed_state = await database_state(engine)
+        if committed_state is None:
+            # Access JWT admission is read-only, so an independent writer can commit.
+            async with engine.begin() as writer:
+                await writer.execute(
+                    text("UPDATE server_instances SET sync_epoch=:epoch"),
+                    {"epoch": new_epoch},
+                )
+            committed_state = await database_state(engine)
         return captured
 
     monkeypatch.setattr(admission, "require_next_replica", concurrent_epoch)
     response = await call_path(client, path, headers, device)
-    if headers["Authorization"].startswith("Bearer "):
-        assert outcome == ["writer-committed"]
-        assert (
-            response.status_code == 503
-            and response.json()["detail"]["code"] == "DATABASE_BUSY"
-        )
-        assert await database_state(engine) == committed_state
-    else:
-        assert outcome == ["writer-blocked"]
-        # The protected snapshot is still current, so the admitted request may
-        # finish. Only after its COMMIT may the external writer rotate the epoch.
-        assert response.status_code == 200, response.text
-        async with engine.begin() as writer:
-            await writer.execute(
-                text("UPDATE server_instances SET sync_epoch=:epoch"),
-                {"epoch": new_epoch},
-            )
+    assert committed_state is not None
+    assert (
+        response.status_code == 503
+        and response.json()["detail"]["code"] == "DATABASE_BUSY"
+    )
+    assert await database_state(engine) == committed_state
     before = await database_state(engine)
     stale = await call_path(client, path, headers, device)
-    if headers["Authorization"].startswith("Bearer "):
-        assert stale.status_code == 401
-        assert await database_state(engine) == before
-        authenticated = await relogin_runtime_headers(client, headers)
-        stale = await call_path(client, path, authenticated, device)
+    assert stale.status_code == 401
+    assert await database_state(engine) == before
+    authenticated = await relogin_runtime_headers(client, headers)
+    stale = await call_path(client, path, authenticated, device)
     assert (
         stale.status_code == 409
         and stale.json()["detail"]["code"] == "SYNC_EPOCH_MISMATCH"

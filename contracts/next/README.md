@@ -1,19 +1,20 @@
-# Forward contracts — not active protocol v4
+# Protocol 5 contracts
 
-These synthetic vectors freeze incremental parts of #181 and #196. They are not requests
-that the current server accepts or an installable pack. Catalog hashes describe fictional
-blobs; SVG/PNG vectors instead contain actual image bytes for validation. Installation
-must independently validate all bytes. All identities are synthetic; no real
-account/device identifiers or credentials are here.
+These files describe the guarded protocol 5 operations and shared domain examples.
+The default instance protocol remains 4. Check the deployed instance identity before
+selecting a protocol. The HTTP prefixes `/api/v1` and `/api/v2` identify API groups.
+See the [access and upgrade contract](../../docs/API_SECURITY.md).
+
+All identities and catalog hashes here are synthetic. Validate actual image bytes
+independently at installation.
 
 - `one-time-transitions.json`: state/intent/result or exact domain error. The
   reducer deliberately does not implement authentication, storage or operation replay.
 - `challenge-rounds.json`: D-018 canonical initial identities, exact round/plan
   preconditions, immutable creation records, monotonic one-step delivery and complete
   causal-history recovery. Consumed by `test_challenge_round_contract.py` and physical
-  `ChallengeRoundContractTest`. These are domain values, not mounted sync operations:
-  authentication, durable CAS, original-ID replay, migrations and fact/session binding
-  must be wired together before the old restart entry is replaced.
+  `ChallengeRoundContractTest`. The vectors cover domain rules. The mounted
+  rounds routes separately enforce authentication, compare-and-set, replay and storage.
 - `icon-pack.json`: valid immutable catalog metadata with both color modes and a dark variant.
 - `icon-references.json`: role/pinned references, purpose restrictions and unresolved assets.
 - `invalid.json`: a base vector plus a typed path replacement; each must be rejected.
@@ -27,7 +28,7 @@ account/device identifiers or credentials are here.
 - `one-time-sync.json`: request/event binding, immutable state-after proofs, monotonic
   projection merge, complete-history recovery and pending causal-chain views. A lost
   reply requires original-ID replay, not an inferred rejection or a rewritten intent.
-- `api.json`: future sync envelopes, explicit item policy/appearance, complete bootstrap
+- `api.json`: protocol 5 sync envelopes, explicit item policy/appearance, complete bootstrap
   checkpoints, separate rejection context and authenticated asset transport values.
   Wrong server/device/epoch/content acknowledgements are rejected by binding helpers;
   helpers are not authorization or durable storage.
@@ -39,7 +40,7 @@ account/device identifiers or credentials are here.
   `test_png_shared.py` and physical-device `PngInspectorTest` use the same bytes, including
   all filters, seven Adam7 passes, 16-bit and transparent images, ICC and malformed inputs.
   These checks perform actual pixel decoding but do not install or transport assets.
-- `openapi.json`: reproducible **planned**, not mounted, v5 delta API. Generate with
+- `openapi.json`: guarded protocol 5 operations on mounted routes. Generate with
   `cd backend && uv run --frozen python scripts/export_next_openapi.py`; `--check` is
   included in the backend suite. Unchanged live endpoints remain in `../openapi.json`.
 
@@ -50,7 +51,4 @@ Do not copy vectors into either module or generate their
 expected results from the implementation. New vectors must be consumed by both.
 
 See [the target contract and activation gates](../../docs/APPEARANCE_CONTRACT.md).
-The one-time portion of future event snapshots is executable; current v4 HTTP does
-not accept the new intent. Protocol/API activation, persistence and authenticated
-asset transport still have separate implementation and release gates.
-Existing `sync-v2/` remains the live v4 contract.
+Protocol 4 clients continue to use the [v4 examples](../sync-v2/).

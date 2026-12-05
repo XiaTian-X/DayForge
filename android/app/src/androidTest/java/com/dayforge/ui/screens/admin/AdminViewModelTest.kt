@@ -5,8 +5,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.AdminApi
+import com.dayforge.data.api.GrantFixture
 import com.dayforge.data.api.dto.AdminUserResponse
-import com.dayforge.data.api.dto.ApiTokenListResponse
 import io.mockk.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
@@ -49,8 +49,7 @@ class AdminViewModelTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val api = mockk<AdminApi>()
         coEvery { api.listUsers() } returns emptyList()
-        val listed = ApiTokenListResponse(7, "synthetic", "prefix", created_at = "now",
-            active = true, revocation_id = "a".repeat(64))
+        val listed = GrantFixture.listed(7)
         coEvery { api.listUserTokens(1) } returns listOf(listed)
         coEvery { api.listUserTokens(2) } returns emptyList()
         val model = AdminViewModel(api, ApplicationProvider.getApplicationContext<Context>())
@@ -65,16 +64,16 @@ class AdminViewModelTest {
             assertNotNull(model.errorMessage.value)
             assertEquals(listOf(listed), model.userTokens.value)
             val release = CompletableDeferred<Unit>()
-            coEvery { api.deleteUserToken(1, 7, "a".repeat(64)) } coAnswers { release.await(); Unit }
-            repeat(20) { model.deleteUserToken(7, "a".repeat(64)) }
+            coEvery { api.deleteUserToken(1, 7, listed.revocation_id) } coAnswers { release.await(); Unit }
+            repeat(20) { model.deleteUserToken(7, listed.revocation_id) }
             assertTrue(model.tokensLoading.value)
             model.selectUser(second); model.dismissSelectedUser()
             assertSame(first, model.selectedUser.value)
-            runCurrent(); coVerify(exactly = 2) { api.deleteUserToken(1, 7, "a".repeat(64)) }
+            runCurrent(); coVerify(exactly = 2) { api.deleteUserToken(1, 7, listed.revocation_id) }
             release.complete(Unit); runCurrent(); assertFalse(model.tokensLoading.value)
             assertTrue(model.userTokens.value.isEmpty())
             model.selectUser(second); runCurrent(); assertSame(second, model.selectedUser.value)
-            coVerify(exactly = 0) { api.deleteUserToken(2, 7, "a".repeat(64)) }
+            coVerify(exactly = 0) { api.deleteUserToken(2, 7, listed.revocation_id) }
         } finally { model.viewModelScope.cancel(); Dispatchers.resetMain() }
     }
 }

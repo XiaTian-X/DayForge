@@ -9,8 +9,7 @@ from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
 async def relogin_runtime_headers(
     client: AsyncClient, headers: dict[str, str]
 ) -> dict[str, str]:
-    if not headers["Authorization"].startswith("Bearer "):
-        return dict(headers)
+    assert headers["Authorization"].startswith("Bearer ")
     original = verify_token(headers["Authorization"][7:])
     assert original is not None
     response = await client.post(

@@ -32,7 +32,7 @@ async def install(runtime, contexts, headers):
 async def test_startup_recovery_precedes_requests_and_wire_receipts_unchanged(
     runtime, transfers
 ):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     assert not runtime.ready
     with pytest.raises(AssetRecoveryRequired):
         async with runtime.request():
@@ -64,7 +64,7 @@ async def test_capacity_covers_body_and_response_scope_not_only_file_threads(
 
 
 async def test_request_cannot_be_reused_or_escape_task_or_scope(runtime, transfers):
-    _, contexts, headers, _, _ = transfers
+    _, contexts, headers, _ = transfers
     await runtime.recover()
     async with runtime.request() as request:
         with pytest.raises(RuntimeError, match="task-owned"):
@@ -81,7 +81,7 @@ async def test_request_cannot_be_reused_or_escape_task_or_scope(runtime, transfe
 async def test_cancelled_install_blocks_retry_until_actual_thread_and_recovery_finish(
     runtime, transfers, monkeypatch
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     await runtime.recover()
     reached, release = barrier(monkeypatch, service.files, "publish")
     task = asyncio.create_task(install(runtime, contexts, headers))
@@ -116,7 +116,7 @@ async def test_cancelled_install_blocks_retry_until_actual_thread_and_recovery_f
 async def test_deferred_cleanup_acknowledges_commit_but_closes_new_admission(
     runtime, transfers, monkeypatch
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     await runtime.recover()
 
     def fail(_receipt):
@@ -140,7 +140,7 @@ async def test_deferred_cleanup_acknowledges_commit_but_closes_new_admission(
 async def test_cancelled_recovery_never_reopens_admission_or_releases_root(
     runtime, transfers, monkeypatch
 ):
-    service, _, _, _, _ = transfers
+    service, _, _, _ = transfers
     reached, release = barrier(monkeypatch, runtime._lease, "acquire")
     task = asyncio.create_task(runtime.recover())
     other = AssetRootLease(service.files.root)
@@ -164,7 +164,7 @@ async def test_cancelled_recovery_never_reopens_admission_or_releases_root(
 async def test_cancelled_close_keeps_root_until_actual_worker_finishes(
     runtime, transfers, monkeypatch
 ):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     await runtime.recover()
     reached, release = barrier(monkeypatch, service.files, "publish")
     task = asyncio.create_task(install(runtime, contexts, headers))
@@ -201,7 +201,7 @@ async def test_cancelled_close_keeps_root_until_actual_worker_finishes(
 async def test_bad_inventory_does_not_block_real_fact_and_timer_http(
     runtime, transfers, runtime_client
 ):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     unknown = service.files.root / "unknown-keep"
     unknown.write_bytes(b"evidence")
     with pytest.raises(AssetFileError, match="UNKNOWN_FILE"):
@@ -228,7 +228,7 @@ async def test_bad_inventory_does_not_block_real_fact_and_timer_http(
 async def test_recovery_failure_keeps_closed_and_preserves_uncertain_files(
     runtime, transfers, monkeypatch, damage
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     if damage == "orphan":
         owner = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
         with BytesIO(SVG) as source:
@@ -270,7 +270,7 @@ async def test_recovery_failure_keeps_closed_and_preserves_uncertain_files(
 async def test_shutdown_failure_can_retry_without_releasing_another_root_owner(
     runtime, transfers, monkeypatch
 ):
-    service, _, _, _, _ = transfers
+    service, _, _, _ = transfers
     await runtime.recover()
     shutdown = service.pool._executor.shutdown
     calls = 0
@@ -319,7 +319,7 @@ async def test_wrong_loop_never_admits_recovers_or_closes(runtime):
 async def test_later_success_cannot_clear_another_admitted_requests_recovery_flag(
     runtime, transfers, monkeypatch
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     await runtime.recover()
 
     def fail(_receipt):
@@ -341,7 +341,7 @@ async def test_later_success_cannot_clear_another_admitted_requests_recovery_fla
 async def test_shutdown_waits_for_admitted_body_scope_even_without_file_io(
     runtime, transfers
 ):
-    service, _, _, _, _ = transfers
+    service, _, _, _ = transfers
     await runtime.recover()
     other = AssetRootLease(service.files.root)
     closing = None

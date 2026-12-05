@@ -35,7 +35,6 @@ class BaseUrlInterceptor @Inject constructor(
             return chain.proceed(request)
         }
 
-        // Use cached URL (no blocking)
         val customServerUrl = runBlocking {
             preferencesManager.activeServerUrl.first()
                 ?: preferencesManager.serverUrl.first()
@@ -67,9 +66,9 @@ class BaseUrlInterceptor @Inject constructor(
      * Extracts scheme, host, port from customBaseUrl (ignoring any path in it)
      * and preserves the complete API endpoint path and query string.
      *
-     * @param originalUrl The original request URL (e.g., http://default/api/v1/habits)
+     * @param originalUrl The original request URL (e.g., http://default/api/v1/auth/tokens)
      * @param customBaseUrl The custom base URL (e.g., http://192.168.1.1:8080 or http://192.168.1.1:8080/api/v1/)
-     * @return The rebuilt URL (e.g., http://192.168.1.1:8080/api/v1/habits)
+     * @return The rebuilt URL (e.g., http://192.168.1.1:8080/api/v1/auth/tokens)
      */
     internal fun rebuildUrl(originalUrl: HttpUrl, customBaseUrl: HttpUrl): HttpUrl {
         return originalUrl.newBuilder()

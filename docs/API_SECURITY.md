@@ -2,6 +2,31 @@
 
 本合同从本次安全切换生效。以实际部署的版本确认是否已切换。旧报告保留当时的双凭据结果。逐方法入口见[运行路由清单](../backend/tests/fixtures/http-access.md)，字段见[当前 OpenAPI](../contracts/openapi.json)及[协调 v5 合同](../contracts/next/openapi.json)。风险、验证和未完成项见[审查记录](reviews/2026-12-05-api-security.md)。
 
+## 如何识别当前入口
+
+路径版本区分服务模块。同步协议版本决定同一路径接受的数据和副本校验。单仓库基线 `71397070` 已同时使用两个前缀，不能按数字大小判断某个接口是否停用。
+
+| 标识 | 当前用途 |
+| --- | --- |
+| `/api/v1` | 登录、刷新、账户、家庭及管理员设备管理、令牌授权和受限追加 |
+| `/api/v2` | 实例发现、本人设备、同步、计时、轮次、恢复和外观 |
+| 同步协议 4 / 5 | 实例默认 4。协议 5 的处理入口已挂载，实际准入取决于实例、请求上下文和设备。查阅 `GET /api/v2/system/identity` 确认部署版本 |
+
+例如手机向 `/api/v1/auth/login` 登录，再向 `/api/v2/sync/push` 提交当前实例支持的同步请求。更换 URL 前缀不会升级实例。当前路由以运行清单和两份 OpenAPI 为准，历史设计中的地址仅用于理解当时行为。
+
+## 已移除的授权方式
+
+以下只用于迁移识别。旧写地址不转发，不可在新请求失败时回退。保留同路径的 GET 仅供已登录用户或管理员核对授权。
+
+| 已移除 | 迁移方式 |
+| --- | --- |
+| 本人 POST `/api/v1/auth/tokens` 签发全权凭据 | 通过 `/api/v1/auth/tokens/grants` 申请受限授权 |
+| 管理员 POST `/api/v1/admin/users/{user_id}/tokens` 代发 | 由目标账户本人签发 |
+| 本人或管理员直接 DELETE `…/tokens/{token_id}` | 使用对应 `…/tokens/grants/{token_id}` 和唯一撤销身份头 |
+| 用 API Token 调用通用同步、管理、素材或登录态接口 | 手机使用交互会话。机器只能向下述专用追加路径写入 |
+
+旧授权行在列表中仅供核对和撤销，保留它们不会恢复权限。不可清空整张令牌表，当前受限授权也存放在其中。
+
 ## 数据由谁负责
 
 所有进入账户的事实由服务端独立验证。Android 也要保护离线输入、事实和 outbox 同事务、未知提交恢复、跨账户隔离和展示资格。共享规则用相同的正反例验证。服务端无需重演手机本地的 Keystore、Room 和 UI 发布流程。摘要只能保护已纳入验证的内容。用户是否真的完成练习、测量仪器是否准确，仍取决于来源。
@@ -19,7 +44,7 @@
 ## 外部集成迁移
 
 1. 先核对服务器身份和实际协议。v4 仍可由交互账户同步、查看和撤销历史令牌。新的自动录入只支持已正式启用 v5 的实例。不得为恢复自动化私改协议列、跳过升级或提供全权令牌。
-2. 管理员用管理接口为目标账户预置硬件或自动化来源。设备配置路由使用账户公开 UUID。本人以交互会话向 `/api/v2/devices/register` 提交同一 installation_id、platform、device_class、协议 5 和当前三项副本头。注册不会把来源变成主设备。硬件对应 smart_device，自动化对应 automation。普通手机不能代替它们。当前预置及登记需要管理/注册 API。
+2. 管理员用 `POST /api/v1/admin/users/{user_id}/devices` 为目标账户预置硬件或自动化来源。设备配置路由使用账户公开 UUID。本人以交互会话向 `/api/v2/devices/register` 提交同一 installation_id、platform、device_class、协议 5 和当前三项副本头。注册不会把来源变成主设备。硬件对应 smart_device，自动化对应 automation。普通手机不能代替它们。当前预置及登记需要管理/注册 API。
 3. 本人通过 Android 令牌页或 `GET /api/v1/auth/tokens/targets` 选择已注册、未撤销的来源和活跃指标。使用 `POST /api/v1/auth/tokens/grants`，必须指定 name、device_id、metric_uuid、source_type 和 expires_in_days（1 至 90）。仅在签发响应中返回一次原始秘密。响应丢失时先核对列表，撤销无法确认的授权再重发。
 4. 集成只持该短期凭据，以 `Authorization: Token <secret>` 调用 `POST /api/v1/auth/tokens/observations`。示例仅演示业务字段。
 

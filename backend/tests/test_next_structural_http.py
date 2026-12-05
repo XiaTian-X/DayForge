@@ -170,7 +170,6 @@ async def test_http_recovery_rejects_incomplete_history_and_preserves_entire_dat
     assert await database_state(runtime_engine) == before
 
 
-@pytest.mark.parametrize("structural_http", ["jwt"], indirect=True)
 @pytest.mark.parametrize("kind", ["push", "bootstrap"])
 async def test_real_snapshot_race_retries_original_identity_without_partial_appearance(
     runtime_engine, structural_http, monkeypatch, kind

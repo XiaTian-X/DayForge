@@ -36,6 +36,3 @@ async def authenticate_header(auth_header: str | None, session: AsyncSession) ->
     if user is None:
         raise denied
     return user
-
-
-UserDependency = User

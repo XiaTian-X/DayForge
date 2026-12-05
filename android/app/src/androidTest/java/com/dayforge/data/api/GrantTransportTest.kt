@@ -1,7 +1,6 @@
 package com.dayforge.data.api
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.dayforge.data.api.dto.ApiTokenCreateRequest
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.appearance.MaterialSocketServer.Reply
 import com.dayforge.di.NetworkModule
@@ -17,10 +16,9 @@ import org.junit.runner.RunWith
 /** Exercise the production Retrofit factory and actual OkHttp follow-up handling on loopback. */
 @RunWith(AndroidJUnit4::class)
 class GrantTransportTest {
-    private val grant = "a".repeat(64)
-    private val create = ApiTokenCreateRequest("fixture", 7, "source", "metric", "automation")
-    private val issued = """{"id":1,"active":true,"revocation_id":"$grant","name":"fixture","prefix":"public",
-        "token":"fixture-only","created_at":"2026-12-05T00:00:00Z"}""".toByteArray()
+    private val grant = GrantFixture.revocationId
+    private val create = GrantFixture.request
+    private val issued = GrantFixture.issuedJson().toByteArray()
     private val empty = ByteArray(0)
     private val refreshes = AtomicInteger()
 
@@ -100,7 +98,7 @@ class GrantTransportTest {
                 unconfirmed { owner.createToken(create) }
                 assertEquals(i + 1, server.requests.size)
             }
-            assertEquals("fixture-only", owner.createToken(create).token)
+            assertEquals(GrantFixture.secret, owner.createToken(create).token)
             assertEquals(0, refreshes.get())
             assertEquals(replies.size, server.requests.size)
             server.requests.forEach {

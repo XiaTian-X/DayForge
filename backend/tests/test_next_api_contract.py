@@ -244,7 +244,7 @@ def test_live_v4_models_still_reject_new_fields_and_pull_validates_immutable_pro
         NextSyncPullResponse.model_validate(raw)
 
 
-def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
+def test_guarded_openapi_is_reproducible_has_no_dangling_refs_and_matches_mounted_routes():
     import subprocess
     import sys
     from src.main import app
@@ -262,9 +262,9 @@ def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
     assert result.returncode == 0, result.stdout + result.stderr
     document = json.loads((root / "contracts/next/openapi.json").read_text())
     assert (
-        document["openapi"] == "3.1.0" and document["x-activation-state"] == "planned"
+        document["openapi"] == "3.1.0" and document["x-activation-state"] == "guarded"
     )
-    # Appearance now has guarded production routes, while online sync is v4.
+    # Mounted paths do not establish which protocol a deployed instance accepts.
     live = app.openapi()["paths"]
     assert live["/api/v2/sync/push"]["post"]["requestBody"]["content"][
         "application/json"
@@ -276,8 +276,10 @@ def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
                     field["name"] == "X-DayForge-Protocol" and field["required"]
                     for field in operation["parameters"]
                 )
-    for path in document["paths"].values():
-        for operation in path.values():
+    for name, methods in document["paths"].items():
+        assert set(methods) <= set(live[name])
+        for operation in methods.values():
+            assert operation["security"] == [{"BearerAuth": []}]
             protocol = [
                 item
                 for item in operation["parameters"]

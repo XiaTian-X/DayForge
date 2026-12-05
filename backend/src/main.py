@@ -109,7 +109,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Include routers with /api/v1 prefix
+# Account and grant routes use /api/v1. Business routers own their /api/v2
+# paths. Replica protocol selection is independent of these URL namespaces.
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api/v1")
 app.include_router(targets_router, prefix="/api/v1")

@@ -114,7 +114,6 @@ class TokenViewModel @Inject constructor(
             _error.value = null
             try {
                 tokenApi.deleteToken(tokenId, revocationId)
-                // Optimistically remove from list
                 _tokens.value = _tokens.value.filter { it.revocation_id != revocationId }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e

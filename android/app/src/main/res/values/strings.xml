@@ -173,8 +173,6 @@
     <string name="settings_about_section">About</string>
     <string name="settings_server_address">Server Address</string>
     <string name="settings_server_address_hint">IP:Port or URL</string>
-    <string name="settings_token_validity">Token Validity</string>
-    <string name="settings_token_validity_days">days</string>
     <string name="settings_export_config">Export Config</string>
     <string name="settings_import_config">Import Config</string>
     <string name="settings_logout">Log Out</string>
@@ -1102,7 +1100,7 @@
     <string name="token_screen_title">API Tokens</string>
     <string name="token_create">Create Token</string>
     <string name="token_empty">No API tokens</string>
-    <string name="token_empty_hint">Create a token to access the API</string>
+    <string name="token_empty_hint">Allow one source to append readings to one metric</string>
     <string name="token_delete">Delete token</string>
     <string name="token_delete_title">Delete Token</string>
     <string name="token_delete_message">Delete token \"%1$s\"? This cannot be undone.</string>
@@ -1113,7 +1111,7 @@
     <string name="token_expires_label">Expires in days (1–90)</string>
     <string name="token_unavailable">Cannot verify grants. Check the connection and server version. Older tokens may still have full access.</string>
     <string name="token_issue_unknown">Issuance could not be confirmed. Review the list and revoke any unexpected grant before trying again.</string>
-    <string name="token_revoke_unknown">Revocation could not be confirmed. Check the refreshed list.</string>
+    <string name="token_revoke_unknown">Revocation could not be confirmed. Reopen the grant list to check.</string>
     <string name="token_scope_hint">Append readings to one metric only. The token cannot read account data or manage devices.</string>
     <string name="token_no_targets">Requires protocol 5, an active metric and a registered hardware or automation source. Ask the administrator to provision a source, then register it for this account.</string>
     <string name="token_device">Choose source</string>
