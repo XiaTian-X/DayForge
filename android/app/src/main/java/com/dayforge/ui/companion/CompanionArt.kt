@@ -52,37 +52,35 @@ internal fun CompanionArt(pose: String, appearance: CompanionCandidate?, size: D
     }
     key(appearance, dark, pixels) {
         val owner = remember { Any() }
-        var previous by remember { mutableStateOf<Bitmap?>(null) }
-        var damaged by remember { mutableStateOf<String?>(null) }
+        var requested by remember(pose) { mutableStateOf(companionPoses.read(owner, pose)) }
+        var damaged by remember(pose) { mutableStateOf(false) }
         DisposableEffect(owner) { onDispose { companionPoses.release(owner) } }
         LaunchedEffect(pose) {
-            if (!appearance.access.isLive()) return@LaunchedEffect
+            if (requested != null || !appearance.access.isLive()) return@LaunchedEffect
             try {
-                val cached = companionPoses.read(owner, pose)
-                val bitmap = cached ?: appearance.raster(pose, dark, pixels)
+                val bitmap = appearance.raster(pose, dark, pixels)
                 currentCoroutineContext().ensureActive()
                 if (appearance.access.isLive()) {
-                    if (bitmap == null) damaged = pose else {
-                        if (cached == null) companionPoses.store(owner, pose, bitmap)
-                        previous = bitmap
-                        damaged = null
+                    if (bitmap == null) damaged = true else {
+                        companionPoses.store(owner, pose, bitmap)
+                        requested = bitmap
                     }
                 }
             } catch (error: CancellationException) { throw error }
             catch (_: Exception) {
                 if (appearance.access.isLive()) {
-                    damaged = pose
+                    damaged = true
                     Log.w("CompanionArt", "Could not display requested pose")
                 }
             }
         }
-        // The first draw stays empty while loading. Only a confirmed failure requests the
-        // built-in pose. While another pose loads the previous frame belongs to this same owner.
+        // A previous success or failure says something about a different action. Only this
+        // owner's neutral pose is safe to show while decoding the newly requested one.
         val guarded = frame.drawWithContent { if (appearance.access.isLive()) drawContent() }
-        val image = previous
+        val image = requested ?: companionPoses.read(owner, "idle")
         when {
             !appearance.access.isLive() -> Spacer(frame)
-            damaged == pose -> BuiltinPose(pose, guarded)
+            damaged -> BuiltinPose(pose, guarded)
             image != null -> Image(image.asImageBitmap(), null, guarded)
             else -> Spacer(frame)
         }

@@ -137,6 +137,8 @@
 
 **形象格式。** `dayforge.companion-appearance` 的根字段为上述五项和 `poses`。必须声明 `idle`、`writing`、`celebrate`、`concerned`，允许多个姿势共用一张图。每项含必需的 `light` 和可空的 `dark`，缺深色版本时使用同姿势的浅色图片。每张图声明 `sha256`、`byte_length`、`media_type`、`width`、`height`。ZIP 只含根 `manifest.json` 和声明过的 `blobs/<sha256>`。按图标包规则逐图核对实际字节、尺寸、静态 SVG 或 PNG，并遵守原有 ZIP 输入、解压、清单及单图上限。保留原色和透明度，试搭时可直接观察深色背景对比度。形象包使用自己的清单和安装目录。[图像输入边界](../APPEARANCE_CONTRACT.md#21-文件与解码边界) · [SVG 规范](../SVG_PROFILE.md) · [PNG 规范](../PNG_PROFILE.md)
 
+**换姿势时也要说真话。** 每次切换立即撤下旧动作。优先显示本次姿势，仍在解码时只借用当前账户、本次展示、同一形象、明暗和尺寸的待机图。没有可用待机图就留出原位，事实文字和操作照常显示。确认资源损坏才回退到对应内置姿势。制作形象包时，待机图应保持中性。庆祝、计数记好和担心都不能表示待机。
+
 **个性格式。** `dayforge.companion-personality` 为单份 JSON，根字段为共同五项、`voices` 和 `lines`。一期建议文件上限 64 KiB。`voices` 的五个键都必需，由应用提供同语言译文。每个键均可取 `neutral`，此外 `received` 可取 `brisk`，`writing` 可取 `focused`，`rolled_back`、`unknown`、`refresh_failed` 可取 `gentle`。例如 brisk 让记录员说“收到！”，gentle 可以在明确未写入时说“我们再试一次”，按钮及事实文字仍按第 2 节显示。
 
 `lines` 至少提供应用支持的 `zh`、`en` 之一，每种语言可提供 `saved`、`milestone` 中的一项或两项。每项 1–3 条纯文本，每条 1–40 个 Unicode 码点。按当前应用语言和事件选择，缺译用内置同语言文本。作者写感叹、鼓励、语气词，避免写死天数、对象名或指挥点击。应用只把自写普通文本当作署于角色的附句，不执行标记、模板、链接或命令，不向包传个人数据；事实标题与操作始终单独呈现。导入校验能检查结构、长度和类型，任意自然语言的事实含义仍须由作者在试演中核对。

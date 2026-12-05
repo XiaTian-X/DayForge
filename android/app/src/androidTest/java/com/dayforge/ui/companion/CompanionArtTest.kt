@@ -53,6 +53,56 @@ class CompanionArtTest {
     }
     private val background = Color.Magenta.toArgb()
 
+    @Test fun aNewSaveNeverBorrowsTheLastCelebrationWhileItsImageLoads() {
+        val imported = cat { true }
+        val pose = mutableStateOf("celebrate")
+        compose.setContent {
+            Box(Modifier.size(64.dp).background(Color.Magenta).testTag("frame")) {
+                CompanionArt(pose.value, imported, 64.dp, dark = false)
+            }
+        }
+        compose.waitUntil(10_000) { snapshot().any { it != background } }
+        val celebration = snapshot()
+        whileDecodeBlocked {
+            compose.runOnIdle { pose.value = "writing" }
+            // No neutral frame has been decoded for this owner yet.
+            val waiting = snapshot()
+            assertFalse("Previous celebration is still on screen", waiting.contentEquals(celebration))
+            assertTrue(waiting.all { it == background })
+        }
+        compose.waitUntil(10_000) { snapshot().any { it != background } }
+        assertFalse(snapshot().contentEquals(celebration))
+    }
+
+    @Test fun failedSaveUsesOnlyThisOwnersNeutralPixelsUntilConcernedIsReady() {
+        val imported = cat { true }
+        val pose = mutableStateOf("idle")
+        compose.setContent {
+            Box(Modifier.size(64.dp).background(Color.Magenta).testTag("frame")) {
+                CompanionArt(pose.value, imported, 64.dp, dark = true)
+            }
+        }
+        compose.waitUntil(10_000) { snapshot().any { it != background } }
+        val neutral = snapshot()
+        compose.runOnIdle { pose.value = "count_mark" }
+        compose.waitUntil(10_000) { snapshot().let { pixels ->
+            pixels.any { it != background } && !pixels.contentEquals(neutral)
+        } }
+        val saved = snapshot()
+        whileDecodeBlocked {
+            compose.runOnIdle { pose.value = "concerned" }
+            assertArrayEquals("A failed save may only borrow idle pixels", neutral, snapshot())
+        }
+        compose.waitUntil(10_000) { !snapshot().contentEquals(neutral) }
+        val concerned = snapshot()
+        assertTrue(concerned.any { it != background })
+        assertFalse(concerned.contentEquals(saved))
+        whileDecodeBlocked {
+            compose.runOnIdle { pose.value = "count_mark" }
+            assertArrayEquals(saved, snapshot())
+        }
+    }
+
     @Test fun retainsSameOwnerFrameHitsCachedPoseAndClearsBeforeAnotherAccountCanDraw() {
         var firstLive = true
         val first = cat { firstLive }
