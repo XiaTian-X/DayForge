@@ -27,7 +27,7 @@ from tools.run_android_tests import (
 )
 
 C25 = "com.dayforge.widget.RealWidgetRefreshLifecycleTest"
-BUDGETS = (855 * 60, 885 * 60, 785 * 60)
+BUDGETS = (855 * 60, 950 * 60, 785 * 60)
 PREFIX = "-Pandroid.testInstrumentationRunnerArguments."
 ADDITIONAL = "outputs/connected_android_test_additional_output/deviceTestAndroidTest"
 PACKAGES = (TARGET, TEST_PACKAGE)

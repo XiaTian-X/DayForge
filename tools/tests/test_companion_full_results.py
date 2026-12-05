@@ -139,7 +139,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "source_commit": git("rev-parse", "HEAD"),
             "android_tree": git("rev-parse", "HEAD:android"),
             "serial": self.gate.serial,
-            "shard_seconds": [51300, 53100, 47100],
+            "shard_seconds": [51300, 57000, 47100],
             "ordinary_method_ms": 150000,
             "worker_checkout": str(worktree),
             "worker_run_id": self.worker.name,

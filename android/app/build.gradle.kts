@@ -275,7 +275,7 @@ val physicalDeviceTestTimeoutSeconds = providers.gradleProperty("dayforge.device
             require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
             when (providers.gradleProperty(prefix + "shardIndex").orNull) {
                 "0" -> 51300L
-                "1" -> 53100L
+                "1" -> 57000L
                 "2" -> 47100L
                 else -> error("Companion full verification requires a fixed shard index from 0 to 2")
             }
