@@ -15,12 +15,14 @@ from uuid import UUID
 from src.v2.challenge_receipts import validate_receipt_context
 from src.v2.errors import DomainError
 from src.v2.models import TrackedMetric
+from src.v2.next_sync_contract import NextSyncOperationResult
 from src.v2.schemas import (
     ActivityMetricLinkPayload,
     ApiModel,
     MetricCore,
     MetricObservationPayload,
     SyncOperationRequest,
+    SyncOperationResult,
     utc_iso,
 )
 from src.v2.write_validation import validate_new_payload
@@ -233,6 +235,22 @@ def _check_original_content(op: sqlite3.Row, body: dict[str, Any], device: str) 
             raise ValueError("original payload disagrees")
 
 
+def _receipt_model(db: sqlite3.Connection) -> type[SyncOperationResult]:
+    # Match the replay contract of the inspected replica. A damaged receipt
+    # must not be able to select its own decoder by adding/removing fields.
+    versions = [
+        tuple(row)
+        for row in db.execute(
+            "SELECT id,protocol_version FROM server_instances LIMIT 2"
+        )
+    ]
+    if versions == [(1, 4)]:
+        return SyncOperationResult
+    if versions == [(1, 5)]:
+        return NextSyncOperationResult
+    raise ValueError("unknown replica protocol")
+
+
 def audit(path: Path) -> dict[str, Any]:
     issues: Counter[str] = Counter()
     review_required: Counter[str] = Counter()
@@ -252,6 +270,7 @@ def audit(path: Path) -> dict[str, Any]:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
+        receipt_model = _receipt_model(db)
         # A missing column must be detected even when there are no rows.
         # Use the mapped schema rather than an independent list of columns.
         for name in (
@@ -374,6 +393,27 @@ def audit(path: Path) -> dict[str, Any]:
                         scanned["receipts_without_original_request"] += 1
                     request = _check_sidecar(op)
                     result = _object(op["result_json"])
+                    # Validate the entire envelope as replay would, but keep
+                    # the uncoerced values for identity and decimal comparison.
+                    # Reproduce the ordinary JSON decoding used on replay as
+                    # well. It can turn an extreme exponent into infinity or
+                    # leave an isolated surrogate that cannot be sent as UTF-8.
+                    wire = json.loads(op["result_json"])
+                    replay = receipt_model.model_validate(wire)
+                    json.dumps(
+                        replay.model_dump(mode="json"),
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                    if (
+                        op["error_code"] is not None
+                        or replay.error_code is not None
+                        or replay.conflict_kind is not None
+                        or replay.conflicting_fields
+                        or replay.base_entity is not None
+                        or replay.local_entity is not None
+                    ):
+                        raise ValueError("applied receipt contains rejection fields")
                     body = result["entity"]
                     if (
                         type(result["revision"]) is not int

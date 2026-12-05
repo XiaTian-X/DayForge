@@ -19,6 +19,7 @@ from sqlmodel import col, select
 from src.v2.change_log import append_change
 from src.v2.encoding import canonical_json
 from src.v2.entity_snapshots import serialize_metric_snapshot, serialize_observation
+from src.v2.metric_history import require_current_metric_numbers
 from src.v2.write_validation import validate_new_payload
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
@@ -244,6 +245,9 @@ async def mutate_observation(
         )
     )
     existing = result.scalar_one_or_none()
+    if existing is not None:
+        # Duplicate creates also publish the existing revision in a conflict.
+        await require_current_metric_numbers(session, user_id, operation)
     if operation.action == "delete":
         if existing is None:
             raise DomainError("ENTITY_NOT_FOUND", "Metric observation was not found")

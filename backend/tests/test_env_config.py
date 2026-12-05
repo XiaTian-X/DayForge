@@ -158,3 +158,18 @@ def test_production_rejects_weak_or_unsupported_signing_settings(algorithm, key)
     with pytest.raises(ValidationError) as failure:
         Settings(ENVIRONMENT="production", JWT_ALGORITHM=algorithm, JWT_SECRET_KEY=key)
     assert "input_value=" not in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    "environment", ["prod", "prodution", "staging", "", " development! "]
+)
+def test_only_development_can_use_weak_secrets(environment):
+    for key in (DEFAULT_JWT_SECRET, "short"):
+        with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+            Settings(ENVIRONMENT=environment, JWT_SECRET_KEY=key)
+    assert (
+        Settings(
+            ENVIRONMENT=environment, JWT_SECRET_KEY=EXPLICIT_TEST_SECRET
+        ).JWT_SECRET_KEY
+        == EXPLICIT_TEST_SECRET
+    )

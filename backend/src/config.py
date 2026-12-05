@@ -68,7 +68,7 @@ class Settings(BaseSettings):
         build_database_adapter(
             self.DATABASE_TYPE, self.DATABASE_URL, self.SQLITE_DB_PATH
         )
-        is_production = self.ENVIRONMENT.strip().lower() == "production"
+        development = self.ENVIRONMENT.strip().lower() == "development"
         if self.ASSET_ROOT is not None and (
             not self.ASSET_ROOT.is_absolute()
             or self.ASSET_ROOT == Path("/")
@@ -81,11 +81,11 @@ class Settings(BaseSettings):
             )
         if self.ADMIN_PASSWORD and len(self.ADMIN_PASSWORD) < 12:
             raise ValueError("ADMIN_PASSWORD must contain at least 12 characters")
-        if is_production and self.JWT_SECRET_KEY.strip() == DEFAULT_JWT_SECRET:
+        if not development and self.JWT_SECRET_KEY.strip() == DEFAULT_JWT_SECRET:
             raise ValueError(
                 "JWT_SECRET_KEY must be explicitly configured in production"
             )
-        if is_production:
+        if not development:
             minimum = {"HS256": 32, "HS384": 48, "HS512": 64}.get(self.JWT_ALGORITHM)
             if minimum is None:
                 raise ValueError("Unsupported production JWT_ALGORITHM")
@@ -97,7 +97,7 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"JWT_SECRET_KEY requires at least {minimum} random bytes in production"
                 )
-        if self.JWT_SECRET_KEY == DEFAULT_JWT_SECRET and not is_production:
+        if self.JWT_SECRET_KEY == DEFAULT_JWT_SECRET and development:
             warnings.warn(
                 "WARNING: Using default JWT_SECRET_KEY. "
                 "This is allowed for local development only.",

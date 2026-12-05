@@ -222,3 +222,68 @@ def test_empty_incomplete_evidence_schema_is_not_clean(
     monkeypatch.setattr(sys, "argv", ["audit_metric_history", str(path)])
     assert main() == 2
     assert json.loads(capsys.readouterr().out) == {"error": "incomplete inspection"}
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"conflicting_fields": 42},
+        {"conflicting_fields": ["value"]},
+        {"error_code": "INVALID_PAYLOAD"},
+        {"one_time_conflict": {}},
+        {"unknown_receipt_field": True},
+        {"message": "\ud800"},
+    ],
+)
+async def test_receipt_envelope_must_support_replay_before_audit_can_pass(
+    history, damage, monkeypatch, capsys
+):
+    engine, path, _, _, observed = history
+    async with engine.begin() as db:
+        await db.execute(
+            text("UPDATE sync_operations SET result_json=:bad WHERE operation_id=:op"),
+            dict(bad=json.dumps(observed | damage), op=observed["operation_id"]),
+        )
+    before = await database_state(engine)
+    monkeypatch.setattr(sys, "argv", ["audit_metric_history", str(path)])
+    assert main() == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["issues"] == {"receipt_snapshot_disagreement": 1}
+    assert observed["operation_id"] not in json.dumps(report)
+    assert await database_state(engine) == before
+
+
+async def test_v4_audit_rejects_v5_only_fields_even_when_empty(runtime_http):
+    client, engine, headers, _, device = runtime_http
+    definition = metric()
+    definition.pop("appearance")
+    op = operation(definition, identity=str(uuid4()), kind="metric")
+    reply = await client.post(
+        "/api/v2/sync/push",
+        headers=headers,
+        json={"device_id": device, "operations": [op]},
+    )
+    result = reply.json()["results"][0]
+    assert result["status"] == "applied"
+    path = Path(engine.url.database)
+    assert audit(path)["issues"] == {}
+    async with engine.begin() as db:
+        await db.execute(
+            text("UPDATE sync_operations SET result_json=:bad WHERE operation_id=:op"),
+            dict(
+                bad=json.dumps(result | {"one_time_conflict": None}),
+                op=op["operation_id"],
+            ),
+        )
+    assert audit(path)["issues"] == {"receipt_snapshot_disagreement": 1}
+
+
+async def test_unknown_replica_cannot_select_receipt_contract(
+    history, monkeypatch, capsys
+):
+    engine, path, *_ = history
+    async with engine.begin() as db:
+        await db.execute(text("UPDATE server_instances SET protocol_version=6"))
+    monkeypatch.setattr(sys, "argv", ["audit_metric_history", str(path)])
+    assert main() == 2
+    assert json.loads(capsys.readouterr().out) == {"error": "incomplete inspection"}
