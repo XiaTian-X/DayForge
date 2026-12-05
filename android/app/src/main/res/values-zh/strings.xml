@@ -174,8 +174,6 @@
     <string name="settings_about_section">关于</string>
     <string name="settings_server_address">服务器地址</string>
     <string name="settings_server_address_hint">IP:端口 或 网址</string>
-    <string name="settings_token_validity">Token 有效期</string>
-    <string name="settings_token_validity_days">天</string>
     <string name="settings_export_config">导出配置</string>
     <string name="settings_import_config">导入配置</string>
     <string name="settings_logout">退出登录</string>
@@ -1103,7 +1101,7 @@
     <string name="token_screen_title">API 令牌</string>
     <string name="token_create">创建令牌</string>
     <string name="token_empty">暂无 API 令牌</string>
-    <string name="token_empty_hint">创建令牌以访问 API</string>
+    <string name="token_empty_hint">授权一个来源向指定指标追加记录</string>
     <string name="token_delete">删除令牌</string>
     <string name="token_delete_title">删除令牌</string>
     <string name="token_delete_message">删除令牌「%1$s」？此操作无法撤销。</string>
@@ -1111,8 +1109,16 @@
     <string name="token_last_used">最后使用：%1$s</string>
     <string name="token_create_title">创建 API 令牌</string>
     <string name="token_name_label">令牌名称</string>
-    <string name="token_expires_label">有效期（天）</string>
-    <string name="token_expires_placeholder">留空表示永不过期</string>
+    <string name="token_expires_label">有效天数（1–90）</string>
+    <string name="token_unavailable">无法核对授权。请检查连接及服务端版本，旧版令牌可能仍有完整权限。</string>
+    <string name="token_issue_unknown">未能确认签发结果。请核对列表并撤销意外生成的授权，再决定是否重试。</string>
+    <string name="token_revoke_unknown">未能确认撤销结果，请重新打开授权列表核对。</string>
+    <string name="token_scope_hint">仅允许为一个指标追加记录，不能读取账户数据或管理设备。</string>
+    <string name="token_no_targets">需要协议 5、有效指标，以及已注册的硬件或自动化来源。请由管理员预置来源，再由账户本人完成注册。</string>
+    <string name="token_device">选择来源</string>
+    <string name="token_metric">选择指标</string>
+    <string name="token_inactive">当前不可用，部分授权在条件恢复后可重新生效。若要永久停用，请撤销。</string>
+    <string name="token_grant_summary">仅追加 · 来源 %1$s · 指标 %2$s · 到期 %3$s</string>
     <string name="action_create">创建</string>
     <string name="token_created_title">令牌已创建</string>
     <string name="token_created_message">新的 API 令牌已创建。请立即复制 — 此后将无法再次查看。</string>

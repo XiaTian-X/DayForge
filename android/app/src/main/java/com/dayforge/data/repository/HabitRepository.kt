@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import com.dayforge.domain.model.isContractName
 import kotlinx.serialization.json.jsonObject
 
 import android.content.Context
@@ -590,6 +591,7 @@ class HabitRepository @Inject constructor(
 
     /** D-003 must hold at the write boundary, including callers outside the editors. */
     private suspend fun requireValidHierarchy(habit: HabitEntity) {
+        require(isContractName(habit.name, 100)) { "Invalid habit name" }
         require(habit.parentHabitId != habit.uuid) { "A habit cannot be its own parent" }
         if (habit.habitType == HabitType.GOAL) {
             require(habit.parentHabitId == null) { "Goals must be top-level" }

@@ -5,6 +5,7 @@ import com.dayforge.data.api.AdminApi
 import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.SyncV2Api
 import com.dayforge.data.api.TokenApi
+import com.dayforge.data.api.grantAwareCalls
 import com.dayforge.data.api.SelectedNetworkTransport
 import com.dayforge.data.api.authenticator.TokenAuthenticator
 import com.dayforge.data.api.interceptor.AuthInterceptor
@@ -118,7 +119,7 @@ object NetworkModule {
         return Retrofit.Builder()
             .baseUrl(BASE_URL)
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
-            .client(client)
+            .callFactory(grantAwareCalls(client))
             .build()
     }
 

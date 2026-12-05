@@ -1,5 +1,6 @@
 package com.dayforge.ui.screens.editmetric
 
+import com.dayforge.domain.model.MetricWriteRules
 import android.content.Context
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -304,8 +305,8 @@ class EditMetricViewModel internal constructor(
                     val updatedMetric = existingMetric.copy(name = trimmedName,
                         description = currentState.description.trim(), unit = currentState.unit,
                         decimalPlaces = currentState.decimalPlaces, aggregationType = currentState.aggregationType,
-                        targetDirection = currentState.targetDirection, targetValue = NumericInputUtils.parseFiniteDouble(currentState.targetValueInput),
-                        targetValueUpper = NumericInputUtils.parseFiniteDouble(currentState.targetValueUpperInput), iconResId = currentState.iconResId,
+                        targetDirection = currentState.targetDirection, targetValue = MetricWriteRules.parse(currentState.targetValueInput),
+                        targetValueUpper = MetricWriteRules.parse(currentState.targetValueUpperInput), iconResId = currentState.iconResId,
                         appearance = currentState.appearance, colorHex = currentState.colorHex, isActive = currentState.isActive,
                         updatedAt = System.currentTimeMillis())
                     metricRepository.updateMetric(updatedMetric, currentState.editAuthority)

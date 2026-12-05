@@ -1,7 +1,6 @@
 package com.dayforge.data.api
 
 import com.dayforge.data.api.dto.AdminUserCreate
-import com.dayforge.data.api.dto.ApiTokenCreateRequest
 import com.dayforge.data.api.dto.UserStatusUpdate
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -20,9 +19,9 @@ import org.junit.runners.Parameterized
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 
-/** Response metadata remains lossless with canonical UTC and older server formats. */
+/** Preserve timestamp text, including historical offsets and precision, in current response shapes. */
 @RunWith(Parameterized::class)
-class AccountTimestampContractTest(private val timestamp: String) {
+class AccountTimestampContractTest(private val timestamp: String, private val expiry: String) {
     private val json = Json { ignoreUnknownKeys = true }
     private val clients = CopyOnWriteArrayList<OkHttpClient>()
 
@@ -36,29 +35,35 @@ class AccountTimestampContractTest(private val timestamp: String) {
     @Test
     fun user_token_creation_and_listing_preserve_timestamps_and_nullable_fields() = runBlocking {
         val api = retrofit().create(TokenApi::class.java)
-        val created = api.createToken(ApiTokenCreateRequest("fixture", 7))
+        val created = api.createToken(GrantFixture.request)
         assertEquals(timestamp, created.created_at)
-        assertEquals(timestamp, created.expires_at)
+        assertEquals(expiry, created.expires_at)
         assertNull(created.last_used_at)
-        assertEquals("test-only-placeholder", created.token)
+        assertEquals(GrantFixture.secret, created.token)
+        assertEquals(true, created.active)
+        assertEquals(GrantFixture.revocationId, created.revocation_id)
+        assertEquals("metric_observation.append", created.scope)
+        assertEquals(GrantFixture.request.device_id, created.device_id)
+        assertEquals(GrantFixture.request.metric_uuid, created.metric_uuid)
+        assertEquals(GrantFixture.request.source_type, created.source_type)
         val listed = api.listTokens()
         assertEquals(1, listed.size)
         assertEquals(timestamp, listed.single().created_at)
         assertEquals(timestamp, listed.single().last_used_at)
         assertNull(listed.single().expires_at)
+        assertEquals(false, listed.single().active)
     }
 
     @Test
-    fun admin_token_routes_accept_the_same_UTC_response_contract() = runBlocking {
+    fun admin_token_list_preserves_historical_timestamps_and_nullable_expiry() = runBlocking {
         val api = retrofit().create(AdminApi::class.java)
-        val created = api.createUserToken(7, ApiTokenCreateRequest("fixture", 7))
-        assertEquals(timestamp, created.created_at)
-        assertEquals(timestamp, created.expires_at)
-        assertNull(created.last_used_at)
+        // Admins may inspect and revoke grants but cannot mint one for another account.
+        assertEquals(false, AdminApi::class.java.methods.any { it.name == "createUserToken" })
         val listed = api.listUserTokens(7).single()
         assertEquals(timestamp, listed.created_at)
         assertEquals(timestamp, listed.last_used_at)
         assertNull(listed.expires_at)
+        assertEquals(false, listed.active)
     }
 
     @Test
@@ -78,23 +83,18 @@ class AccountTimestampContractTest(private val timestamp: String) {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val path = request.url.encodedPath
-            val response = when {
-                path == "/api/v1/auth/tokens" || path == "/api/v1/admin/users/7/tokens" -> {
-                    when (request.method) {
-                        "POST" -> """{"id":1,"name":"fixture","prefix":"public-part","token":"test-only-placeholder","created_at":"$timestamp","last_used_at":null,"expires_at":"$timestamp"}"""
-                        "GET" -> """[{"id":1,"name":"fixture","prefix":"public-part","created_at":"$timestamp","last_used_at":"$timestamp","expires_at":null}]"""
-                        else -> error("Unexpected token method: ${request.method}")
-                    }
-                }
-                path == "/api/v1/admin/users" || path == "/api/v1/admin/users/7/status" -> {
-                    val user = """{"id":7,"public_id":"00000000-0000-4000-8000-000000000007","username":"fixture","is_active":false,"is_verified":false,"is_admin":false,"status":"disabled","created_at":"$timestamp","updated_at":"$timestamp"}"""
-                    when (request.method) {
-                        "GET" -> "[$user]"
-                        "POST", "PUT" -> user
-                        else -> error("Unexpected account method: ${request.method}")
-                    }
-                }
-                else -> error("Unexpected path: $path")
+            val user = """{"id":7,"public_id":"00000000-0000-4000-8000-000000000007","username":"fixture","is_active":false,"is_verified":false,"is_admin":false,"status":"disabled","created_at":"$timestamp","updated_at":"$timestamp"}"""
+            val response = when (request.method to path) {
+                "POST" to "/api/v1/auth/tokens/grants" -> GrantFixture.issuedJson(timestamp, expiry)
+                "GET" to "/api/v1/auth/tokens",
+                "GET" to "/api/v1/admin/users/7/tokens" -> """
+                    [{"id":2,"active":false,"revocation_id":"${"c".repeat(64)}","name":"historical",
+                      "prefix":"df_cccccccc","created_at":"$timestamp","last_used_at":"$timestamp","expires_at":null}]
+                """.trimIndent()
+                "GET" to "/api/v1/admin/users" -> "[$user]"
+                "POST" to "/api/v1/admin/users",
+                "PUT" to "/api/v1/admin/users/7/status" -> user
+                else -> error("Unexpected request: ${request.method} $path")
             }
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
                 .code(if (request.method == "POST") 201 else 200).message("fixture")
@@ -110,10 +110,10 @@ class AccountTimestampContractTest(private val timestamp: String) {
         @JvmStatic
         @Parameterized.Parameters(name = "timestamp={0}")
         fun timestamps(): Collection<Array<String>> = listOf(
-            arrayOf("2026-09-13T23:59:59Z"),
-            arrayOf("2026-09-13T23:59:59.123456Z"),
-            arrayOf("2026-09-13T23:59:59.123456"),
-            arrayOf("2026-09-13T23:59:59.123456+08:00")
+            arrayOf("2026-09-13T23:59:59Z", "2026-09-20T23:59:59Z"),
+            arrayOf("2026-09-13T23:59:59.123456Z", "2026-09-20T23:59:59.123456Z"),
+            arrayOf("2026-09-13T23:59:59.123456", "2026-09-20T23:59:59.123456"),
+            arrayOf("2026-09-13T23:59:59.123456+08:00", "2026-09-20T23:59:59.123456+08:00")
         )
     }
 }

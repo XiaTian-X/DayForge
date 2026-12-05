@@ -160,10 +160,12 @@ internal class NextConfigImportPlan(val source: ValidatedConfigBundle, identitie
     companion object {
         /** Explicit confirmation only. A new import uses a new allocation; exact retry restores the saved one. */
         fun allocate(source: ValidatedConfigBundle, target: ConfigImportTarget, instant: Instant,
-            newId: () -> String = { UUID.randomUUID().toString() }): ConfigImportIdentities =
-            ConfigImportIdentities(target, archiveHash(source), instant.toString(), keys(source).associateWith { newId() }).also {
+            newId: () -> String = { UUID.randomUUID().toString() }): ConfigImportIdentities {
+            source.requireWritableNumbers()
+            return ConfigImportIdentities(target, archiveHash(source), instant.toString(), keys(source).associateWith { newId() }).also {
                 NextConfigImportPlan(source, it)
             }
+        }
 
         private fun archiveHash(source: ValidatedConfigBundle) = MessageDigest.getInstance("SHA-256")
             .digest(source.exportBytes()).joinToString("") { "%02x".format(it) }

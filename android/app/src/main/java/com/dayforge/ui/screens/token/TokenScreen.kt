@@ -6,6 +6,11 @@ import android.content.Context
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.dayforge.data.api.dto.ApiTokenCreateRequest
+import com.dayforge.data.api.dto.TokenTargets
+import com.dayforge.domain.model.isContractName
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -29,6 +34,8 @@ fun TokenScreen(
     onNavigateBack: () -> Unit,
     viewModel: TokenViewModel = hiltViewModel()
 ) {
+    val targets by viewModel.targets.collectAsState()
+    val listAvailable by viewModel.listAvailable.collectAsState()
     val tokens by viewModel.tokens.collectAsState()
     val createdToken by viewModel.createdToken.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
@@ -52,7 +59,7 @@ fun TokenScreen(
     // Show error
     LaunchedEffect(error) {
         error?.let {
-            snackbarHostState.showSnackbar(it)
+            snackbarHostState.showSnackbar(context.getString(it))
             viewModel.clearError()
         }
     }
@@ -69,7 +76,7 @@ fun TokenScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { if (!isLoading) showCreateDialog = true }) {
+            FloatingActionButton(onClick = { if (!isLoading) { viewModel.loadTargets(); showCreateDialog = true } }) {
                 Icon(Icons.Default.Add, contentDescription = stringResource(R.string.token_create))
             }
         },
@@ -80,7 +87,12 @@ fun TokenScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (tokens.isEmpty() && !isLoading) {
+            if (!listAvailable && !isLoading) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(stringResource(R.string.token_unavailable))
+                    TextButton(onClick = viewModel::loadTokens) { Text(stringResource(R.string.admin_refresh)) }
+                }
+            } else if (tokens.isEmpty() && !isLoading) {
                 // Empty state
                 Column(
                     modifier = Modifier
@@ -129,10 +141,11 @@ fun TokenScreen(
     // Create dialog
     if (showCreateDialog) {
         CreateTokenDialog(
+            targets = targets,
             busy = isLoading,
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, expiresInDays ->
-                viewModel.createToken(name, expiresInDays)
+            onCreate = { request ->
+                viewModel.createToken(request)
                 showCreateDialog = false
             }
         )
@@ -146,7 +159,7 @@ fun TokenScreen(
             text = { Text(stringResource(R.string.token_delete_message, token.name)) },
             confirmButton = {
                 TextButton(enabled = !isLoading, onClick = {
-                    viewModel.deleteToken(token.id)
+                    viewModel.deleteToken(token.id, token.revocation_id)
                     showDeleteDialog = null
                 }) {
                     Text(stringResource(R.string.action_delete))
@@ -194,6 +207,9 @@ fun TokenCard(
                         text = token.name,
                         style = MaterialTheme.typography.titleMedium
                     )
+                    Text(if (token.active) stringResource(R.string.token_grant_summary,
+                        token.device_id.orEmpty(), token.metric_uuid.orEmpty(), token.expires_at.orEmpty().take(10))
+                        else stringResource(R.string.token_inactive), style = MaterialTheme.typography.bodySmall)
                     Text(
                         text = token.prefix,
                         style = MaterialTheme.typography.bodySmall,
@@ -231,55 +247,66 @@ fun TokenCard(
 }
 
 @Composable
+private fun <T> TargetMenu(label: String, items: List<T>, selected: T?, text: (T) -> String, choose: (T) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }, enabled = items.isNotEmpty()) {
+            Text(selected?.let(text) ?: label)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            items.forEach { item ->
+                DropdownMenuItem(text = { Text(text(item)) }, onClick = { choose(item); expanded = false })
+            }
+        }
+    }
+}
+
+@Composable
 fun CreateTokenDialog(
+    targets: TokenTargets?,
     onDismiss: () -> Unit,
-    onCreate: (String, Int?) -> Unit,
+    onCreate: (ApiTokenCreateRequest) -> Unit,
     busy: Boolean = false
 ) {
     var name by remember { mutableStateOf("") }
-    var expiresInDays by remember { mutableStateOf("") }
-
+    var expires by remember { mutableStateOf("30") }
+    var deviceId by remember(targets) { mutableStateOf<String?>(null) }
+    var metricId by remember(targets) { mutableStateOf<String?>(null) }
+    val devices = targets?.devices.orEmpty()
+    val metrics = targets?.metrics.orEmpty()
+    val device = devices.singleOrNull { it.device_id == deviceId }
+    val metric = metrics.singleOrNull { it.metric_uuid == metricId }
+    val days = expires.toIntOrNull()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.token_create_title)) },
         text = {
-            Column {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text(stringResource(R.string.token_name_label)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = expiresInDays,
-                    onValueChange = { expiresInDays = it },
-                    label = { Text(stringResource(R.string.token_expires_label)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    placeholder = { Text(stringResource(R.string.token_expires_placeholder)) }
-                )
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.token_scope_hint))
+                when {
+                    busy -> CircularProgressIndicator()
+                    targets == null -> Text(stringResource(R.string.token_unavailable))
+                    devices.isEmpty() || metrics.isEmpty() -> Text(stringResource(R.string.token_no_targets))
+                }
+                TargetMenu(stringResource(R.string.token_device), devices, device,
+                    { it.name + " · " + it.device_id.takeLast(8) }) { deviceId = it.device_id }
+                TargetMenu(stringResource(R.string.token_metric), metrics, metric,
+                    { it.name + " (" + it.unit + ") · " + it.metric_uuid.takeLast(8) }) { metricId = it.metric_uuid }
+                OutlinedTextField(value = name, onValueChange = { name = it },
+                    label = { Text(stringResource(R.string.token_name_label)) }, singleLine = true)
+                OutlinedTextField(value = expires, onValueChange = { expires = it },
+                    label = { Text(stringResource(R.string.token_expires_label)) }, singleLine = true)
             }
         },
         confirmButton = {
-            TextButton(
-                onClick = {
-                    if (name.isNotBlank()) {
-                        val days = expiresInDays.toIntOrNull()
-                        onCreate(name, days)
-                    }
-                },
-                enabled = name.isNotBlank() && !busy
-            ) {
-                Text(stringResource(R.string.action_create))
-            }
+            TextButton(enabled = !busy && device != null && metric != null && isContractName(name, 100) &&
+                days != null && days in 1..90, onClick = {
+                val source = requireNotNull(device)
+                onCreate(ApiTokenCreateRequest(name, requireNotNull(days), source.device_id,
+                    requireNotNull(metric).metric_uuid, source.source_type))
+            }) { Text(stringResource(R.string.action_create)) }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.action_cancel))
-            }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } }
     )
 }
 
@@ -341,5 +368,8 @@ fun CreatedTokenDialog(
 private fun copyToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     val clip = ClipData.newPlainText("API Token", text)
+    clip.description.extras = android.os.PersistableBundle().apply {
+        putBoolean("android.content.extra.IS_SENSITIVE", true)
+    }
     clipboard.setPrimaryClip(clip)
 }

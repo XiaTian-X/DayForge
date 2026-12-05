@@ -21,7 +21,7 @@ from tests.test_http_commit_boundary import runtime_http as runtime_http
 async def test_missing_household_creator_remains_generic_500_and_rolls_back(
     runtime_http, monkeypatch, operation
 ):
-    client, engine, bearer, api_headers, _ = runtime_http
+    client, engine, bearer, _, _ = runtime_http
     created = await client.post(
         "/api/v1/admin/households", headers=bearer, json={"name": "Original"}
     )
@@ -46,11 +46,11 @@ async def test_missing_household_creator_remains_generic_500_and_rolls_back(
     with monkeypatch.context() as patch:
         patch.setattr(AsyncSession, "get", missing_creator)
         if operation == "list":
-            response = await client.get("/api/v1/admin/households", headers=api_headers)
+            response = await client.get("/api/v1/admin/households", headers=bearer)
         else:
             response = await client.patch(
                 f"/api/v1/admin/households/{household_id}",
-                headers=api_headers,
+                headers=bearer,
                 json={"name": "Must roll back"},
             )
     assert response.status_code == 500

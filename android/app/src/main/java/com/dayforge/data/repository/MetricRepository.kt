@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.domain.model.isContractName
+import com.dayforge.domain.model.MetricWriteRules
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 
@@ -188,7 +190,10 @@ class MetricRepository @Inject constructor(
     suspend fun updateAggregationType(metricId: Long, aggregationType: String, expectedMetricUuid: String? = null) {
         val metric = requireNotNull(metricDao.getMetricById(metricId))
         if (expectedMetricUuid != null) check(metric.uuid == expectedMetricUuid) { "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED" }
-        mutate(listOf(metric)) { metricDao.updateAggregationType(metricId, aggregationType) }
+        mutate(listOf(metric), readCurrentMetrics = true) { current ->
+            validateTargets(current.getValue(metricId))
+            metricDao.updateAggregationType(metricId, aggregationType)
+        }
     }
 
     suspend fun deleteMetric(metric: MetricEntity, authority: ObjectEditAuthority? = null) {
@@ -445,8 +450,9 @@ class MetricRepository @Inject constructor(
             }
             val legacyAllocation = CountCommandLegacyMetricExecutor.allocation(database)
             val logs = values.map { input ->
-                require(input.value.isFinite()) { "Metric value must be finite" }
+                require(MetricWriteRules.accepts(input.value)) { "Metric value must round-trip through synchronized storage" }
                 val metric = currentMetrics.getValue(input.metricId)
+                require(isContractName(metric.unit, 50))
                 MetricLogEntity(
                     metricId = input.metricId,
                     date = recordedAt,
@@ -554,7 +560,7 @@ class MetricRepository @Inject constructor(
     /** Original immutable child inputs, used only to restore an explicitly opened form.
      * This is not execution/definition authority and does not set submittedCommand. */
     internal class RestoredMetricInput private constructor(val reference: CountCommandReference,
-        private val saved: List<JsonObject>, private val legacy: Boolean) {
+        private val saved: List<JsonObject>, private val legacy: Boolean, val committed: Boolean) {
         fun inputs(metrics: List<MetricEntity>): Map<Long, Pair<String, String>> {
             require(saved.isNotEmpty() && saved.map { CountCommandRecords.integer(it, "metric_id") }.distinct().size == saved.size)
             return java.util.Collections.unmodifiableMap(saved.associate { item ->
@@ -573,7 +579,7 @@ class MetricRepository @Inject constructor(
         companion object {
             fun from(reference: CountCommandReference, row: CountCommandRowPlan.Aggregate): RestoredMetricInput = RestoredMetricInput(reference,
                 row.intent.body().getValue("input").jsonObject.getValue("metrics").jsonArray.map { it.jsonObject },
-                CountCommandLegacyInput.isLegacy(row.intent))
+                CountCommandLegacyInput.isLegacy(row.intent), row.status.execution == CountCommandRecords.Execution.APPLIED)
         }
     }
     internal suspend fun restoredMetricInput(parent: CountCommandReceipt): RestoredMetricInput? {
@@ -709,8 +715,10 @@ class MetricRepository @Inject constructor(
     }
 
     private fun validateTargets(metric: MetricEntity) {
-        require(metric.targetValue?.isFinite() != false && metric.targetValueUpper?.isFinite() != false) {
-            "Metric targets must be finite"
+        require(isContractName(metric.name, 100) &&
+            isContractName(metric.unit, 50))
+        require(listOfNotNull(metric.targetValue, metric.targetValueUpper).all { MetricWriteRules.accepts(it) }) {
+            "Metric targets must round-trip through synchronized storage"
         }
         if (metric.targetDirection == "range") {
             val lower = requireNotNull(metric.targetValue) { "Range targets require a lower value" }

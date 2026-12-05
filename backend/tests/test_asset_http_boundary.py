@@ -11,8 +11,6 @@ from src.auth.models import User
 from src.auth.router import router as auth_router
 from src.database import get_session
 from src.main import app
-from src.tokens.models import ApiToken
-from src.tokens.service import generate_token, hash_token
 from src.v2.asset_api_contract import AssetDeclaration, AssetRecord
 from src.v2.asset_service import declare_asset
 from src.v2.errors import DomainError
@@ -22,8 +20,8 @@ from tests.test_asset_declarations import asset, setup, snapshot
 from tests.test_http_commit_boundary import database_state
 
 
-@pytest.fixture(params=["jwt", "api-token"])
-async def asset_http(runtime_engine, request):
+@pytest.fixture
+async def asset_http(runtime_engine):
     factory, contexts = await setup(runtime_engine)
     bridge = FastAPI()
     bridge.exception_handlers.update(app.exception_handlers)
@@ -52,18 +50,6 @@ async def asset_http(runtime_engine, request):
         )
         assert login.status_code == 200
         headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        if request.param == "api-token":
-            key = generate_token()
-            async with factory.begin() as session:
-                session.add(
-                    ApiToken(
-                        user_id=1,
-                        name="asset-boundary-test",
-                        token_hash=hash_token(key),
-                        prefix=key[:11],
-                    )
-                )
-            headers = {"Authorization": "Token " + key}
         yield client, factory, headers, contexts
 
 

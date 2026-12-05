@@ -30,8 +30,8 @@ from tests.asset_file_fixtures import SVG, blob, directory, intents
 from tests.test_asset_declarations import ASSET, asset, setup, snapshot, write_asset
 
 
-@pytest.fixture(params=["jwt", "api"])
-async def transfers(runtime_engine, tmp_path, request):
+@pytest.fixture
+async def transfers(runtime_engine, tmp_path):
     sessions, contexts = await setup(runtime_engine)
     headers, owners = {}, {}
     for owner in (1, 2):
@@ -42,21 +42,18 @@ async def transfers(runtime_engine, tmp_path, request):
             user = await session.get(User, owner)
             assert user is not None
             owners[owner] = user.public_id
-            if request.param == "jwt":
-                headers[owner] = "Bearer " + create_access_token(
-                    await account_token_claims(user, session)
+            headers[owner] = "Bearer " + create_access_token(
+                await account_token_claims(user, session)
+            )
+            key = generate_token()
+            session.add(
+                ApiToken(
+                    user_id=owner,
+                    name="disabled-legacy",
+                    token_hash=hash_token(key),
+                    prefix=key[:11],
                 )
-            else:
-                key = generate_token()
-                session.add(
-                    ApiToken(
-                        user_id=owner,
-                        name="transfer-probe",
-                        token_hash=hash_token(key),
-                        prefix=key[:11],
-                    )
-                )
-                headers[owner] = "Token " + key
+            )
     root = tmp_path / "assets"
     root.mkdir()
     files = AssetFiles(root)
@@ -66,7 +63,6 @@ async def transfers(runtime_engine, tmp_path, request):
             contexts,
             headers,
             owners,
-            request.param,
         )
 
 
@@ -107,7 +103,7 @@ def barrier(monkeypatch, files, method):
 
 
 async def test_install_replay_read_and_account_isolation_survive_new_service(transfers):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     before = await snapshot(service.sessions)
     with pytest.raises(DomainError) as pending:
         await service.read(headers[1], contexts[1], ASSET, "light")
@@ -161,7 +157,7 @@ async def test_install_replay_read_and_account_isolation_survive_new_service(tra
 async def test_changed_authority_during_file_stage_never_marks_ready(
     transfers, monkeypatch, change
 ):
-    service, contexts, headers, owners, kind = transfers
+    service, contexts, headers, owners = transfers
     reached, release = barrier(monkeypatch, service.files, "publish")
     task = asyncio.create_task(
         service.install(headers[1], contexts[1], ASSET, "light", SVG)
@@ -174,9 +170,7 @@ async def test_changed_authority_during_file_stage_never_marks_ready(
         async with service.sessions.begin() as writer:
             statements = {
                 "inactive": "UPDATE users SET is_active=0 WHERE id=1",
-                "credential": "UPDATE users SET auth_version=auth_version+1 WHERE id=1"
-                if kind == "jwt"
-                else "DELETE FROM api_tokens WHERE user_id=1",
+                "credential": "UPDATE users SET auth_version=auth_version+1 WHERE id=1",
                 "device": "UPDATE client_devices SET revoked_at='2026-09-23 00:00:00' WHERE user_id=1",
                 "capability": "UPDATE user_sync_policies SET primary_editor_device_id=NULL WHERE user_id=1",
                 "epoch": "UPDATE server_instances SET sync_epoch='dddddddd-dddd-4ddd-8ddd-dddddddddddd'",
@@ -188,9 +182,7 @@ async def test_changed_authority_during_file_stage_never_marks_ready(
         release.set()
         with pytest.raises((HTTPException, DomainError)) as caught:
             await asyncio.wait_for(task, timeout=5)
-        if change in {"inactive", "credential"} or (
-            kind == "jwt" and change in {"epoch", "instance", "owner"}
-        ):
+        if change in {"inactive", "credential", "epoch", "instance", "owner"}:
             assert (
                 isinstance(caught.value, HTTPException)
                 and caught.value.status_code == 401
@@ -199,9 +191,6 @@ async def test_changed_authority_during_file_stage_never_marks_ready(
             expected = {
                 "device": "DEVICE_NOT_FOUND",
                 "capability": "DEVICE_CAPABILITY_DENIED",
-                "epoch": "SYNC_EPOCH_MISMATCH",
-                "instance": "SERVER_IDENTITY_MISMATCH",
-                "owner": "ASSET_METADATA_CHANGED",
                 "descriptor": "ASSET_METADATA_CORRUPT",
             }
             assert (
@@ -220,7 +209,7 @@ async def test_changed_authority_during_file_stage_never_marks_ready(
 async def test_deferred_commit_failure_rolls_back_ready_and_token_then_retries(
     transfers,
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     async with service.sessions.begin() as session:
         await session.execute(
             text(
@@ -253,7 +242,7 @@ async def test_deferred_commit_failure_rolls_back_ready_and_token_then_retries(
 async def test_request_cancel_during_file_stage_cannot_continue_to_ready(
     transfers, monkeypatch
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     reached, release = barrier(monkeypatch, service.files, "publish")
     task = asyncio.create_task(
         service.install(headers[1], contexts[1], ASSET, "light", SVG)
@@ -277,7 +266,7 @@ async def test_request_cancel_during_file_stage_cannot_continue_to_ready(
 async def test_cleanup_failure_does_not_erase_success_or_expose_exception(
     transfers, monkeypatch, caplog
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     # The migrated fixture runs Alembic fileConfig in this test process; real
     # deployment migrates in a separate process. Restore only this logger for
     # the diagnostic assertion, then let monkeypatch restore the fixture state.
@@ -297,7 +286,7 @@ async def test_cleanup_failure_does_not_erase_success_or_expose_exception(
 
 
 async def test_ready_replay_still_checks_actual_request_bytes(transfers):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     await service.install(headers[1], contexts[1], ASSET, "light", SVG)
     before = await snapshot(service.sessions)
     with pytest.raises(ImageInputError, match="IMAGE_HASH"):
@@ -307,7 +296,7 @@ async def test_ready_replay_still_checks_actual_request_bytes(transfers):
 
 
 async def test_download_reauthenticates_after_file_read(transfers, monkeypatch):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     await service.install(headers[1], contexts[1], ASSET, "light", SVG)
     reached, release = barrier(monkeypatch, service.files, "read")
     task = asyncio.create_task(service.read(headers[1], contexts[1], ASSET, "light"))
@@ -326,7 +315,7 @@ async def test_download_reauthenticates_after_file_read(transfers, monkeypatch):
 
 @pytest.mark.parametrize("kind", ["missing", "corrupt"])
 async def test_unavailable_file_never_becomes_pending_or_empty_success(transfers, kind):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     await service.install(headers[1], contexts[1], ASSET, "light", SVG)
     ready = await availability(service)
     path = directory(service.files.root, owners[1]) / blob().sha256
@@ -340,7 +329,7 @@ async def test_unavailable_file_never_becomes_pending_or_empty_success(transfers
 
 
 async def test_other_device_or_missing_auth_never_starts_file_io(transfers):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     with pytest.raises(HTTPException) as missing:
         await service.install(None, contexts[1], ASSET, "light", SVG)
     assert missing.value.status_code == 401
@@ -351,7 +340,7 @@ async def test_other_device_or_missing_auth_never_starts_file_io(transfers):
 
 
 async def test_mismatched_file_receipt_cannot_mark_ready(transfers, monkeypatch):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     publish = service.files.publish
 
     def wrong(*args):
@@ -366,7 +355,7 @@ async def test_mismatched_file_receipt_cannot_mark_ready(transfers, monkeypatch)
 
 
 async def test_pending_recovery_never_publishes_ready_and_preserves_cas(transfers):
-    service, _, _, owners, _ = transfers
+    service, _, _, owners = transfers
     from io import BytesIO
 
     with BytesIO(SVG) as source:
@@ -384,7 +373,7 @@ async def test_pending_recovery_never_publishes_ready_and_preserves_cas(transfer
 async def test_committed_recovery_preserves_bad_files_journal_and_ready_evidence(
     transfers, monkeypatch, damage
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
 
     def fail(_receipt):
         raise OSError("leave intent for recovery")
@@ -418,7 +407,7 @@ async def test_committed_recovery_preserves_bad_files_journal_and_ready_evidence
 
 
 async def test_recovery_does_not_use_revoked_credentials_or_enable_account(transfers):
-    service, _, _, owners, _ = transfers
+    service, _, _, owners = transfers
     from io import BytesIO
 
     with BytesIO(SVG) as source:
@@ -435,7 +424,7 @@ async def test_recovery_does_not_use_revoked_credentials_or_enable_account(trans
 
 
 async def test_unknown_account_intent_is_reported_without_cleanup(transfers):
-    service, _, _, _, _ = transfers
+    service, _, _, _ = transfers
     from io import BytesIO
 
     unknown = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
@@ -450,7 +439,7 @@ async def test_unknown_account_intent_is_reported_without_cleanup(transfers):
 async def test_real_writer_lock_during_final_phase_rolls_back_and_retries(
     transfers, runtime_engine, monkeypatch
 ):
-    service, contexts, headers, owners, _ = transfers
+    service, contexts, headers, owners = transfers
     reached, release = barrier(monkeypatch, service.files, "publish")
     task = asyncio.create_task(
         service.install(headers[1], contexts[1], ASSET, "light", SVG)
@@ -492,7 +481,7 @@ async def test_real_writer_lock_during_final_phase_rolls_back_and_retries(
 async def test_cancellation_after_real_commit_is_recovered_as_committed(
     transfers, runtime_engine
 ):
-    service, contexts, headers, owners, kind = transfers
+    service, contexts, headers, owners = transfers
 
     def cancel_after_commit(session):
         if session.get_bind() is runtime_engine.sync_engine:
@@ -507,8 +496,7 @@ async def test_cancellation_after_real_commit_is_recovered_as_committed(
             event.remove(Session, "after_commit", cancel_after_commit)
         assert active == set(), "commit cancellation must return every connection"
     assert (await availability(service))[0] is not None
-    if kind == "api":
-        assert (await token_usage(service))[0][0] is not None
+    assert (await token_usage(service))[0][0] is None
     installed = intents(service.files, owners[1])[0]
     assert await service.recover(installed) == "committed"
     assert await service.read(headers[1], contexts[1], ASSET, "light") == SVG
@@ -537,7 +525,7 @@ def checked_out(engine):
 async def test_png_install_uses_matching_profile_and_rejects_absent_dark_variant(
     transfers,
 ):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     samples = json.loads(
         (Path(__file__).resolve().parents[2] / "contracts/next/png.json").read_text()
     )
@@ -570,7 +558,7 @@ async def test_png_install_uses_matching_profile_and_rejects_absent_dark_variant
 
 @pytest.mark.parametrize("kind", ["mutable", "oversize"])
 async def test_unbounded_or_mutable_transport_values_are_not_accepted(transfers, kind):
-    service, contexts, headers, _, _ = transfers
+    service, contexts, headers, _ = transfers
     data: Any = bytearray(SVG) if kind == "mutable" else b"x" * 2_097_153
     with pytest.raises(TypeError if kind == "mutable" else ImageInputError):
         await service.install(headers[1], contexts[1], ASSET, "light", data)

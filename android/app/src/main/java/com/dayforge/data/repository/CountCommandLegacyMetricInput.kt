@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.domain.model.MetricWriteRules
+import com.dayforge.domain.model.isContractName
 import androidx.room.withTransaction
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.LocalCoreWriteAccess
@@ -27,8 +29,9 @@ internal object CountCommandLegacyMetricInput {
             check(database.habitDao().getVisibleHabitById(habit.id) == habit) { "METRIC_PROMPT_ACTIVITY_CHANGED" }
             val native = CountTrustRows(database.openHelper.writableDatabase)
             val selected = values.map { value ->
-                require(value.value.isFinite()) { "Metric value must be finite" }
+                require(MetricWriteRules.accepts(value.value)) { "Metric value must round-trip through synchronized storage" }
                 val metric = metrics.single { it.id == value.metricId }
+                require(isContractName(metric.unit, 50))
                 check(database.metricDao().getVisibleMetricById(metric.id) == metric) { "METRIC_PROMPT_METADATA_CHANGED" }
                 val link = requireNotNull(database.habitMetricLinkDao().getLink(habit.id, metric.id)) { "METRIC_PROMPT_LINK_CHANGED" }
                 NextMetricDeletionStore(database).requireLinkWritable(link)

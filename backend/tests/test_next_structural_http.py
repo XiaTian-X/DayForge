@@ -11,8 +11,6 @@ from src.auth.models import User
 from src.auth.router import router as auth_router
 from src.database import get_session
 from src.main import app
-from src.tokens.models import ApiToken
-from src.tokens.service import generate_token, hash_token
 from src.v2.errors import DomainError
 from src.v2 import read_service, service
 from src.v2.next_sync_contract import (
@@ -31,8 +29,8 @@ from tests.test_next_structural_sync import METRIC, metric, node, operation, req
 from tests.test_one_time_mutations import operation as fact_operation
 
 
-@pytest.fixture(params=["jwt", "api-token"])
-async def structural_http(runtime_engine, request):
+@pytest.fixture
+async def structural_http(runtime_engine):
     factory, contexts = await setup(runtime_engine)
     bridge = FastAPI()
     bridge.exception_handlers.update(app.exception_handlers)
@@ -81,18 +79,6 @@ async def structural_http(runtime_engine, request):
         )
         assert login.status_code == 200
         headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        if request.param == "api-token":
-            key = generate_token()
-            async with factory.begin() as session:
-                session.add(
-                    ApiToken(
-                        user_id=1,
-                        name="structural-commit-test",
-                        token_hash=hash_token(key),
-                        prefix=key[:11],
-                    )
-                )
-            headers = {"Authorization": "Token " + key}
         yield client, bridge, contexts[1], headers
 
 
@@ -184,7 +170,6 @@ async def test_http_recovery_rejects_incomplete_history_and_preserves_entire_dat
     assert await database_state(runtime_engine) == before
 
 
-@pytest.mark.parametrize("structural_http", ["jwt"], indirect=True)
 @pytest.mark.parametrize("kind", ["push", "bootstrap"])
 async def test_real_snapshot_race_retries_original_identity_without_partial_appearance(
     runtime_engine, structural_http, monkeypatch, kind

@@ -1,5 +1,6 @@
 package com.dayforge.ui.components
 
+import com.dayforge.domain.model.MetricWriteRules
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -63,7 +64,7 @@ fun MetricValueInput(
     var inputValue by rememberSaveable { mutableStateOf("") }
     var noteValue by rememberSaveable { mutableStateOf("") }
     val currentBusy by rememberUpdatedState(busy)
-    val parsedValue = NumericInputUtils.parseFiniteDouble(inputValue)
+    val parsedValue = MetricWriteRules.parse(inputValue)
     val validationError = if (inputValue.isNotEmpty() && parsedValue == null)
         stringResource(R.string.metric_input_error_invalid_number) else null
 
@@ -146,7 +147,7 @@ fun MetricValueInput(
         confirmButton = {
             Button(
                 onClick = {
-                    if (!currentBusy) NumericInputUtils.parseFiniteDouble(inputValue)?.let { value ->
+                    if (!currentBusy) MetricWriteRules.parse(inputValue)?.let { value ->
                         onConfirm(value, noteValue.trim())
                     }
                 },

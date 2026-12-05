@@ -1,6 +1,5 @@
 package com.dayforge.ui.screens.admin
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -23,7 +22,6 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.dayforge.R
 import com.dayforge.data.api.dto.AdminUserResponse
 import com.dayforge.data.api.dto.ApiTokenListResponse
-import com.dayforge.data.api.dto.ApiTokenResponse
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -38,16 +36,14 @@ fun AdminScreen(
     val resetUser by viewModel.resetPasswordDialog.collectAsState()
     val resetPasswordInput by viewModel.resetPasswordInput.collectAsState()
     val selectedUser by viewModel.selectedUser.collectAsState()
+    val tokenListAvailable by viewModel.tokenListAvailable.collectAsState()
     val userTokens by viewModel.userTokens.collectAsState()
     val tokensLoading by viewModel.tokensLoading.collectAsState()
-    val createdToken by viewModel.createdToken.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
 
-    var showCreateTokenDialog by remember { mutableStateOf(false) }
     var showCreateUserDialog by remember { mutableStateOf(false) }
     var showDeleteTokenDialog by remember { mutableStateOf<ApiTokenListResponse?>(null) }
-    var showCreatedTokenDialog by remember { mutableStateOf<ApiTokenResponse?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.event.collect { event ->
@@ -64,13 +60,6 @@ fun AdminScreen(
                     )
                 }
             }
-        }
-    }
-
-    LaunchedEffect(createdToken) {
-        createdToken?.let { token ->
-            showCreatedTokenDialog = token
-            viewModel.clearCreatedToken()
         }
     }
 
@@ -157,7 +146,6 @@ fun AdminScreen(
                                     enabled = !tokensLoading && !isLoading,
                                     username = selectedUser!!.username,
                                     onDismiss = { viewModel.dismissSelectedUser() },
-                                    onCreateToken = { showCreateTokenDialog = true },
                                     onRefresh = { viewModel.loadUserTokens(selectedUser!!.id) }
                                 )
                             }
@@ -173,6 +161,8 @@ fun AdminScreen(
                                         CircularProgressIndicator()
                                     }
                                 }
+                            } else if (!tokenListAvailable) {
+                                item { Text(stringResource(R.string.token_unavailable)) }
                             } else if (userTokens.isEmpty()) {
                                 item(key = "token_empty") {
                                     Text(
@@ -220,17 +210,6 @@ fun AdminScreen(
     }
 
     // Token dialogs
-    if (showCreateTokenDialog) {
-        AdminCreateTokenDialog(
-            busy = tokensLoading,
-            onDismiss = { showCreateTokenDialog = false },
-            onCreate = { name, expiresInDays ->
-                viewModel.createUserToken(name, expiresInDays)
-                showCreateTokenDialog = false
-            }
-        )
-    }
-
     showDeleteTokenDialog?.let { token ->
         AlertDialog(
             onDismissRequest = { showDeleteTokenDialog = null },
@@ -238,7 +217,7 @@ fun AdminScreen(
             text = { Text(stringResource(R.string.token_delete_message, token.name)) },
             confirmButton = {
                 TextButton(enabled = !tokensLoading, onClick = {
-                    viewModel.deleteUserToken(token.id)
+                    viewModel.deleteUserToken(token.id, token.revocation_id)
                     showDeleteTokenDialog = null
                 }) {
                     Text(stringResource(R.string.action_delete))
@@ -252,12 +231,7 @@ fun AdminScreen(
         )
     }
 
-    showCreatedTokenDialog?.let { token ->
-        AdminCreatedTokenDialog(
-            token = token,
-            onDismiss = { showCreatedTokenDialog = null }
-        )
-    }
+
 }
 
 @Composable
@@ -381,7 +355,6 @@ private fun TokenManagementHeader(
     enabled: Boolean = true,
     username: String,
     onDismiss: () -> Unit,
-    onCreateToken: () -> Unit,
     onRefresh: () -> Unit
 ) {
     Card(
@@ -409,15 +382,6 @@ private fun TokenManagementHeader(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(enabled = enabled, onClick = onCreateToken) {
-                    Icon(
-                        Icons.Default.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(stringResource(R.string.token_create))
-                }
                 OutlinedButton(enabled = enabled, onClick = onRefresh) {
                     Icon(
                         Icons.Default.Refresh,
@@ -453,6 +417,9 @@ private fun AdminTokenCard(
                         text = token.name,
                         style = MaterialTheme.typography.titleSmall
                     )
+                    Text(if (token.active) stringResource(R.string.token_grant_summary,
+                        token.device_id.orEmpty(), token.metric_uuid.orEmpty(), token.expires_at.orEmpty().take(10))
+                        else stringResource(R.string.token_inactive), style = MaterialTheme.typography.bodySmall)
                     Text(
                         text = token.prefix,
                         style = MaterialTheme.typography.bodySmall,
@@ -485,106 +452,6 @@ private fun AdminTokenCard(
             }
         }
     }
-}
-
-@Composable
-private fun AdminCreateTokenDialog(
-    busy: Boolean = false,
-    onDismiss: () -> Unit,
-    onCreate: (String, Int?) -> Unit
-) {
-    var name by remember { mutableStateOf("") }
-    var expiresInDays by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.token_create_title)) },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text(stringResource(R.string.token_name_label)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = expiresInDays,
-                    onValueChange = { expiresInDays = it },
-                    label = { Text(stringResource(R.string.token_expires_label)) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    placeholder = { Text(stringResource(R.string.token_expires_placeholder)) }
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    if (name.isNotBlank()) {
-                        val days = expiresInDays.toIntOrNull()
-                        onCreate(name, days)
-                    }
-                },
-                enabled = name.isNotBlank() && !busy
-            ) {
-                Text(stringResource(R.string.action_create))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.action_cancel))
-            }
-        }
-    )
-}
-
-@Composable
-private fun AdminCreatedTokenDialog(
-    token: ApiTokenResponse,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.token_created_title)) },
-        text = {
-            Column {
-                Text(stringResource(R.string.token_created_message))
-                Spacer(modifier = Modifier.height(16.dp))
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                ) {
-                    Text(
-                        text = token.token ?: "",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = stringResource(R.string.token_created_warning),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val clip = android.content.ClipData.newPlainText("API Token", token.token ?: "")
-                clipboard?.setPrimaryClip(clip)
-                onDismiss()
-            }) {
-                Text(stringResource(R.string.token_copy))
-            }
-        }
-    )
 }
 
 @Composable

@@ -130,17 +130,21 @@ data class LinkedMetricPromptState(
     val restoredChildId: String? = null,
     val timerStop: TimerMetricStop? = null,
     val timerReview: TimerStopReview? = null,
-    val restoredInputs: Map<Long, Pair<String, String>> = emptyMap()
+    val restoredInputs: Map<Long, Pair<String, String>> = emptyMap(),
+    val restoredCommitted: Boolean = false
 ) {
     // This instance belongs to one published account/command/metric proof. Never look it up by local ID.
     internal val countInputDraft = if (factPrompt?.command != null || habitPrompt?.command != null)
-        CountMetricInputDraft(linkedMetrics, restoredInputs) else null
+        CountMetricInputDraft(linkedMetrics, restoredInputs, restoredCommitted) else null
 }
 
 /** Editable display text only. Its owner retires it before publishing a replacement or clearing the account. */
 class CountMetricInputDraft internal constructor(
-    metrics: List<LinkedMetricInfo>, initial: Map<Long, Pair<String, String>>
+    metrics: List<LinkedMetricInfo>, initial: Map<Long, Pair<String, String>>, committed: Boolean = false
 ) {
+    private var original = if (committed) initial.toMap() else emptyMap()
+    @Synchronized internal fun committedInputs() = original
+
     private val fields = metrics.toList()
     private var inputs: MutableMap<Long, Pair<String, String>>? = initial.toMutableMap()
 
@@ -165,6 +169,7 @@ class CountMetricInputDraft internal constructor(
     }
 
     @Synchronized internal fun retire() {
+        original = emptyMap()
         inputs = null
         neverAskAgain = false
     }
@@ -509,6 +514,7 @@ class LinkedMetricCoordinator private constructor(
                     LinkedMetricInfo(metric.name, metric.id, latest.latestValue, metric.unit, metric.decimalPlaces,
                         metricUuid = metric.uuid, latestUnit = latest.latestUnit.orEmpty())
                 }, factPrompt = proof, habitUuid = proof.habit.uuid, restoredChildId = restored?.reference?.commandId,
+                    restoredCommitted = restored?.committed == true,
                     restoredInputs = restored?.inputs(prepared.metrics.map { requireNotNull(it.value) }).orEmpty())
                 synchronized(presentationMonitor) {
                     if (owns()) {
@@ -735,6 +741,7 @@ class LinkedMetricCoordinator private constructor(
                 habitPrompt = habitProof,
                 habitUuid = actualHabit.uuid,
                 restoredChildId = restored?.reference?.commandId,
+                restoredCommitted = restored?.committed == true,
                 restoredInputs = restored?.inputs(requireNotNull(habitProof).metrics.map { requireNotNull(it.value) }).orEmpty()
             )
             routeOptional(page.takeUnless { isTempTask }) { invite ->

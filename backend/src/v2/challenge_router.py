@@ -18,6 +18,7 @@ from src.v2.challenge_sync_contract import (
     RoundTimerCommandBatchResponse,
     RoundActiveTimerResponse,
 )
+from src.v2.write_validation import require_unambiguous_json
 from src.v2.encoding import canonical_json
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
@@ -72,9 +73,8 @@ async def _preview_user(
     http: Request,
     db: AsyncSession = Depends(get_session, scope="function"),
 ) -> User:
-    return await authenticate_header(
-        http.headers.get("Authorization"), db, record_token_use=False
-    )
+    headers = http.headers.getlist("authorization")
+    return await authenticate_header(headers[0] if len(headers) == 1 else None, db)
 
 
 @router.get(
@@ -192,6 +192,7 @@ async def push(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_session, scope="function"),
 ) -> RoundSyncPushResponse:
+    require_unambiguous_json(await http.body())
     _batch_size(request)
     try:
         replica = await _admit(http, user, db, request.device_id)
@@ -297,6 +298,7 @@ async def commands(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_session, scope="function"),
 ) -> RoundTimerCommandBatchResponse:
+    require_unambiguous_json(await http.body())
     _batch_size(request)
     try:
         replica = await _admit(http, user, db, request.device_id)

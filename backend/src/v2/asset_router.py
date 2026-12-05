@@ -13,7 +13,7 @@ from fastapi import (
     Request,
     Security,
 )
-from fastapi.security import APIKeyHeader, HTTPBearer
+from fastapi.security import HTTPBearer
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
@@ -225,7 +225,7 @@ class AppearanceRoute(APIRoute):
                 lifecycle = request.app.state.appearance
                 lifecycle.require_open()
                 async with lifecycle.sessions() as session:
-                    await authenticate_header(header, session, record_token_use=False)
+                    await authenticate_header(header, session)
                     await require_next_server(session, protocols)
                 request.state.appearance_header = header
                 request.state.appearance_protocols = protocols
@@ -300,11 +300,6 @@ router = APIRouter(
     },
     dependencies=[
         Security(HTTPBearer(auto_error=False, scheme_name="AppearanceBearer")),
-        Security(
-            APIKeyHeader(
-                name="Authorization", auto_error=False, scheme_name="AppearanceApiToken"
-            )
-        ),
     ],
 )
 

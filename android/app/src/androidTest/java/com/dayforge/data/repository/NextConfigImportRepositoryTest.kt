@@ -1,6 +1,7 @@
 package com.dayforge.data.repository
 
 import androidx.room.withTransaction
+import com.dayforge.data.repository.ConfigImportSqlFault.Point
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.appearance.ConfigBundleOutput
 import com.dayforge.data.appearance.ConfigFileFixture
@@ -22,6 +23,9 @@ import org.junit.runner.RunWith
 /** Real persistent journal, controller/files and original business producer; no replacement or UI claim. */
 @RunWith(AndroidJUnit4::class)
 class NextConfigImportRepositoryTest : NextObjectEditorFixture() {
+    private val faults = ConfigImportSqlFault()
+    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, faults, storage.queryCallback) } }
+
     private fun service() = NextConfigImportRepository(db, tokens, sessions, icons,
         NextObjectCreator(db, tokens, sessions, icons), app)
     private suspend fun source() = ConfigBundleOutput.create(ConfigFileFixture.manifest(), ConfigFileFixture::content)
@@ -108,47 +112,45 @@ class NextConfigImportRepositoryTest : NextObjectEditorFixture() {
         service().resume(importId, source); assertTrue(read(importId, source).committed)
     }
 
-    private suspend fun failedBusiness(statement: String, remove: String) {
+    private suspend fun failedBusiness(point: Point) {
         fresh(); val source = source(); val importId = service().confirm(service().preview(source))
         val plan = read(importId, source).plan
-        db.openHelper.writableDatabase.execSQL(statement)
-        deniedImport { service().resume(importId, source) }
+        faults.expect(point, importId) { service().resume(importId, source) }
         assertFalse(read(importId, source).committed)
         for (table in listOf("habits", "metrics", "habit_metric_links", "sync_outbox", "next_request_origins", "next_structural_dependencies"))
             assertEquals(table, 0, count(table))
         assertEquals(plan.iconPack, iconMetadata.pack(icons.capture(), plan.iconPack!!.packId, 1))
-        db.openHelper.writableDatabase.execSQL(remove)
         storage.reopen(); service().resume(importId, source)
         assertTrue(read(importId, source).committed)
         assertEquals(plan.creationOperationIds.values.toSet(), db.syncOutboxDao().getAll().map { it.operationId }.toSet())
     }
 
     @Test fun businessFailureRollsBackGraphAndReceiptButNotInstalledMaterialThenReusesSavedMapping() = runBlocking<Unit> {
-        failedBusiness("CREATE TRIGGER config_link_fault BEFORE INSERT ON habit_metric_links " +
-            "BEGIN SELECT RAISE(ABORT,'business fault'); END", "DROP TRIGGER config_link_fault")
+        failedBusiness(Point.LINK)
     }
 
     @Test fun originalProducerFailureAfterLocalReceiptWriteRollsBackThatReceiptToo() = runBlocking<Unit> {
-        failedBusiness("CREATE TRIGGER config_origin_fault BEFORE INSERT ON next_request_origins " +
-            "BEGIN SELECT RAISE(ABORT,'original intent fault'); END", "DROP TRIGGER config_origin_fault")
+        failedBusiness(Point.ORIGIN)
     }
 
     @Test fun deferredFinalCommitFailureRollsBackJournalBusinessAndOriginalIntentsForExactColdRetry() = runBlocking<Unit> {
         fresh(); val source = source(); val importId = service().confirm(service().preview(source))
-        val plan = read(importId, source).plan; val sql = db.openHelper.writableDatabase
-        sql.execSQL("CREATE TABLE config_parent(id INTEGER PRIMARY KEY)")
-        sql.execSQL("CREATE TABLE config_deferred(id INTEGER, FOREIGN KEY(id) REFERENCES config_parent(id) DEFERRABLE INITIALLY DEFERRED)")
-        sql.execSQL("CREATE TRIGGER config_commit_fault AFTER UPDATE ON next_config_imports WHEN NEW.state='local_committed' " +
-            "BEGIN INSERT INTO config_deferred VALUES(99); END")
-        assertTrue(deniedImport { service().resume(importId, source) } is android.database.sqlite.SQLiteConstraintException)
+        val plan = read(importId, source).plan
+        val before = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().hash }
+        faults.expect(Point.RECEIPT, importId, plan.creationOperationIds.values.toSet()) {
+            service().resume(importId, source)
+        }
         // Match the existing real final-COMMIT tests: the framework writer may retain a native
         // transaction after deferred failure. Close first; an old writer/WAL read is not durability proof.
         storage.reopen()
         assertFalse(read(importId, source).committed)
-        for (table in listOf("habits", "metrics", "sync_outbox", "next_request_origins", "config_deferred")) assertEquals(0, count(table))
-        val reopened = db.openHelper.writableDatabase
-        reopened.execSQL("DROP TRIGGER config_commit_fault"); reopened.execSQL("DROP TABLE config_deferred"); reopened.execSQL("DROP TABLE config_parent")
+        for (table in listOf("habits", "metrics", "habit_metric_links", "sync_outbox", "next_request_origins", "next_structural_dependencies"))
+            assertEquals(table, 0, count(table))
+        // Verify the entire original persistent image after closing the writer with the TEMP fault.
+        assertEquals(before, db.withTransaction { NextReplicaStorageProof(db).readInTransaction().hash })
+        assertEquals(plan.identities, read(importId, source).plan.identities)
         storage.reopen(); service().resume(importId, source)
+        assertTrue(read(importId, source).committed)
         assertEquals(plan.creationOperationIds.values.toSet(), db.syncOutboxDao().getAll().map { it.operationId }.toSet())
     }
 

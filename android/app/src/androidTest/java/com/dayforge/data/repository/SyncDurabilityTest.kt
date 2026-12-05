@@ -392,8 +392,8 @@ class SyncDurabilityTest : SyncPersistenceFixture() {
         onBootstrap = { snapshot(emptyList(), 9) }
         repository.sync()
         assertEquals(buildJsonObject { put("refresh_token", "synthetic-refresh") }, refreshBody)
-        assertEquals("/api/auth/refresh", paths.first())
-        assertTrue(paths.indexOf("/api/auth/refresh") < paths.indexOf("/api/v2/devices/register"))
+        assertEquals("/api/v1/auth/refresh", paths.first())
+        assertTrue(paths.indexOf("/api/v1/auth/refresh") < paths.indexOf("/api/v2/devices/register"))
         reopen()
         assertEquals("refreshed-access", tokens.accessToken.first())
         assertEquals("refreshed-refresh", tokens.refreshToken.first())
@@ -403,6 +403,6 @@ class SyncDurabilityTest : SyncPersistenceFixture() {
         assertEquals("account-a", tokens.syncAccountId.first())
         assertEquals(9L, tokens.syncCursor.first())
         repository.sync()
-        assertEquals(1, paths.count { it == "/api/auth/refresh" })
+        assertEquals(1, paths.count { it == "/api/v1/auth/refresh" })
     }
 }

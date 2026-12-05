@@ -54,6 +54,7 @@ internal class NextConfigImportRepository @Inject constructor(
     private val journal get() = NextConfigImportStore(database)
 
     suspend fun preview(source: ValidatedConfigBundle): NextConfigImportPreview = withContext(Dispatchers.IO) {
+        source.requireWritableNumbers()
         val context = icons.capture()
         guarded(context) { requireEmptyReplica(); journal.requireNoOtherPending() }
         NextConfigImportPreview(context, source)
@@ -61,6 +62,7 @@ internal class NextConfigImportRepository @Inject constructor(
 
     /** Destructive counts/readiness only; does not enable replacement or grant a write ticket. */
     suspend fun previewReplacement(source: ValidatedConfigBundle): NextConfigReplacementPreview = withContext(Dispatchers.IO) {
+        source.requireWritableNumbers()
         val context = icons.capture()
         guarded(context) {
             journal.requireNoOtherPending()
@@ -174,6 +176,8 @@ internal class NextConfigImportRepository @Inject constructor(
         }
         val plan = entry.plan
         if (entry.committed) return@withContext receipt(plan)
+        // An old prepared import still has new writes ahead. It remains inspectable and cancellable.
+        source.requireWritableNumbers()
         // The business lock/transaction does not span actual private-file or other database I/O.
         if (plan.iconPack != null) icons.installConfiguration(context, plan)
         val ticket = creator.capture()

@@ -5,7 +5,10 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.api.dto.SyncV2Operation
 import com.dayforge.data.local.PhysicalDatabaseRule
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.HabitEntity
@@ -262,6 +265,47 @@ class CompletionMetricPromptStoreTest {
         val partial = prompts().updateDraft(overflow, mapOf(metrics.first().uuid to CompletionMetricInput("")))
         prompts().submit(partial)
         assertEquals(1, db.metricLogDao().countAll())
+    }
+
+    @Test fun newPrecisionRejectsDraftButSavedLegacyReceiptsStillReplayAndSupportRecovery() = runBlocking {
+        val draft = filled()
+        val oldValue = "12.2500001"
+        val invalid = prompts().updateDraft(draft, mapOf(metrics.first().uuid to CompletionMetricInput(oldValue)))
+        expect(CompletionMetricPromptException.Reason.INVALID_INPUT) { prompts().submit(invalid) }
+        assertNull(prompts().pending().single().row.recordedAtMillis)
+        assertEquals(0, db.metricLogDao().countAll())
+
+        val corrected = prompts().updateDraft(invalid, mapOf(metrics.first().uuid to CompletionMetricInput("12.25")))
+        prompts().submit(corrected)
+        val saved = prompts().read(corrected.row.eventUuid)
+        val dao = db.completionFollowUpDao()
+        // Model retained receipts after the original logs and outbox have been removed.
+        db.syncOutboxDao().getAll().forEach { db.syncOutboxDao().deleteById(it.id) }
+        metrics.flatMap { db.metricLogDao().getAllLogsForMetric(it.id) }.forEach { db.metricLogDao().delete(it) }
+        dao.updatePrompt(saved.row.copy(entriesJson = saved.row.entriesJson.replace("12.25", oldValue)))
+        for (entry in saved.entries) {
+            val receipt = requireNotNull(dao.submission(entry.operationId))
+            db.openHelper.writableDatabase.execSQL("UPDATE local_fact_submissions SET payloadJson=? WHERE operationId=?",
+                arrayOf(receipt.payloadJson.replace("\"value\":12.25", "\"value\":" + oldValue), entry.operationId))
+        }
+        storage.reopen()
+        val historical = prompts().read(saved.row.eventUuid)
+        assertTrue(historical.entries.all { it.input == oldValue })
+        val before = db.syncOutboxDao().getAll()
+        assertTrue(prompts().submit(historical).alreadyStored)
+        val evidence = db.withTransaction {
+            val receipts = db.completionFollowUpDao()
+            val completion = requireNotNull(receipts.submissionForEntity("activity_event", historical.row.eventUuid))
+            val all = (historical.entries.map { requireNotNull(receipts.submission(it.operationId)) } + completion)
+                .associateBy { it.operationId }
+            val operations = all.mapValues { (_, row) -> SyncV2Operation(row.operationId, row.entityType, row.entityUuid,
+                "upsert", payload = Json.parseToJsonElement(row.payloadJson).jsonObject) }
+            val states = all.keys.associate { NextRecoveryKey(NEXT_OPERATION, it) to NextRecoveryRequestState.ACCEPTED }
+            prompts().recoveryInTransaction(historical.session, operations, all, states).single()
+        }
+        assertEquals(historical.entries.map { it.operationId }.toSet(), evidence.observations.keys)
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertEquals(0, db.metricLogDao().countAll())
     }
 
     @Test fun unicodeNoteLimitsAndGlobalOperationReceiptsRemainStable() = runBlocking {

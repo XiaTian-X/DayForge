@@ -8,8 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.database import get_session
 from src.auth.models import User
+from src.auth.http_privacy import check_account_input
 from src.auth.service import get_password_hash
 from src.admin.dependencies import get_admin_user
+from src.admin.household_permissions import require_replacement_owner
 from src.admin.schemas import (
     AdminDeviceEditingUpdate,
     AdminDeviceProvision,
@@ -32,7 +34,9 @@ from src.v2.device_service import (
 from src.v2.models import ClientDevice, Household, HouseholdMembership, utc_now
 from src.v2.schemas import DeviceResponse
 
-router = APIRouter(prefix="/admin", tags=["Admin"])
+router = APIRouter(
+    dependencies=[Depends(check_account_input)], prefix="/admin", tags=["Admin"]
+)
 
 
 @router.post(
@@ -274,6 +278,8 @@ async def upsert_household_member(
         )
         session.add(membership)
     else:
+        if request.role != "owner":
+            await require_replacement_owner(session, membership)
         membership.role = request.role
         membership.status = "active"
         membership.deleted_at = None
@@ -309,19 +315,7 @@ async def remove_household_member(
     membership = result.scalar_one_or_none()
     if membership is None:
         raise HTTPException(status_code=404, detail="Active household member not found")
-    if membership.role == "owner":
-        owners = await session.execute(
-            select(HouseholdMembership.id).where(
-                HouseholdMembership.household_id == household.id,
-                HouseholdMembership.role == "owner",
-                HouseholdMembership.status == "active",
-                HouseholdMembership.id != membership.id,
-            )
-        )
-        if owners.first() is None:
-            raise HTTPException(
-                status_code=409, detail="A household must keep an active owner"
-            )
+    await require_replacement_owner(session, membership)
     now = utc_now()
     membership.status = "removed"
     membership.deleted_at = now

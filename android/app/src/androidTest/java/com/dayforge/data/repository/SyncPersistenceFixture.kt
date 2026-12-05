@@ -86,7 +86,7 @@ abstract class SyncPersistenceFixture {
                 buffer.readUtf8().takeIf(String::isNotEmpty)?.let { json.parseToJsonElement(it).jsonObject }
             }
             val response = when (request.method to path) {
-                "POST" to "/api/auth/refresh" -> onRefresh(requireNotNull(body))
+                "POST" to "/api/v1/auth/refresh" -> onRefresh(requireNotNull(body))
                 "GET" to "/api/v2/system/identity" -> """{"server_instance_id":"$server","sync_epoch":"$epoch","protocol_version":$identityProtocol,"capabilities":["sync_v2","device_capabilities"],"server_time":"2026-09-20T00:00:00Z"}"""
                 "POST" to "/api/v2/devices/register" -> """{"device_id":"device-a","installation_id":${body!!.getValue("installation_id")},"platform":"android","capabilities":["structure.write","facts.write"],"is_primary_editor":true}"""
                 "POST" to "/api/v2/devices/device-a/make-primary" -> """{"device_id":"device-a","installation_id":"synthetic-installation","platform":"android","capabilities":["structure.write","facts.write"],"is_primary_editor":true,"capability_revision":2}"""
@@ -127,7 +127,7 @@ abstract class SyncPersistenceFixture {
         tokenStore = stores[0]
         tokens = TokenManager(tokenStore, AndroidKeystoreTokenCipher(alias))
         val preferences = PreferencesManager(stores[1])
-        val retrofit = Retrofit.Builder().baseUrl("https://example.invalid/api/").client(client)
+        val retrofit = Retrofit.Builder().baseUrl("https://example.invalid/api/v1/").client(client)
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType())).build()
         val api = retrofit.create(SyncV2Api::class.java)
         val merger = SyncV2Merger(database, database.habitDao(), database.completionDao(),

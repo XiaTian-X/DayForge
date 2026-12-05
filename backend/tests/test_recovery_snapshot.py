@@ -210,10 +210,9 @@ async def test_new_epoch_requires_fresh_authentication_and_does_not_register(
         )
     headers = original | {EPOCH_HEADER: new_epoch}
     before = await database_state(engine)
-    if headers["Authorization"].startswith("Bearer "):
-        rejected = await client.get(PATH, headers=headers, params=parameters(device))
-        assert rejected.status_code == 401
-        assert await database_state(engine) == before
+    rejected = await client.get(PATH, headers=headers, params=parameters(device))
+    assert rejected.status_code == 401
+    assert await database_state(engine) == before
     headers = await relogin_runtime_headers(client, headers)
     before = await database_state(engine)
     result = await preview(client, headers, device)
@@ -311,6 +310,4 @@ async def test_concurrent_epoch_change_cannot_mix_snapshot_scopes(
     assert result["sync_epoch"] == headers[EPOCH_HEADER]
     monkeypatch.setattr(recovery_snapshot_service, "read_bootstrap_snapshot", original)
     stale = await client.get(PATH, headers=headers, params=parameters(device))
-    assert stale.status_code == (
-        401 if headers["Authorization"].startswith("Bearer ") else 409
-    )
+    assert stale.status_code == 401

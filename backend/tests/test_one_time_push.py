@@ -18,8 +18,6 @@ from src.auth.models import User
 from src.auth.router import router as auth_router
 from src.database import get_session
 from src.main import app
-from src.tokens.models import ApiToken
-from src.tokens.service import generate_token, hash_token
 from src.v2.errors import DomainError
 from src.v2.models import (
     ActivityDetail,
@@ -296,8 +294,8 @@ async def test_facts_device_completes_and_undoes_but_cannot_delete(runtime_engin
     assert (await state(factory)).version == 2
 
 
-@pytest.fixture(params=["jwt", "api-token"])
-async def one_time_http(runtime_engine, request):
+@pytest.fixture
+async def one_time_http(runtime_engine):
     factory = await setup_database(runtime_engine)
     bridge = FastAPI()
     bridge.exception_handlers.update(app.exception_handlers)
@@ -330,18 +328,6 @@ async def one_time_http(runtime_engine, request):
         )
         assert login.status_code == 200
         headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        if request.param == "api-token":
-            key = generate_token()
-            async with factory.begin() as session:
-                session.add(
-                    ApiToken(
-                        user_id=1,
-                        name="one-time-commit-test",
-                        token_hash=hash_token(key),
-                        prefix=key[:11],
-                    )
-                )
-            headers = {"Authorization": "Token " + key}
         yield client, factory, headers
 
 

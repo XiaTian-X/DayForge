@@ -20,10 +20,10 @@ from tests.test_http_commit_boundary import database_state, runtime_http as runt
 from tests.test_jwt_runtime_server import isolated_server
 
 
-@pytest.fixture(params=["jwt", "api"])
-async def protocol_http(runtime_http, request):
-    client, engine, bearer, api, device = runtime_http
-    return client, engine, bearer if request.param == "jwt" else api, device
+@pytest.fixture
+async def protocol_http(runtime_http):
+    client, engine, bearer, _, device = runtime_http
+    return client, engine, bearer, device
 
 
 def registration(version=5, **changes):

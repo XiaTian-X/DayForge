@@ -159,7 +159,9 @@ fun PostCheckInDialog(
         }
     }
 
-    val validation = if (showContent && !savedPhase) LinkedMetricInputs.validate(inputStates.map { it.value }) else null
+    fun validate(draft: List<MetricInputState>) =
+        LinkedMetricInputs.validate(draft, countInputDraft?.committedInputs().orEmpty())
+    val validation = if (showContent && !savedPhase) validate(inputStates.map { it.value }) else null
 
     AlertDialog(
         modifier = modifier,
@@ -307,7 +309,7 @@ fun PostCheckInDialog(
                     }
                     if (submissionProgress?.value != null) return@click
                     val draft = inputStates.map { it.value }
-                    val values = LinkedMetricInputs.validate(draft).submission ?: return@click
+                    val values = validate(draft).submission ?: return@click
                     val capturedNeverAskAgain = neverAskAgain
                     submit {
                         // Flush the draft and submit the values and choice captured by the same click.
