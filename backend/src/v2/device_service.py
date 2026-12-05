@@ -60,7 +60,7 @@ async def register_device(
         if device.revoked_at is not None:
             raise DomainError(
                 "DEVICE_REVOKED",
-                "This device was revoked and must be re-enabled by an administrator",
+                "This registration was revoked. Register a new installation to continue",
             )
         if (
             device.platform != request.platform

@@ -683,21 +683,7 @@ async def test_actual_timer_http_freezes_birth_rejects_running_or_paused_restart
         **stop_result,
         "status": "already_applied",
     }
-    replayed = await business_state(engine)
-    # Successful API-token authentication records use, even for an idempotent
-    # receipt. Every other token column and all business rows remain unchanged.
-    for old, new in zip(before["api_tokens"], replayed["api_tokens"], strict=True):
-        old_token, new_token = dict(old._mapping), dict(new._mapping)
-        old_used = old_token.pop("last_used_at")
-        new_used = new_token.pop("last_used_at")
-        assert old_token == new_token
-        if headers["Authorization"].startswith("Token "):
-            assert old_used is not None and new_used >= old_used
-        else:
-            assert new_used == old_used
-    assert {key: value for key, value in replayed.items() if key != "api_tokens"} == {
-        key: value for key, value in before.items() if key != "api_tokens"
-    }
+    assert await business_state(engine) == before
 
 
 async def test_current_readers_and_new_writes_refuse_rounds_without_consuming_original_receipts(

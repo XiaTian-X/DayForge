@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.test.core.app.ApplicationProvider
 import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.EndpointResolver
@@ -52,6 +53,7 @@ abstract class SyncPersistenceFixture {
         File(context.cacheDir, "sync-$it-${UUID.randomUUID()}.preferences_pb")
     }
     private val scopes = mutableListOf<CoroutineScope>()
+    protected open val nativeFactory: SupportSQLiteOpenHelper.Factory? = null
     protected lateinit var database: HabitDatabase
     protected lateinit var tokenStore: DataStore<Preferences>
     protected lateinit var tokens: TokenManager
@@ -84,7 +86,7 @@ abstract class SyncPersistenceFixture {
                 buffer.readUtf8().takeIf(String::isNotEmpty)?.let { json.parseToJsonElement(it).jsonObject }
             }
             val response = when (request.method to path) {
-                "POST" to "/api/auth/refresh" -> onRefresh(requireNotNull(body))
+                "POST" to "/api/v1/auth/refresh" -> onRefresh(requireNotNull(body))
                 "GET" to "/api/v2/system/identity" -> """{"server_instance_id":"$server","sync_epoch":"$epoch","protocol_version":$identityProtocol,"capabilities":["sync_v2","device_capabilities"],"server_time":"2026-09-20T00:00:00Z"}"""
                 "POST" to "/api/v2/devices/register" -> """{"device_id":"device-a","installation_id":${body!!.getValue("installation_id")},"platform":"android","capabilities":["structure.write","facts.write"],"is_primary_editor":true}"""
                 "POST" to "/api/v2/devices/device-a/make-primary" -> """{"device_id":"device-a","installation_id":"synthetic-installation","platform":"android","capabilities":["structure.write","facts.write"],"is_primary_editor":true,"capability_revision":2}"""
@@ -114,7 +116,9 @@ abstract class SyncPersistenceFixture {
     }
 
     private fun openStores() {
-        database = HabitDatabaseProvider.getInstance(context)
+        database = nativeFactory?.let {
+            HabitDatabaseProvider.build(context, nativeFactory = it).also(HabitDatabaseProvider::setInstanceForTesting)
+        } ?: HabitDatabaseProvider.getInstance(context)
         val stores = files.map { file ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             scopes += scope
@@ -123,7 +127,7 @@ abstract class SyncPersistenceFixture {
         tokenStore = stores[0]
         tokens = TokenManager(tokenStore, AndroidKeystoreTokenCipher(alias))
         val preferences = PreferencesManager(stores[1])
-        val retrofit = Retrofit.Builder().baseUrl("https://example.invalid/api/").client(client)
+        val retrofit = Retrofit.Builder().baseUrl("https://example.invalid/api/v1/").client(client)
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType())).build()
         val api = retrofit.create(SyncV2Api::class.java)
         val merger = SyncV2Merger(database, database.habitDao(), database.completionDao(),

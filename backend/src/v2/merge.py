@@ -12,6 +12,7 @@ from typing import Any, Optional
 from pydantic import ValidationError
 
 from src.v2.encoding import jsonable_utc, parse_json
+from src.v2.write_validation import validate_new_payload
 from src.v2.errors import DomainError
 from src.v2.next_sync_contract import NextMetricPayload, NextPlanNodePayload
 from src.v2.schemas import (
@@ -139,7 +140,8 @@ def _normalized_operation_payload(
     try:
         model = models[operation.entity_type].model_validate(operation.payload)
     except ValidationError as exc:
-        raise DomainError("INVALID_PAYLOAD", str(exc)) from exc
+        raise DomainError("INVALID_PAYLOAD", "Invalid operation payload") from exc
+    validate_new_payload(model)
     return (
         jsonable_utc(model.model_dump(mode="python", exclude_unset=False)),
         jsonable_utc(model.model_dump(mode="python", exclude_unset=True)),
@@ -254,8 +256,12 @@ def merge_structural_payload(
         else:
             _set_path(merged, path, server_value)
 
-    if _same_merge_projection(merged, server_payload, paths):
-        return operation, (current_revision, server_payload)
-    return operation.model_copy(
+    prepared = operation.model_copy(
         update={"base_revision": current_revision, "payload": merged}
-    ), None
+    )
+    if _same_merge_projection(merged, server_payload, paths):
+        # This branch skips the mutation handler. A stale sparse edit can inherit
+        # a legacy server field that is no longer valid for a new acceptance.
+        _normalized_operation_payload(prepared, next_protocol=next_protocol)
+        return operation, (current_revision, server_payload)
+    return prepared, None

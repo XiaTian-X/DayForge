@@ -36,13 +36,12 @@ async def credentials(runtime_engine):
     return sessions, {"jwt": "Bearer " + access, "api": "Token " + raw}, user.id
 
 
-@pytest.mark.parametrize("kind", ["jwt", "api"])
 async def test_initial_auth_is_read_only_and_an_independent_writer_is_not_held(
-    credentials, kind
+    credentials,
 ):
     sessions, headers, owner = credentials
     async with sessions() as reading:
-        user = await authenticate_header(headers[kind], reading, record_token_use=False)
+        user = await authenticate_header(headers["jwt"], reading)
         assert user.id == owner
         assert not reading.dirty
         assert (
@@ -60,38 +59,35 @@ async def test_initial_auth_is_read_only_and_an_independent_writer_is_not_held(
         ).scalar_one() is None
 
 
-@pytest.mark.parametrize("kind", ["jwt", "api"])
 @pytest.mark.parametrize("change", ["inactive", "status", "credential"])
 async def test_fresh_authorization_rejects_changes_during_file_stage(
-    credentials, kind, change
+    credentials, change
 ):
     sessions, headers, owner = credentials
     async with sessions() as initial:
-        old_user = await authenticate_header(
-            headers[kind], initial, record_token_use=False
-        )
+        old_user = await authenticate_header(headers["jwt"], initial)
         assert old_user.id == owner
     async with sessions.begin() as writer:
         statement = {
             "inactive": "UPDATE users SET is_active=0 WHERE id=:owner",
             "status": "UPDATE users SET status='disabled' WHERE id=:owner",
-            "credential": "UPDATE users SET auth_version=auth_version+1 WHERE id=:owner"
-            if kind == "jwt"
-            else "DELETE FROM api_tokens WHERE user_id=:owner",
+            "credential": "UPDATE users SET auth_version=auth_version+1 WHERE id=:owner",
         }[change]
         await writer.execute(text(statement), {"owner": owner})
     # The old ORM object is intentionally still active: it cannot authorize.
     assert old_user.is_active and old_user.status == "active"
     async with sessions.begin() as final:
         with pytest.raises(HTTPException) as caught:
-            await authenticate_header(headers[kind], final, record_token_use=False)
+            await authenticate_header(headers["jwt"], final)
         assert caught.value.status_code == 401
 
 
-async def test_api_token_expiration_is_rechecked_in_final_snapshot(credentials):
+async def test_legacy_token_rejected_before_and_after_expiration(credentials):
     sessions, headers, _ = credentials
     async with sessions() as initial:
-        await authenticate_header(headers["api"], initial, record_token_use=False)
+        with pytest.raises(HTTPException) as denied:
+            await authenticate_header(headers["api"], initial)
+        assert denied.value.status_code == 401
     async with sessions.begin() as writer:
         await writer.execute(
             update(ApiToken).values(expires_at=datetime.now(UTC) - timedelta(days=1))
@@ -108,32 +104,24 @@ async def test_jwt_restore_scope_is_rechecked_after_file_stage(credentials, fiel
 
     sessions, headers, _ = credentials
     async with sessions() as initial:
-        await authenticate_header(headers["jwt"], initial, record_token_use=False)
+        await authenticate_header(headers["jwt"], initial)
     async with sessions.begin() as writer:
         await writer.execute(
             text(f"UPDATE server_instances SET {field}=:scope"), {"scope": str(uuid4())}
         )
     async with sessions() as final:
         with pytest.raises(HTTPException) as caught:
-            await authenticate_header(headers["jwt"], final, record_token_use=False)
+            await authenticate_header(headers["jwt"], final)
         assert caught.value.status_code == 401
 
 
-async def test_final_token_use_only_persists_if_caller_transaction_commits(credentials):
+async def test_denied_legacy_token_never_updates_last_used(credentials):
     sessions, headers, _ = credentials
-    async with sessions() as first:
-        await authenticate_header(headers["api"], first)
-        assert (
-            await first.execute(text("SELECT last_used_at FROM api_tokens"))
-        ).scalar_one() is not None
-        await first.rollback()
+    async with sessions.begin() as transaction:
+        with pytest.raises(HTTPException) as denied:
+            await authenticate_header(headers["api"], transaction)
+        assert denied.value.status_code == 401
     async with sessions() as check:
         assert (
             await check.execute(text("SELECT last_used_at FROM api_tokens"))
         ).scalar_one() is None
-    async with sessions.begin() as final:
-        await authenticate_header(headers["api"], final)
-    async with sessions() as check:
-        assert (
-            await check.execute(text("SELECT last_used_at FROM api_tokens"))
-        ).scalar_one() is not None

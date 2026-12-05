@@ -119,6 +119,32 @@ class MetricRepositoryTest {
     }
 
     @Test
+    fun invalid_new_metric_numbers_and_units_leave_no_partial_rows_or_queue() = runBlocking {
+        for (bad in listOf(testMetric().copy(targetValue = 1.2345678),
+            testMetric().copy(targetValueUpper = 100000000000.1), testMetric().copy(unit = "k\ng"))) {
+            assertTrue(runCatching { repository.createMetric(bad) }.exceptionOrNull() is IllegalArgumentException)
+        }
+        assertEquals(0, database.syncOutboxDao().count())
+        val legacy = database.metricDao().insert(testMetric().copy(name = "Historical", targetValue = 1.2345678))
+        val original = database.metricDao().getMetricById(legacy)
+        val queued = database.syncOutboxDao().getAll()
+        assertTrue(runCatching { repository.updateAggregationType(legacy, "sum") }.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(original, database.metricDao().getMetricById(legacy))
+        assertEquals(queued, database.syncOutboxDao().getAll())
+        val first = repository.createMetric(testMetric())
+        val second = repository.createMetric(testMetric().copy(name = "Second"))
+        val before = database.syncOutboxDao().getAll()
+        val failure = runCatching {
+            repository.recordValues(listOf(MetricValueDraft(first, 1.234567), MetricValueDraft(second, 1.2345678)))
+        }.exceptionOrNull()
+        assertTrue(failure is IllegalArgumentException)
+        assertEquals(0, database.metricLogDao().countAll())
+        assertEquals(before, database.syncOutboxDao().getAll())
+        repository.recordValues(listOf(MetricValueDraft(first, 1.234567)))
+        assertEquals(1.234567, requireNotNull(database.metricLogDao().getLatestLog(first)).value, 0.0)
+    }
+
+    @Test
     fun link_batch_failure_rolls_back_earlier_links_and_outbox() = runBlocking {
         val habitId = database.habitDao().insert(testHabit())
         val metricId = database.metricDao().insert(testMetric())

@@ -1,4 +1,4 @@
-"""Validated immutable icon metadata for the planned appearance-v1 contract.
+"""Validated immutable icon metadata for the appearance-v1 contract.
 
 Not an upload endpoint: byte decoding, quota reservation and authenticated
 ownership are separate mandatory gates before these descriptions are installed.

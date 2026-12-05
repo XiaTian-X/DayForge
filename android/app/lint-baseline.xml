@@ -1037,28 +1037,6 @@
 
     <issue
         id="UnusedResources"
-        message="The resource `R.string.settings_token_validity` appears to be unused"
-        errorLine1="    &lt;string name=&quot;settings_token_validity&quot;>Token Validity&lt;/string>"
-        errorLine2="            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/res/values/strings.xml"
-            line="120"
-            column="13"/>
-    </issue>
-
-    <issue
-        id="UnusedResources"
-        message="The resource `R.string.settings_token_validity_days` appears to be unused"
-        errorLine1="    &lt;string name=&quot;settings_token_validity_days&quot;>days&lt;/string>"
-        errorLine2="            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
-        <location
-            file="src/main/res/values/strings.xml"
-            line="121"
-            column="13"/>
-    </issue>
-
-    <issue
-        id="UnusedResources"
         message="The resource `R.string.settings_version` appears to be unused"
         errorLine1="    &lt;string name=&quot;settings_version&quot;>Version&lt;/string>"
         errorLine2="            ~~~~~~~~~~~~~~~~~~~~~~~">

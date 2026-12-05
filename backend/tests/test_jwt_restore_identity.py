@@ -142,12 +142,12 @@ async def test_authorization_uses_current_identity_scope_and_revocation(
         }[change]
         await writer.execute(text(statement), {"replacement": str(uuid4())})
     await rejected_pair(client, tokens)
-    # These tokens are separate persistent credentials, not JWT sessions.
+    # A legacy unscoped token remains inadmissible even if its digest survives.
     api = await client.get(
         "/api/v1/auth/users/me",
         headers={"Authorization": "Token df_synthetic_scope_probe"},
     )
-    assert api.status_code == 200 and api.json()["id"] == user.id
+    assert api.status_code == 401
     fresh = await login(client, user.username)
     me = await client.get(
         "/api/v1/auth/users/me",
@@ -166,6 +166,15 @@ async def test_missing_server_identity_cannot_issue_or_accept_tokens(signed_sess
     factory, client, _, tokens = signed_session
     async with factory.begin() as session:
         await session.execute(text("DELETE FROM server_instances"))
+    for _ in range(2):
+        identity = await client.get("/api/v2/system/identity")
+        assert identity.status_code == 503
+        assert identity.json() == {"detail": "SERVER_IDENTITY_UNAVAILABLE"}
+        assert identity.headers["cache-control"] == "private, no-store"
+    async with factory.begin() as session:
+        assert (
+            await session.execute(text("SELECT count(*) FROM server_instances"))
+        ).scalar_one() == 0
     await rejected_pair(client, tokens)
     response = await client.post(
         "/api/v1/auth/login", json={"username": "session-owner", "password": PASSWORD}
@@ -240,6 +249,16 @@ async def test_restored_family_rejects_old_jwts_preserves_api_owners_and_real_by
         )
     with closing(sqlite3.connect(target)) as connection:
         restored_ids = dict(connection.execute("SELECT public_id,id FROM users"))
+        # Archived digest rows must retain their true owners, but cannot grant access.
+        ownership = dict(
+            connection.execute(
+                "SELECT t.token_hash,u.public_id FROM api_tokens t JOIN users u ON u.id=t.user_id"
+            )
+        )
+        for owner, _, public in owners:
+            assert (
+                ownership[hash_token(f"df_synthetic_restore_owner_{owner}")] == public
+            )
         if kind == "logical":
             assert restored_ids[owners[-1][2]] == 3
             assert restored_ids[owners[0][2]] == 1
@@ -275,8 +294,7 @@ async def test_restored_family_rejects_old_jwts_preserves_api_owners_and_real_by
                 "/api/v1/auth/users/me",
                 headers={"Authorization": f"Token df_synthetic_restore_owner_{owner}"},
             )
-            assert api.status_code == 200 and api.json()["public_id"] == public
-            assert api.json()["id"] == restored_ids[public]
+            assert api.status_code == 401
             fresh = await login(client, username)
             fresh_claims = verify_token(fresh["access_token"])
             assert fresh_claims is not None

@@ -9,6 +9,7 @@ from sqlmodel import col, select
 
 from src.auth.dependencies import get_current_user
 from src.auth.models import User
+from src.auth.http_privacy import check_account_input
 from src.auth.schemas import Token, TokenRefresh, UserLogin, UserResponse
 from src.auth.service import (
     create_access_token,
@@ -22,7 +23,9 @@ from src.auth.service import (
 )
 from src.database import get_session
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+router = APIRouter(
+    dependencies=[Depends(check_account_input)], prefix="/auth", tags=["Authentication"]
+)
 
 
 async def _token_response(user: User, session: AsyncSession) -> Token:
@@ -86,7 +89,7 @@ async def refresh_token(
     token_data: TokenRefresh,
     session: AsyncSession = Depends(get_session, scope="function"),
 ):
-    """Rotate a valid refresh token."""
+    """Issue a new pair for a valid refresh token. The old token is reusable until expiry or revocation."""
     payload = verify_token(token_data.refresh_token)
     if not payload or payload.get("type") != "refresh":
         raise HTTPException(status_code=401, detail="Invalid refresh token")

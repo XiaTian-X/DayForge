@@ -35,6 +35,7 @@ from src.v2.errors import DomainError
 from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
 from src.v2.recovery_snapshot_contract import ReplicaRecoveryPreviewResponse
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD, account_password_hash
+from tests.account_grant_fixtures import issue_grant, provision_source, submit_reading
 from tests.asset_file_fixtures import SVG, blob
 from tests.test_asset_declarations import ASSET, PACK, asset, pack
 from tests.test_challenge_profile import (
@@ -536,18 +537,9 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
                     client, name, f"restore-device-{internal}"
                 )
                 assert tokens["user_id"] == public
-                api = await client.post(
-                    "/api/v1/auth/tokens",
-                    headers=headers,
-                    json={"name": "restore-joint-probe"},
-                )
-                assert api.status_code == 201, api.text
-                record = dict(
-                    tokens=tokens,
-                    headers=headers,
-                    device=device,
-                    api=api.json()["token"],
-                )
+                record = dict(tokens=tokens, headers=headers, device=device)
+                if index == 0:
+                    admin = headers
                 if index < 2:
                     record["bytes"] = await install_appearance(
                         client, headers, device, index, png
@@ -558,6 +550,20 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
                         record["frozen"],
                         record["timers"],
                     ) = await product_history(client, headers, device, ids, name)
+                    record["grant"] = await provision_source(
+                        client, admin, headers, public, ids["metric"]
+                    )
+                    record["machine"] = await issue_grant(
+                        client, headers, record["grant"]
+                    )
+                    reading = await submit_reading(
+                        client, record["machine"], "before-restore"
+                    )
+                    assert (
+                        reading.status_code == 200
+                        and reading.json()["status"] == "applied"
+                    )
+                    record["state"] = await snapshot(client, headers, device)
                     record["appearance"] = await appearance_state(
                         client, headers, device
                     )
@@ -622,59 +628,66 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
                 )
                 assert fresh[INSTANCE_HEADER] == record["headers"][INSTANCE_HEADER]
                 assert fresh[EPOCH_HEADER] == epoch
-                for headers in (
-                    fresh,
-                    fresh | {"Authorization": "Token " + record["api"]},
-                ):
-                    me = await client.get("/api/v1/auth/users/me", headers=headers)
-                    assert me.status_code == 200 and me.json()["public_id"] == public
-                    assert me.json()["id"] == (
-                        {101: 2, 205: 3, 3: 1}[internal]
-                        if kind == "logical"
-                        else internal
+                if index < 2:
+                    # Prove epoch revocation on the sole permitted machine operation,
+                    # even though the digest survived and the signing key is unchanged.
+                    grants = await client.get("/api/v1/auth/tokens", headers=fresh)
+                    assert grants.status_code == 200
+                    assert [row["active"] for row in grants.json()] == [False]
+                    before = database_dump(destination)
+                    denied = await submit_reading(
+                        client, record["machine"], "after-restore"
                     )
-                    before_preview = database_dump(destination)
-                    preview = await client.get(
-                        "/api/v2/sync/rounds/recovery-preview",
+                    assert denied.status_code == 401
+                    assert database_dump(destination) == before
+                headers = fresh
+                me = await client.get("/api/v1/auth/users/me", headers=headers)
+                assert me.status_code == 200 and me.json()["public_id"] == public
+                assert me.json()["id"] == (
+                    {101: 2, 205: 3, 3: 1}[internal] if kind == "logical" else internal
+                )
+                before_preview = database_dump(destination)
+                preview = await client.get(
+                    "/api/v2/sync/rounds/recovery-preview",
+                    headers=headers,
+                    params=dict(
+                        device_id=device,
+                        installation_id=f"restore-device-{internal}",
+                        challenge_contract="1",
+                    ),
+                )
+                assert preview.status_code == 200, preview.text
+                assert preview.headers["cache-control"] == "private, no-store"
+                candidate = ReplicaRecoveryPreviewResponse.model_validate(
+                    preview.json()
+                )
+                assert candidate.account_id == public
+                assert candidate.server_instance_id == fresh[INSTANCE_HEADER]
+                assert candidate.sync_epoch == epoch
+                assert candidate.active_timer is None
+                assert projection(preview.json()["snapshot"]) == projection(
+                    record["state"]
+                )
+                assert database_dump(destination) == before_preview
+                state = await snapshot(client, headers, device)
+                assert projection(state) == projection(record["state"])
+                if kind == "logical":
+                    assert state["next_cursor"] == 0
+                else:
+                    assert state["next_cursor"] == record["state"]["next_cursor"]
+                if index < 2:
+                    await stored_bytes(client, headers, device, record["bytes"])
+                    assert (
+                        await appearance_state(client, headers, device)
+                        == record["appearance"]
+                    )
+                else:
+                    denied = await client.get(
+                        f"/api/v2/appearance/assets/{ASSET}/content/light",
+                        params=context(headers, device).model_dump(),
                         headers=headers,
-                        params=dict(
-                            device_id=device,
-                            installation_id=f"restore-device-{internal}",
-                            challenge_contract="1",
-                        ),
                     )
-                    assert preview.status_code == 200, preview.text
-                    assert preview.headers["cache-control"] == "private, no-store"
-                    candidate = ReplicaRecoveryPreviewResponse.model_validate(
-                        preview.json()
-                    )
-                    assert candidate.account_id == public
-                    assert candidate.server_instance_id == fresh[INSTANCE_HEADER]
-                    assert candidate.sync_epoch == epoch
-                    assert candidate.active_timer is None
-                    assert projection(preview.json()["snapshot"]) == projection(
-                        record["state"]
-                    )
-                    assert database_dump(destination) == before_preview
-                    state = await snapshot(client, headers, device)
-                    assert projection(state) == projection(record["state"])
-                    if kind == "logical":
-                        assert state["next_cursor"] == 0
-                    else:
-                        assert state["next_cursor"] == record["state"]["next_cursor"]
-                    if index < 2:
-                        await stored_bytes(client, headers, device, record["bytes"])
-                        assert (
-                            await appearance_state(client, headers, device)
-                            == record["appearance"]
-                        )
-                    else:
-                        denied = await client.get(
-                            f"/api/v2/appearance/assets/{ASSET}/content/light",
-                            params=context(headers, device).model_dump(),
-                            headers=headers,
-                        )
-                        assert denied.status_code == 404
+                    assert denied.status_code == 404
                 if index == 2:
                     continue
                 frozen_copy = deepcopy(record["frozen"])
@@ -797,5 +810,10 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
                 assert not page.json()["has_more"]
                 assert page.json()["changes"] and all(
                     item["sequence"] > 0 for item in page.json()["changes"]
+                )
+                replacement = await issue_grant(client, fresh, record["grant"])
+                reading = await submit_reading(client, replacement, "after-restore")
+                assert (
+                    reading.status_code == 200 and reading.json()["status"] == "applied"
                 )
     assert inspect_database(destination, asset_root=destination_root).valid

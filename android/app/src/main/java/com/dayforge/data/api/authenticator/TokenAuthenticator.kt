@@ -34,8 +34,8 @@ import java.util.concurrent.locks.ReentrantLock
 import javax.inject.Inject
 
 /**
- * OkHttp authenticator that handles 401 responses by refreshing tokens.
- * Automatically retries the original request with new tokens.
+ * For eligible 401 responses, refresh the access token and retry within the same session.
+ * Grant issuance and revocation reject unconfirmed responses before this authenticator runs.
  *
  * Refresh is serialized because OkHttp's Authenticator API is synchronous; waiting
  * requests reuse the token produced by the first refresh instead of failing early.

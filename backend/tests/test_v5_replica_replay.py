@@ -147,9 +147,9 @@ def test_valid_registration_does_not_default_or_change_device_shape():
     assert parsed.model_dump(mode="json")["installation_id"] == "replica-register-test"
 
 
-@pytest.fixture(params=["jwt", "api"])
-async def replica_http(runtime_http, request):
-    production, engine, bearer, api, device = runtime_http
+@pytest.fixture
+async def replica_http(runtime_http):
+    production, engine, bearer, _, device = runtime_http
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory.begin() as session:
         identity = await session.get(ServerInstance, 1)
@@ -159,7 +159,7 @@ async def replica_http(runtime_http, request):
         await session.execute(
             text("UPDATE client_devices SET registered_protocol_version=5")
         )
-    headers = dict(bearer if request.param == "jwt" else api)
+    headers = dict(bearer)
     headers.update(
         {
             PROTOCOL_HEADER: "5",
@@ -309,15 +309,14 @@ async def test_discovery_then_restore_epoch_change_rejects_old_context_and_no_re
         headers=headers,
         json=body,
     )
-    if headers["Authorization"].startswith("Bearer "):
-        assert response.status_code == 401
-        assert await database_state(engine) == before and body == frozen
-        authenticated = await relogin_runtime_headers(production, headers)
-        response = await client.post(
-            "/__test/v5/push" if kind == "sync" else "/__test/v5/timers",
-            headers=authenticated,
-            json=body,
-        )
+    assert response.status_code == 401
+    assert await database_state(engine) == before and body == frozen
+    authenticated = await relogin_runtime_headers(production, headers)
+    response = await client.post(
+        "/__test/v5/push" if kind == "sync" else "/__test/v5/timers",
+        headers=authenticated,
+        json=body,
+    )
     assert (
         response.status_code == 409
         and response.json()["detail"]["code"] == "SYNC_EPOCH_MISMATCH"
@@ -400,10 +399,9 @@ async def test_timer_receipt_namespaces_reject_cross_protocol_and_cross_restore_
         )
     headers = headers | {EPOCH_HEADER: epoch}
     before = await database_state(engine)
-    if headers["Authorization"].startswith("Bearer "):
-        stale = await client.post("/__test/v5/timers", headers=headers, json=body)
-        assert stale.status_code == 401
-        assert await database_state(engine) == before
+    stale = await client.post("/__test/v5/timers", headers=headers, json=body)
+    assert stale.status_code == 401
+    assert await database_state(engine) == before
     headers = await relogin_runtime_headers(production, headers)
     response = await client.post("/__test/v5/timers", headers=headers, json=body)
     assert response.json()["results"][0]["error_code"] == "COMMAND_ID_REUSED"
@@ -447,10 +445,9 @@ async def test_new_sync_exact_replay_commit_failure_and_epoch_namespace(
         )
     headers = headers | {EPOCH_HEADER: epoch}
     before = await database_state(engine)
-    if headers["Authorization"].startswith("Bearer "):
-        stale = await client.post("/__test/v5/push", headers=headers, json=body)
-        assert stale.status_code == 401
-        assert await database_state(engine) == before
+    stale = await client.post("/__test/v5/push", headers=headers, json=body)
+    assert stale.status_code == 401
+    assert await database_state(engine) == before
     headers = await relogin_runtime_headers(production, headers)
     response = await client.post("/__test/v5/push", headers=headers, json=body)
     assert response.json()["results"][0]["error_code"] == "OPERATION_ID_REUSED"
