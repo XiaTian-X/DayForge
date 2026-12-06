@@ -14,6 +14,7 @@ from uuid import uuid4
 from tools.android_joint_backend import (
     CONFIG_PHASE_ARGUMENT,
     CONFIG_PHASE_CASES,
+    DIRECT_SENDER_PHASE_CASES,
     JOINT_CLASS,
     JOINT_MATERIAL_CLASS,
     JOINT_SCHEDULER_CLASS,
@@ -142,6 +143,12 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         with backend_for_cases(
             self.gate, {("com.dayforge.UnrelatedTest", "one")}
         ) as args:
+            self.assertEqual([], args)
+        self.gate.adb_command.assert_not_called()
+        self.assertFalse((self.root / "joint-backend").exists())
+
+    def test_direct_sender_phases_use_their_existing_local_peer_without_host_backend(self):
+        with backend_for_cases(self.gate, DIRECT_SENDER_PHASE_CASES) as args:
             self.assertEqual([], args)
         self.gate.adb_command.assert_not_called()
         self.assertFalse((self.root / "joint-backend").exists())

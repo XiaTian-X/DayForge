@@ -13,7 +13,6 @@ import org.junit.ClassRule
 import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.rules.TestRule
-import org.junit.rules.Timeout
 import org.junit.runner.Description
 import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
@@ -34,20 +33,9 @@ class RealBackendConfigPhasesTest {
         @Volatile private var run: Run? = null
         private fun active() = requireNotNull(run) { "Full configuration acceptance class required" }
 
-        @ClassRule @JvmField val allStages: TestRule = TestRule { base, description ->
-            val statement = object : Statement() {
-                override fun evaluate() {
-                    val instrumentation = InstrumentationRegistry.getInstrumentation()
-                    val args = InstrumentationRegistry.getArguments()
-                    check(args.getString("dayforgeConfigStageContract") == "1" && args.getString("log") != "true")
-                    check(description.children.map { it.methodName } == names) { "All four phases required" }
-                    check(instrumentation.targetContext.packageName == "com.dayforge.testbed" && run == null)
-                    val execution = Run(SystemClock.elapsedRealtime())
-                    execution.evaluate(base)
-                }
-            }
-            // Starts before any test component, file, socket or database is created, and includes cleanup.
-            Timeout.seconds(630).apply(statement, description)
+        @ClassRule @JvmField val allStages: TestRule = completeConfigPhaseRule(names, 630, requireJointService = true) { base, started, closed ->
+            check(run == null)
+            Run(started).evaluate(base, closed)
         }
     }
 
@@ -61,12 +49,12 @@ class RealBackendConfigPhasesTest {
         private var archiveLength = 0
         private var archiveHash: String? = null
 
-        fun evaluate(base: Statement) {
+        fun evaluate(base: Statement, closed: () -> Unit) {
             // The Hilt rule and injection target must name the original @HiltAndroidTest class.
             val source = Description.createTestDescription(RealBackendMaterialJointTest::class.java, "configPhases")
+            var businessFailure: Throwable? = null
             val runTests = object : Statement() {
                 override fun evaluate() {
-                    var primary: Throwable? = null
                     run = this@Run
                     try {
                         base.evaluate()
@@ -74,20 +62,22 @@ class RealBackendConfigPhasesTest {
                         // phase even when a runner claims success without executing all four.
                         if (!failed) check(completed == 4) { "Configuration phases did not all complete" }
                     } catch (error: Throwable) {
-                        primary = error
-                        throw error
+                        businessFailure = error
                     } finally {
                         run = null
-                        try {
-                            owner.cleanup()
-                            archive?.let { check(it.delete() || !it.exists()) { "Owned configuration archive did not close" } }
-                        } catch (cleanup: Throwable) {
-                            if (primary == null) throw cleanup else primary.addSuppressed(cleanup)
-                        }
+                        owner.cleanup()
+                        archive?.let { check(it.delete() || !it.exists()) { "Owned configuration archive did not close" } }
                     }
                 }
             }
-            owner.widgets.apply(owner.epochs.apply(owner.hilt.apply(runTests, source), source), source).evaluate()
+            try {
+                owner.widgets.apply(owner.epochs.apply(owner.hilt.apply(runTests, source), source), source).evaluate()
+                closed() // Both resource rules returned, including Hilt, Room, test files and widgets.
+            } catch (cleanup: Throwable) {
+                businessFailure?.let { it.addSuppressed(cleanup); throw it }
+                throw cleanup
+            }
+            businessFailure?.let { throw it }
         }
 
         fun execute(stage: Int) {

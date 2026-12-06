@@ -24,7 +24,7 @@ from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_results import read_cases
 from tools.check_android_warnings import find_growth, load_budget, parse_warnings
 from tools.android_joint_backend import (
-    CONFIG_PHASE_ARGUMENT, CONFIG_PHASE_CASES, JOINT_CLASS, JOINT_CONFIG_PHASE_CLASS, backend_for_cases,
+    CONFIG_PHASE_ARGUMENT, CONFIG_PHASE_CASES, CONFIG_PHASE_GROUPS, DIRECT_SENDER_PHASE_CASES, JOINT_CLASS, backend_for_cases,
     config_phase_shard,
 )
 
@@ -268,7 +268,7 @@ def command(
 
 
 class Gate:
-    required_full_cases = CONFIG_PHASE_CASES
+    required_full_cases = CONFIG_PHASE_CASES | DIRECT_SENDER_PHASE_CASES
 
     def __init__(self, repo: Path, *, build_timeout: int | None = None,
                  existing_run_id: str | None = None):
@@ -419,9 +419,11 @@ class Gate:
             timeout=150,
         )
         expected = discover(log.read_text())
-        has_phases = any(cls == JOINT_CONFIG_PHASE_CLASS for cls, _ in expected)
-        if (JOINT_CONFIG_PHASE_CLASS in classes or has_phases) and not CONFIG_PHASE_CASES <= expected:
-            raise ValueError("Configuration phase discovery is incomplete")
+        found_classes = {cls for cls, _ in expected}
+        has_phases = bool(found_classes.intersection(CONFIG_PHASE_GROUPS))
+        for cls, (members, _, _) in CONFIG_PHASE_GROUPS.items():
+            if (cls in classes or cls in found_classes) and {case for case in expected if case[0] == cls} != members:
+                raise ValueError(f"Configuration phase discovery is incomplete: {cls}")
         if not classes and not self.required_full_cases <= expected:
             raise ValueError("Full discovery lacks a required configuration phase")
         partitions = self.discover_shards(expected, phase_probe=bool(classes)) if shards or has_phases else {}
@@ -442,7 +444,8 @@ class Gate:
     def discover_shards(self, expected, *, phase_probe=False):
         # The targeted phase probe includes Joint5 solely in log-only discovery so
         # empty non-owner slices still provide paired instrumentation events.
-        scope = (["-e", "class", JOINT_CONFIG_PHASE_CLASS + "," + JOINT_CLASS] if phase_probe else [])
+        probed_classes = [cls for cls in CONFIG_PHASE_GROUPS if any(case[0] == cls for case in expected)]
+        scope = (["-e", "class", ",".join([*probed_classes, JOINT_CLASS])] if phase_probe else [])
         # Ask the installed runner for its own partitioning; do not reimplement
         # its hash, trust old XML, or guess which methods are in an omitted shard.
         partitions, found = {}, set()
@@ -471,7 +474,7 @@ class Gate:
                 timeout=150,
             )
             cases = discover(log.read_text())
-            outside = (any(cls not in {JOINT_CONFIG_PHASE_CLASS, JOINT_CLASS} for cls, _ in cases)
+            outside = (any(cls not in {*probed_classes, JOINT_CLASS} for cls, _ in cases)
                        if phase_probe else not cases <= expected)
             if found & cases or outside:
                 raise ValueError(
@@ -481,16 +484,16 @@ class Gate:
             found.update(cases)
         if not phase_probe and (found != expected or not self.required_full_cases <= found):
             raise ValueError("Shard discovery does not cover full discovery")
-        owner = config_phase_shard({i: cases for i, (cases, _) in partitions.items()},
-                                   required=phase_probe or CONFIG_PHASE_CASES <= self.required_full_cases)
-        if owner is not None:
-            record = {
-                "class": JOINT_CONFIG_PHASE_CLASS,
-                "methods": sorted(name for _, name in CONFIG_PHASE_CASES),
-                "owner_shard": owner,
-                "partition_logs_sha256": {log.name: digest(log) for _, log in partitions.values()},
-            }
-            (self.run / "config-phases-discovery.json").write_text(json.dumps(record, indent=2) + "\n")
+        bare = {i: cases for i, (cases, _) in partitions.items()}
+        for cls, (members, _, filename) in CONFIG_PHASE_GROUPS.items():
+            required = cls in probed_classes if phase_probe else members <= self.required_full_cases
+            owner = config_phase_shard(bare, required=required, phase_class=cls)
+            if owner is not None:
+                record = {
+                    "class": cls, "methods": sorted(name for _, name in members), "owner_shard": owner,
+                    "partition_logs_sha256": {log.name: digest(log) for _, log in partitions.values()},
+                }
+                (self.run / filename).write_text(json.dumps(record, indent=2) + "\n")
         return partitions
 
     def run_discovered(

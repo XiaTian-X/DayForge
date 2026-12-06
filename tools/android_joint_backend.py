@@ -37,6 +37,15 @@ CONFIG_PHASE_METHODS = (
     "phase4AcceptAndVerifyReplacement",
 )
 CONFIG_PHASE_CASES = frozenset((JOINT_CONFIG_PHASE_CLASS, name) for name in CONFIG_PHASE_METHODS)
+DIRECT_SENDER_PHASE_CLASS = "com.dayforge.data.repository.NextConfigDirectSenderPhasesTest"
+DIRECT_SENDER_PHASE_CASES = frozenset((DIRECT_SENDER_PHASE_CLASS, name) for name in (
+    "phase1CreateOriginalGroup", "phase2AcceptDeletionPrerequisites", "phase3VerifyGoalCreates",
+    "phase4VerifyActivityCreates", "phase5VerifyLinkCreates", "phase6ReplayOriginalAckAgainstLaterGroup",
+))
+CONFIG_PHASE_GROUPS = {
+    JOINT_CONFIG_PHASE_CLASS: (CONFIG_PHASE_CASES, "All four configuration phases", "config-phases-discovery.json"),
+    DIRECT_SENDER_PHASE_CLASS: (DIRECT_SENDER_PHASE_CASES, "All six direct sender phases", "direct-sender-phases-discovery.json"),
+}
 CONFIG_PHASE_ARGUMENT = "-Pandroid.testInstrumentationRunnerArguments.dayforgeConfigStageContract=1"
 JOINT_MATERIAL_CLASS = "com.dayforge.data.repository.RealBackendMaterialJointTest"
 JOINT_SCHEDULER_CLASS = "com.dayforge.data.repository.RealBackendSchedulerJointTest"
@@ -53,16 +62,17 @@ ORDINARY_JOINT_CLASSES = frozenset({
 })
 
 
-def config_phase_shard(partitions, *, required):
+def config_phase_shard(partitions, *, required, phase_class=JOINT_CONFIG_PHASE_CLASS):
+    expected, label, _ = CONFIG_PHASE_GROUPS[phase_class]
     members = {
-        index: {case for case in cases if case[0] == JOINT_CONFIG_PHASE_CLASS}
+        index: {case for case in cases if case[0] == phase_class}
         for index, cases in partitions.items()
     }
     owners = [index for index, cases in members.items() if cases]
     if not required and not owners:
         return None
-    if len(owners) != 1 or members[owners[0]] != CONFIG_PHASE_CASES:
-        raise ValueError("All four configuration phases must be discovered together in one physical shard")
+    if len(owners) != 1 or members[owners[0]] != expected:
+        raise ValueError(f"{label} must be discovered together in one physical shard")
     return owners[0]
 
 

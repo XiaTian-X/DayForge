@@ -401,9 +401,15 @@ class CompanionFullResultsTest(unittest.TestCase):
         )
 
     def test_frozen_source_catches_entire_phase_class_missing_from_all_discoveries(self):
+        self.assert_omitted_frozen_phase_class(audit.CONFIG_PHASE_SOURCE, "All four configuration phases")
+
+    def test_frozen_source_catches_entire_direct_sender_class_missing_from_all_discoveries(self):
+        self.assert_omitted_frozen_phase_class(audit.DIRECT_SENDER_PHASE_SOURCE, "All six direct sender phases")
+
+    def assert_omitted_frozen_phase_class(self, source, label):
         repo = self.gate.repo
-        relative = "android/" + audit.CONFIG_PHASE_SOURCE
-        write(repo / relative, "class RealBackendConfigPhasesTest")
+        relative = "android/" + source
+        write(repo / relative, "class " + Path(source).stem)
         subprocess.run(["git", "-C", repo, "add", "--", relative], check=True)
         subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                         "-c", "commit.gpgsign=false", "commit", "-qm", "add configuration phases"], check=True)
@@ -413,7 +419,7 @@ class CompanionFullResultsTest(unittest.TestCase):
         write(self.root / "special-plan.json", self.plan)
         report = self.run_audit()
         self.assertFalse(report["passed"])
-        self.assertTrue(any("Discovery reconciliation: All four configuration phases" in issue for issue in report["issues"]))
+        self.assertTrue(any(f"Discovery reconciliation: {label}" in issue for issue in report["issues"]))
 
     def test_offline_discovery_rejects_partial_or_split_configuration_phases(self):
         phases = sorted(CONFIG_PHASE_CASES)

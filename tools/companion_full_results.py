@@ -13,6 +13,7 @@ from pathlib import Path
 
 from tools import companion_full_warnings
 from tools.android_joint_backend import (
+    DIRECT_SENDER_PHASE_CLASS,
     JOINT_ARGUMENT_NAMES,
     JOINT_CONFIG_PHASE_CLASS,
     JOINT_RECOVERY_CLASS,
@@ -744,17 +745,20 @@ def verify_cleanup(root, session_id, cleanup):
 CONFIG_PHASE_SOURCE = "app/src/androidTest/java/com/dayforge/data/repository/RealBackendConfigPhasesTest.kt"
 
 
-def frozen_config_phases(repo, plan):
+DIRECT_SENDER_PHASE_SOURCE = "app/src/androidTest/java/com/dayforge/data/repository/NextConfigDirectSenderPhasesTest.kt"
+
+
+def frozen_config_phases(repo, plan, source=CONFIG_PHASE_SOURCE):
     # Consult the original Git tree even if every phase is missing from the supplied logs.
     commit, tree = plan["source_commit"], plan["android_tree"]
     require(all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (commit, tree)), "Invalid configuration source freeze")
     actual = subprocess.check_output(["git", "-C", repo, "rev-parse", f"{commit}:android"], text=True, timeout=15)
     require(actual.strip() == tree, "Configuration discovery source tree differs")
-    entry = subprocess.check_output(["git", "-C", repo, "ls-tree", tree, "--", CONFIG_PHASE_SOURCE],
+    entry = subprocess.check_output(["git", "-C", repo, "ls-tree", tree, "--", source],
                                     text=True, timeout=15)
     if not entry:
         return False
-    require(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(CONFIG_PHASE_SOURCE) + r"\n", entry),
+    require(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(source) + r"\n", entry),
             "Invalid configuration phase class in the frozen Android tree")
     return True
 
@@ -851,11 +855,15 @@ def finalize(
             union == whole and sum(map(len, raw_partitions.values())) == len(whole),
             "Original partitions overlap or omit discovered methods",
         )
-        source_has_phases = frozen_config_phases(gate.repo, plan)
-        owner = config_phase_shard(raw_partitions, required=source_has_phases)
-        require(source_has_phases == (owner is not None), "Configuration discovery differs from frozen source")
-        if owner is not None:
-            report["config_phases_owner_shard"] = owner
+        for cls, source, result in (
+            (JOINT_CONFIG_PHASE_CLASS, CONFIG_PHASE_SOURCE, "config_phases_owner_shard"),
+            (DIRECT_SENDER_PHASE_CLASS, DIRECT_SENDER_PHASE_SOURCE, "direct_sender_phases_owner_shard"),
+        ):
+            source_has_phases = frozen_config_phases(gate.repo, plan, source)
+            owner = config_phase_shard(raw_partitions, required=source_has_phases, phase_class=cls)
+            require(source_has_phases == (owner is not None), f"Configuration discovery differs from frozen source: {cls}")
+            if owner is not None:
+                report[result] = owner
         require(
             {case for case in whole if case[0] == C25} == C25_METHODS,
             "Original C25 class membership changed",
