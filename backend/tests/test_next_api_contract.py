@@ -1,4 +1,4 @@
-"""Shared protocol-v5 vectors; live routes remain v4 until the coordinated cutover."""
+"""Shared protocol 5 vectors and the OpenAPI contract for the first-release routes."""
 
 from copy import deepcopy
 import json
@@ -221,7 +221,7 @@ def test_zero_history_item_needs_zero_checkpoint_and_recurring_cannot_have_proof
         NextSyncBootstrapResponse.model_validate(raw)
 
 
-def test_live_v4_models_still_reject_new_fields_and_pull_validates_immutable_proof():
+def test_legacy_models_reject_v5_fields_and_pull_validates_immutable_proof():
     for model, name in (
         (PlanNodePayload, "task"),
         (MetricPayload, "metric"),

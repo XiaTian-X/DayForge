@@ -43,6 +43,8 @@ v5 身份发现可以声明 `appearance_default_pack_v1`。已注册设备用素
 
 每笔轮次操作和计时命令都须携带与原请求 ID 对应的来源上下文。`legacy_initial` 可省略，显式提供时只接受 JSON 布尔值 `false`。即使是初始轮次，传 `true` 也会返回 HTTP 422。重放已有收据时，缺少原始轮次上下文（sidecar）会被判为 `CHALLENGE_RECEIPT_INVALID`。
 
+使用 `openapi-python-client 0.28.0` 生成 Python 客户端时，请将 `X-DayForge-Server-Instance` 和 `X-DayForge-Sync-Epoch` 的实参传为规范 UUID 文本，例如 `str(instance_uuid)` 和 `str(sync_epoch)`。该版本在这两个请求头中直接传递 Python 对象，按生成提示传入 `uuid.UUID` 会在发送前触发 `httpx` 类型错误。生成的来源字段还能构造布尔 `true`，服务端会拒绝该值。[生成客户端实测](reviews/2026-12-06-first-release-business-gates.md#接口清单)
+
 | 用途 | 正式 HTTP 操作 |
 | --- | --- |
 | 首次读取、增量追赶和上传 | `GET /api/v2/sync/rounds/bootstrap`、`GET /api/v2/sync/rounds/changes`、`POST /api/v2/sync/rounds/push` |
