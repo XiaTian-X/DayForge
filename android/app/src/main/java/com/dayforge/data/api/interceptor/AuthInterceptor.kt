@@ -4,6 +4,7 @@ import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.AuthenticationSession
 import com.dayforge.data.local.LocalIconAccess
 import com.dayforge.data.local.LocalSyncAccess
+import com.dayforge.data.api.isAccountCredentialExchange
 import com.dayforge.data.api.MaterialHttpRoute
 import com.dayforge.data.api.materialTokenSafe
 import com.dayforge.data.appearance.ReplicaMaterialAccess
@@ -27,21 +28,20 @@ class AuthInterceptor @Inject constructor(
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
-        val url = request.url.toString()
         val materialRecovery = request.tag(ReplicaMaterialAccess::class.java)
         materialRecovery?.let { runBlocking { it.authorizeRequest(tokenManager, request) } }
         val destinationRead = request.tag(ReplicaDestinationReadAccess::class.java)
         destinationRead?.let { runBlocking { it.authorizeRequest(tokenManager, request) } }
 
-        // Skip auth header for authentication endpoints
-        if (shouldSkipAuth(url)) {
-            return chain.proceed(request)
+        val route = request.tag(MaterialHttpRoute::class.java)
+        if (route != null && !route.matches(request.url)) throw IOException("MATERIAL_ROUTE_CHANGED")
+        if (request.isAccountCredentialExchange()) {
+            return chain.proceed(request.newBuilder().removeHeader("Authorization").build())
         }
 
         val expected = request.tag(AuthenticationSession::class.java)
         val iconAccess = request.tag(LocalIconAccess::class.java)
         val syncAccess = request.tag(LocalSyncAccess::class.java)
-        val route = request.tag(MaterialHttpRoute::class.java)
         // Fixed preview and verified destination GET/download only; never ordinary writes,
         // refresh, registration, timer commands or a query/header-only material exemption.
         if (request.url.pathSegments.take(2) == listOf("api", "v2") &&
@@ -55,7 +55,6 @@ class AuthInterceptor @Inject constructor(
             if (!recoveryRead && materialRecovery == null && destinationRead == null && runBlocking { tokenManager.replicaSwitchPending() })
                 throw IOException(com.dayforge.data.local.ReplicaSwitchGuard.PENDING)
         }
-        if (route != null && !route.matches(request.url)) throw IOException("MATERIAL_ROUTE_CHANGED")
         val credentials = runBlocking {
             if (syncAccess != null) tokenManager.syncAuthenticationSnapshot(syncAccess)
             else if (iconAccess == null) tokenManager.authenticationSnapshot()
@@ -85,14 +84,5 @@ class AuthInterceptor @Inject constructor(
         }
 
         return chain.proceed(authenticatedRequest)
-    }
-
-    /**
-     * Returns true if the URL should not have auth header.
-     * This includes login and refresh endpoints.
-     */
-    private fun shouldSkipAuth(url: String): Boolean {
-        return url.contains("auth/login") ||
-                url.contains("auth/refresh")
     }
 }

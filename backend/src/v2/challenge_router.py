@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth.dependencies import authenticate_header, get_current_user
+from src.auth.dependencies import get_current_user
 from src.auth.models import User
 from src.database import get_session
 from src.v2.challenge_profile_service import read_challenge_metadata
@@ -69,14 +69,6 @@ PROFILE_DOCS = {
 router = APIRouter(prefix="/api/v2", tags=["v5-challenge-profile"])
 
 
-async def _preview_user(
-    http: Request,
-    db: AsyncSession = Depends(get_session, scope="function"),
-) -> User:
-    headers = http.headers.getlist("authorization")
-    return await authenticate_header(headers[0] if len(headers) == 1 else None, db)
-
-
 @router.get(
     "/sync/rounds/recovery-preview",
     response_model=ReplicaRecoveryPreviewResponse,
@@ -91,7 +83,7 @@ async def recovery_preview(
     include_materials: str | None = Query(None, pattern="^1$"),
     pack_id: PublicId | None = Query(None),
     pack_revision: str | None = Query(None, pattern=r"^[1-9][0-9]{0,9}$"),
-    user: User = Depends(_preview_user),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_session, scope="function"),
 ) -> ReplicaRecoveryPreviewResponse:
     try:

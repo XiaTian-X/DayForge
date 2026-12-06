@@ -12,7 +12,6 @@ import kotlinx.coroutines.*
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.Authenticator
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -26,10 +25,9 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
     private val builder = shared.newBuilder().also {
         it.interceptors().clear(); it.networkInterceptors().clear()
     }
-    private val client = route.bind(builder).authenticator(Authenticator.NONE)
+    private val client = route.bind(builder).directCredentialCalls()
         .cookieJar(okhttp3.CookieJar.NO_COOKIES).cache(null)
         .connectionPool(ConnectionPool(1, 1, TimeUnit.MINUTES))
-        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .connectTimeout(4, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS)
         .build()
     @Volatile private var closed = false
@@ -47,7 +45,7 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
         require(username.isNotBlank() && password.isNotEmpty()) { "SYNC_RECOVERY_LOGIN_INPUT_INVALID" }
         val bytes = Json.encodeToString(LoginRequest(username, password)).toByteArray(Charsets.UTF_8)
         require(bytes.size <= 16_384) { "SYNC_RECOVERY_LOGIN_INPUT_INVALID" }
-        return value(Request.Builder().url(route.authBaseUrl().newBuilder().addPathSegments("auth/login").build())
+        return value(Request.Builder().url(route.origin.newBuilder().encodedPath(LOGIN_PATH).build())
             .post(bytes.toRequestBody("application/json".toMediaType())).build(), TokenResponse.serializer()).also {
             require(materialTokenSafe(it.accessToken) && materialTokenSafe(it.refreshToken) &&
                 it.tokenType == "bearer" && isContractUuid(it.userId) && it.username.isNotBlank()) { "SYNC_RECOVERY_LOGIN_RESPONSE_INVALID" }

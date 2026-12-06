@@ -1,6 +1,8 @@
 package com.dayforge.data.api.authenticator
 
 import com.dayforge.BuildConfig
+import com.dayforge.data.api.directCredentialCalls
+import com.dayforge.data.api.isAccountCredentialExchange
 import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.SelectedNetworkTransport
 import com.dayforge.data.api.dto.RefreshRequest
@@ -55,11 +57,10 @@ class TokenAuthenticator @Inject constructor(
         }
 
         // Skip refresh for auth endpoints
-        val url = response.request.url.toString()
         val materialRoute = response.request.tag(MaterialHttpRoute::class.java)
         if (materialRoute != null && (!materialRoute.matches(response.request.url) ||
                 response.request.url.encodedPath == MaterialHttpRoute.IDENTITY_PATH)) return null
-        if (url.contains("auth/login") || url.contains("auth/refresh")) {
+        if (response.request.isAccountCredentialExchange()) {
             return null
         }
 
@@ -102,13 +103,12 @@ class TokenAuthenticator @Inject constructor(
                 ignoreUnknownKeys = materialRoute == null
                 isLenient = materialRoute == null
             }
-            val builder = OkHttpClient.Builder()
+            val builder = OkHttpClient.Builder().directCredentialCalls()
             if (materialRoute == null) {
                 builder.socketFactory(selectedTransport.socketFactory).dns(selectedTransport.dns)
                     .addInterceptor(BaseUrlInterceptor(preferencesManager))
             } else {
-                materialRoute.bind(builder).followRedirects(false).followSslRedirects(false)
-                    .retryOnConnectionFailure(false).callTimeout(30, TimeUnit.SECONDS)
+                materialRoute.bind(builder).callTimeout(30, TimeUnit.SECONDS)
                 val cancellation = response.request.tag(MaterialCallCancellation::class.java)
                 builder.eventListener(object : okhttp3.EventListener() {
                     override fun callStart(call: okhttp3.Call) { cancellation?.register(call) }
@@ -131,12 +131,11 @@ class TokenAuthenticator @Inject constructor(
 
             val refreshResponse = try {
                 val retrofit = Retrofit.Builder()
-                    .baseUrl(materialRoute?.authBaseUrl() ?: "http://localhost:8000/api/v1/".toHttpUrl())
+                    .baseUrl(materialRoute?.origin ?: "http://localhost:8000/".toHttpUrl())
                     .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
                     .client(client)
                     .build()
 
-                // AuthApi's relative path must preserve /api/v1/ on the captured origin.
                 runBlocking {
                     if (materialRoute == null) retrofit.create(AuthApi::class.java).refreshToken(RefreshRequest(refreshToken))
                     else retrofit.create(MaterialRefreshApi::class.java).refresh(RefreshRequest(refreshToken)).value()

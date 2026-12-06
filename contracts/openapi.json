@@ -3026,18 +3026,10 @@
       }
     },
     "securitySchemes": {
-      "AppearanceBearer": {
+      "BearerAuth": {
+        "bearerFormat": "JWT",
         "scheme": "bearer",
         "type": "http"
-      },
-      "OAuth2PasswordBearer": {
-        "flows": {
-          "password": {
-            "scopes": {},
-            "tokenUrl": "/api/v1/auth/login"
-          }
-        },
-        "type": "oauth2"
       },
       "ObservationToken": {
         "description": "Token followed by the restricted append credential",
@@ -3092,7 +3084,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Households",
@@ -3136,7 +3128,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Create Household",
@@ -3194,7 +3186,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Update Household",
@@ -3252,7 +3244,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Upsert Household Member",
@@ -3310,7 +3302,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Remove Household Member",
@@ -3341,7 +3333,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Users",
@@ -3386,7 +3378,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Create User",
@@ -3438,7 +3430,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List User Devices",
@@ -3494,7 +3486,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Provision User Device",
@@ -3545,7 +3537,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Admin Revoke Device",
@@ -3613,7 +3605,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Admin Update Device Editing",
@@ -3671,7 +3663,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Admin Make Device Primary",
@@ -3727,7 +3719,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Reset User Password",
@@ -3785,7 +3777,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Update User Status",
@@ -3837,7 +3829,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List User Tokens",
@@ -3897,7 +3889,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Delete User Token",
@@ -4011,7 +4003,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Tokens",
@@ -4057,7 +4049,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Create Token",
@@ -4107,7 +4099,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Delete Token",
@@ -4179,7 +4171,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Targets",
@@ -4206,7 +4198,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Current User Info",
@@ -4308,7 +4300,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Asset",
@@ -4388,7 +4380,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Asset",
@@ -4510,7 +4502,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Content",
@@ -4646,7 +4638,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Content",
@@ -4780,7 +4772,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Catalog",
@@ -4872,7 +4864,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Default Pack",
@@ -4942,7 +4934,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Default Pack",
@@ -5055,7 +5047,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Pack",
@@ -5146,7 +5138,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Pack",
@@ -5238,7 +5230,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Quota",
@@ -5268,7 +5260,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Client Devices",
@@ -5314,7 +5306,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Register Client Device",
@@ -5366,7 +5358,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Revoke Client Device",
@@ -5433,7 +5425,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Update Device Editing",
@@ -5492,7 +5484,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Make Device Primary",
@@ -5550,7 +5542,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Sync Bootstrap",
@@ -5635,7 +5627,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Sync Changes",
@@ -5691,7 +5683,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Push Sync Operations",
@@ -5789,7 +5781,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Full Snapshot",
@@ -5906,7 +5898,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Changes",
@@ -5990,7 +5982,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Push",
@@ -6144,6 +6136,11 @@
             "description": "Validation Error"
           }
         },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
         "summary": "Recovery Preview",
         "tags": [
           "v5-challenge-profile"
@@ -6218,7 +6215,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Read Active Timer",
@@ -6274,7 +6271,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Submit Timer Commands",
@@ -6372,7 +6369,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Active",
@@ -6456,7 +6453,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Commands",
@@ -6560,7 +6557,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Timer Status",
@@ -6625,7 +6622,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Read Timer Status",
@@ -6693,7 +6690,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Submit Timer Heartbeat",

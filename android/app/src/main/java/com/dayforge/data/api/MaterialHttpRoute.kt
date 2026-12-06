@@ -25,7 +25,5 @@ internal class MaterialHttpRoute private constructor(val origin: HttpUrl, privat
             override fun lookup(hostname: String) = captured.getAllByName(hostname).toList()
         } } ?: Dns.SYSTEM)
 
-    fun authBaseUrl() = origin.newBuilder().encodedPath("/api/v1/").build()
-
     companion object { const val IDENTITY_PATH = "/api/v2/system/identity" }
 }

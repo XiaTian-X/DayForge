@@ -9,7 +9,7 @@ from sqlmodel import col, select
 
 from src.auth.dependencies import get_current_user
 from src.auth.models import User
-from src.auth.http_privacy import check_account_input
+from src.auth.http_privacy import AccountRoute, check_account_input
 from src.auth.schemas import Token, TokenRefresh, UserLogin, UserResponse
 from src.auth.service import (
     create_access_token,
@@ -24,7 +24,10 @@ from src.auth.service import (
 from src.database import get_session
 
 router = APIRouter(
-    dependencies=[Depends(check_account_input)], prefix="/auth", tags=["Authentication"]
+    route_class=AccountRoute,
+    dependencies=[Depends(check_account_input)],
+    prefix="/auth",
+    tags=["Authentication"],
 )
 
 

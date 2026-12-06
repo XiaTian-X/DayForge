@@ -5,6 +5,7 @@ import com.dayforge.data.api.AdminApi
 import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.SyncV2Api
 import com.dayforge.data.api.TokenApi
+import com.dayforge.data.api.directCredentialCalls
 import com.dayforge.data.api.grantAwareCalls
 import com.dayforge.data.api.SelectedNetworkTransport
 import com.dayforge.data.api.authenticator.TokenAuthenticator
@@ -55,6 +56,7 @@ object NetworkModule {
         selectedTransport: SelectedNetworkTransport
     ): AuthApi {
         val client = OkHttpClient.Builder()
+            .directCredentialCalls()
             .socketFactory(selectedTransport.socketFactory)
             .dns(selectedTransport.dns)
             .addInterceptor(BaseUrlInterceptor(preferencesManager))

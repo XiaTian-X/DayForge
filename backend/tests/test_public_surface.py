@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi.routing import iter_route_contexts
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from src.auth.models import User
 from src.main import app
-from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
+from tests.account_fixtures import TEST_ACCOUNT_PASSWORD, account_password_hash
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
 from tests.test_v5_production_sync import production_v5 as production_v5
 from tests.tokens.test_observation_grants import issue, setup_grant
@@ -83,6 +85,78 @@ def inventory() -> str:
 
 def test_all_mounted_methods_are_reviewed():
     assert inventory() == MANIFEST.read_text()
+
+
+def test_openapi_declares_the_credential_of_every_published_operation():
+    schema = app.openapi()
+    schemes = schema["components"]["securitySchemes"]
+    assert not schema.get("security")
+    assert set(schemes) == {"BearerAuth", "ObservationToken"}
+    assert schemes["BearerAuth"] == {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+    }
+    assert schemes["ObservationToken"]["type"] == "apiKey"
+    assert schemes["ObservationToken"]["in"] == "header"
+    assert schemes["ObservationToken"]["name"] == "Authorization"
+    for path, methods in schema["paths"].items():
+        for method, operation in methods.items():
+            expected: list[dict[str, list[str]]]
+            match policy(path):
+                case "public" | "password" | "refresh JWT":
+                    expected = []
+                case "append grant":
+                    expected = [{"ObservationToken": []}]
+                case "access JWT" | "admin JWT":
+                    expected = [{"BearerAuth": []}]
+                case other:
+                    raise AssertionError(f"Unreviewed credential {other}")
+            assert operation.get("security", []) == expected, (method, path)
+
+
+async def test_documented_json_login_and_refresh_issue_a_working_bearer(
+    runtime_client, runtime_engine
+):
+    client = runtime_client
+    async with async_sessionmaker(runtime_engine).begin() as session:
+        session.add(
+            User(username="contract-user", password_hash=account_password_hash())
+        )
+    spec = (await client.get("/openapi.json")).json()
+    paths = spec["paths"]
+    login_path = "/api/v1/auth/login"
+    refresh_path = "/api/v1/auth/refresh"
+    me_path = "/api/v1/auth/users/me"
+    for path in [login_path, refresh_path]:
+        assert set(paths[path]["post"]["requestBody"]["content"]) == {
+            "application/json"
+        }
+    [security] = paths[me_path]["get"]["security"]
+    [scheme_name] = security
+    scheme = spec["components"]["securitySchemes"][scheme_name]
+    assert scheme["type"] == "http"
+    credentials = {"username": "contract-user", "password": TEST_ACCOUNT_PASSWORD}
+    assert (await client.post(login_path, data=credentials)).status_code == 422
+    login = await client.post(login_path, json=credentials)
+    assert login.status_code == 200
+    refresh = await client.post(
+        refresh_path, json={"refresh_token": login.json()["refresh_token"]}
+    )
+    assert refresh.status_code == 200
+    prefix = scheme["scheme"].capitalize()
+    for response in [login, refresh]:
+        pair = response.json()
+        me = await client.get(
+            me_path, headers={"Authorization": f"{prefix} {pair['access_token']}"}
+        )
+        assert me.status_code == 200
+        assert me.json()["public_id"] == login.json()["user_id"]
+        wrong_kind = await client.get(
+            me_path, headers={"Authorization": f"{prefix} {pair['refresh_token']}"}
+        )
+        assert wrong_kind.status_code == 401
+        assert wrong_kind.headers["WWW-Authenticate"] == "Bearer"
 
 
 async def test_only_owner_can_see_grant_choices_and_no_account_route_accepts_scoped_credential(

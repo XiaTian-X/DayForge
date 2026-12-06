@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.database import get_session
 from src.auth.models import User
-from src.auth.http_privacy import check_account_input
+from src.auth.http_privacy import AccountRoute, check_account_input
 from src.auth.service import get_password_hash
 from src.admin.dependencies import get_admin_user
 from src.admin.household_permissions import require_replacement_owner
@@ -35,7 +35,10 @@ from src.v2.models import ClientDevice, Household, HouseholdMembership, utc_now
 from src.v2.schemas import DeviceResponse
 
 router = APIRouter(
-    dependencies=[Depends(check_account_input)], prefix="/admin", tags=["Admin"]
+    route_class=AccountRoute,
+    dependencies=[Depends(check_account_input)],
+    prefix="/admin",
+    tags=["Admin"],
 )
 
 

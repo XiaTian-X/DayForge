@@ -2,9 +2,15 @@
 
 import asyncio
 
+from fastapi import Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
 import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.auth.http_privacy import ApiResponsePrivacy
+from src.auth.router import router as auth_router
+from src.database import get_session
 from src.main import app
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
 from tests.test_http_commit_boundary import database_state
@@ -85,6 +91,54 @@ async def test_sensitive_account_validation_is_redacted_and_not_cacheable(
         assert (await client.get("api/v2/system/identity")).headers[
             "cache-control"
         ] == "private, no-store"
+
+
+@pytest.mark.parametrize(
+    ("root", "prefix"), [("", ""), ("/proxy", "/proxy"), ("/a", "")]
+)
+async def test_login_privacy_survives_remount_and_framework_rejection(
+    runtime_http, root, prefix
+):
+    _, engine, _, _, _ = runtime_http
+    before = await database_state(engine)
+    moved = FastAPI()
+    moved.dependency_overrides = app.dependency_overrides.copy()
+    touched = []
+
+    async def staged_write(
+        session: AsyncSession = Depends(get_session, scope="function"),
+    ):
+        changed = await session.execute(
+            text("UPDATE users SET is_admin=0 WHERE username=:name RETURNING id"),
+            {"name": "commit-owner"},
+        )
+        touched.append(changed.scalar_one())
+
+    moved.include_router(
+        auth_router, prefix="/api/candidate", dependencies=[Depends(staged_write)]
+    )
+    moved.add_middleware(ApiResponsePrivacy)
+    async with AsyncClient(
+        transport=ASGITransport(app=moved, root_path=root),
+        base_url=f"http://test{prefix}/",
+    ) as client:
+        response = await client.post(
+            "api/candidate/auth/login",
+            json={"username": {"secret-marker": "hidden"}, "password": "secret-marker"},
+        )
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": [
+                {"loc": ["body"], "msg": "Invalid request", "type": "invalid_request"}
+            ]
+        }
+        assert response.headers["cache-control"] == "private, no-store"
+        for path, expected in [("auth/login", 405), ("unknown", 404)]:
+            failed = await client.get(f"api/candidate/{path}")
+            assert failed.status_code == expected
+            assert failed.headers["cache-control"] == "private, no-store"
+    assert touched == [1]
+    assert await database_state(engine) == before
 
 
 async def test_disable_and_reset_never_revive_access_or_refresh(runtime_http):

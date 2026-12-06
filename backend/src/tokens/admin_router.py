@@ -5,13 +5,18 @@ from typing import List
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.auth.http_privacy import AccountRoute
 from src.admin.dependencies import get_admin_user
 from src.auth.models import User
 from src.database import get_session
 from src.tokens.schemas import TokenListResponse
 from src.tokens.grants import describe, revoke, revocation_precondition
 
-router = APIRouter(prefix="/admin/users/{user_id}/tokens", tags=["Admin Tokens"])
+router = APIRouter(
+    route_class=AccountRoute,
+    prefix="/admin/users/{user_id}/tokens",
+    tags=["Admin Tokens"],
+)
 
 
 @router.get("", response_model=List[TokenListResponse])
