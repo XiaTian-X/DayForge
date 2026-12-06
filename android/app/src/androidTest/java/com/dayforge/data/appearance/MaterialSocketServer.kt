@@ -7,6 +7,7 @@ import java.security.cert.CertificateFactory
 import java.security.spec.PKCS8EncodedKeySpec
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
@@ -17,6 +18,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /** Real loopback HTTP/1.1 framing; no fake OkHttp chain or MockWebServer dependency. */
@@ -60,6 +63,18 @@ internal class MaterialSocketServer(
     private val workers = Executors.newFixedThreadPool(4)
     private val failure = AtomicReference<Throwable?>(null)
     @Volatile private var closing = false
+    private data class EmptyTlsClose(val clientPort: Int, val observed: CompletableDeferred<Unit>)
+    private val expectedEmptyClose = AtomicReference<EmptyTlsClose?>()
+
+    /** Only an already-connected client of this exact TLS peer can identify one connection. */
+    fun expectOneCloseBeforeHttp(clientSocket: Socket): Deferred<Unit> {
+        check(clientSocket is SSLSocket && clientSocket.isConnected && !clientSocket.isClosed &&
+            clientSocket.inetAddress == loopback && clientSocket.port == listener.localPort &&
+            clientSocket.localPort > 0 && clientSocket.session.protocol.startsWith("TLS"))
+        val witness = EmptyTlsClose(clientSocket.localPort, CompletableDeferred())
+        check(expectedEmptyClose.compareAndSet(null, witness))
+        return witness.observed
+    }
     private val acceptor = Thread({
         try {
             while (!closing) {
@@ -74,16 +89,28 @@ internal class MaterialSocketServer(
             socket.soTimeout = 5000
             socket.use {
                 val input = socket.getInputStream()
-                fun line(): String {
+                fun line(firstByte: Int? = null): String {
                     val out = java.io.ByteArrayOutputStream()
+                    var leading = firstByte
                     while (out.size() <= 16_384) {
-                        val byte = input.read(); check(byte >= 0)
+                        val byte = leading ?: input.read()
+                        leading = null
+                        check(byte >= 0)
                         if (byte == 10) return out.toString(Charsets.US_ASCII.name()).removeSuffix("\r")
                         out.write(byte)
                     }
                     error("Oversized fixture request")
                 }
-                val start = line().split(' '); check(start.size == 3 && start[2] == "HTTP/1.1")
+                val first = input.read()
+                val expected = expectedEmptyClose.get()?.takeIf { it.clientPort == socket.port }
+                if (expected != null) {
+                    check(first == -1 && !closing && socket is SSLSocket) {
+                        "Expected client EOF before the first HTTP byte on the identified TLS connection"
+                    }
+                    check(expected.observed.complete(Unit))
+                    return
+                }
+                val start = line(first).split(' '); check(start.size == 3 && start[2] == "HTTP/1.1")
                 val headers = linkedMapOf<String, String>()
                 while (true) {
                     val line = line(); if (line.isEmpty()) break
@@ -109,6 +136,7 @@ internal class MaterialSocketServer(
                 } catch (error: IOException) { if (!reply.allowClientClose) throw error }
             }
         } catch (error: Throwable) {
+            expectedEmptyClose.get()?.takeIf { it.clientPort == socket.port }?.observed?.completeExceptionally(error)
             if (!closing || (error !is IOException && error !is InterruptedException)) failure.compareAndSet(null, error)
         }
         finally { sockets.remove(socket) }

@@ -287,6 +287,8 @@ K60 Ultra（HyperOS，Android 16）通过 ADB 授权。应用、测试 APK 的 S
 
 在保留原生产实现的 `dd853c12` 上，Mi 6 完整运行 `EndpointResolverTest`，14/15 通过，原有十四项均通过。新增方法从 Android 主线程连接真实 HTTPS 对端，对端在第一次身份响应后保持连接。手机只取得身份响应；原始异常栈为 `NetworkOnMainThreadException → ConscryptEngineSocket.close → RealConnectionPool.evictAll → ReplicaRecoveryHttp.close → EndpointResolver.find`。原运行 `a1c8cdfa9a654747b8223a9c9caa0928` 的 XML SHA-256 为 `f266ca94e6c98af2d5fc7a6d0291d5790e89252dcaa462d30c3a588c63e6bb30`。这给出了可重复的主线程连接关闭反例。K60 真实页面上的通用错误没有异常栈，修复效果仍需用该页面验证。
 
+在 `a09a73d4` 的 Mi 6 运行 `be8b690d7114451db59623eb00e061a6` 中，登录端点完整类 15/15、凭据传输 3/3、认证接口 4/4 通过。公开身份、健康检查、唯一一次登录和发送后的身份核验均完成。同步 HTTP 为 47/48。撤权后的同一调用在发送新 HTTP 请求前被拒，测试对端将新 TLS 连接在首个 HTTP 字节前的 EOF 判为失败。整批 69/70，零跳过，XML SHA-256 为 `20d6fa9a0c401a7914d5a948ca2ea7c785f16fab2376a37dac209a35d3fe4862`。后续测试只为该调用实际取得的新连接登记一次零字节关闭见证，核对客户端与服务端端口、实际 EOF 及原请求列表。其余连接和不完整报文继续按原断言拒绝。
+
 ## 托管容器验证
 
 草稿 PR #411 的 `e1f70223` 在 GitHub 的 amd64 和 arm64 原生 runner 上分别构建并通过容器验证。每份镜像均执行 PNG、首发启动、同步、失败升级和备份恢复检查。此轮使用 CI 的受控数据卷，真实 NAS、外网入口和发布签名另行验收。[容器作业](https://github.com/XiaTian-X/DayForge/actions/runs/47608513282)

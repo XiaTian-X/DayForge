@@ -826,13 +826,26 @@ class NextSyncHttpTest {
             login()
             val access = capture()
             val rotated = AtomicInteger()
+            lateinit var peer: MaterialSocketServer
+            val revokedExchange = java.util.concurrent.atomic.AtomicReference<Pair<okhttp3.Call, Socket>?>()
+            val emptyClose = java.util.concurrent.atomic.AtomicReference<Deferred<Unit>?>()
             client = originalClient.newBuilder().addNetworkInterceptor { chain ->
+                revokedExchange.get()?.let { (original, firstSocket) ->
+                    assertSame(original, chain.call())
+                    assertEquals("Bearer rotated-access", chain.request().header("Authorization"))
+                    val retrySocket = requireNotNull(chain.connection()).socket()
+                    // A network interceptor runs after connect. Only a genuinely new TLS socket
+                    // on this rejected replay may reach the peer and close without HTTP bytes.
+                    if (retrySocket !== firstSocket)
+                        check(emptyClose.compareAndSet(null, peer.expectOneCloseBeforeHttp(retrySocket)))
+                }
                 val response = chain.proceed(chain.request())
                 if (response.code == 401) {
                     val group = requireNotNull(chain.request().tag(MaterialCallCancellation::class.java))
                     if (revoke) {
                         assertSame(chain.call(), group.revoke().single())
                         assertFalse(chain.call().isCanceled())
+                        check(revokedExchange.compareAndSet(null, chain.call() to requireNotNull(chain.connection()).socket()))
                     }
                     // Same authorized session; another request finished refreshing before the
                     // production authenticator sees this real 401. No refresh Call is needed.
@@ -850,10 +863,12 @@ class NextSyncHttpTest {
                 input.headers["authorization"] == "Bearer rotated-access" -> { headers(input, "rotated-access"); json(status()) }
                 else -> { headers(input); json("{}", 401) }
             } }
+            peer = server
             val result = runCatching { channel.session(access) { it.roundActive() } }
             if (revoke) {
                 val error = result.exceptionOrNull()
                 assertTrue(error is CancellationException && error.message == "HTTP_CALL_CANCELLED")
+                emptyClose.get()?.let { withTimeout(5000) { it.await() } }
             } else assertNotNull(result.getOrThrow()?.session)
             val active = "/api/v2/timers/rounds/active"
             val expected = listOf(MaterialHttpRoute.IDENTITY_PATH, active) + if (revoke) emptyList() else listOf(active)
