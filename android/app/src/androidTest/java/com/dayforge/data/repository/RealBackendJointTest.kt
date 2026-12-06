@@ -205,6 +205,11 @@ class RealBackendJointTest {
             selectedMetricIds = metric?.let { setOf(it) } ?: emptySet(), creationAuthority = creator.capture())
 
     @Test fun realMixedCoreFactsKeepGoalMetricLinksAndBothCountModes() = journey<Unit> {
+        val start = android.os.SystemClock.elapsedRealtime()
+        fun stage(name: String) {
+            android.util.Log.i("MixedCoreJoint", "stage=$name elapsed_ms=${android.os.SystemClock.elapsedRealtime() - start}")
+        }
+        stage("mixed-start")
         val metricForCommand = current {
         val metric = metrics.createMetric(MetricEntity(name = "joint metric", unit = "kg", decimalPlaces = 3,
             iconResId = 0, colorHex = "#123456", appearance = appearance("metric.weight")), creationAuthority = creator.capture())
@@ -213,12 +218,16 @@ class RealBackendJointTest {
         val check = habit("joint check", HabitType.CHECK_IN, parent = goalDraft.id, metric = metric)
         val up = habit("joint up", HabitType.COUNTING, parent = goalDraft.id)
         val down = habit("joint down", HabitType.COUNTING, true, parent = goalDraft.id)
+        stage("definitions-local")
         sync()
+        stage("definitions-synced")
         assertEquals(4, db.habitDao().getAllHabitsOnce().size)
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         for (id in listOf(check, up, down)) habits.logCompletion(app, id)
         metrics.recordValue(metric, 12.125, "actual joint")
+        stage("facts-local")
         sync()
+        stage("facts-synced")
         assertEquals(12.125, db.metricLogDao().getLogsByMetric(metric).first().single().value, 0.0)
         for (id in listOf(check, up, down)) assertEquals(1, db.completionDao().getByHabitOnce(id).size)
         val snapshot = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
@@ -226,13 +235,15 @@ class RealBackendJointTest {
         assertEquals(3, snapshot.changes.count { it.entityType == "activity_event" })
         assertEquals(1, snapshot.changes.count { it.entityType == "activity_metric_link" })
         assertEquals(1, snapshot.changes.count { it.entityType == "metric_observation" })
+        stage("mixed-snapshot-verified")
         val before = db.completionDao().getByHabitOnce(check)
         sync()
         assertEquals(before, db.completionDao().getByHabitOnce(check))
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         metric
         }
-        independentMetricCommand(metricForCommand)
+        stage("mixed-replay-verified")
+        independentMetricCommand(metricForCommand, ::stage)
     }
 
     @Test fun realOnceUndoAndOfflineChallengeRestartRetainOriginalFacts() = journey<Unit> {
@@ -397,7 +408,7 @@ class RealBackendJointTest {
         assertEquals(accepted, actual.toSet()); assertEquals(accepted.size, actual.size)
     }
 
-    private suspend fun independentMetricCommand(metricId: Long) {
+    private suspend fun independentMetricCommand(metricId: Long, stage: (String) -> Unit) {
         val before = current { db.metricLogDao().getAllLogsForMetric(metricId) }
         val saved = current {
             val selected = metrics.getMetricForEditing(metricId)
@@ -419,10 +430,12 @@ class RealBackendJointTest {
             nativePhases(1, 0, 1, 0, emptySet())
             value
         }
+        stage("metric-t1-verified")
         val reference = requireNotNull(saved.reference)
         val original = current { command(reference).let { it.intent.text() to requireNotNull(it.outcome).text() } }
         val source = current { db.syncOutboxDao().getAll().single().also { assertEquals(saved.factUuid, it.entityUuid) } }
         sync()
+        stage("metric-first-sync")
         current {
             acceptedAndReplayed(source)
             val remote = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
@@ -432,7 +445,9 @@ class RealBackendJointTest {
             assertTrue(db.syncOutboxDao().getAll().isEmpty())
             nativePhases(1, 0, 1, 0, setOf(source.operationId))
         }
+        stage("metric-first-replay-verified")
         coldReopen()
+        stage("metric-cold-open")
         current {
             val resolved = metrics.resolveIndependentValue(reference) as IndependentMetricResolution.Saved
             assertEquals(saved.factId, resolved.value.factId); assertEquals(saved.factUuid, resolved.value.factUuid)
@@ -441,16 +456,21 @@ class RealBackendJointTest {
             val display = MetricDisplayReader(db, tokens, sessions, graph.nextObjectEditor).overview().single { it.metric.id == metricId }
             assertEquals(saved.value, display.latestValue!!, 0.0)
             assertEquals(1, display.logs.count { it.uuid == saved.factUuid })
+            stage("metric-cold-display-verified")
             val publication = activeHost.currentPublication()
             metrics.acknowledgeIndependentValue(resolved.value, publication::isCurrentInMemory)
             val terminal = command(reference)
             assertEquals(CountCommandRecords.Delivery.DELIVERED, terminal.status.delivery); assertFalse(terminal.status.pending)
             metrics.acknowledgeIndependentValue(resolved.value, publication::isCurrentInMemory)
             assertEquals(terminal.status, command(reference).status)
-            sync(); acceptedAndReplayed(source)
+            stage("metric-t2-replay-verified")
+            sync()
+            stage("metric-final-sync")
+            acceptedAndReplayed(source)
             assertEquals(before.size + 1, db.metricLogDao().getAllLogsForMetric(metricId).size)
             assertEquals(before.associateBy { it.uuid }, db.metricLogDao().getAllLogsForMetric(metricId).filter { it.uuid != saved.factUuid }.associateBy { it.uuid })
             nativePhases(1, 0, 1, 1, setOf(source.operationId))
+            stage("finished")
         }
     }
 
