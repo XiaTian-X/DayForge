@@ -17,6 +17,7 @@ import com.dayforge.MainActivity
 import com.dayforge.R
 import com.dayforge.data.appearance.AccountIconHttp
 import com.dayforge.data.appearance.MaterialSocketServer
+import com.dayforge.data.repository.EmptyFirstReleaseJourneyPeer
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
@@ -112,6 +113,7 @@ class LegacySessionGenerationEntrypointTest {
     @Inject lateinit var settings: PreferencesManager
     @Inject lateinit var reminders: HabitReminderController
     @Inject lateinit var themes: DeviceThemeController
+    @Inject lateinit var sync: javax.inject.Provider<com.dayforge.domain.service.SyncManager>
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext
     private var activity: ActivityScenario<MainActivity>? = null
     private var timerActivity: ActivityScenario<androidx.activity.ComponentActivity>? = null
@@ -181,44 +183,34 @@ class LegacySessionGenerationEntrypointTest {
     private fun failOnce() { preferences.store.observeNextGenerationChange(afterTransform = { throw IOException("synthetic local preparation failure") }) }
     private suspend fun control() = epochs.host.withGraph(DatabaseRuntimeHost.Work.CONTROL) { it }
 
+    private fun awaitLoginText(id: Int) = compose.waitUntil(45_000) {
+        compose.onAllNodesWithText(app.getString(id)).fetchSemanticsNodes().isNotEmpty()
+    }
+    private fun submitFixtureCredentials() {
+        compose.onNodeWithText(app.getString(R.string.login_username)).performScrollTo().performTextReplacement("member")
+        compose.onNodeWithText(app.getString(R.string.login_password_label)).performScrollTo().performTextReplacement("TestPassword123!")
+        compose.onNode(hasText(app.getString(R.string.login_button)) and hasClickAction()).performScrollTo().performClick()
+    }
+
     @Test fun firstLoginSurvivesRevocationOfTheGuestDisplayAndKeepsTheInitialSyncChoice() = preparedTest {
         epochs.sessions.exclusive { epochs.tokens.clearTokens() }
         val user = legacyGenerationId(71)
-        val delivered = java.util.concurrent.atomic.AtomicBoolean()
-        val identity = """{"server_instance_id":"${legacyGenerationId(72)}","sync_epoch":"${legacyGenerationId(73)}","protocol_version":5,"capabilities":[],"server_time":"2026-01-01T00:00:00Z"}"""
-        val credentials = """{"access_token":"synthetic-first-access","refresh_token":"synthetic-first-refresh","user_id":"$user","username":"first-member","is_admin":false}"""
-        MaterialSocketServer { request, _ ->
-            when (request.path) {
-                "/api/v2/system/identity" -> MaterialSocketServer.Reply(identity.toByteArray())
-                "/health" -> MaterialSocketServer.Reply("""{"status":"ok"}""".toByteArray())
-                "/api/v2/auth/login" -> {
-                    check(request.method == "POST")
-                    val login = kotlinx.serialization.json.Json.decodeFromString<com.dayforge.data.api.dto.LoginRequest>(request.body.decodeToString())
-                    check(login.username == "first-member" && login.password == "synthetic-password")
-                    delivered.set(true)
-                    MaterialSocketServer.Reply(credentials.toByteArray())
-                }
-                else -> MaterialSocketServer.Reply(byteArrayOf(), status = 503)
-            }
-        }.use { server ->
-            settings.setServerUrl(server.origin.toString())
+        val instance = legacyGenerationId(72)
+        val peer = EmptyFirstReleaseJourneyPeer(user, instance, legacyGenerationId(73))
+        val panel = app.getString(R.string.count_recovery_open)
+        val retained = peer.server.use { server ->
             activity = ActivityScenario.launch(MainActivity::class.java)
-            fun awaitText(id: Int) = compose.waitUntil(45_000) {
-                compose.onAllNodesWithText(app.getString(id)).fetchSemanticsNodes().isNotEmpty()
-            }
-            awaitText(R.string.login_username)
-            compose.onNodeWithContentDescription(app.getString(R.string.login_content_description_expand)).performScrollTo().performClick()
-            compose.waitUntil(45_000) { compose.onAllNodesWithText("127.0.0.1:${server.origin.port}").fetchSemanticsNodes().isNotEmpty() }
-            compose.onNodeWithText(app.getString(R.string.login_username)).performScrollTo().performTextInput("first-member")
-            compose.onNodeWithText(app.getString(R.string.login_password_label)).performScrollTo().performTextInput("synthetic-password")
-
+            awaitLoginText(R.string.login_formal_server_id)
+            compose.onNodeWithText(app.getString(R.string.login_formal_server_id)).performScrollTo().performTextReplacement(instance)
+            compose.onNodeWithText(app.getString(R.string.login_server_address_label)).performScrollTo()
+                .performTextReplacement("127.0.0.1:${server.origin.port}")
             val original = requireNotNull(epochs.tokens.capturePersonalDisplayStamp())
             val release = CompletableDeferred<Unit>()
             val observer = object : PersonalDataDisplayMemory.Listener {
                 val revoked = CompletableDeferred<Unit>()
                 override fun transition(blocked: Boolean) {
-                    if (blocked && delivered.get() && !revoked.isCompleted) {
-                        // Hold the next real preference edit while the old navigation lifetime is revoked.
+                    if (blocked && server.requests.any { it.path == "/api/v2/auth/login" } && !revoked.isCompleted) {
+                        // Hold the next real preference edit while the original guest display is revoked.
                         check(preferences.store.beforeTransform.compareAndSet(null) { release.await() })
                         revoked.complete(Unit)
                     }
@@ -226,27 +218,86 @@ class LegacySessionGenerationEntrypointTest {
             }
             epochs.tokens.registerPersonalDisplay(observer)
             try {
-                compose.onNode(hasText(app.getString(R.string.login_button)) and hasClickAction()).performScrollTo().performClick()
+                submitFixtureCredentials()
+                compose.waitUntil(45_000) { compose.onAllNodesWithTag("confirm-device-registration").fetchSemanticsNodes().size == 1 }
+                assertTrue(epochs.tokens.isCurrentPersonalDisplayStamp(original))
+                assertNull(epochs.tokens.authenticationSnapshot())
+                assertNull(epochs.tokens.syncDeviceId.first())
+                assertFalse(observer.revoked.isCompleted)
+                assertEquals(1, server.requests.count { it.path == "/api/v2/auth/login" })
+                assertTrue(server.requests.none { it.path == "/api/v2/devices/register" || it.path.startsWith("/api/v2/sync/") })
+                compose.onNodeWithTag("confirm-device-registration").performClick()
                 withTimeout(45_000) { observer.revoked.await() }
                 compose.runOnIdle { assertFalse(epochs.tokens.isCurrentPersonalDisplayStamp(original)) }
             } finally { release.complete(Unit) }
 
-            awaitText(R.string.login_sync_data_title)
-            compose.onNodeWithText(app.getString(R.string.login_sync_button)).assertIsDisplayed()
-            val session = requireNotNull(epochs.tokens.authenticationSnapshot()).session
-            assertEquals(user, session.userId)
+            waitForRecoveryPanel(panel)
+            val firstSession = requireNotNull(epochs.tokens.authenticationSnapshot()).session
+            assertEquals(user, firstSession.userId)
             assertEquals(user, epochs.tokens.syncAccountId.first())
-            compose.onNodeWithText(app.getString(R.string.login_skip)).performClick()
-            awaitText(R.string.count_recovery_open)
-            activity?.close()
-            activity = ActivityScenario.launch(MainActivity::class.java)
-            awaitText(R.string.count_recovery_open)
-            compose.onNodeWithText(app.getString(R.string.login_username)).assertDoesNotExist()
-            compose.onNodeWithText(app.getString(R.string.login_sync_data_title)).assertDoesNotExist()
-            assertEquals(session, requireNotNull(epochs.tokens.authenticationSnapshot()).session)
-            assertEquals(1, server.requests.count { it.path == "/api/v2/auth/login" })
-            // The display listener is weakly registered and remains owned by this method.
+            assertNotNull(epochs.tokens.syncDeviceId.first())
+            val graph = control()
+            assertTrue(graph.businessSyncRepository.firstReleaseReplicaReady(firstSession))
+            assertEquals(1, graph.database.nextSyncStateDao().rows().single().challengeContract)
+            val paths = server.requests.map { it.path }
+            assertEquals(1, paths.count { it == "/api/v2/devices/register" })
+            assertEquals(1, paths.count { it == "/api/v2/sync/rounds/bootstrap" })
+            assertTrue(paths.indexOf("/api/v2/devices/register") < paths.indexOf("/api/v2/sync/rounds/bootstrap"))
             assertTrue(observer.revoked.isCompleted)
+            compose.onNodeWithText(panel).assertIsDisplayed().performClick()
+            compose.onNodeWithText(app.getString(R.string.count_recovery_explanation)).assertIsDisplayed()
+            compose.onNodeWithText(app.getString(R.string.count_recovery_close)).performClick()
+            compose.onNodeWithText(app.getString(R.string.count_recovery_explanation)).assertDoesNotExist()
+            compose.onNodeWithText(panel).assertIsDisplayed()
+
+            assertEquals(1, server.requests.count { it.path == "/api/v2/auth/login" })
+            activity?.close()
+            activity = null
+            requireNotNull(epochs.tokens.authenticationSnapshot()).session
+        }
+        // The TLS listener is closed before this Activity starts.
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        waitForRecoveryPanel(panel)
+        compose.onNodeWithText(app.getString(R.string.login_username)).assertDoesNotExist()
+        compose.onNodeWithText(app.getString(R.string.login_sync_data_title)).assertDoesNotExist()
+        assertEquals(retained, requireNotNull(epochs.tokens.authenticationSnapshot()).session)
+    }
+
+    @Test fun establishedFormalAccountMayDeferSyncWithoutChangingItsRegisteredReplicaOrCalendarContract() = preparedTest {
+        val peer = EmptyFirstReleaseJourneyPeer(legacyGenerationId(71), legacyGenerationId(72), legacyGenerationId(73))
+        val panel = app.getString(R.string.count_recovery_open)
+        val calendarKey = longPreferencesKey("last_seen_date")
+        peer.server.use { server ->
+            epochs.loginAt(peer)
+            epochs.confirmPeer(sync.get())
+            val source = requireNotNull(epochs.tokens.authenticationSnapshot()).session
+            assertTrue(control().businessSyncRepository.firstReleaseReplicaReady(source))
+            // Reauthenticate the already prepared replica. The dashboard's next calendar write
+            // must be the only preference change after choosing to defer synchronization.
+            epochs.sessions.exclusive { epochs.tokens.clearAuthenticationTokens() }
+            preferences.store.edit { it.remove(calendarKey) }
+            activity = ActivityScenario.launch(MainActivity::class.java)
+            awaitLoginText(R.string.login_username)
+            submitFixtureCredentials()
+            awaitLoginText(R.string.login_sync_data_title)
+            compose.onNodeWithText(app.getString(R.string.login_sync_button)).assertIsDisplayed()
+            assertNull(preferences.store.data.first()[calendarKey])
+            val before = preferences.store.data.first()
+            val changesBefore = preferences.store.committedChanges.get()
+            compose.onNodeWithText(app.getString(R.string.login_skip)).performClick()
+            waitForRecoveryPanel(panel)
+            val today = settings.calendar.changes.value.date.toEpochDay()
+            val last = withTimeout(45_000) {
+                while (preferences.store.committedChanges.get() == changesBefore) delay(10)
+                preferences.store.data.first { it[calendarKey] == today }
+            }
+            assertEquals(before.asMap(), last.asMap().filterKeys { it != calendarKey })
+            assertEquals(1, preferences.store.committedChanges.get() - changesBefore)
+            assertEquals(2, server.requests.count { it.path == "/api/v2/auth/login" })
+            assertEquals(1, server.requests.count { it.path == "/api/v2/devices/register" })
+            assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
+            activity?.close()
+            activity = null
         }
     }
 
@@ -419,7 +470,6 @@ class LegacySessionGenerationEntrypointTest {
     @Test fun actualActivityShowsPreparationFailureAndExplicitRetryWithoutSubmittingBusiness() = preparedTest {
         val preferencesBefore = preferences.store.data.first()
         val lastSeenDateKey = longPreferencesKey("last_seen_date")
-        val expectedDate = settings.calendar.changes.value.date.toEpochDay()
         assertNull(generation()); assertNull(preferencesBefore[lastSeenDateKey])
         val generationTransforms = AtomicInteger()
         val persisted = java.util.concurrent.atomic.AtomicReference<Pair<Preferences, Int>>()
@@ -445,29 +495,18 @@ class LegacySessionGenerationEntrypointTest {
         assertEquals(preferencesBefore.asMap(), generationPreferences.asMap().filterKeys { it != generationKey })
         assertNull(generationPreferences[lastSeenDateKey])
         compose.onNodeWithTag("session-preparation").assertDoesNotExist()
-        // Reaching Satisfied can precede NavHost's first business entry. Wait for the
-        // real panel/default Hilt model, not merely disappearance of the preparation page.
-        val recoveryLabel = app.getString(R.string.count_recovery_open)
-        waitForRecoveryPanel(recoveryLabel)
-        compose.onNodeWithText(recoveryLabel).assertIsDisplayed().performClick()
-        compose.onNodeWithText(app.getString(R.string.count_recovery_explanation)).assertIsDisplayed()
-        compose.onNodeWithText(app.getString(R.string.count_recovery_close)).performClick()
-        compose.onNodeWithText(app.getString(R.string.count_recovery_explanation)).assertDoesNotExist()
-        compose.onNodeWithText(recoveryLabel).assertIsDisplayed()
+        // Preparation preserves the legacy generation but cannot grant a formal account a business screen.
+        compose.waitUntil(45_000) { compose.onAllNodesWithText(app.getString(R.string.login_username)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(app.getString(R.string.count_recovery_open)).assertDoesNotExist()
         val graph = control()
         assertEquals(0, graph.database.completionDao().countAll())
         assertTrue(graph.database.syncOutboxDao().getAll().isEmpty())
-        // MainScreen's real CalendarRefreshEffect has one separate presentation checkpoint.
-        // Require its exact key/value and preserve EVERY original credential/permission field.
-        val finalPreferences = withTimeout(45_000) {
-            // DataStore may emit before its caller's post-persistence counter resumes.
-            while (preferences.store.committedChanges.get() == generationCommits) delay(10)
-            preferences.store.data.first { it[lastSeenDateKey] == expectedDate }
-        }
-        assertEquals(generationPreferences.asMap(), finalPreferences.asMap().filterKeys { it != lastSeenDateKey })
+        assertNull(settings.trustedServer.first())
+        assertEquals(generationPreferences, preferences.store.data.first())
+        assertNull(preferences.store.data.first()[lastSeenDateKey])
         assertEquals(createdGeneration, generation())
         assertEquals(1, generationTransforms.get())
-        assertEquals(1, preferences.store.committedChanges.get() - generationCommits)
+        assertEquals(generationCommits, preferences.store.committedChanges.get())
     }
 
     @Test fun currentLoginThemeChangeRecoversOnlyAfterExplicitActivityRetry() = preparedTest {
@@ -551,9 +590,8 @@ class LegacySessionGenerationEntrypointTest {
         } as SessionPreparationState.Satisfied
         assertEquals(SessionPreparationDisposition.CURRENT_GENERATION, ready.disposition)
         assertNotSame(refused.attempt, ready.attempt)
-        val recoveryLabel = app.getString(R.string.count_recovery_open)
-        compose.waitUntil(45_000) { compose.onAllNodesWithText(recoveryLabel).fetchSemanticsNodes().size == 1 }
-        compose.onNodeWithText(recoveryLabel).assertIsDisplayed()
+        compose.waitUntil(45_000) { compose.onAllNodesWithText(app.getString(R.string.login_username)).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText(app.getString(R.string.count_recovery_open)).assertDoesNotExist()
         compose.onNodeWithTag("session-preparation").assertDoesNotExist()
         epochs.host.withGraph(DatabaseRuntimeHost.Work.COMMAND) {
             assertEquals(session, requireNotNull(epochs.tokens.authenticationSnapshot()).session)
@@ -561,10 +599,9 @@ class LegacySessionGenerationEntrypointTest {
         noEffects()
         assertEquals(committedTheme, themes.current().saved)
         val calendarKey = longPreferencesKey("last_seen_date")
-        val today = settings.calendar.changes.value.date.toEpochDay()
-        val finalPrefs = withTimeout(45_000) { preferences.store.data.first { it[calendarKey] == today } }
-        assertTrue("Explicit preparation changed credentials, permissions or another preference",
-            changedPrefs.asMap().filterKeys { it != calendarKey } == finalPrefs.asMap().filterKeys { it != calendarKey })
+        val finalPrefs = preferences.store.data.first()
+        assertNull(finalPrefs[calendarKey])
+        assertEquals("Explicit preparation changed existing credentials or another preference", changedPrefs, finalPrefs)
     }
 
     @Test fun actualActivityPreparationFailureKeepsOriginalLoginAndRecoveryScreensReachable() = preparedTest {
