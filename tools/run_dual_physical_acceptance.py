@@ -705,8 +705,11 @@ def run(args):
                 if device.present(package): device.call("uninstall", package)
             for package in (TARGET, TEST): device.call("install", str(P.admitted_file(root, admission["artifacts"][package][0]["path"])))
             device.image(admission["artifacts"])
-        states = [json.loads((d.output / "device.json").read_text()) for d in devices.values()]
-        require((timed or states[0]["date"] == states[1]["date"]) and states[0]["zone"] == states[1]["zone"] and states[0]["zone"], "Same-day/timezone fixture requires matching actual device settings")
+        states = {role: json.loads((device.output / "device.json").read_text()) for role, device in devices.items()}
+        require(all(state["zone"] for state in states.values()), "Each phone must report its actual timezone")
+        if not timed:
+            require(states["A"]["date"] == states["B"]["date"] and states["A"]["zone"] == states["B"]["zone"],
+                    "Count scenario requires the same business day and timezone on both phones")
         with backend_for_cases(owner, {(JOINT_CLASS, "dualPhysicalOwnedBackend")}) as arguments:
             require(len(arguments) == 3 and arguments[0].startswith("-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort="), "Expected public joint TLS port and replica identity")
             port = int(arguments[0].split("=", 1)[1]); require(1024 <= port <= 65535, "Bad owned endpoint")
@@ -727,8 +730,9 @@ def run(args):
                     devices["B"].call("reverse", "--no-rebind", f"tcp:{port}", f"tcp:{port}"); devices["B"].route = f"tcp:{port}"
                 device = devices[phase[0]]
                 report, digest, shared = device.phase(phase, run_id, nonce, previous[phase[0]], shared, joint, admission["artifacts"])
-                if reports:
-                    require((timed or report["date"] == reports[0]["date"]) and report["zone"] == reports[0]["zone"], "Business day changed")
+                initial = states[phase[0]]
+                require(report["zone"] == initial["zone"] and (timed or report["date"] == initial["date"]),
+                        "Device timezone or count scenario business day changed")
                 previous[phase[0]] = digest; reports.append(report)
                 if timed and phase == "B-stop":
                     prefix = timer.four_phase_checkpoint(output / "joint-backend/joint.sqlite",
