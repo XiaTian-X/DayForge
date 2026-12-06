@@ -19,8 +19,16 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class NextChallengeRestoreTest : NextCoreRequestFixture() {
     private val sqlCalls = java.util.concurrent.atomic.AtomicLong()
+    private val operationSourceReads = java.util.concurrent.atomic.AtomicLong()
+    private val timerSourceReads = java.util.concurrent.atomic.AtomicLong()
     init { storage.queryCallback = object : androidx.room.RoomDatabase.QueryCallback {
-        override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) { sqlCalls.incrementAndGet() }
+        override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
+            sqlCalls.incrementAndGet()
+            when (sqlQuery) {
+                "SELECT id FROM sync_outbox ORDER BY id LIMIT 10001" -> operationSourceReads.incrementAndGet()
+                "SELECT id FROM timer_command_outbox ORDER BY id LIMIT 10001" -> timerSourceReads.incrementAndGet()
+            }
+        }
     } }
     private val json = Json { encodeDefaults = true }
     private fun initial(activity: String) = ChallengeRoundRecord(initialChallengeRoundHead(activity), null, null, null)
@@ -255,10 +263,12 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
         for (action in listOf("UPDATE next_request_origins SET intentJson='{}'",
             "UPDATE metrics SET name='trigger edit' WHERE uuid='${metric.uuid}'")) {
             db.openHelper.writableDatabase.execSQL("CREATE TRIGGER damage_round_insert AFTER INSERT ON next_challenge_rounds BEGIN $action; END")
-            rejected { store.page(access(), before, page(21, changes = listOf(roundChange()))) }
-            assertEquals(before, store.state(access(), true)); assertEquals(original, originalIntent(row))
-            assertEquals(row, db.syncOutboxDao().getById(row.id))
-            assertEquals("Keep exact work", db.metricDao().getMetricByUuid(metric.uuid)!!.name)
+            for (input in listOf(page(21, changes = listOf(roundChange())), page(before.cursor))) {
+                rejected { store.page(access(), before, input) }
+                assertEquals(before, store.state(access(), true)); assertEquals(original, originalIntent(row))
+                assertEquals(row, db.syncOutboxDao().getById(row.id))
+                assertEquals("Keep exact work", db.metricDao().getMetricByUuid(metric.uuid)!!.name)
+            }
             db.openHelper.writableDatabase.execSQL("DROP TRIGGER damage_round_insert")
         }
     }
@@ -398,10 +408,23 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
     @Test fun emptyPageCanAdvanceCheckpointWithoutDroppingExistingCacheOrFacts() = runBlocking {
         register()
         val (http, _) = channel(); val store = merger(http); val before = initialized(http)
+        val operationsBefore = operationSourceReads.get()
+        val timersBefore = timerSourceReads.get()
         val next = store.page(access(), before, page(20))
+        assertEquals(2L, operationSourceReads.get() - operationsBefore)
+        assertEquals(2L, timerSourceReads.get() - timersBefore)
         assertEquals(20L, next.cursor); assertEquals(before.generation + 1, next.generation)
         assertEquals(metadata(true), store.challengeMetadata(access()))
         assertEquals(2, db.habitDao().getAllHabitsOnce().size); assertEquals(1, db.metricDao().getAllMetricsOnce().size)
+
+        // A real round-log entry retains the source check between applying changes and merging metadata.
+        val operationsAfter = operationSourceReads.get()
+        val timersAfter = timerSourceReads.get()
+        val delivered = store.page(access(), next, page(21, changes = listOf(roundChange())))
+        assertEquals(3L, operationSourceReads.get() - operationsAfter)
+        assertEquals(3L, timerSourceReads.get() - timersAfter)
+        assertEquals(21L, delivered.cursor); assertEquals(next.generation + 1, delivered.generation)
+        assertEquals(metadata(true), store.challengeMetadata(access()))
     }
 
     @Test fun localWorkCreatedDuringHttpPreventsReadOnlyProfileCommit() = runBlocking {

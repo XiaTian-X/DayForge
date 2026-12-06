@@ -185,15 +185,33 @@ class RealBackendJointTest {
         while (!predicate()) delay(50)
     }
 
-    private suspend fun sync() = current<Unit> {
+    private suspend fun sync(trace: ((String) -> Unit)? = null) = current<Unit> {
+        trace?.invoke("graph-entered")
         val progress = mutableListOf<SyncProgress>()
         var committed = 0
-        business.sync(progress::add) { committed++ }
+        business.sync({ value ->
+            progress.add(value)
+            trace?.invoke(when (value) {
+                is SyncProgress.UploadingChanges -> "uploading"
+                SyncProgress.Downloading -> "downloading"
+                SyncProgress.Recovering -> "recovering"
+                SyncProgress.WaitingForMaterials -> "waiting-for-materials"
+                SyncProgress.Idle -> "idle"
+                SyncProgress.Success -> "progress-success"
+                is SyncProgress.Error -> "progress-error"
+            })
+        }) {
+            committed++
+            trace?.invoke("after-sync")
+        }
+        trace?.invoke("repository-returned")
         // The repository commits and returns; SyncManager publishes UI Success.
         assertEquals(1, committed)
         assertTrue(progress.contains(SyncProgress.Downloading))
         assertFalse(progress.any { it is SyncProgress.Error })
+        trace?.invoke("last-sync-timestamp-read-started")
         assertNotNull(preferences.lastSyncTimestamp.first())
+        trace?.invoke("last-sync-timestamp-verified")
     }
 
     private suspend fun habit(name: String, type: HabitType, down: Boolean = false, once: Boolean = false,
@@ -353,7 +371,14 @@ class RealBackendJointTest {
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
         stage("queues-verified-empty")
-        sync()
+        val finalSyncStart = android.os.SystemClock.elapsedRealtime()
+        fun finalSyncStage(phase: String) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            android.util.Log.i("TimerJoint", "countdown=$countdown stage=final-sync-$phase " +
+                "elapsed_ms=${now - startedAt} sync_elapsed_ms=${now - finalSyncStart}")
+        }
+        finalSyncStage("requested")
+        sync(::finalSyncStage)
         stage("final-sync-returned")
         assertEquals(complete, db.timeLogDao().getTimeLogByUuid(log.uuid))
         assertEquals(allocations, db.timeLogDao().getDayAllocations(log.uuid))

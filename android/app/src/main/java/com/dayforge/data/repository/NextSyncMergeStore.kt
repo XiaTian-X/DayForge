@@ -310,7 +310,9 @@ internal class NextSyncMergeStore(
                     }
                 }
                 check(sealed.keys == observed.keys) { "TIMER_TERMINAL_PAGE_CHANGED" }
-                check(pendingSources() == sources)
+                // With no changes, the only intervening database access was the restartPlans read.
+                if (frozen.changes.isEmpty()) currentCoroutineContext().ensureActive()
+                else check(pendingSources() == sources)
                 if (metadata != null) {
                     prepareOncePageMarker(update, current, next, requireNotNull(retainedMetadata), metadata)
                     mergeRounds(access, current, next, metadata)
