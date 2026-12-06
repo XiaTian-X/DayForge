@@ -65,8 +65,6 @@ class LoginViewModel private constructor(
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
-    private val _showSyncPrompt = MutableStateFlow(false)
-    val showSyncPrompt: StateFlow<Boolean> = _showSyncPrompt.asStateFlow()
     private val _syncErrorMessage = MutableStateFlow<String?>(null)
     val syncErrorMessage: StateFlow<String?> = _syncErrorMessage.asStateFlow()
     private val _localDataPrompt = MutableStateFlow<LocalDataPrompt?>(null)
@@ -89,14 +87,17 @@ class LoginViewModel private constructor(
 
     private data class Registration(val server: String, val epoch: String, val installation: String, val origin: String)
 
+    internal enum class SyncPrompt { REQUIRED_FIRST_SYNC, OPTIONAL_SYNC }
+
     private sealed interface Transition {
         data class AwaitingRegistration(val pending: PendingLogin) : Transition
         data object Activating : Transition
         data class Syncing(val session: AuthenticationSession) : Transition
         data class Saved(val session: AuthenticationSession, val stamp: PersonalDataDisplayMemory.Stamp,
-            val readyToNavigate: Boolean, val registration: Registration? = null) : Transition
+            val readyToNavigate: Boolean, val registration: Registration? = null, val prompt: SyncPrompt? = null) : Transition
     }
     private val transition = MutableStateFlow<Transition?>(null)
+    internal val syncPrompt = transition.map { (it as? Transition.Saved)?.prompt }.distinctUntilChanged()
     private fun Transition?.isBusy() = this == Transition.Activating || this is Transition.Syncing
     internal val isActivationBusy: Boolean get() = transition.value.isBusy()
     internal val activationBusy: Flow<Boolean> = transition.map { it.isBusy() }.distinctUntilChanged()
@@ -174,7 +175,6 @@ class LoginViewModel private constructor(
             accountSessionCoordinator.exclusive {
                 if (!_isLoading.value && transition.value == null && tokenManager.authenticationSnapshot()?.session == actor)
                     tokenManager.publishPersonalDisplayStamp(stamp) {
-                        _showSyncPrompt.value = true
                         transition.value = Transition.Saved(actor, stamp, false,
                             Registration(pending.serverInstanceId, pending.syncEpoch, pending.installationId, pending.origin))
                         true
@@ -190,9 +190,8 @@ class LoginViewModel private constructor(
         accountSessionCoordinator.exclusive {
             if (!_isLoading.value && transition.value == null && tokenManager.authenticationSnapshot()?.session == expected)
                 tokenManager.publishPersonalDisplayStamp(stamp) {
-                    _syncErrorMessage.value = context.getString(R.string.login_bootstrap_required)
-                    _showSyncPrompt.value = true
-                    transition.value = Transition.Saved(expected, stamp, false)
+                    _syncErrorMessage.value = null
+                    transition.value = Transition.Saved(expected, stamp, false, prompt = SyncPrompt.REQUIRED_FIRST_SYNC)
                     true
                 }
         }
@@ -215,7 +214,6 @@ class LoginViewModel private constructor(
         if (canResumeLoginTransition()) return
         val source = tokenManager.capturePersonalDisplayStamp() ?: return
         transition.value = null
-        _showSyncPrompt.value = false
         _localDataPrompt.value = null
         pendingLoginResponse = null
         val username = _username.value.trim()
@@ -270,6 +268,8 @@ class LoginViewModel private constructor(
                         activate(pending, null)
                     }
                 } }
+                val saved = transition.value as? Transition.Saved
+                if (saved != null) presentExistingSyncChoice(saved)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
@@ -277,6 +277,24 @@ class LoginViewModel private constructor(
             } finally {
                 _isLoading.value = false
             }
+        }
+    }
+
+    /** The readiness check owns its own Room snapshot and non-reentrant account lock. */
+    private suspend fun presentExistingSyncChoice(saved: Transition.Saved) {
+        val ready = try {
+            syncManager.firstReleaseReplicaReady(saved.session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            transition.compareAndSet(saved, null)
+            throw error
+        }
+        accountSessionCoordinator.exclusive {
+            if (tokenManager.authenticationSnapshot()?.session != saved.session ||
+                !tokenManager.publishPersonalDisplayStamp(saved.stamp) {
+                    transition.compareAndSet(saved, saved.copy(prompt = if (ready) SyncPrompt.OPTIONAL_SYNC else SyncPrompt.REQUIRED_FIRST_SYNC))
+                }) transition.compareAndSet(saved, null)
         }
     }
 
@@ -312,12 +330,12 @@ class LoginViewModel private constructor(
         if (_isLoading.value) return
         when (val state = transition.value) {
             is Transition.AwaitingRegistration -> transition.compareAndSet(state, null)
-            is Transition.Saved -> if (state.registration == null) finishLogin(sync = false) else {
-                // An earlier confirmation can have reached the server. Never cancel its durable
-                // identity, enqueue a replacement or present success for an unknown result.
-                transition.compareAndSet(state, null)
-                _showSyncPrompt.value = false
-                _syncErrorMessage.value = null
+            is Transition.Saved -> {
+                if (state.prompt == SyncPrompt.OPTIONAL_SYNC) {
+                    finishLogin(sync = false)
+                } else if (state.registration != null || state.prompt == SyncPrompt.REQUIRED_FIRST_SYNC) {
+                    if (transition.compareAndSet(state, null)) _syncErrorMessage.value = null
+                }
             }
             else -> Unit
         }
@@ -325,7 +343,7 @@ class LoginViewModel private constructor(
 
     private fun finishLogin(sync: Boolean) {
         val saved = transition.value as? Transition.Saved ?: return
-        if (_isLoading.value || saved.readyToNavigate || !_showSyncPrompt.value) return
+        if (_isLoading.value || saved.readyToNavigate || saved.registration == null && saved.prompt == null) return
         _isLoading.value = true
         viewModelScope.launch {
             try {
@@ -342,7 +360,6 @@ class LoginViewModel private constructor(
     }
 
     private suspend fun deliver(saved: Transition.Saved, sync: Boolean) {
-        _showSyncPrompt.value = false
         _syncErrorMessage.value = null
         val valid = accountSessionCoordinator.exclusive {
             tokenManager.authenticationSnapshot()?.session == saved.session &&
@@ -364,7 +381,8 @@ class LoginViewModel private constructor(
         }
         // Registration can be durable while the first challenge GET/commit is still pending.
         // This check uses only the local authenticated snapshot and works during an offline reopen.
-        val result = if (operation.isSuccess && !syncManager.firstReleaseReplicaReady(saved.session))
+        val ready = syncManager.firstReleaseReplicaReady(saved.session)
+        val result = if (operation.isSuccess && !ready)
             Result.failure(IllegalStateException(context.getString(R.string.login_bootstrap_required))) else operation
         accountSessionCoordinator.exclusive {
             // Initial registration can change the device's display stamp during this same login.
@@ -379,8 +397,12 @@ class LoginViewModel private constructor(
             if (stamp == null || currentSession != saved.session ||
                 !tokenManager.publishPersonalDisplayStamp(stamp) {
                     _syncErrorMessage.value = error
-                    _showSyncPrompt.value = result.isFailure
-                    transition.value = Transition.Saved(saved.session, stamp, result.isSuccess, retryRegistration)
+                    val prompt = when {
+                        result.isSuccess || retryRegistration != null -> null
+                        ready -> SyncPrompt.OPTIONAL_SYNC
+                        else -> SyncPrompt.REQUIRED_FIRST_SYNC
+                    }
+                    transition.value = Transition.Saved(saved.session, stamp, result.isSuccess, retryRegistration, prompt)
                     true
                 }) transition.value = null
         }
@@ -423,7 +445,6 @@ class LoginViewModel private constructor(
             val session = checkNotNull(tokenManager.authenticationSnapshot()).session
             check(session.userId == login.response.userId && tokenManager.publishPersonalDisplayStamp(stamp) {
                 _syncErrorMessage.value = null
-                _showSyncPrompt.value = true
                 transition.value = Transition.Saved(session, stamp, false, registration)
                 true
             }) { "Login session expired" }

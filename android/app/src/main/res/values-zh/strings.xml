@@ -1389,5 +1389,8 @@
     <string name="login_register_phone_hint">向 %1$s 登记此安装并同步当前账户。</string>
     <string name="login_formal_server_changed">服务器身份、版本或同步代次已改变。请向管理员核实地址，或使用副本恢复流程。</string>
     <string name="login_formal_data_isolation">本机已有其他环境的数据。请使用独立安装连接正式服务。</string>
+    <string name="login_first_sync_title">完成首次同步</string>
+    <string name="login_first_sync_hint">这台手机已登记。返回登录页后，可以修改服务地址、选择账户或打开恢复。</string>
+    <string name="login_return_to_form">返回登录页</string>
     <string name="login_bootstrap_required">请先在这台手机上完成首次同步，再打开账户。</string>
 </resources>

@@ -7,6 +7,7 @@ import com.dayforge.domain.model.isContractUuid
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.time.Instant
+import java.time.format.DateTimeParseException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.serialization.KSerializer
@@ -35,10 +36,15 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
     suspend fun identity(): ServerIdentityResponse = value(
         Request.Builder().url(route.origin.newBuilder().encodedPath(MaterialHttpRoute.IDENTITY_PATH).build()).get().build(),
         ServerIdentityResponse.serializer()).also {
-        require(isContractUuid(it.serverInstanceId) && isContractUuid(it.syncEpoch) && it.protocolVersion > 0 &&
+        val valid = isContractUuid(it.serverInstanceId) && isContractUuid(it.syncEpoch) && it.protocolVersion > 0 &&
             it.capabilities.size <= 256 && it.capabilities.distinct().size == it.capabilities.size &&
-            it.capabilities.all { capability -> capability.isNotBlank() && capability.length <= 256 }) { "SYNC_RECOVERY_IDENTITY_INVALID" }
-        Instant.parse(it.serverTime)
+            it.capabilities.all { capability -> capability.isNotBlank() && capability.length <= 256 }
+        if (!valid) throw NextSyncReplyInvalid()
+        try {
+            Instant.parse(it.serverTime)
+        } catch (_: DateTimeParseException) {
+            throw NextSyncReplyInvalid()
+        }
     }
 
     suspend fun requireHealthy() {

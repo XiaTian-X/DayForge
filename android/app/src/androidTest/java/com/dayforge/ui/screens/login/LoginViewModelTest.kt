@@ -232,7 +232,7 @@ class LoginViewModelTest {
         val previous = tokenManager.authenticationSnapshot()!!.session
         login()
         assertNull(viewModel.registrationOrigin.first())
-        assertTrue(viewModel.showSyncPrompt.value)
+        assertEquals(LoginViewModel.SyncPrompt.OPTIONAL_SYNC, viewModel.syncPrompt.first())
         viewModel.onSyncSkip()
         awaitNotLoading()
         assertTrue(viewModel.canDeliverLoginSuccess())
@@ -247,12 +247,14 @@ class LoginViewModelTest {
     @Test
     fun registeredDeviceCannotSkipUncommittedBootstrapAndRetryDoesNotRegisterAgain() = runTest(dispatcher.scheduler) {
         registered(newAccount)
-        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns false
         login()
+        assertEquals(LoginViewModel.SyncPrompt.OPTIONAL_SYNC, viewModel.syncPrompt.first())
+        // A replica can cease being ready between displaying “later” and delivering success.
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns false
         viewModel.onSyncSkip()
         awaitNotLoading()
         assertFalse(viewModel.canDeliverLoginSuccess())
-        assertTrue(viewModel.showSyncPrompt.value)
+        assertEquals(LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC, viewModel.syncPrompt.first())
         assertNotNull(viewModel.syncErrorMessage.value)
         coEvery { syncManager.firstReleaseReplicaReady(any()) } returns true
         viewModel.onSyncConfirm()
@@ -269,9 +271,20 @@ class LoginViewModelTest {
         viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
         viewModel = LoginViewModel(endpointResolver, tokenManager, syncManager, repository, preferences,
             AccountSessionCoordinator(), context)
-        viewModel.showSyncPrompt.first { it }
+        assertEquals(LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC, viewModel.syncPrompt.first { it != null })
         assertFalse(viewModel.canDeliverLoginSuccess())
         assertNull(viewModel.registrationOrigin.first())
+        val before = testStore.data.first()
+        viewModel.onSyncSkip()
+        assertEquals(before, testStore.data.first())
+        assertNull(viewModel.syncPrompt.first())
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+        viewModel = LoginViewModel(endpointResolver, tokenManager, syncManager, repository, preferences,
+            AccountSessionCoordinator(), context)
+        assertEquals(LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC, viewModel.syncPrompt.first { it != null })
+        assertEquals(before, testStore.data.first())
+        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
         coEvery { syncManager.firstReleaseReplicaReady(any()) } returns true
         viewModel.onSyncConfirm()
         awaitNotLoading()
@@ -279,6 +292,85 @@ class LoginViewModelTest {
         coVerify(exactly = 0) { endpointResolver.loginAtVerifiedOrigin(any(), any(), any()) }
         coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
         coVerify(exactly = 1) { syncManager.syncForAuthentication(any()) }
+    }
+
+    @Test
+    fun failedFirstSyncReturnsToFormAndCanRetryAtACorrectedAddressWithoutRegisteringAgain() = runTest(dispatcher.scheduler) {
+        registered(newAccount)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns false
+        coEvery { syncManager.syncForAuthentication(any()) } returns Result.failure(IllegalStateException("offline"))
+        login()
+        assertEquals(LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC, viewModel.syncPrompt.first())
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertTrue(viewModel.syncErrorMessage.value!!.contains("offline"))
+        val before = testStore.data.first()
+        viewModel.onSyncSkip()
+        viewModel.onSyncConfirm()
+        assertNull(viewModel.syncPrompt.first())
+        assertNull(viewModel.syncErrorMessage.value)
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        assertFalse(viewModel.canResumeLoginTransition())
+        assertEquals(before, testStore.data.first())
+        coVerify(exactly = 1) { syncManager.syncForAuthentication(any()) }
+
+        val corrected = TrustedServer.from("https://corrected.example/", null, settings.serverId)
+        coEvery { endpointResolver.loginAtVerifiedOrigin(corrected, "member", "second-password") } returns VerifiedLogin(
+            corrected, ReplicaRecoveryEndpoint(MaterialHttpRoute(requireNotNull(corrected.local), null),
+                ServerIdentityResponse(settings.serverId, epoch, 5, listOf(FIRST_RELEASE_CAPABILITY), "2026-12-06T00:00:00Z")), response)
+        viewModel.onServerHostPortChange("corrected.example")
+        viewModel.onPasswordChange("second-password")
+        viewModel.onLoginClick()
+        awaitNotLoading()
+        assertEquals(corrected, preferences.trustedServer.first())
+        assertEquals(LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC, viewModel.syncPrompt.first())
+        coEvery { syncManager.syncForAuthentication(any()) } returns Result.success(Unit)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns true
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertTrue(viewModel.canDeliverLoginSuccess())
+        coVerify(exactly = 2) { syncManager.syncForAuthentication(any()) }
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { repository.clearAllData(any()) }
+    }
+
+    @Test
+    fun leavingFirstSyncAllowsANewAccountChoiceAndDoesNotAdoptOrErasePreviousReplica() = runTest(dispatcher.scheduler) {
+        registered(oldAccount)
+        loginResponse = response.copy(userId = oldAccount)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns false
+        login()
+        val before = testStore.data.first()
+        viewModel.onSyncSkip()
+        loginResponse = response.copy(username = "other")
+        viewModel.onUsernameChange("other")
+        viewModel.onPasswordChange("other-password")
+        viewModel.onLoginClick()
+        awaitNotLoading()
+        assertEquals("other", viewModel.localDataPrompt.value?.accountName)
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        viewModel.onCancelLocalDataDecision()
+        assertEquals(before, testStore.data.first())
+        coVerify(exactly = 0) { repository.clearAllData(any()) }
+        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun staleFirstSyncChoiceCannotStartWorkForAReplacementSession() = runTest(dispatcher.scheduler) {
+        registered(newAccount)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns false
+        login()
+        assertEquals(LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC, viewModel.syncPrompt.first())
+        tokenManager.saveLoginSession("replacement", "replacement-refresh", "other", oldAccount, false)
+        val replacement = testStore.data.first()
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertNull(viewModel.syncPrompt.first())
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        assertEquals(replacement, testStore.data.first())
+        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
     }
 
     @Test

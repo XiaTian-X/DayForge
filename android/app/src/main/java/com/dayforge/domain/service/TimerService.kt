@@ -124,20 +124,25 @@ class TimerService : Service() {
     private var elapsedRealtimeAnchor: Long? = null
     private var timerBootCount: Int? = null
     private var targetReachedNotified: Boolean = false  // Track if target notification was shown
-    private val nextHeartbeatAt = AtomicLong()
     private val heartbeatInFlight = AtomicBoolean()
-    private val pendingHeartbeatDelay = AtomicLong(5_000L)
     private var activeAuthority: TimerActionAuthority? = null
     private var actionAuthority: TimerActionAuthority? = null
     private var activeLegacyWidget: LegacyWidgetTimerClaim? = null
     private var actionLegacyWidget: LegacyWidgetTimerClaim? = null
     private var maximumDurationSeconds: Int? = null
 
+    // A heartbeat that was started before a pause or resume may finish after it. Its
+    // deadline and pending-ACK backoff belong to the exact timer state it sampled.
+    private class HeartbeatSchedule {
+        val nextAt = AtomicLong()
+        val pendingDelay = AtomicLong(5_000L)
+    }
+
     private data class TimerPresentation(val habitId: Long, val targetMinutes: Int, val isCountdown: Boolean,
         val isPaused: Boolean, val startTime: Long, val accumulatedPause: Long, val activeElapsed: Long,
         val anchor: Long?, val bootCount: Int?, val sessionUuid: String?, val controlGeneration: Int,
         val maximumDurationSeconds: Int?, val authority: TimerActionAuthority?, val legacy: LegacyWidgetTimerClaim?,
-        val source: com.dayforge.data.local.DatabaseEpochPublication)
+        val source: com.dayforge.data.local.DatabaseEpochPublication, val heartbeat: HeartbeatSchedule)
     @Volatile private var presentation: TimerPresentation? = null
     private var sourceRegistration: Any? = null
     // A null-action system recovery request contains no old business input or transition.
@@ -156,9 +161,13 @@ class TimerService : Service() {
 
     private fun publishCurrentNotificationState(): Boolean {
         val source = databaseHost.currentPublication()
+        val heartbeat = presentation?.takeIf {
+            it.source.isCurrentInMemory() && it.authority == activeAuthority &&
+                it.sessionUuid == timerSessionUuid && it.controlGeneration == controlGeneration && it.isPaused == isPaused
+        }?.heartbeat ?: HeartbeatSchedule()
         val value = TimerPresentation(habitId, targetMinutes, isCountdown, isPaused, startTime,
             accumulatedPauseDuration, activeElapsedAtAnchor, elapsedRealtimeAnchor, timerBootCount,
-            timerSessionUuid, controlGeneration, maximumDurationSeconds, activeAuthority, activeLegacyWidget, source)
+            timerSessionUuid, controlGeneration, maximumDurationSeconds, activeAuthority, activeLegacyWidget, source, heartbeat)
         val published = source.publish { presentation = value }
         if (!published) { presentation = null; sourceRechecks.trySend(Unit) }
         return published
@@ -407,9 +416,9 @@ class TimerService : Service() {
         val session = view.sessionUuid ?: return
         val now = SystemClock.elapsedRealtime()
         if (ticket.challengeContract != 1 || ticket.sessionUuid != session ||
-            now < nextHeartbeatAt.get() || !heartbeatInFlight.compareAndSet(false, true)) return
+            now < view.heartbeat.nextAt.get() || !heartbeatInFlight.compareAndSet(false, true)) return
         val next = now + HEARTBEAT_INTERVAL_MILLIS
-        nextHeartbeatAt.set(next)
+        view.heartbeat.nextAt.set(next)
         // This job owns no command mutex. A blocked socket cannot delay ticks, pause, stop or the threshold.
         serviceScope.launch {
             fun current() = presentation === view && view.source.isCurrentInMemory()
@@ -422,13 +431,13 @@ class TimerService : Service() {
                 if (access == null) {
                     // The original timer command is still queued. Do not send a heartbeat for an unacknowledged state.
                     if (current()) {
-                        val delay = pendingHeartbeatDelay.get()
-                        pendingHeartbeatDelay.compareAndSet(delay, (delay * 2).coerceAtMost(HEARTBEAT_INTERVAL_MILLIS))
-                        nextHeartbeatAt.compareAndSet(next, now + delay)
+                        val delay = view.heartbeat.pendingDelay.get()
+                        view.heartbeat.pendingDelay.compareAndSet(delay, (delay * 2).coerceAtMost(HEARTBEAT_INTERVAL_MILLIS))
+                        view.heartbeat.nextAt.compareAndSet(next, now + delay)
                     }
                     return@launch
                 }
-                pendingHeartbeatDelay.set(5_000L)
+                view.heartbeat.pendingDelay.set(5_000L)
                 val result = renewTimerLease(heartbeatHttp, access, ticket.habitUuid, session, view.controlGeneration, view.isPaused) {
                     current() && capture() == access
                 }
@@ -819,7 +828,6 @@ class TimerService : Service() {
         activeElapsedAtAnchor = activeElapsed
         elapsedRealtimeAnchor = null
         isPaused = true
-        nextHeartbeatAt.set(0)
         pausedAt = commandAt
         nextCommandSequence = sequence + 1
         activeAuthority = if (actionLegacyWidget != null) null else timerWriter.capture(habitId)
@@ -866,7 +874,6 @@ class TimerService : Service() {
 
         accumulatedPauseDuration = resumedAccumulatedPause
         isPaused = false
-        nextHeartbeatAt.set(0)
         pausedAt = null
         elapsedRealtimeAnchor = resumedElapsedAnchor
         timerBootCount = resumedBootCount
@@ -1129,8 +1136,6 @@ class TimerService : Service() {
         elapsedRealtimeAnchor = null
         timerBootCount = null
         targetReachedNotified = false
-        nextHeartbeatAt.set(0)
-        pendingHeartbeatDelay.set(5_000L)
         activeAuthority = null
         activeLegacyWidget = null
         maximumDurationSeconds = null

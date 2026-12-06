@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.dto.FIRST_RELEASE_CAPABILITY
+import com.dayforge.data.api.dto.LoginRequest
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.PendingDeviceRegistration
 import com.dayforge.data.local.PreferencesManager
@@ -19,6 +20,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +94,41 @@ class EndpointResolverTest {
                 resolver.publishLoginOrigin(result)
                 assertEquals(right.origin.toString(), preferences.activeServerUrl.first())
                 assertEquals(settings, preferences.trustedServer.first())
+            }
+        }
+    }
+
+    @Test fun malformedPreferredPublicIdentityAllowsOnlyTheVerifiedSecondOriginToReceiveThePassword() = runBlocking {
+        val malformed = AtomicReference<String>()
+        coEvery { networks.localNetworks() } returns listOf(route())
+        peer { requireNotNull(malformed.get()) }.use { preferred ->
+            peer().use { alternate ->
+                val settings = TrustedServer.from(preferred.origin.toString(), alternate.origin.toString(), SERVER)
+                for (bad in listOf(identity(server = "invalid"), identity(epoch = "invalid"), identity(version = 0),
+                    identity(capability = " "), identity().replace("2026-12-06T00:00:00Z", "not-a-date"),
+                    identity().replace("[\"$FIRST_RELEASE_CAPABILITY\"]", "[\"$FIRST_RELEASE_CAPABILITY\",\"$FIRST_RELEASE_CAPABILITY\"]"),
+                    identity().replace("\"protocol_version\":5", "\"protocol_version\":\"5\""))) {
+                    malformed.set(bad)
+                    val preferredCalls = preferred.requests.size
+                    val alternateCalls = alternate.requests.size
+                    val login = resolver.loginAtVerifiedOrigin(settings, "member", "fixture-password")
+                    assertEquals(alternate.origin, login.endpoint.route.origin)
+                    assertEquals(USER, login.response.userId)
+                    val invalidProbe = preferred.requests.drop(preferredCalls).single()
+                    assertEquals(MaterialHttpRoute.IDENTITY_PATH, invalidProbe.path)
+                    assertEquals("GET", invalidProbe.method)
+                    assertTrue(invalidProbe.body.isEmpty())
+                    assertNull(invalidProbe.headers["authorization"])
+                    val traffic = alternate.requests.drop(alternateCalls)
+                    assertEquals(listOf(MaterialHttpRoute.IDENTITY_PATH, "/health", MaterialHttpRoute.IDENTITY_PATH,
+                        LOGIN_PATH, MaterialHttpRoute.IDENTITY_PATH), traffic.map { it.path })
+                    val post = traffic.single { it.method == "POST" }
+                    assertEquals(LoginRequest("member", "fixture-password"),
+                        Json.decodeFromString<LoginRequest>(post.body.toString(Charsets.UTF_8)))
+                    assertTrue(traffic.all { "authorization" !in it.headers })
+                    assertNull(preferences.trustedServer.first())
+                    assertNull(preferences.activeServerUrl.first())
+                }
             }
         }
     }

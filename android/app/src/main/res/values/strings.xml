@@ -1400,5 +1400,8 @@
     <string name="login_register_phone_hint">Register this installation with %1$s and sync this account.</string>
     <string name="login_formal_server_changed">The server identity, supported release, or sync generation changed. Verify the address with your administrator or use replica recovery.</string>
     <string name="login_formal_data_isolation">This installation already contains data from another environment. Use a separate installation to connect to the official server.</string>
+    <string name="login_first_sync_title">Finish the first sync</string>
+    <string name="login_first_sync_hint">This phone is registered. You can return to sign-in to change the server address, choose an account, or open recovery.</string>
+    <string name="login_return_to_form">Back to sign-in</string>
     <string name="login_bootstrap_required">Finish the first sync on this phone to open your account.</string>
 </resources>

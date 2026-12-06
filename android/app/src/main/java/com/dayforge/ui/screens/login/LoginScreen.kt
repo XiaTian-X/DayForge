@@ -43,7 +43,7 @@ fun LoginScreen(
     val isLoading by viewModel.isLoading.collectAsState()
     val activationBusy by viewModel.activationBusy.collectAsState(initial = viewModel.isActivationBusy)
     val errorMessage by viewModel.errorMessage.collectAsState()
-    val showSyncPrompt by viewModel.showSyncPrompt.collectAsState()
+    val syncPrompt by viewModel.syncPrompt.collectAsState(initial = null)
     val syncErrorMessage by viewModel.syncErrorMessage.collectAsState()
     val localDataPrompt by viewModel.localDataPrompt.collectAsState()
     val expectedServer by viewModel.expectedServer.collectAsState()
@@ -318,8 +318,9 @@ fun LoginScreen(
                 modifier = Modifier.testTag("confirm-device-registration")) { Text(stringResource(R.string.login_register_phone)) } },
             dismissButton = { TextButton(onClick = viewModel::onSyncSkip) { Text(stringResource(R.string.action_cancel)) } }
         )
-    } else if (showSyncPrompt) {
+    } else if (syncPrompt != null) {
         SyncPromptDialog(
+            firstSync = syncPrompt == LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC,
             errorMessage = syncErrorMessage,
             onSync = { viewModel.onSyncConfirm() },
             onSkip = { viewModel.onSyncSkip() }
@@ -339,7 +340,8 @@ fun LoginScreen(
  * Dialog prompting user to sync data after login.
  */
 @Composable
-private fun SyncPromptDialog(
+internal fun SyncPromptDialog(
+    firstSync: Boolean,
     errorMessage: String?,
     onSync: () -> Unit,
     onSkip: () -> Unit
@@ -352,13 +354,13 @@ private fun SyncPromptDialog(
                 contentDescription = null
             )
         },
-        title = { Text(stringResource(R.string.login_sync_data_title)) },
+        title = { Text(stringResource(if (firstSync) R.string.login_first_sync_title else R.string.login_sync_data_title)) },
         text = {
             Column {
-                Text(stringResource(R.string.login_sync_data_message))
+                Text(stringResource(if (firstSync) R.string.login_bootstrap_required else R.string.login_sync_data_message))
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = stringResource(R.string.login_sync_data_hint),
+                    text = stringResource(if (firstSync) R.string.login_first_sync_hint else R.string.login_sync_data_hint),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -379,7 +381,7 @@ private fun SyncPromptDialog(
         },
         dismissButton = {
             TextButton(onClick = onSkip) {
-                Text(stringResource(R.string.login_skip))
+                Text(stringResource(if (firstSync) R.string.login_return_to_form else R.string.login_skip))
             }
         }
     )
