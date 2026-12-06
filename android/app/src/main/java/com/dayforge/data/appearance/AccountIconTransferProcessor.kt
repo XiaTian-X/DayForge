@@ -84,7 +84,7 @@ internal class AccountIconTransferProcessor(
                 queue.block(attempt, IconTransferFailure.REMOTE_METADATA)
                 return result(stopped = true)
             } catch (error: IOException) {
-                diagnose(attempt, error.javaClass.simpleName, error.message)
+                diagnose(attempt, materialTransportCategory(error), error.message)
                 // Reauthorization/CAS inside release rejects any changed account/replica.
                 queue.release(attempt)
                 return result(stopped = true)

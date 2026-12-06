@@ -231,8 +231,8 @@ class RealBackendMaterialJointTest {
             AutoSyncWorker(app, mockk<WorkerParameters>(relaxed = true)) { dependencies }.doWork()
         }
         assertEquals("Worker must issue exactly one production business sync", 1, calls)
-        if (outcome != Result.success()) {
-            val remaining = try {
+        val remaining = if (outcome == Result.success()) "" else {
+            try {
                 current { sessions.exclusive { db.withTransaction {
                     val outbox = db.syncOutboxDao().getAll().map { it.operationId }.toSet()
                     val entry = NextConfigImportStore(db).network(importId)
@@ -249,8 +249,8 @@ class RealBackendMaterialJointTest {
             } catch (error: Exception) {
                 "queue inspection failed (${error.javaClass.simpleName})"
             }
-            assertEquals("Worker stage=$stage upload=$upload failure=$diagnostic; $remaining", Result.success(), outcome)
         }
+        assertEquals("Worker stage=$stage upload=$upload failure=$diagnostic; $remaining", Result.success(), outcome)
     }
 
     private val materialComplete get() = Result.success(workDataOf(AccountIconWorker.STATUS to "COMPLETE"))

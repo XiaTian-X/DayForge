@@ -47,11 +47,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -276,6 +278,9 @@ class RealBackendSchedulerJointTest {
     @Test fun realReplacementCancelsAccountLockWaitAndKeepsOriginalMaterialIntentIds() = journey<Unit> {
         val context = install()
         val original = icons.transferJobs(context)
+        assertTrue(original.isNotEmpty())
+        val replacement = OneTimeWorkRequestBuilder<AccountIconWorker>()
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
         val acquired = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val locked = launch(Dispatchers.IO) { sessions.exclusive { acquired.complete(Unit); release.await() } }
@@ -291,8 +296,6 @@ class RealBackendSchedulerJointTest {
             val first = newWork(AccountIconWorkCoordinator.ONE_TIME).single { it.state == WorkInfo.State.RUNNING }
             // Explicit real WorkManager replacement tests worker cancellation. Ordinary
             // material wakeups now coalesce and deliberately preserve a running owner.
-            val replacement = OneTimeWorkRequestBuilder<AccountIconWorker>()
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
             withContext(Dispatchers.IO) {
                 manager.enqueueUniqueWork(AccountIconWorkCoordinator.ONE_TIME,
                     ExistingWorkPolicy.REPLACE, replacement).result.get(5, TimeUnit.SECONDS)
@@ -306,19 +309,30 @@ class RealBackendSchedulerJointTest {
                     byId(replacement.id)?.state == WorkInfo.State.RUNNING
             }
         } finally { release.complete(Unit); locked.join() }
-        await("successor confirms original durable material", 90_000) {
-            icons.transferJobs(context).all { it.state == IconTransferState.COMPLETE } &&
-                newWork(AccountIconWorkCoordinator.ONE_TIME).any {
-                    it.state == WorkInfo.State.SUCCEEDED && it.outputData.getString(AccountIconWorker.STATUS) == "COMPLETE"
+        // transferJobs acquires the same account mutex and a real material transaction. Wait for
+        // this exact WorkSpec's committed result before reading its durable business effects once.
+        var lastSchedule = "not yet observed"
+        val finalJobs = withTimeoutOrNull(90_000) {
+            val chain = manager.getWorkInfosForUniqueWorkFlow(AccountIconWorkCoordinator.ONE_TIME).first { rows ->
+                lastSchedule = rows.filter { it.id !in baseline }.joinToString { info ->
+                    "${info.id}=${info.state}(${info.runAttemptCount})"
                 }
-        }
-        val finalJobs = icons.transferJobs(context).associateBy { it.operationId }
+                rows.any { it.id == replacement.id && it.state.isFinished }
+            }
+            val result = chain.single { it.id == replacement.id }
+            assertEquals("replacement job ($lastSchedule)", WorkInfo.State.SUCCEEDED, result.state)
+            assertEquals("COMPLETE", result.outputData.getString(AccountIconWorker.STATUS))
+            icons.transferJobs(context).associateBy { it.operationId }
+        } ?: throw AssertionError("Replacement did not confirm original material within 90s: $lastSchedule")
+        assertEquals(original.map { it.operationId }.toSet(), finalJobs.keys)
         for (job in original) {
             val confirmed = finalJobs.getValue(job.operationId)
             assertEquals(IconTransferState.COMPLETE, confirmed.state)
             assertEquals(job.kind, confirmed.kind); assertEquals(job.targetId, confirmed.targetId)
             assertEquals(2L, confirmed.generation) // One claim + confirmation; cancelled waiter never claimed.
         }
+        val hash = MessageDigest.getInstance("SHA-256").digest(image).joinToString("") { "%02x".format(it) }
+        assertArrayEquals(image, icons.withReplicaRuntime { it.store.read(context, id(10), hash) })
         assertTrue(current { db.syncOutboxDao().getAll().isEmpty() })
         assertTrue(current { db.nextSyncStateDao().rejections().isEmpty() })
         assertNull(icons.library(context).selection.pack)
