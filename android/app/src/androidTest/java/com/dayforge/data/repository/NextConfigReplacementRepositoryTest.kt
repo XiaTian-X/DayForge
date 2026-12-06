@@ -140,7 +140,8 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         try {
             preferences.pinTestServer(requireNotNull(materialOrigin), original.serverId)
             repeat(3) { if (transfers.work(context).pending) processor.run(context, http) }
-            assertFalse(transfers.work(context).pending); assertFalse(transfers.work(context).blocked)
+            val remaining = transfers.work(context)
+            assertFalse(remaining.pending); assertFalse(remaining.blocked)
         } finally { withContext(NonCancellable) { preferences.bindTrustedServer(original, active) } }
     }
 
@@ -225,9 +226,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     )
 
     private suspend fun drain(http: NextSyncHttp) {
-        while (db.syncOutboxDao().getAll().isNotEmpty()) {
-            val row = db.syncOutboxDao().getAll().first()
-            assertEquals(NextOperationAcceptance.COMMITTED, materialSender(http).sendAndAcceptOperation(access(), row.operationId))
+        var row = db.syncOutboxDao().getAll().firstOrNull() ?: return
+        // This phase only consumes existing business requests. Import/resume owns material creation.
+        // Each production send still checks fresh authority and its real material/receipt dependencies.
+        transferMaterials()
+        val core = materialCore(http)
+        while (true) {
+            assertEquals(NextOperationAcceptance.COMMITTED, core.sendAndAcceptOperation(access(), row.operationId))
+            row = db.syncOutboxDao().getAll().firstOrNull() ?: return
         }
     }
     private suspend fun graph(): Pair<ValidatedConfigBundle, NextSyncHttp> {
@@ -349,21 +355,33 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     }
 
     @Test fun lostDeleteResponseRetainsExactWireAndOldDataUntilRealAckThenColdRetryContinuesSameGroup() = runBlocking<Unit> {
-        val (source, _) = graph(); val id = confirm(source); service().resume(id, source)
+        val (source, _) = timed("lost-delete source graph and original acknowledgements") { graph() }
+        val id = timed("lost-delete replacement confirmation and local commit") {
+            confirm(source).also { service().resume(it, source) }
+        }
         val steps = network(id).plan.steps; val link = steps.first()
         val lose = AtomicBoolean(true)
         val (http, server) = channel { input ->
             val result = response(input)
             if (wireOrIdentity(input) == link.operationId && lose.compareAndSet(true, false)) null else result
         }
-        rejected { materialSender(http).sendOperation(access(), link.operationId) }
-        val wire = transmission(NEXT_OPERATION, link.operationId).wireBytes.copyOf()
+        val wire = timed("lost-delete acknowledged materials and dropped delete response") {
+            assertTrue(rejected { materialSender(http).sendOperation(access(), link.operationId) } is java.io.IOException)
+            assertFalse("The peer must actually receive the selected deletion before dropping its response", lose.get())
+            transmission(NEXT_OPERATION, link.operationId).wireBytes.copyOf()
+        }
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, link.operationId))
-        blocked(http, steps.first { it.phase == 3 }); assertEquals("local_committed", state(id))
-        storage.reopen(); service().resume(id, source)
-        drain(http); assertEquals("operations_accepted", state(id))
-        assertArrayEquals(wire, transmission(NEXT_OPERATION, link.operationId).wireBytes)
-        assertEquals(2, server.requests.count { wireOrIdentity(it) == link.operationId })
+        timed("lost-delete blocked successor and cold local replay") {
+            blocked(http, steps.first { it.phase == 3 }); assertEquals("local_committed", state(id))
+            storage.reopen(); service().resume(id, source)
+        }
+        timed("lost-delete original bytes and remaining business acknowledgements") {
+            drain(http); assertEquals("operations_accepted", state(id))
+            assertArrayEquals(wire, transmission(NEXT_OPERATION, link.operationId).wireBytes)
+            val attempts = server.requests.filter { wireOrIdentity(it) == link.operationId }
+            assertEquals(2, attempts.size)
+            attempts.forEach { assertArrayEquals(wire, it.body) }
+        }
     }
 
     @Test fun absenceShadowAndDeadLetterDoNotStandInForTheSavedOriginalDeletionAck() = runBlocking<Unit> {
