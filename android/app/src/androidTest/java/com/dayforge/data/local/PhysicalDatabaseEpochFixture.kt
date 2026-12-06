@@ -3,6 +3,7 @@ package com.dayforge.data.local
 import android.content.Context
 import androidx.room.withTransaction
 import androidx.test.platform.app.InstrumentationRegistry
+import com.dayforge.data.repository.EmptyFirstReleaseJourneyPeer
 import com.dayforge.data.repository.FirstReleaseJointLogin
 import com.dayforge.data.repository.FirstReleaseJourneyPeer
 import com.dayforge.domain.service.SyncManager
@@ -16,6 +17,7 @@ import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -81,7 +83,7 @@ class PhysicalDatabaseEpochFixture : ExternalResource() {
         sessions.exclusive { tokens.clearTokens() }
         val before = peer.server.requests.size
         val account = firstRelease.value.loginAt(peer.server.origin, peer.id(2), peer.id(3), "member")
-        check(account == FirstReleaseJourneyPeer.ACCOUNT)
+        check(account == peer.accountId)
         val beforeConfirmation = peer.server.requests.drop(before).map { it.path }
         check(beforeConfirmation.filter { it.startsWith("/api/v2/auth/") } ==
             listOf("/api/v2/auth/login", "/api/v2/auth/refresh"))
@@ -90,6 +92,21 @@ class PhysicalDatabaseEpochFixture : ExternalResource() {
     }
 
     internal suspend fun confirmPeer(sync: SyncManager) = firstRelease.value.confirm(sync)
+
+    /** The server closes before MainActivity starts. All ordinary writes use the committed offline replica. */
+    internal suspend fun prepareOfflineReplica(account: String, instance: String = UUID.randomUUID().toString(),
+        epoch: String = UUID.randomUUID().toString()) {
+        val peer = EmptyFirstReleaseJourneyPeer(account, instance, epoch)
+        peer.server.use { server ->
+            loginAt(peer)
+            current { firstRelease.value.confirm(it.businessSyncRepository) }
+            check(server.requests.count { it.path == "/api/v2/devices/register" } == 1)
+            check(server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" } == 1)
+        }
+        val authentication = requireNotNull(tokens.authenticationSnapshot()).session
+        check(authentication.userId == account)
+        current { check(it.businessSyncRepository.firstReleaseReplicaReady(authentication)) }
+    }
 
     internal suspend fun bindRetainedPeer(origin: HttpUrl, instance: String) =
         firstRelease.value.bindRetainedPeer(origin, instance)
