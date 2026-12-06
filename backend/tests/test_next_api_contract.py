@@ -266,7 +266,14 @@ def test_guarded_openapi_is_reproducible_has_no_dangling_refs_and_matches_mounte
         and document["x-activation-state"] == "first-release"
     )
     # Mounted paths do not establish which protocol a deployed instance accepts.
-    live = app.openapi()["paths"]
+    live_contract = app.openapi()
+    for contract in (live_contract, document):
+        context = contract["components"]["schemas"]["ChallengeSourceContext"]
+        marker = context["properties"]["legacy_initial"]
+        assert "legacy_initial" not in context["required"]
+        assert marker["type"] == "boolean"
+        assert marker["default"] is False and marker["const"] is False
+    live = live_contract["paths"]
     assert "/api/v2/sync/push" not in live
     assert live["/api/v2/sync/rounds/push"]["post"]["requestBody"]["content"][
         "application/json"

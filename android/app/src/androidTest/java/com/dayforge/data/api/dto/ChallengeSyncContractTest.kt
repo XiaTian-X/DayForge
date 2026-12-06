@@ -218,10 +218,24 @@ class ChallengeSyncContractTest {
         invalid { source.copy(legacyInitial = true) }
         invalid { source.copy(head = head(0), legacyInitial = true, affectedHeads = listOf(head(1))) }
         invalid { source.copy(affectedHeads = List(1001) { head(0) }) }
-        val legacy = source.copy(head = head(0), legacyInitial = true)
-        assertEquals(legacy, Json.decodeFromJsonElement<ChallengeSourceContext>(json.encodeToJsonElement(legacy)))
-        invalid { Json.decodeFromJsonElement<ChallengeSourceContext>(replace(json.encodeToJsonElement(legacy).jsonObject,
-            "legacy_initial", JsonPrimitive("true"))) }
+        val firstPush = Json.decodeFromJsonElement<RoundSyncPushRequest>(fixture("first-release-journey").getValue("push"))
+        val firstFact = firstPush.operations.single { it.entityType == "activity_event" }
+        val initial = firstPush.contextFor(firstFact.operationId)
+        assertEquals(0, requireNotNull(initial.head).generation)
+        assertFalse(initial.legacyInitial)
+        val single = firstPush.copy(operations = listOf(firstFact), contexts = listOf(initial))
+        val envelope = json.encodeToJsonElement(single).jsonObject
+        val context = envelope.getValue("contexts").jsonArray.single().jsonObject
+        fun decode(changed: JsonObject) = Json.decodeFromJsonElement<RoundSyncPushRequest>(
+            replace(envelope, "contexts", JsonArray(listOf(changed))))
+        assertEquals(JsonPrimitive(false), context.getValue("legacy_initial"))
+        assertEquals(single, decode(context))
+        assertEquals(single, decode(JsonObject(context - "legacy_initial")))
+        for (marker in listOf(JsonPrimitive(true), JsonPrimitive("true"), JsonPrimitive("false"))) {
+            invalid { decode(replace(context, "legacy_initial", marker)) }
+        }
+        invalid { decode(replace(context, "source_uuid", JsonPrimitive("not-a-uuid"))) }
+        invalid { decode(replace(context, "source_uuid", JsonPrimitive(firstFact.entityUuid))) }
     }
 
     @Test fun restartCannotUseDeleteMergeDifferentIdentityOrAnExternalBirth() {

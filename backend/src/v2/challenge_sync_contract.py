@@ -47,7 +47,9 @@ RoundOperation = SyncOperationRequest | ChallengeRestartOperation
 class ChallengeSourceContext(ContractModel):
     source_uuid: PublicId
     head: ChallengeRoundHead | None
-    legacy_initial: StrictBool = False
+    legacy_initial: StrictBool = Field(
+        default=False, json_schema_extra={"const": False}
+    )
     affected_heads: list[ChallengeRoundHead] = Field(
         default_factory=list, max_length=1000
     )

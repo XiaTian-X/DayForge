@@ -818,6 +818,7 @@
             ]
           },
           "legacy_initial": {
+            "const": false,
             "default": false,
             "title": "Legacy Initial",
             "type": "boolean"

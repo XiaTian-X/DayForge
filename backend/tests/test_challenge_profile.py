@@ -412,9 +412,29 @@ async def test_original_fact_cannot_be_relabelled_as_an_initial_round(
     assert replay["results"][0]["status"] == "already_applied"
     assert replay["births"][0]["head"] == initial
     if fault == "legacy_claim":
-        body["contexts"][0]["legacy_initial"] = True
+        context = body["contexts"][0]
+        assert context.pop("legacy_initial") is False
+        without_marker = await call_push(client, headers, body)
+        assert without_marker["results"] == replay["results"]
         before = await database_state(engine)
-        assert (await client.post(PUSH, headers=headers, json=body)).status_code == 422
+        for marker in (True, "true", "false", 0, 1, None):
+            response = await client.post(
+                PUSH,
+                headers=headers,
+                json=body | {"contexts": [context | {"legacy_initial": marker}]},
+            )
+            assert response.status_code == 422, response.text
+            [error] = response.json()["detail"]
+            if marker is True:
+                assert (error["type"], error["loc"]) == (
+                    "value_error",
+                    ["body", "contexts", 0],
+                )
+            else:
+                assert (error["type"], error["loc"]) == (
+                    "bool_type",
+                    ["body", "contexts", 0, "legacy_initial"],
+                )
     else:
         async with engine.begin() as connection:
             if fault == "missing_row":

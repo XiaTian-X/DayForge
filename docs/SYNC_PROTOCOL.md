@@ -41,6 +41,8 @@ v5 身份发现可以声明 `appearance_default_pack_v1`。已注册设备用素
 
 正式服务的发现接口声明协议 5 和能力 `dayforge_first_release_v1`。新登记须向 `POST /api/v2/devices/register` 提交 JSON 整数 `protocol_version=5`、`challenge_contract=1` 和原安装身份。服务端在登记及提交时核对相应的协议与副本上下文。轮次接口在最终提交前验证响应；一笔写入的回执、变更和业务事实由同一事务提交。
 
+每笔轮次操作和计时命令都须携带与原请求 ID 对应的来源上下文。`legacy_initial` 可省略，显式提供时只接受 JSON 布尔值 `false`。即使是初始轮次，传 `true` 也会返回 HTTP 422。重放已有收据时，缺少原始轮次上下文（sidecar）会被判为 `CHALLENGE_RECEIPT_INVALID`。
+
 | 用途 | 正式 HTTP 操作 |
 | --- | --- |
 | 首次读取、增量追赶和上传 | `GET /api/v2/sync/rounds/bootstrap`、`GET /api/v2/sync/rounds/changes`、`POST /api/v2/sync/rounds/push` |
@@ -943,8 +945,8 @@ push 保留原 `operations` 对象，独立 `contexts` 为每个原 operation_id
 
 原请求 hash 仍只含原对象和捕获副本。私有 sidecar 保存规范上下文、原对象及原 instance/epoch，
 与接受/拒绝原结果同事务持久化；相同原 ID/hash 改上下文报 `CHALLENGE_SOURCE_REUSED`。
-已有无 sidecar 的 v5 收据需要 `legacy_initial: true`；只接受已证明的初始出生，返回原结果，
-不改写旧收据。v4 待发队列必须在实际 v4 阶段排空，不能重新套 v5 副本 hash 或猜补开始规则。
+D-018 开发期曾允许用 `legacy_initial: true` 重放缺少 sidecar 的旧 v5 收据，前提是能证明初始出生，并且只能返回原结果。D-026 首发将这些旧收据和请求留在原环境。[当前来源合同](#当前基线)
+当时的 v4 待发队列须在 v4 阶段排空，不能重新套 v5 副本 hash 或猜补开始规则。
 旧客户端重放带新 sidecar 的收据明确要求升级；不剥离新归属后确认成功。
 
 档位读取和写入结果单独返回完整连续 `checkpoints` 及所返回事实/session 的 `births`，
