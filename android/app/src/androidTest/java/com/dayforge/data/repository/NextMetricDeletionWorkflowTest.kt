@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.local.entity.SyncOutboxEntity
@@ -31,6 +32,8 @@ class NextMetricDeletionWorkflowTest : NextDeletionRoundFixture() {
             (rejected { sender(http).sendOperation(access(), row.operationId) } as NextRequestException).reason)
         assertNull(db.nextRequestDao().transmission(NEXT_OPERATION, row.operationId))
     }
+
+    private suspend fun mainImage() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
 
     private fun reopen() {
         storage.reopen()
@@ -178,22 +181,36 @@ class NextMetricDeletionWorkflowTest : NextDeletionRoundFixture() {
     }
 
     @Test fun lateDeleteOriginFailureAndCancellationRollbackRowsQueuesAndMarkersAndReadOnlyTicketFails() = runBlocking<Unit> {
+        val native = NextPlanDeletionNativeFault()
+        native.installOnNextOpen()
+        storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, native, storage.queryCallback) }
+        reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
         creatingMetrics().linkHabits(metric, setOf(habit.id))
         val queue = db.syncOutboxDao().getAll(); val links = db.habitMetricLinkDao().getAllLinksForMetric(metric.id)
-        db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER fail_metric_delete_origin BEFORE INSERT ON next_request_origins
-            WHEN (SELECT recordType FROM sync_outbox WHERE id=NEW.queueId)='metric' AND
-            (SELECT action FROM sync_outbox WHERE id=NEW.queueId)='delete'
-            BEGIN SELECT RAISE(ABORT,'metric delete origin unavailable'); END""")
-        rejected { creatingMetrics().deleteMetric(metric) }
-        reopen(); assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
+        val before = mainImage()
+        native.armMetricOrigin(metric.uuid, metric.id)
+        native.requireTriggered(rejected { creatingMetrics().deleteMetric(metric) })
+        assertEquals(before, mainImage())
+        reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
+        native.requireColdFaultAbsent()
+        assertEquals(before, mainImage())
+        assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
         assertEquals(links, db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id)); assertEquals(queue, db.syncOutboxDao().getAll())
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_metric_delete_origin")
+        var cancellationReached = false
         coroutineScope { launch {
-            producer().write(local()) {
+            writeFixtureSource {
                 NextMetricDeletionStore(db).stageMetric(metric)
+                assertNull(db.metricDao().getVisibleMetricById(metric.id))
+                assertEquals(metric, db.metricDao().getMetricById(metric.id))
+                assertTrue(db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id).isEmpty())
+                cancellationReached = true
                 cancel(); currentCoroutineContext().ensureActive()
             }
         }.join() }
+        assertTrue(cancellationReached)
+        assertEquals(before, mainImage())
         assertEquals(queue, db.syncOutboxDao().getAll()); assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
         register(permissions = setOf("sync.read"))
         rejected { creatingMetrics().deleteMetric(metric) }
@@ -207,19 +224,34 @@ class NextMetricDeletionWorkflowTest : NextDeletionRoundFixture() {
         val deletion = db.syncOutboxDao().getAll().single(); val original = originalIntent(deletion)
         lose.set(true); rejected { sender(http).sendAndAcceptOperation(access(), deletion.operationId) }
         val frozen = transmission(NEXT_OPERATION, deletion.operationId).wireBytes.copyOf()
-        reopen(); val sql = db.openHelper.writableDatabase
-        sql.execSQL("CREATE TABLE metric_ack_parent(id INTEGER PRIMARY KEY)")
-        sql.execSQL("CREATE TABLE metric_ack_deferred(id INTEGER, FOREIGN KEY(id) REFERENCES metric_ack_parent(id) DEFERRABLE INITIALLY DEFERRED)")
-        sql.execSQL("CREATE TRIGGER metric_ack_commit AFTER INSERT ON next_acceptances WHEN NEW.requestId='${deletion.operationId}' " +
-            "BEGIN INSERT INTO metric_ack_deferred VALUES(99); END")
-        assertTrue(rejected { sender(http).sendAndAcceptOperation(access(), deletion.operationId) } is android.database.sqlite.SQLiteConstraintException)
-        reopen(); assertEquals(metric, db.metricDao().getMetricById(metric.id)); assertNull(db.metricDao().getVisibleMetricById(metric.id))
+        val native = NextCoreRequestNativeFault()
+        native.installOnNextOpen()
+        storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, native, storage.queryCallback) }
+        reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
+        val delivery = requireNotNull(sender(http).sendOperation(access(), deletion.operationId))
+        assertArrayEquals(frozen, transmission(NEXT_OPERATION, deletion.operationId).wireBytes)
+        val beforeAck = mainImage()
+        val requestsBeforeAck = server.requests.size
+        native.arm(NextCoreRequestNativeFault.Kind.ACCEPTANCE_END,
+            NextCoreRequestNativeFault.Targets(requestId = deletion.operationId, queueId = deletion.id))
+        val failure = rejected { sender(http).acceptOperation(delivery) }
+        native.requireTriggered(failure)
+        reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
+        native.requireColdFaultAbsent()
+        assertEquals(beforeAck, mainImage())
+        assertEquals(metric, db.metricDao().getMetricById(metric.id)); assertNull(db.metricDao().getVisibleMetricById(metric.id))
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, deletion.operationId)); assertEquals(deletion, db.syncOutboxDao().getById(deletion.id))
-        assertEquals(0, count("metric_ack_deferred")); assertEquals(original, originalIntent(deletion))
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER metric_ack_commit")
-        accept(http, deletion); assertNull(db.metricDao().getMetricById(metric.id)); assertTrue(db.syncOutboxDao().getAll().isEmpty())
-        val requests = server.requests.filter { !it.path.endsWith("/identity") && wireOperation(it)["action"] == JsonPrimitive("delete") }
-        assertTrue(requests.size >= 2); requests.forEach { assertArrayEquals(frozen, it.body) }
+        assertEquals(original, originalIntent(deletion))
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
+        assertNull(db.metricDao().getMetricById(metric.id)); assertTrue(db.syncOutboxDao().getAll().isEmpty())
+        val receipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, deletion.operationId))
+        assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), deletion.operationId))
+        assertEquals(receipt, db.nextRequestDao().acceptance(NEXT_OPERATION, deletion.operationId))
+        assertEquals(requestsBeforeAck, server.requests.size)
+        val requests = server.requests.filter { it.path.endsWith("/push") && wireOperation(it)["action"] == JsonPrimitive("delete") }
+        assertEquals(2, requests.size); requests.forEach { assertArrayEquals(frozen, it.body) }
     }
 
     @Test fun damagedDeleteOriginCannotReopenMetricOrLinkWrites() = runBlocking<Unit> {

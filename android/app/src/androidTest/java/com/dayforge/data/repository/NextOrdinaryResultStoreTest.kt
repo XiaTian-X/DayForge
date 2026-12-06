@@ -195,17 +195,19 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun lateParentDeletionProofMutationRollsBackShadowOnlyAcceptance() = runBlocking<Unit> {
+        val faults = OnceExistingFixtureFault()
+        storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, faults, storage.queryCallback) }
+        storage.reopen()
         prepareRounds()
         val originalShadows = baselineShadows()
         val row = observation(); val (store, delivery) = success(row)
         val deleted = remove("metric", metric.uuid)
         val original = originalIntent(deleted)
-        val sql = db.openHelper.writableDatabase
-        for (fault in listOf("UPDATE next_request_origins SET intentJson='{}' WHERE requestId='${deleted.operationId}'",
-            "UPDATE sync_outbox SET referenceUuid='${id(620)}' WHERE id=${deleted.id}")) {
-            sql.execSQL("CREATE TRIGGER parent_proof_fault AFTER INSERT ON next_acceptances BEGIN $fault; END")
-            assertNotNull(rejected { store.acceptOperation(delivery) })
-            sql.execSQL("DROP TRIGGER parent_proof_fault")
+        for (kind in listOf(OnceExistingFixtureFault.Kind.RECEIPT_PARENT, OnceExistingFixtureFault.Kind.RECEIPT_PARENT_QUEUE_MARKER)) {
+            faults.arm(kind, OnceExistingFixtureFault.Targets(requestId = row.operationId, queueId = row.id,
+                otherRequestId = deleted.operationId, replacementUuid = id(620)))
+            faults.requireFailure(rejected { store.acceptOperation(delivery) })
+            faults.clear()
             assertUnaccepted(row); assertEquals(deleted, db.syncOutboxDao().getById(deleted.id))
             assertEquals(original, originalIntent(deleted)); assertEquals(originalShadows, baselineShadows())
             assertEquals(0, count("metric_logs")); assertNull(db.metricDao().getMetricByUuid(metric.uuid))

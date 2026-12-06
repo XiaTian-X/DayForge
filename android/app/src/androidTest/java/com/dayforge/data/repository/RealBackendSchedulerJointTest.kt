@@ -12,6 +12,8 @@ import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.appearance.AccountIconContext
 import com.dayforge.data.appearance.AccountIconDatabase
 import com.dayforge.data.appearance.AccountIconPackPreview
+import com.dayforge.data.appearance.IconTransferJob
+import com.dayforge.data.appearance.IconTransferKind
 import com.dayforge.data.appearance.IconTransferState
 import com.dayforge.data.appearance.ValidatedIconPack
 import com.dayforge.data.local.*
@@ -312,7 +314,7 @@ class RealBackendSchedulerJointTest {
         // transferJobs acquires the same account mutex and a real material transaction. Wait for
         // this exact WorkSpec's committed result before reading its durable business effects once.
         var lastSchedule = "not yet observed"
-        val finalJobs = withTimeoutOrNull(90_000) {
+        val confirmed = withTimeoutOrNull(90_000) {
             val chain = manager.getWorkInfosForUniqueWorkFlow(AccountIconWorkCoordinator.ONE_TIME).first { rows ->
                 lastSchedule = rows.filter { it.id !in baseline }.joinToString { info ->
                     "${info.id}=${info.state}(${info.runAttemptCount})"
@@ -322,21 +324,72 @@ class RealBackendSchedulerJointTest {
             val result = chain.single { it.id == replacement.id }
             assertEquals("replacement job ($lastSchedule)", WorkInfo.State.SUCCEEDED, result.state)
             assertEquals("COMPLETE", result.outputData.getString(AccountIconWorker.STATUS))
-            icons.transferJobs(context).associateBy { it.operationId }
-        } ?: throw AssertionError("Replacement did not confirm original material within 90s: $lastSchedule")
-        assertEquals(original.map { it.operationId }.toSet(), finalJobs.keys)
-        for (job in original) {
-            val confirmed = finalJobs.getValue(job.operationId)
-            assertEquals(IconTransferState.COMPLETE, confirmed.state)
-            assertEquals(job.kind, confirmed.kind); assertEquals(job.targetId, confirmed.targetId)
-            assertEquals(2L, confirmed.generation) // One claim + confirmation; cancelled waiter never claimed.
-        }
-        val hash = MessageDigest.getInstance("SHA-256").digest(image).joinToString("") { "%02x".format(it) }
-        assertArrayEquals(image, icons.withReplicaRuntime { it.store.read(context, id(10), hash) })
+            assertConfirmedInstall(context, original)
+            true
+        } ?: false
+        assertTrue("Replacement did not confirm original material within 90s: $lastSchedule", confirmed)
         assertTrue(current { db.syncOutboxDao().getAll().isEmpty() })
         assertTrue(current { db.nextSyncStateDao().rejections().isEmpty() })
         assertNull(icons.library(context).selection.pack)
         assertTrue(newWork(AccountIconWorkCoordinator.PERIODIC).any { it.state == WorkInfo.State.ENQUEUED })
+    }
+
+    private suspend fun assertConfirmedInstall(context: AccountIconContext, original: List<IconTransferJob>) {
+        val assetId = id(10)
+        val packId = id(100)
+        val hash = MessageDigest.getInstance("SHA-256").digest(image).joinToString("") { "%02x".format(it) }
+        val queued = original.associateBy { it.kind }
+        assertEquals(3, original.size)
+        assertEquals(setOf(IconTransferKind.DECLARE_ASSET, IconTransferKind.UPLOAD, IconTransferKind.DECLARE_PACK), queued.keys)
+        assertEquals(assetId to "", queued.getValue(IconTransferKind.DECLARE_ASSET).let { it.targetId to it.variant })
+        assertEquals(assetId to "light", queued.getValue(IconTransferKind.UPLOAD).let { it.targetId to it.variant })
+        assertEquals(packId to 1, queued.getValue(IconTransferKind.DECLARE_PACK).let { it.targetId to it.revision })
+        val originalIds = original.map { it.operationId }.toSet()
+        assertEquals(3, originalIds.size)
+        icons.withReplicaRuntime { runtime ->
+            val snapshot = runtime.metadata.transferTransaction(context) { catalog ->
+                val asset = catalog.assets.getValue(assetId)
+                assertEquals(hash, asset.light.sha256)
+                assertNull(asset.dark)
+                val pack = catalog.packs.getValue(packId to 1)
+                assertEquals(listOf(asset), pack.assets)
+                assertEquals(assetId, pack.roles.getValue("metric.weight"))
+                // Read one authenticated snapshot, including each receipt's content and device binding.
+                runtime.catalog.recoveryInTransaction(context, catalog)
+            }
+            val checkpoint = requireNotNull(snapshot.state)
+            assertEquals(2L, checkpoint.cursor)
+            assertEquals(checkpoint.cursor, checkpoint.through)
+            assertEquals(listOf(Triple(1L, "asset", assetId), Triple(2L, "pack", packId)),
+                snapshot.entries.map { Triple(it.sequence, it.kind, it.targetId) })
+            assertEquals(listOf(0, 1), snapshot.entries.map { it.revision })
+            val rows = snapshot.transfers
+            val byId = rows.associateBy { it.operationId }
+            assertEquals(rows.size, byId.size)
+            for (job in original) {
+                val row = byId.getValue(job.operationId)
+                assertEquals(job.kind.wire, row.kind)
+                assertEquals(job.targetId, row.targetId)
+                assertEquals(job.revision, row.revision)
+                assertEquals(job.variant, row.variant)
+            }
+            // The directory creates exactly one download for the only published variant.
+            val download = rows.single { it.operationId !in originalIds }
+            assertEquals(IconTransferKind.DOWNLOAD.wire, download.kind)
+            assertEquals(assetId, download.targetId)
+            assertEquals(0, download.revision)
+            assertEquals("light", download.variant)
+            for (row in rows) {
+                assertEquals(context.namespace.accountId, row.accountId)
+                assertEquals(context.namespace.serverInstanceId, row.serverInstanceId)
+                assertEquals(context.namespace.syncEpoch, row.syncEpoch)
+                assertEquals(context.access.deviceId, row.deviceId)
+                assertEquals(IconTransferState.COMPLETE.wire, row.state)
+                assertEquals(2L, row.generation)
+                assertNull(row.failureCode)
+            }
+            assertArrayEquals(image, runtime.store.read(context, assetId, hash))
+        }
     }
 
     @Test fun realOrdinaryMaterialWakeKeepsRunningOwnerAndOneSuccessor() = journey<Unit> {

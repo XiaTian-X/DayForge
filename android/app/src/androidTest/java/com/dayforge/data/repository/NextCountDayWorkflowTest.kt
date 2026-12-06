@@ -18,17 +18,23 @@ import org.junit.runner.RunWith
 /** Real account preferences, file Room and loopback original-request/receipt boundary. */
 @RunWith(AndroidJUnit4::class)
 class NextCountDayWorkflowTest : NextCoreRequestFixture() {
+    private var roundProfile = false
+
+    private suspend fun <T> writeCountSource(block: suspend () -> T): T =
+        if (roundProfile) producer().writeRounds(producer().captureRounds(), block) else producer().write(local(), block)
+
     private suspend fun startRounds() {
         register()
         val (http, _) = channel()
         establishFixtureRounds(http)
+        roundProfile = true
     }
 
     private suspend fun firstCountAfterReplacement(target: Int?) {
         startRounds()
-        writeFixtureSource { db.habitDao().update(habit.copy(name = "A")) }
+        writeCountSource { db.habitDao().update(habit.copy(name = "A")) }
         val a = db.syncOutboxDao().getAll().single()
-        writeFixtureSource { db.habitDao().update(habit.copy(name = "B")) }
+        writeCountSource { db.habitDao().update(habit.copy(name = "B")) }
         val b = db.syncOutboxDao().getAll().last()
         var replyEnabled = true
         val (http, server) = channel { input ->
@@ -83,7 +89,7 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
         val fact = CompletionEntity(habitId = current.id, habitUuid = current.uuid, uuid = UUID.randomUUID().toString(),
             date = instant.atZone(java.time.ZoneId.of(zone)).toLocalDate().atStartOfDay(java.time.ZoneId.of(zone)).toInstant().toEpochMilli(),
             actualCompletedAt = instant.toEpochMilli(), value = value, recordedTimezone = zone)
-        writeFixtureSource {
+        writeCountSource {
             NextCountDayStore(db).capture(current, fact)
             db.completionDao().insertForSync(fact)
         }
@@ -101,14 +107,14 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
         val original = requireNotNull(rule())
         assertEquals(CountDayPolicy(10, false), original.policy)
         for ((target, direction) in listOf(15 to true, 5 to false)) {
-            writeFixtureSource { db.habitDao().update(requireNotNull(db.habitDao().getHabitById(habit.id)).copy(
+            writeCountSource { db.habitDao().update(requireNotNull(db.habitDao().getHabitById(habit.id)).copy(
                 targetValue = target, isCountdown = direction)) }
             val row = countAt(1)
             assertEquals(original, rule())
             assertEquals(original.policy.toJson(), Json.parseToJsonElement(originalIntent(row).intentJson).jsonObject
                 .getValue("payload").jsonObject["count_policy"])
         }
-        writeFixtureSource { db.completionDao().deleteByHabitId(habit.id) }
+        writeCountSource { db.completionDao().deleteByHabitId(habit.id) }
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
         assertEquals(original, rule())
         val again = countAt(2)
@@ -124,10 +130,10 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
 
     @Test fun firstCountAndFutureEditRequireExactPriorAcksInBothSendEntrypoints() = runBlocking<Unit> {
         startRounds()
-        writeFixtureSource { db.habitDao().update(habit.copy(name = "Before counting")) }
+        writeCountSource { db.habitDao().update(habit.copy(name = "Before counting")) }
         val before = db.syncOutboxDao().getAll().single()
         val first = countAt(6)
-        writeFixtureSource { db.habitDao().update(requireNotNull(db.habitDao().getHabitById(habit.id)).copy(targetValue = 15)) }
+        writeCountSource { db.habitDao().update(requireNotNull(db.habitDao().getHabitById(habit.id)).copy(targetValue = 15)) }
         val after = db.syncOutboxDao().getAll().last()
         val second = countAt(1)
         register()
@@ -155,7 +161,7 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
         startRounds()
         val first = countAt(3)
         val origin = originalIntent(first)
-        writeFixtureSource { db.habitDao().update(habit.copy(targetValue = 5, isCountdown = true)) }
+        writeCountSource { db.habitDao().update(habit.copy(targetValue = 5, isCountdown = true)) }
         val edit = db.syncOutboxDao().getAll().last()
         register()
         val (http, server) = channel(::accepted)
@@ -173,34 +179,45 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
     }
 
     @Test fun dayFactOutboxAndOriginalProofRollbackOnCancellationOriginAndLateDayDamage() = runBlocking<Unit> {
-        val sql = db.openHelper.writableDatabase
-        for (trigger in listOf(
-            "BEFORE INSERT ON next_request_origins BEGIN SELECT RAISE(ABORT,'original fault'); END",
-            "AFTER INSERT ON next_request_origins BEGIN UPDATE count_days SET targetValue=9; END"
-        )) {
-            sql.execSQL("CREATE TRIGGER fail_count $trigger")
-            rejected { countAt(2) }
-            assertEquals(0, count("count_days")); assertEquals(0, count("completions"))
-            assertEquals(0, count("sync_outbox")); assertEquals(0, count("next_request_origins"))
-            sql.execSQL("DROP TRIGGER fail_count")
+        val faults = OnceExistingFixtureFault()
+        storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, faults, storage.queryCallback) }
+        storage.reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
+        fun assertEmpty() {
+            for (table in listOf("count_days", "completions", "sync_outbox", "next_request_origins")) {
+                assertEquals(table, 0, count(table))
+            }
         }
+        for (kind in listOf(OnceExistingFixtureFault.Kind.WIDGET_ORIGIN_ABORT,
+            OnceExistingFixtureFault.Kind.COUNT_ORIGIN_DAY_UPDATE)) {
+            faults.arm(kind, OnceExistingFixtureFault.Targets(activityUuid = habit.uuid))
+            faults.requireFailure(rejected { countAt(2) })
+            faults.clear()
+            assertEmpty()
+        }
+        val cancellation = CancellationException("cancel before commit")
         try {
-            writeFixtureSource {
+            writeCountSource {
                 val fact = CompletionEntity(habitId = habit.id, habitUuid = habit.uuid, date = millis, actualCompletedAt = millis,
                     recordedTimezone = "Asia/Shanghai")
                 NextCountDayStore(db).capture(habit, fact)
                 db.completionDao().insertForSync(fact)
-                throw CancellationException("cancel before commit")
+                assertEquals(1, count("count_days")); assertEquals(1, count("completions")); assertEquals(1, count("sync_outbox"))
+                throw cancellation
             }
             fail("Cancellation must propagate")
-        } catch (_: CancellationException) { }
-        assertEquals(0, count("count_days")); assertEquals(0, count("completions")); assertEquals(0, count("sync_outbox"))
-        assertNotNull(countAt(2))
+        } catch (caught: CancellationException) { assertSame(cancellation, caught) }
+        storage.reopen()
+        assertEmpty()
+        val accepted = countAt(2)
+        assertEquals(accepted.id, originalIntent(accepted).queueId)
+        assertEquals(10, requireNotNull(rule()).targetValue)
+        assertEquals(2, db.completionDao().getByHabitOnce(habit.id).single().value)
     }
 
     @Test fun sameLiteralBusinessDayInDifferentZonesRetainsOneOriginalRule() = runBlocking<Unit> {
         countAt(2, "2026-10-05T16:30:00Z", "Asia/Shanghai")
-        writeFixtureSource { db.habitDao().update(habit.copy(targetValue = 15, isCountdown = true)) }
+        writeCountSource { db.habitDao().update(habit.copy(targetValue = 15, isCountdown = true)) }
         countAt(3, "2026-10-06T20:00:00Z", "UTC")
         assertEquals(1, count("count_days")); assertEquals(CountDayPolicy(10, false), rule()!!.policy)
         assertEquals(listOf("2026-10-06", "2026-10-06"), db.completionDao().getByHabitOnce(habit.id).map { it.recordedLocalDate })
@@ -242,8 +259,8 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
     @Test fun missingDayAfterUndoAllCannotRecaptureEditedRuleFromCurrentConfiguration() = runBlocking<Unit> {
         val first = countAt(6)
         val original = originalIntent(first)
-        writeFixtureSource { db.completionDao().deleteByHabitId(habit.id) }
-        writeFixtureSource { db.habitDao().update(habit.copy(targetValue = 5, isCountdown = true)) }
+        writeCountSource { db.completionDao().deleteByHabitId(habit.id) }
+        writeCountSource { db.habitDao().update(habit.copy(targetValue = 5, isCountdown = true)) }
         val queue = db.syncOutboxDao().getAll()
         val origins = queue.map { originalIntent(it) }
         db.openHelper.writableDatabase.execSQL("DELETE FROM count_days")
