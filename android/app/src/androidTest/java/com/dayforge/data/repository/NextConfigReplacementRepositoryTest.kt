@@ -236,6 +236,16 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
             row = db.syncOutboxDao().getAll().firstOrNull() ?: return
         }
     }
+    private suspend fun acceptGroup(http: NextSyncHttp, steps: List<ConfigNetworkStep>) {
+        if (steps.isEmpty()) return
+        val core = materialSender(http)
+        timed("acknowledge ${steps.size} existing configuration operations") {
+            for (step in steps) {
+                assertEquals(NextOperationAcceptance.COMMITTED, core.sendAndAcceptOperation(access(), step.operationId))
+            }
+        }
+    }
+
     private suspend fun graph(): Pair<ValidatedConfigBundle, NextSyncHttp> {
         register(); db.clearAllData() // Testbed only; no application reset or production data.
         val (http, _) = channel(::response)
@@ -245,8 +255,8 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         assertEquals(0L, checkpoint.cursor)
         val source = source()
         val id = service().confirm(service().preview(source))
-        service().resume(id, source)
-        drain(http)
+        timed("seed source graph through actual local commit") { service().resume(id, source) }
+        timed("seed source material and actual business acknowledgements") { drain(http) }
         return source to http
     }
     private suspend fun recordCompletion(row: HabitEntity) {
@@ -302,9 +312,12 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         timed("phase $phase future-phase refusal checks") {
             steps.filter { it.phase > phase }.forEach { blocked(http, it) }
         }
-        for ((index, step) in steps.filter { it.phase == phase }.withIndex()) {
+        val currentSteps = steps.filter { it.phase == phase }
+        if (currentSteps.isNotEmpty()) transferMaterials()
+        for ((index, step) in currentSteps.withIndex()) {
             val delivery = timed("phase $phase step $index actual send") {
-                requireNotNull(materialSender(http).sendOperation(access(), step.operationId))
+                // Each cold reopen owns a new Room connection; obtain its actual business store.
+                requireNotNull(materialCore(http).sendOperation(access(), step.operationId))
             }
             assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, step.operationId))
             timed("phase $phase step $index actual ACK") {
@@ -339,8 +352,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         // Real predecessor HTTP/ACK preparation is included in this method's 150s budget.
         // The complementary test exercises every deletion phase's premature/cold replay boundary.
         timed("accepted deletion prerequisites") {
-            for (step in steps.filter { it.phase < 3 })
-                assertEquals(NextOperationAcceptance.COMMITTED, materialSender(http).sendAndAcceptOperation(access(), step.operationId))
+            acceptGroup(http, steps.filter { it.phase < 3 })
         }
         for (phase in 3..5) exercisePhase(http, steps, phase)
         val accepted = network(id); assertEquals("operations_accepted", state(id))
@@ -355,7 +367,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     }
 
     @Test fun lostDeleteResponseRetainsExactWireAndOldDataUntilRealAckThenColdRetryContinuesSameGroup() = runBlocking<Unit> {
-        val (source, _) = timed("lost-delete source graph and original acknowledgements") { graph() }
+        val (source, _) = graph()
         val id = timed("lost-delete replacement confirmation and local commit") {
             confirm(source).also { service().resume(it, source) }
         }
@@ -545,7 +557,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     @Test fun metricDeleteReceiptWithMatchingHashButInvalidTombstoneCannotReleaseTheNextPhase() = runBlocking<Unit> {
         val (source, http) = graph(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
-        for (step in steps.filter { it.phase <= 1 }) materialSender(http).sendAndAcceptOperation(access(), step.operationId)
+        acceptGroup(http, steps.filter { it.phase <= 1 })
         val metric = steps.single { it.entityType == "metric" && it.action == "delete" }
         val original = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, metric.operationId))
         val result = json.parseToJsonElement(original.resultJson).jsonObject
@@ -566,8 +578,8 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     @Test fun finalAckAndCompletionReceiptRollBackTogetherOnTerminalJournalFailureThenColdReplayFinishes() = runBlocking<Unit> {
         val (source, http) = graph(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
-        for (step in steps.dropLast(1)) materialSender(http).sendAndAcceptOperation(access(), step.operationId)
-        val last = steps.last(); val delivery = requireNotNull(materialSender(http).sendOperation(access(), last.operationId))
+        acceptGroup(http, steps.dropLast(1))
+        val last = steps.last(); val delivery = requireNotNull(materialCore(http).sendOperation(access(), last.operationId))
         faults.expect(Point.TERMINAL, id) { materialCore(http).acceptOperation(delivery) }
         storage.reopen()
         assertEquals("local_committed", state(id)); assertNull(network(id).accepted)
@@ -592,9 +604,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     }
 
     @Test fun priorReceiptChangedInsideActualHttpResponseCannotReturnAUsableDelivery() = runBlocking<Unit> {
-        val (source, originalHttp) = graph(); val id = confirm(source); service().resume(id, source)
+        val (source, originalHttp) = graph()
+        val id = timed("changed-receipt replacement confirmation and local commit") {
+            confirm(source).also { service().resume(it, source) }
+        }
         val steps = network(id).plan.steps; val first = steps.first()
-        materialSender(originalHttp).sendAndAcceptOperation(access(), first.operationId)
+        timed("changed-receipt original deletion acknowledgement") {
+            assertEquals(NextOperationAcceptance.COMMITTED, materialSender(originalHttp).sendAndAcceptOperation(access(), first.operationId))
+        }
         val old = db.nextRequestDao().acceptance(NEXT_OPERATION, first.operationId)!!
         val next = steps.first { it.phase == 1 }; val change = AtomicBoolean(true)
         val (http, _) = channel { input ->
@@ -604,11 +621,16 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
                     arrayOf("f".repeat(64), first.operationId))
             result
         }
-        rejected { materialSender(http).sendOperation(access(), next.operationId) }
+        timed("changed-receipt reject changed predecessor during the actual response") {
+            rejected { materialCore(http).sendOperation(access(), next.operationId) }
+            assertFalse("The original receipt must actually change on this response", change.get())
+        }
         assertNotNull(db.syncOutboxDao().getByOperationId(next.operationId))
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, next.operationId)); assertEquals("local_committed", state(id))
         db.openHelper.writableDatabase.execSQL("UPDATE next_acceptances SET resultHash=? WHERE requestId=?", arrayOf(old.resultHash, first.operationId))
-        storage.reopen(); drain(http); assertEquals("operations_accepted", state(id))
+        timed("changed-receipt cold recovery and remaining acknowledgements") {
+            storage.reopen(); drain(http); assertEquals("operations_accepted", state(id))
+        }
     }
 
     @Test fun realRuntimeDefersNewCreatesDrainsDeletesThenPullsWithoutClaimingMaterialTransferSuccess() = runBlocking<Unit> {
