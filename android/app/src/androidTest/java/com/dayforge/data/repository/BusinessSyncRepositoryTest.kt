@@ -540,7 +540,7 @@ class BusinessSyncRepositoryTest : NextObjectEditorFixture() {
         assertEquals(1, db.nextSyncStateDao().rows().single().challengeContract)
         assertNotNull(preferences.lastSyncTimestamp.first())
         assertEquals(1, server.requests.count { it.path.endsWith("/bootstrap") })
-        coVerify(exactly = 0) { legacy.retryAllDeadLetters() }
+        io.mockk.confirmVerified(legacy)
         io.mockk.confirmVerified(legacy)
     }
 

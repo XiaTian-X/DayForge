@@ -145,7 +145,7 @@ class SyncManagerTest {
         val progress = mutableListOf<SyncProgress>()
         assertTrue(manager.retrySync { progress += it }.isSuccess)
         assertEquals(listOf(SyncProgress.UploadingChanges(1, 1), SyncProgress.Success), progress)
-        coVerify(exactly = 0) { repository.retryAllDeadLetters() }
+        io.mockk.confirmVerified(repository)
         coVerify(exactly = 0) { business.sync(any(), any()) }
         coEvery { business.retrySync(any()) } throws com.dayforge.data.api.NextSyncHttpFailure(403, "DENIED")
         assertTrue(manager.retrySync().isFailure)
