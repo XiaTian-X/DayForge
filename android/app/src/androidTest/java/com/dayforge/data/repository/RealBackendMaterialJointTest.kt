@@ -10,6 +10,7 @@ import androidx.work.ListenableWorker.Result
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.api.NextSyncHttpFailure
 import com.dayforge.data.appearance.*
 import com.dayforge.data.local.*
 import com.dayforge.data.local.PreferencesManager
@@ -24,6 +25,7 @@ import com.dayforge.sync.AutoSyncWorker
 import com.dayforge.widget.IsolatedWidgetRefreshRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import io.mockk.coEvery
 import io.mockk.mockk
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -191,6 +193,66 @@ class RealBackendMaterialJointTest {
 
     private suspend fun materialWorker() = AccountIconWorker(app, mockk<WorkerParameters>(relaxed = true)).doWork()
     private suspend fun businessWorker() = AutoSyncWorker(app, mockk<WorkerParameters>(relaxed = true)).doWork()
+    /** Observe the exception that this single Worker classifies; delegate the actual sync and all I/O to Hilt. */
+    private suspend fun requireReplacementWorkerSuccess(importId: String) {
+        val observed = mockk<BusinessSyncRepository>()
+        var calls = 0
+        var stage = "enter"
+        var upload = ""
+        var diagnostic = "none"
+        coEvery { observed.sync(any(), null) } coAnswers {
+            calls++
+            val progress = firstArg<(SyncProgress) -> Unit>()
+            try {
+                business.sync(progress = { current ->
+                    stage = current.javaClass.simpleName
+                    if (current is SyncProgress.UploadingChanges) upload = "${current.current}/${current.total}"
+                    progress(current)
+                })
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                // Only exception types, bounded protocol status and numeric progress. Messages may contain personal data.
+                diagnostic = generateSequence<Throwable>(error) { it.cause }.take(5)
+                    .joinToString("/") { it.javaClass.simpleName }
+                if (error is NextSyncHttpFailure) {
+                    val code = error.code?.takeIf { it in setOf("MISSING_PREDECESSOR", "OPERATION_IN_PROGRESS",
+                        "SERVER_IDENTITY_MISMATCH", "SYNC_EPOCH_MISMATCH") } ?: "other"
+                    diagnostic += "/HTTP-${error.status}-$code"
+                }
+                throw error
+            }
+        }
+        val dependencies = object : AutoSyncWorker.AutoSyncWorkerEntryPoint {
+            override fun tokenManager() = tokens
+            override fun businessSyncRepository() = observed
+        }
+        val outcome = step("replacement business acknowledgements", 90_000) {
+            AutoSyncWorker(app, mockk<WorkerParameters>(relaxed = true)) { dependencies }.doWork()
+        }
+        assertEquals("Worker must issue exactly one production business sync", 1, calls)
+        if (outcome != Result.success()) {
+            val remaining = try {
+                current { sessions.exclusive { db.withTransaction {
+                    val outbox = db.syncOutboxDao().getAll().map { it.operationId }.toSet()
+                    val entry = NextConfigImportStore(db).network(importId)
+                    val requests = db.nextRequestDao()
+                    entry.plan.steps.mapIndexed { index, item ->
+                        val id = db.nextStructuralCausalDao().supersession(item.operationId)?.replacementId ?: item.operationId
+                        val sent = requests.transmission(NEXT_OPERATION, id) != null
+                        val accepted = requests.acceptance(NEXT_OPERATION, id) != null
+                        "${index + 1}:${item.phase}:${item.entityType}/${item.action} queued=${id in outbox} sent=$sent accepted=$accepted"
+                    }.joinToString("; ")
+                } } }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                "queue inspection failed (${error.javaClass.simpleName})"
+            }
+            assertEquals("Worker stage=$stage upload=$upload failure=$diagnostic; $remaining", Result.success(), outcome)
+        }
+    }
+
     private val materialComplete get() = Result.success(workDataOf(AccountIconWorker.STATUS to "COMPLETE"))
     private suspend fun materialDone(context: AccountIconContext) {
         var outcome: Result = Result.retry()
@@ -339,7 +401,7 @@ class RealBackendMaterialJointTest {
         }
         step("replacement material acknowledgements", 60_000) { materialDone(context) }
         // Multiple original requests plus profile validation, not one potentially stuck HTTP call.
-        assertEquals(Result.success(), step("replacement business acknowledgements", 90_000) { businessWorker() })
+        requireReplacementWorkerSuccess(importId)
         val accepted = step("replacement progress") { imports.progress(importId)!! }
         assertEquals(ConfigImportPhase.OPERATIONS_ACCEPTED, accepted.phase)
         assertEquals(accepted.total, accepted.accepted)

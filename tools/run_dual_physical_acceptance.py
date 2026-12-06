@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed nine-phase/two-physical-installation acceptance. Never emits JUnit/P1/full PASS.
+"""Two physical installations: the nine-phase count/metric run or a separate --timer run.
 
 No build, arbitrary device selection, retry, database upload, credential import or general
 scenario DSL. Both isolated packages are installed once; later phases preserve all data.
@@ -21,6 +21,7 @@ import time
 import uuid
 from zipfile import BadZipFile, ZipFile
 
+from tools import dual_timer_evidence as timer
 from tools import run_command_process_gates as P
 from tools.android_joint_backend import JOINT_CLASS, backend_for_cases
 from tools.run_android_tests import check_global_arguments, verification_lock
@@ -259,12 +260,12 @@ def current_joints(root, body, files):
     return out
 
 
-def load_admission(path, digest, root):
+def load_admission(path, digest, root, *, timer_mode=False):
     body = P.pinned_json(path, digest, "Reviewed dual admission changed")
     legacy = body.get("format") == "dual-physical-admission/v1" and body.get("apis") == APIS
     modern = body.get("format") == "dual-physical-admission/v2" and body.get("apis") == {"A": 35, "B": 36}
     require((legacy or modern) and all(type(n) is int for n in body["apis"].values())
-            and body.get("phases") == list(PHASES), "Wrong fixed dual scope")
+            and body.get("phases") == list(timer.PHASES if timer_mode else PHASES), "Wrong fixed dual scope")
     serials = admitted_serials(body)
     require(body.get("profile") == "ordinary-covered-widget-isolated" and body.get("packages") == [TARGET, TEST], "Wrong profile/packages")
     require(body.get("host_sha256") == sha(Path(__file__)), "Host implementation changed")
@@ -277,6 +278,7 @@ def load_admission(path, digest, root):
                 for p in (root / folder).rglob("*") if p.is_file() and p.suffix not in (".pyc",) and "__pycache__" not in p.parts and p.name != ".DS_Store"}
     required |= P.ADMISSION_BUILD_INPUTS | {DRIVER_SOURCE, SCENARIO_SOURCE, HOST_SOURCE, "tools/android_joint_backend.py",
                 "tools/run_command_process_gates.py", "tools/run_android_tests.py", "tools/first_release_test_tls.py"}
+    required.add("tools/dual_timer_evidence.py")
     require(required.issubset(files), "Full app/tool source omitted")
     for name, digest in files.items():
         require(re.fullmatch(r"[a-f0-9]{64}", digest) and sha(P.admitted_file(root, name)) == digest, "Frozen source changed")
@@ -377,7 +379,8 @@ def validate_phase_witnesses(witnesses, phase, shared, ends):
 
 
 def validate_report(report, bundle, phase, run, nonce, previous, prior_shared, pid):
-    require(report.get("format") == "dual-physical-phase/v1" and report.get("status") == "PASS"
+    timed = phase in timer.PHASES
+    require(report.get("format") == ("dual-timer-phase/v1" if timed else "dual-physical-phase/v1") and report.get("status") == "PASS"
             and report.get("owners_closed") is True, "Missing known-close phase proof")
     expected = {"run": run, "nonce": nonce, "phase": phase, "previous": previous}
     for key, value in expected.items():
@@ -386,13 +389,18 @@ def validate_report(report, bundle, phase, run, nonce, previous, prior_shared, p
             and report.get("pid") == pid and bundle.get("df_dual_pid") == str(pid), "Wrong driver/physical PID")
     require(report.get("widget_scope") == "isolated", "Undeclared background scope")
     shared = report["shared"]
-    require(shared.keys() == prior_shared.keys() | ADDED.get(phase, set()) and set(shared) <= SHARED, "Unexpected shared state transition")
+    added = timer.ADDED if timed else ADDED
+    require(shared.keys() == prior_shared.keys() | added.get(phase, set())
+            and set(shared) <= (timer.SHARED if timed else SHARED), "Unexpected shared state transition")
     require(all(shared[k] == v for k, v in prior_shared.items()), "Shared identity was rewritten")
     for value in shared.values(): require(isinstance(value, str) and str(uuid.UUID(value)) == value, "Malformed public identity")
     role = phase[0].lower()
     require(report["installation"] == shared["installation_" + role] and report["device"] == shared["device_" + role], "Local registration differs")
     if "device_b" in shared:
         require(shared["device_a"] != shared["device_b"] and shared["installation_a"] != shared["installation_b"], "Not two installations")
+    if timed:
+        timer.validate_phase(report)
+        return shared
     checks = report.get("checks", {})
     require(checks.keys() == {"fresh_authority", "same_installation", "original_domain", "actual_end", "exact_effects", "known_close"}
             and all(value is True for value in checks.values()), "Incomplete phase assertions")
@@ -659,7 +667,11 @@ def terminal_database(path, shared, witnesses):
 
 def run(args):
     root = args.source_root.resolve()
-    admission, prerequisite = load_admission(args.admission.resolve(), args.admission_sha256, root)
+    timed = getattr(args, "timer", False)
+    def admitted():
+        return load_admission(args.admission.resolve(), args.admission_sha256, root, timer_mode=timed)
+    admission, prerequisite = admitted()
+    phases = timer.PHASES if timed else PHASES
     serials = admitted_serials(admission)
     check_global_arguments(root)
     require(args.output.resolve().is_relative_to(root / "android/app/build/reports/dayforge-dual"), "Output must use the isolated generated report root")
@@ -668,7 +680,7 @@ def run(args):
     args.output.mkdir(parents=True)
     output = args.output.resolve()
     save(output / "admission-copy.json", admission)
-    save(output / "plan.json", {"phases": PHASES, "serials": serials, "device_ms": 150000, "host_phase_seconds": PHASE_HOST_SECONDS, "whole_seconds": TOTAL_SECONDS, ("api27_joint" if admission["apis"] == APIS else "joint_prerequisites"): prerequisite, "apis": admission["apis"]})
+    save(output / "plan.json", {"phases": phases, "serials": serials, "device_ms": 150000, "host_phase_seconds": PHASE_HOST_SECONDS, "whole_seconds": TOTAL_SECONDS, ("api27_joint" if admission["apis"] == APIS else "joint_prerequisites"): prerequisite, "apis": admission["apis"]})
     adb = str(Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT", "")) / "platform-tools/adb") if os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") else "adb"
     whole_deadline = time.monotonic() + TOTAL_SECONDS
     devices = {role: Device(adb, role, serial, output / role, TOTAL_SECONDS - FINAL_CLEANUP_SECONDS) for role, serial in serials.items()}
@@ -704,8 +716,8 @@ def run(args):
             require(arguments[1:] == ["-Pandroid.testInstrumentationRunnerArguments.dayforgeJointInstance=" + joint["instance"],
                                       "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointEpoch=" + joint["epoch"]],
                     "Device inputs differ from the captured replica")
-            for phase in PHASES:
-                load_admission(args.admission.resolve(), args.admission_sha256, root)
+            for phase in phases:
+                admitted()
                 if phase == "B2":
                     devices["B"].stopped()  # B1 completed known-close; no old TCP socket can survive.
                     require(devices["B"].route == f"tcp:{port}", "Missing owned B route")
@@ -721,9 +733,12 @@ def run(args):
                 save(output / "progress.json", {"completed": [r["phase"] for r in reports], "report_hashes": previous})
                 print(f"Dual physical phase {phase} completed with known close", flush=True)
         require(owner.evidence.get("joint_backend", {}).get("valid") is True, "Owned backend terminal inspection missing")
-        proof = terminal_database(output / "joint-backend/joint.sqlite", shared,
-            [witness for report in reports for witness in report["request_witnesses"]])
-        load_admission(args.admission.resolve(), args.admission_sha256, root)
+        database = output / "joint-backend/joint.sqlite"
+        if timed:
+            proof = timer.terminal_database(database, shared, reports)
+        else:
+            proof = terminal_database(database, shared, [w for report in reports for w in report["request_witnesses"]])
+        admitted()
         for device in devices.values(): device.image(admission["artifacts"])
         require(shared["server"] == ready["server_instance_id"] and shared["epoch"] == ready["sync_epoch"],
                 "Both devices must finish on the TLS peer's captured replica")
@@ -756,9 +771,9 @@ def run(args):
                 cleanup[role] = "removed_after_success" if success else "stopped_state_retained_after_failure"
             except BaseException as failure:
                 success = False; errors.append("cleanup " + role + ": " + type(failure).__name__); cleanup[role] = "FAILED"
-        save(output / "result.json", {"format": "dual-physical-result/v1", "success": success, "run": run_id, "serials": serials, "apis": admission["apis"],
+        save(output / "result.json", {"format": "dual-timer-result/v1" if timed else "dual-physical-result/v1", "success": success, "run": run_id, "serials": serials, "apis": admission["apis"],
              "completed_phases": [r["phase"] for r in reports], "errors": errors, "cleanup": cleanup,
-             "scope": "two physical testbed installations, owned USB-loopback FastAPI; not NAS/WiFi, P1/P2, full JUnit or frame/performance acceptance"})
+             "scope": "two physical installations, TLS, timer protocol takeover and lease fencing" if timed else "two physical testbed installations, owned USB-loopback FastAPI; not NAS/WiFi, P1/P2, full JUnit or frame/performance acceptance"})
         leaves = {str(p.relative_to(output)): sha(p) for p in sorted(output.rglob("*")) if p.is_file() and p.name != "files.json"}
         save(output / "files.json", leaves)
         if not success and primary_error is None:
@@ -767,6 +782,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--timer", action="store_true", help="Run the four-stage timer protocol instead of the nine count/metric phases")
     parser.add_argument("--source-root", required=True, type=Path)
     parser.add_argument("--admission", required=True, type=Path)
     parser.add_argument("--admission-sha256", required=True)

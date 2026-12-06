@@ -56,13 +56,18 @@ class DualPhysicalScenario {
     private val app = InstrumentationRegistry.getInstrumentation().targetContext
     private val run = requireNotNull(args.getString("df_dual_run")).also { check(UUID.fromString(it).toString() == it) }
     private val nonce = requireNotNull(args.getString("df_dual_nonce")).also { check(it.matches(Regex("[a-f0-9]{32}"))) }
-    private val phase = requireNotNull(args.getString("df_dual_phase")).also { check(it in PHASES) }
+    private val phase = requireNotNull(args.getString("df_dual_phase")).also { check(it in PHASES || it in DualTimerProtocol.phases) }
+    private val timerPhase = phase in DualTimerProtocol.phases
+    private val phaseOrder = if (timerPhase) DualTimerProtocol.phases else PHASES
+    private val firstOnDevice = phaseOrder.first { it.first() == phase.first() } == phase
+    private val sharedKeys = if (timerPhase) DualTimerProtocol.sharedKeys else SHARED_KEYS
+    private var timerWitness: JsonObject? = null
     private val role = phase.take(1)
     private val previous = requireNotNull(args.getString("df_dual_previous")).also { check(it == "none" || it.matches(Regex("[a-f0-9]{64}"))) }
     private val port = requireNotNull(args.getString("dayforgeJointPort")).toInt().also { check(it in 1024..65535) }
     private val endpoint = "https://127.0.0.1:$port/"
     private val peer = CountCommandRecords.parse(Base64.decode(requireNotNull(args.getString("df_dual_shared")), Base64.NO_WRAP), 16_384, {})
-        .also { value -> check(value.keys.all { it in SHARED_KEYS }); value.values.forEach { check(UUID.fromString(it.jsonPrimitive.content).toString() == it.jsonPrimitive.content) } }
+        .also { value -> check(value.keys.all { it in sharedKeys }); value.values.forEach { check(UUID.fromString(it.jsonPrimitive.content).toString() == it.jsonPrimitive.content) } }
     private val directory get() = File(app.filesDir, "dayforge-dual-physical/$run/$role")
     private val stateFile get() = File(directory, "state.json")
     private val authFile get() = File(directory, "auth.preferences_pb")
@@ -80,6 +85,7 @@ class DualPhysicalScenario {
     @Inject internal lateinit var settings: PreferencesManager
     @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     @Inject internal lateinit var http: NextSyncHttp
+    @Inject internal lateinit var timerManager: TimerManager
     @Inject internal lateinit var icons: AccountIconController
     @Inject internal lateinit var themes: DeviceThemeController
     private lateinit var selectedHost: DatabaseRuntimeHost
@@ -101,7 +107,7 @@ class DualPhysicalScenario {
     private fun shared() = state().getValue("shared").jsonObject
     private fun uuid(key: String) = shared().getValue(key).jsonPrimitive.content
     private fun share(vararg values: Pair<String, String>) {
-        check(values.all { it.first in SHARED_KEYS })
+        check(values.all { it.first in sharedKeys })
         save("shared" to JsonObject(shared() + values.map { it.first to JsonPrimitive(it.second) }))
     }
     private fun state() = CountCommandRecords.parse(stateFile.readBytes(), 1_048_576, {}).also {
@@ -143,9 +149,14 @@ class DualPhysicalScenario {
                         val remaining = deadline - SystemClock.elapsedRealtime(); check(remaining > 0)
                         withTimeout(remaining) {
                             themes.current()
-                            if (phase in setOf("A1", "B1")) login() else checkAuthority()
+                            if (firstOnDevice) login() else checkAuthority()
                             native.arm(); nativeBefore = native.ends.size
-                            when (phase) {
+                            if (timerPhase) current {
+                                val timer = DualTimerProtocol(graph, requireNotNull(tokens.localSyncAccess()), http,
+                                    timerManager, shared().mapValues { it.value.jsonPrimitive.content })
+                                timerWitness = timer.run(phase)
+                                share(*timer.added.toList().toTypedArray())
+                            } else when (phase) {
                                 "A1" -> preparePrimary()
                                 "B1" -> joinSecondary()
                                 "B2" -> offlineCount()
@@ -175,18 +186,20 @@ class DualPhysicalScenario {
             check(closed && closeFailure == null && SystemClock.elapsedRealtime() < deadline) { "DUAL_PHASE_NOT_CLOSED_WITHIN_BUDGET" }
             check(native.observationFailures.isEmpty())
             val report = buildJsonObject {
-                put("format", "dual-physical-phase/v1"); put("run", run); put("nonce", nonce); put("role", role); put("phase", phase)
+                put("format", if (timerPhase) "dual-timer-phase/v1" else "dual-physical-phase/v1"); put("run", run); put("nonce", nonce); put("role", role); put("phase", phase)
                 put("previous", previous); put("pid", Process.myPid()); put("status", "PASS"); put("owners_closed", true)
                 put("shared", shared()); put("request_witnesses", JsonArray(requestWitnesses.toList()))
                 put("generation", get("generation")); put("installation", get("installation")); put("device", get("device"))
                 put("date", get("date")); put("zone", get("zone")); put("widget_scope", "isolated")
+                timerWitness?.let { put("timer", it) }
                 offlineTransport?.let { put("offline_transport", it) }
                 put("native", buildJsonArray { native.ends.drop(nativeBefore).forEach { end -> add(buildJsonObject {
                     put("kind", end.kind.name); put("sequence", end.sequence); put("begin", end.beginAt); put("end", end.endAt)
                     put("accepted", JsonArray(end.acceptedRequests.map(::JsonPrimitive)))
                 }) } })
-                put("checks", buildJsonObject { for (key in listOf("fresh_authority", "same_installation", "original_domain",
-                    "actual_end", "exact_effects", "known_close")) put(key, true) })
+                val checked = if (timerPhase) listOf("fresh_authority", "same_installation", "known_close")
+                    else listOf("fresh_authority", "same_installation", "original_domain", "actual_end", "exact_effects", "known_close")
+                put("checks", buildJsonObject { checked.forEach { put(it, true) } })
             }
             val file = File(directory, "$phase.json"); check(!file.exists()); write(file, report)
             val digest = CountTrustIndex.hash(file.readBytes())
@@ -206,7 +219,7 @@ class DualPhysicalScenario {
     }
 
     private suspend fun openFiles() {
-        val first = phase == "A1" || phase == "B1"
+        val first = firstOnDevice
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (first) {
             check(previous == "none" && !directory.exists() && !keyStore.containsAlias(alias))
@@ -218,7 +231,7 @@ class DualPhysicalScenario {
             })
         } else {
             check(authFile.isFile && stateFile.isFile && app.getDatabasePath("habit_database").isFile && keyStore.containsAlias(alias))
-            val prior = PER_ROLE.getValue(role).let { it[it.indexOf(phase) - 1] }
+            val prior = phaseOrder.filter { it.startsWith(role) }.let { it[it.indexOf(phase) - 1] }
             check(get("last_phase") == prior && get("last_digest") == previous)
             check(CountTrustIndex.hash(File(directory, "$prior.json").readBytes()) == previous)
             check(get("endpoint") == endpoint && get("date") == LocalDate.now().toString() && get("zone") == ZoneId.systemDefault().id)
@@ -232,14 +245,14 @@ class DualPhysicalScenario {
     }
     private suspend fun login() {
         check(tokens.authenticationSnapshot() == null)
-        jointLogin.login("joint-count-command")
+        jointLogin.login(if (timerPhase) "joint-forward" else "joint-count-command")
         current { jointLogin.confirm(graph.businessSyncRepository) }
         val access = requireNotNull(tokens.localSyncAccess()); val installation = requireNotNull(tokens.registeredInstallationId())
         val values = data.data.first()
         for (name in listOf("access_token", "refresh_token")) check(requireNotNull(values[stringPreferencesKey(name)]).startsWith("enc:v1:"))
         check(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.getKey(alias, null).encoded == null)
         save("generation" to JsonPrimitive(access.session.authentication.generation), "installation" to JsonPrimitive(installation), "device" to JsonPrimitive(requireNotNull(access.deviceId)))
-        if (phase == "A1") share("account" to access.session.authentication.userId, "server" to requireNotNull(access.session.serverInstanceId),
+        if (role == "A") share("account" to access.session.authentication.userId, "server" to requireNotNull(access.session.serverInstanceId),
             "epoch" to requireNotNull(access.session.syncEpoch), "installation_a" to installation, "device_a" to requireNotNull(access.deviceId))
         else {
             check(access.session.authentication.userId == uuid("account") && access.session.serverInstanceId == uuid("server") && access.session.syncEpoch == uuid("epoch"))
@@ -486,7 +499,6 @@ class DualPhysicalScenario {
     }
     companion object {
         private val PHASES = listOf("A1", "B1", "B2", "B3", "A2", "B4", "A3", "B5", "A4")
-        private val PER_ROLE = mapOf("A" to listOf("A1", "A2", "A3", "A4"), "B" to listOf("B1", "B2", "B3", "B4", "B5"))
         private val SHARED_KEYS = setOf("account", "server", "epoch", "installation_a", "device_a", "installation_b", "device_b", "habit", "metric", "link", "count_fact", "metric_fact", "count_operation", "metric_operation", "new_metric")
         @Volatile private var active: DualPhysicalScenario? = null
     }
