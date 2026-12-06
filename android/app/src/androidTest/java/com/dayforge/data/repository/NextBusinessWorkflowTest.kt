@@ -25,6 +25,8 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
     }
     @Test fun actualHabitDetailRecordsAndUndoesWithOriginalFactRequestsAndColdReopen() = runBlocking<Unit> {
         register()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val repo = creatingHabits()
         val vm = withContext(Dispatchers.Main) { own(HabitDetailViewModel(app, repo, preferences,
             db.timeLogDao(), db.completionDao(), db.habitDao(), db.habitMetricLinkDao(), db.metricDao(), db.metricLogDao())) }
@@ -36,17 +38,20 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
         assertEquals(3, fact.value)
         val queued = db.syncOutboxDao().getAll().single()
         val origin = originalIntent(queued)
-        assertEquals("count_snapshot", Json.parseToJsonElement(origin.intentJson).jsonObject
-            .getValue("payload").jsonObject.getValue("event_type").jsonPrimitive.content)
-        val (http, _) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), queued.operationId))
+        val countSource = requireNotNull(roundOperationIntent(origin.intentJson))
+        val head = requireNotNull(countSource.context.head)
+        assertEquals(habit.uuid, head.activityUuid)
+        assertEquals("count_snapshot", countSource.operation.payload.getValue("event_type").jsonPrimitive.content)
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), queued.operationId))
         withContext(Dispatchers.Main) { vm.undoCompletion() }
         withTimeout(5000) { vm.uiState.first { it.lastCompletionId == null && it.completions.isEmpty() } }
         val undo = db.syncOutboxDao().getAll().single()
-        val payload = Json.parseToJsonElement(originalIntent(undo).intentJson).jsonObject.getValue("payload").jsonObject
+        val undoSource = requireNotNull(roundOperationIntent(originalIntent(undo).intentJson))
+        assertEquals(head, undoSource.context.head)
+        val payload = undoSource.operation.payload
         assertEquals("revert", payload.getValue("event_type").jsonPrimitive.content)
         assertEquals(fact.uuid, payload.getValue("reverts_event_uuid").jsonPrimitive.content)
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), undo.operationId))
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), undo.operationId))
         withTimeout(5000) { withContext(Dispatchers.Main) { vm.viewModelScope.coroutineContext[Job]!!.cancelAndJoin() } }
         reopenEditors()
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
@@ -56,6 +61,8 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun actualMetricDetailRecordsChangesAggregationAndLinksThroughTypedAuthority() = runBlocking<Unit> {
         register()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val repo = creatingMetrics()
         val vm = withContext(Dispatchers.Main) { own(MetricDetailViewModel(app, db.metricDao(), db.metricLogDao(),
             db.habitMetricLinkDao(), db.habitDao(), repo, SavedStateHandle(mapOf("metricId" to metric.id)))) }
@@ -90,8 +97,7 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
         awaitState("recorded_log") { it.logs.size == 1 }
         val queue = db.syncOutboxDao().getAll().single()
         assertEquals(5, originalIntent(queue).protocol)
-        val (http, _) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), queue.operationId))
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), queue.operationId))
         withContext(Dispatchers.Main) { vm.updateAggregationType("sum") }
         awaitState("aggregation_sum") { it.metric?.aggregationType == "sum" }
         val changed = db.metricDao().getMetricById(metric.id)!!

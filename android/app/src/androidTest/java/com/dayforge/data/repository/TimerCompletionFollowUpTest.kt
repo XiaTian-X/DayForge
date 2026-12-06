@@ -333,37 +333,88 @@ class TimerCompletionFollowUpTest : NextObjectEditorFixture() {
     }
 
     private fun timerReply(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
-        if (input.path.endsWith("/identity")) return reply(input)
-        if (input.path.endsWith("/push")) return successReply(input)
-        val command = json.decodeFromString<TimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8)).commands.single()
-        val ended = command.commandType == "stop"
+        if (input.path == "/api/v2/system/identity") return reply(input)
+        assertEquals("POST", input.method)
+        if (input.path == "/api/v2/sync/rounds/push") return fixtureRoundSuccessReply(input)
+        assertEquals("/api/v2/timers/rounds/commands", input.path)
+        val request = json.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
+        val command = request.commands.single()
+        val head = initialChallengeRoundHead(timerHabit.uuid)
+        assertEquals(id(4), request.deviceId)
+        assertEquals(listOf(ChallengeSourceContext(command.commandId, head)), request.contexts)
+        assertEquals(id(20), command.sessionId)
+        val ended = when (command.commandId) {
+            id(21) -> false
+            id(22) -> true
+            else -> error("Unexpected timer source")
+        }
+        assertEquals(if (ended) "stop" else "start", command.commandType)
+        assertEquals(if (ended) 2 else 1, command.sequence)
+        assertEquals(millis + if (ended) 60_000L else 0L, java.time.Instant.parse(command.occurredAt).toEpochMilli())
         val state = TimerSessionResponse(command.sessionId, timerHabit.uuid, if (ended) "completed" else "running", id(4),
             1, command.sequence, command.sequence + 1, time, command.occurredAt,
             endedAt = command.occurredAt.takeIf { ended }, timezone = "Asia/Shanghai", isCountdown = false,
             targetSeconds = 60, maxDurationSeconds = 180, activeElapsedMs = if (ended) 60_000 else 0,
             completedEventId = command.sessionId.takeIf { ended })
-        return MaterialSocketServer.Reply(json.encodeToString(TimerCommandBatchResponse(listOf(
-            TimerCommandResult(command.commandId, command.sessionId, "applied", session = state)), time)).toByteArray())
+        val births = listOf(ChallengeBirth("timer_session", command.sessionId, head)) +
+            if (ended) listOf(ChallengeBirth("activity_event", command.sessionId, head)) else emptyList()
+        return withFixtureRoundMetadata(MaterialSocketServer.Reply(json.encodeToString(TimerCommandBatchResponse(listOf(
+            TimerCommandResult(command.commandId, command.sessionId, "applied", session = state)), command.occurredAt)).toByteArray()), births)
     }
 
     @Test fun acknowledgedStopAfterQueueDrainAndColdReopenStillNeedsTheCompleteOriginalReceipt() = runBlocking<Unit> {
-        register(); goal(); val source = complete(); val original = view(source)
-        val (http, _) = channel(::timerReply)
-        for (operation in db.syncOutboxDao().getAll()) sender(http).sendAndAcceptOperation(access(), operation.operationId)
+        register()
+        val (http, server) = channel(::timerReply)
+        establishFixtureRounds(http)
+        goal(); val source = complete(); val original = view(source)
+        val head = initialChallengeRoundHead(timerHabit.uuid)
+        assertEquals(head, source.challengeHead)
+        val plan = db.syncOutboxDao().getAll().single()
+        assertEquals(timerHabit.uuid, plan.entityUuid)
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), plan.operationId))
         val timers = NextTimerRequestStore(db, tokens, sessions, sender(http))
         assertEquals(2, timers.pushPending(access()))
         assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
+        val calls = server.requests.filter { it.method == "POST" }
+        assertEquals(listOf("/api/v2/sync/rounds/push", "/api/v2/timers/rounds/commands", "/api/v2/timers/rounds/commands"),
+            calls.map { it.path })
+        assertArrayEquals(transmission(NEXT_OPERATION, plan.operationId).wireBytes, calls.first().body)
+        val receipts = listOf(id(21), id(22)).mapIndexed { index, commandId ->
+            val originalCommand = requireNotNull(roundTimerIntent(requireNotNull(db.nextRequestDao().origin(NEXT_TIMER, commandId)).intentJson))
+            val wire = transmission(NEXT_TIMER, commandId).wireBytes
+            assertArrayEquals(calls[index + 1].body, wire)
+            val request = json.decodeFromString<RoundTimerCommandBatchRequest>(wire.toString(Charsets.UTF_8))
+            assertEquals(listOf(originalCommand.timer.command), request.commands)
+            assertEquals(listOf(originalCommand.context), request.contexts)
+            requireNotNull(db.nextRequestDao().acceptance(NEXT_TIMER, commandId))
+        }
+        val terminal = requireNotNull(json.decodeFromString<TimerCommandResult>(receipts.last().resultJson).session)
+        assertEquals("completed", terminal.state); assertEquals(id(20), terminal.completedEventId)
+        assertEquals(60_000L, terminal.activeElapsedMs)
         storage.reopen()
         val reopened = view(source)
+        assertEquals(setOf(NextChallengeBirthEntity("timer_session", id(20), head.roundUuid),
+            NextChallengeBirthEntity("activity_event", id(20), head.roundUuid)), db.nextChallengeDao().births().toSet())
         // successReply's authoritative plan ACK owns updated_at; the local projection stores
         // milliseconds. Every business field and the original completion claim remain exact.
         assertEquals(java.time.Instant.parse("2026-10-06T00:00:01.000123Z").toEpochMilli(), reopened.habit.updatedAt)
         assertEquals(original.habit, reopened.habit.copy(updatedAt = original.habit.updatedAt))
         assertEquals(original.progress, reopened.progress)
         assertEquals(original.claim, reopened.claim)
-        db.openHelper.writableDatabase.execSQL("UPDATE next_acceptances SET resultHash='broken' WHERE requestId=?", arrayOf(id(22)))
+        assertEquals(reopened, writer().goalDisplay(original.claim))
+        val saved = receipts.last()
+        val dao = db.nextRequestDao()
+        assertEquals(receipts, listOf(id(21), id(22)).map { dao.acceptance(NEXT_TIMER, it) })
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("UPDATE next_acceptances SET resultHash='broken' WHERE kind=? AND requestId=? AND resultHash=?",
+            arrayOf(NEXT_TIMER, id(22), saved.resultHash))
+        assertEquals(saved.copy(resultHash = "broken"), dao.acceptance(NEXT_TIMER, id(22)))
         val before = proof()
         rejected { writer().goalDisplay(original.claim) }
         assertEquals(before, proof())
+        sql.execSQL("UPDATE next_acceptances SET resultHash=? WHERE kind=? AND requestId=? AND resultHash='broken'",
+            arrayOf(saved.resultHash, NEXT_TIMER, id(22)))
+        assertEquals(saved, dao.acceptance(NEXT_TIMER, id(22)))
+        assertEquals(reopened, writer().goalDisplay(original.claim))
     }
 }

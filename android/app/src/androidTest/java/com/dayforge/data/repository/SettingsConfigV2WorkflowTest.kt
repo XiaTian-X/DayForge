@@ -48,6 +48,7 @@ import com.dayforge.data.model.FailMode
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.encodeToString
 import org.junit.After
 import org.junit.Assert.*
@@ -418,10 +419,11 @@ class SettingsConfigV2WorkflowTest : NextObjectEditorFixture() {
     }
 
     @Test fun progressCountsOnlyAuditedRealHttpAcceptancesAndNeverUsesEmptyQueueAsProof() = runBlocking<Unit> {
-        emptyReplica(); val source = source(); val flow = workflow(); preview(flow, source); flow.confirmImport()
+        db.clearAllData()
+        val (http, server) = openConfigStructurePeer()
+        val source = source(); val flow = workflow(); preview(flow, source); flow.confirmImport()
         val progress = flow.state.value.progress!!
         val steps = db.withTransaction { NextConfigImportStore(db).network(progress.importId).plan.steps }
-        val (http, server) = channel { input -> if (input.path.endsWith("/identity")) reply(input) else successReply(input) }
         val first = steps.first()
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), first.operationId))
         flow.refresh(); assertEquals(1, flow.state.value.progress!!.accepted)
@@ -438,7 +440,13 @@ class SettingsConfigV2WorkflowTest : NextObjectEditorFixture() {
             sender(http).sendAndAcceptOperation(access(), step.operationId))
         flow.refresh(); val accepted = flow.state.value.progress!!
         assertEquals(ConfigImportPhase.OPERATIONS_ACCEPTED, accepted.phase); assertEquals(4, accepted.accepted)
-        assertEquals(4, accepted.total); assertEquals(0, count("sync_outbox")); assertTrue(server.requests.isNotEmpty())
+        assertEquals(4, accepted.total); assertEquals(0, count("sync_outbox"))
+        val uploads = server.requests.filter { it.method == "POST" }
+        assertEquals(steps.map { it.operationId }, uploads.map { wireOperation(it).getValue("operation_id").jsonPrimitive.content })
+        for ((step, request) in steps.zip(uploads)) {
+            assertEquals("/api/v2/sync/rounds/push", request.path)
+            assertArrayEquals(transmission(NEXT_OPERATION, step.operationId).wireBytes, request.body)
+        }
         db.openHelper.writableDatabase.execSQL("UPDATE next_acceptances SET resultHash=? WHERE requestId=?",
             arrayOf("0".repeat(64), first.operationId))
         flow.refresh(); assertEquals(ConfigFileProfile.UNAVAILABLE, flow.state.value.profile); assertNull(flow.state.value.progress)

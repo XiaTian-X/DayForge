@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.entity.HabitMetricLinkEntity
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.api.dto.ChallengeBirth
@@ -19,7 +20,9 @@ import com.dayforge.domain.model.OneTimeState
 import com.dayforge.domain.model.initialChallengeRoundHead
 
 /** Formal empty-history baseline for the actual fixture objects. Setup uses the real Room merger. */
-internal suspend fun NextCoreRequestFixture.establishFixtureRounds(http: NextSyncHttp, cursor: Long = 20, revision: Long = 1): ChallengeMetadata {
+internal suspend fun NextCoreRequestFixture.establishFixtureRounds(
+    http: NextSyncHttp, cursor: Long = 20, revision: Long = 1, links: List<HabitMetricLinkEntity> = emptyList()
+): ChallengeMetadata {
     val plans = db.habitDao().getVisibleHabitsOnce()
     val checkpoints = plans.filter { it.completionPolicy == "recurring" }.map {
         val head = initialChallengeRoundHead(it.uuid)
@@ -33,7 +36,8 @@ internal suspend fun NextCoreRequestFixture.establishFixtureRounds(http: NextSyn
     val merge = NextSyncMergeStore(db, tokens, sessions, OneTimeAcceptedEventStore(db, tokens, sessions, once), timers)
     merge.bootstrap(access(), null, RoundSyncBootstrapResponse(plans.map {
         change("plan_node", it.uuid, NextStructureMapper.writePlan(it))
-    } + change("metric", metric.uuid, NextStructureMapper.writeMetric(metric)), cursor, time,
+    } + change("metric", metric.uuid, NextStructureMapper.writeMetric(metric)) +
+        links.map { change("activity_metric_link", it.uuid, SyncV2Mapper.link(it)) }, cursor, time,
         plans.filter { it.completionPolicy == "one_and_done" }.map { OneTimeProjection(it.uuid, OneTimeState(0, null, null)) },
         1, checkpoints, emptyList()))
     return ChallengeMetadata(1, checkpoints, emptyList()).also { fixtureRoundMetadata = it }

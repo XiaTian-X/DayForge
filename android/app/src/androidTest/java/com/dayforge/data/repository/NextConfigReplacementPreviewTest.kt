@@ -5,7 +5,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.appearance.ConfigBundleOutput
 import com.dayforge.data.appearance.ConfigFileFixture
 import com.dayforge.data.local.entity.CompletionMetricPromptEntity
-import com.dayforge.data.local.entity.NextSyncStateEntity
 import com.dayforge.data.model.HabitDraft
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
@@ -30,12 +29,9 @@ class NextConfigReplacementPreviewTest : NextObjectEditorFixture() {
         NextObjectCreator(db, tokens, sessions, icons), app)
     private suspend fun source() = ConfigBundleOutput.create(ConfigFileFixture.manifest(), ConfigFileFixture::content)
     private suspend fun preview() = service().previewReplacement(source())
-    private suspend fun cursor() {
-        db.nextSyncStateDao().insert(NextSyncStateEntity(id(1), id(2), id(3), id(4), 1, 0,
-            "a".repeat(64), "b".repeat(64)))
-    }
     private suspend fun acceptedGraph(withCount: Boolean = false) {
         register(); db.clearAllData() // Isolated test fixture only, never the real application.
+        val (http, server) = openConfigStructurePeer()
         val appearance = ObjectAppearance(IconReference.Role("habit.default"), "#123456", "theme")
         creatingHabits().createGoal(HabitDraft(id = id(510), name = "Existing goal", habitType = HabitType.GOAL,
             appearance = appearance.copy(icon = IconReference.Role("goal.default"))),
@@ -45,17 +41,25 @@ class NextConfigReplacementPreviewTest : NextObjectEditorFixture() {
         val metricId = creatingMetrics().createMetric(metric, creationAuthority = creator.capture())
         metric = requireNotNull(db.metricDao().getMetricById(metricId))
         val habitId = requireNotNull(db.habitDao().getHabitByUuid(id(511))).id
-        creatingMetrics().linkHabits(metric, setOf(habitId))
+        val metrics = creatingMetrics()
+        val selection = metrics.getMetricForEditing(metricId)
+        val authority = requireNotNull(selection.authority)
+        assertNotNull(authority.rounds)
+        metrics.linkHabits(metric, setOf(habitId), authority, mapOf(habitId to id(511)))
         onceHabits(onceRepository()).createHabit("Existing item", "", HabitType.CHECK_IN, 0, "#123456",
             HabitSchedule.Once(), appearance = appearance.copy(icon = IconReference.Role("task.default")),
             failMode = com.dayforge.data.model.FailMode.LOOSE,
             completionPolicy = "one_and_done", creationAuthority = creator.capture())
-        val (http, _) = channel { successReply(it) }
-        while (db.syncOutboxDao().getAll().isNotEmpty()) {
-            val row = db.syncOutboxDao().getAll().first()
-            assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
+        val rows = db.syncOutboxDao().getAll()
+        assertEquals(5, rows.size)
+        val core = sender(http)
+        for (row in rows) {
+            assertNotNull(roundOperationIntent(originalIntent(row).intentJson))
+            assertEquals(NextOperationAcceptance.COMMITTED, core.sendAndAcceptOperation(access(), row.operationId))
+            assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
         }
-        cursor() // Local checkpoint fixture, not a claim of backend bootstrap integration.
+        assertEquals(rows.map { it.operationId }, server.requests.filter { it.path == "/api/v2/sync/rounds/push" }.map(::wireOrIdentity))
+        assertEquals(0, count("sync_outbox"))
     }
     private fun durable(): Map<String, List<List<String?>>> {
         val sql = db.openHelper.readableDatabase
@@ -181,7 +185,10 @@ class NextConfigReplacementPreviewTest : NextObjectEditorFixture() {
     @Test fun factOnlyChangesAndChangesOutsideVisibleDefinitionsInvalidateTheOriginalPreview() = runBlocking<Unit> {
         acceptedGraph(); val value = preview()
         val row = requireNotNull(db.habitDao().getHabitByUuid(id(511)))
-        creatingHabits().logCompletion(app, row.id)
+        val habits = creatingHabits()
+        val authority = requireNotNull(habits.getHabitForEditing(row.id).authority)
+        assertNotNull(authority.rounds)
+        assertTrue(habits.logCompletion(app, row.id, authority = authority, expectedHabitUuid = row.uuid) > 0)
         val current = preview(); assertEquals(1L, current.counts.checkAndCountRecords)
         assertEquals("CONFIG_REPLACEMENT_PREVIEW_CHANGED", rejected { service().recheckReplacement(value) }.message)
         val frozen = current.fingerprint
@@ -211,9 +218,10 @@ class NextConfigReplacementPreviewTest : NextObjectEditorFixture() {
 
     @Test fun rawCheckpointAndShadowDamageAreRejectedWithoutRepairOrClear() = runBlocking<Unit> {
         acceptedGraph()
+        val generation = db.nextSyncStateDao().rows().single().generation
         db.openHelper.writableDatabase.execSQL("UPDATE next_sync_state SET generation=1.5")
         var before = durable(); rejected { preview() }; assertEquals(before, durable())
-        db.openHelper.writableDatabase.execSQL("UPDATE next_sync_state SET generation=1")
+        db.openHelper.writableDatabase.execSQL("UPDATE next_sync_state SET generation=?", arrayOf<Any>(generation))
         db.openHelper.writableDatabase.execSQL("UPDATE sync_entity_state SET payloadHash=?", arrayOf("f".repeat(64)))
         before = durable(); assertEquals("CONFIG_REPLACEMENT_INVALID_SHADOW", rejected { preview() }.message)
         assertEquals(before, durable())
