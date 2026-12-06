@@ -1,0 +1,256 @@
+{
+  "metric": {
+    "challenge_contract": 1,
+    "checkpoints": [
+      {
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000001",
+          "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+          "generation": 0
+        },
+        "records": [
+          {
+            "head": {
+              "activity_uuid": "20000000-0000-4000-8000-000000000001",
+              "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+              "generation": 0
+            },
+            "source_device_uuid": null,
+            "restart_operation_uuid": null,
+            "restart_intent": null
+          }
+        ]
+      },
+      {
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        },
+        "records": [
+          {
+            "head": {
+              "activity_uuid": "20000000-0000-4000-8000-000000000002",
+              "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+              "generation": 0
+            },
+            "source_device_uuid": null,
+            "restart_operation_uuid": null,
+            "restart_intent": null
+          }
+        ]
+      }
+    ],
+    "births": [],
+    "changes": [
+      {
+        "sequence": 4,
+        "entity_type": "metric",
+        "entity_uuid": "30000000-0000-4000-8000-000000000001",
+        "operation": "upsert",
+        "revision": 1,
+        "payload": {
+          "aggregation_type": "average",
+          "appearance": {
+            "accent_color": "#2196F3",
+            "icon": {
+              "kind": "role",
+              "role": "metric.weight"
+            },
+            "icon_tint": "object"
+          },
+          "created_at": "2026-12-06T07:42:19.233635Z",
+          "decimal_places": 1,
+          "deleted_at": null,
+          "description": "",
+          "name": "Weight",
+          "public_id": "30000000-0000-4000-8000-000000000001",
+          "revision": 1,
+          "status": "active",
+          "target_direction": null,
+          "target_value": null,
+          "target_value_upper": null,
+          "unit": "kg",
+          "updated_at": "2026-12-06T07:42:19.233640Z"
+        },
+        "changed_at": "2026-12-06T07:42:19.236953Z",
+        "origin_device_id": "947cae72-bf38-420f-8538-da911a056b34"
+      }
+    ],
+    "next_cursor": 4,
+    "has_more": true,
+    "server_time": "2026-12-06T07:42:19.543133Z"
+  },
+  "observation": {
+    "challenge_contract": 1,
+    "checkpoints": [
+      {
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000001",
+          "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+          "generation": 0
+        },
+        "records": [
+          {
+            "head": {
+              "activity_uuid": "20000000-0000-4000-8000-000000000001",
+              "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+              "generation": 0
+            },
+            "source_device_uuid": null,
+            "restart_operation_uuid": null,
+            "restart_intent": null
+          }
+        ]
+      },
+      {
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        },
+        "records": [
+          {
+            "head": {
+              "activity_uuid": "20000000-0000-4000-8000-000000000002",
+              "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+              "generation": 0
+            },
+            "source_device_uuid": null,
+            "restart_operation_uuid": null,
+            "restart_intent": null
+          }
+        ]
+      }
+    ],
+    "births": [],
+    "changes": [
+      {
+        "sequence": 6,
+        "entity_type": "metric_observation",
+        "entity_uuid": "50000000-0000-4000-8000-000000000001",
+        "operation": "upsert",
+        "revision": 1,
+        "payload": {
+          "created_at": "2026-12-06T07:42:19.252797Z",
+          "deleted_at": null,
+          "external_event_id": null,
+          "local_date": "2025-12-31",
+          "metadata": {},
+          "metric_uuid": "30000000-0000-4000-8000-000000000001",
+          "note": "",
+          "occurred_at": "2026-01-01T07:30:00Z",
+          "public_id": "50000000-0000-4000-8000-000000000001",
+          "received_at": "2026-12-06T07:42:19.252810Z",
+          "revision": 1,
+          "source_device_id": "947cae72-bf38-420f-8538-da911a056b34",
+          "source_type": "app",
+          "timezone": "America/Los_Angeles",
+          "unit": "kg",
+          "updated_at": "2026-12-06T07:42:19.252803Z",
+          "value": 60.5
+        },
+        "changed_at": "2026-12-06T07:42:19.254111Z",
+        "origin_device_id": "947cae72-bf38-420f-8538-da911a056b34"
+      }
+    ],
+    "next_cursor": 6,
+    "has_more": true,
+    "server_time": "2026-12-06T07:42:19.553536Z"
+  },
+  "tombstone": {
+    "challenge_contract": 1,
+    "checkpoints": [
+      {
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000001",
+          "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+          "generation": 0
+        },
+        "records": [
+          {
+            "head": {
+              "activity_uuid": "20000000-0000-4000-8000-000000000001",
+              "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+              "generation": 0
+            },
+            "source_device_uuid": null,
+            "restart_operation_uuid": null,
+            "restart_intent": null
+          }
+        ]
+      },
+      {
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        },
+        "records": [
+          {
+            "head": {
+              "activity_uuid": "20000000-0000-4000-8000-000000000002",
+              "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+              "generation": 0
+            },
+            "source_device_uuid": null,
+            "restart_operation_uuid": null,
+            "restart_intent": null
+          }
+        ]
+      }
+    ],
+    "births": [],
+    "changes": [
+      {
+        "sequence": 10,
+        "entity_type": "plan_node",
+        "entity_uuid": "10000000-0000-4000-8000-000000000001",
+        "operation": "delete",
+        "revision": 2,
+        "payload": {
+          "activity": null,
+          "appearance": {
+            "accent_color": "#2196F3",
+            "icon": {
+              "kind": "role",
+              "role": "goal.focus"
+            },
+            "icon_tint": "object"
+          },
+          "created_at": "2026-12-06T07:42:19.211314Z",
+          "deleted_at": "2026-12-06T07:42:19.303092Z",
+          "description": "",
+          "goal": {
+            "due_date": null,
+            "evaluation_policy": {
+              "schema_version": 1,
+              "type": "manual"
+            },
+            "failure_policy": {
+              "schema_version": 1,
+              "type": "strict"
+            },
+            "manual_result": null,
+            "start_date": null,
+            "target_cycles": null
+          },
+          "node_kind": "goal",
+          "parent_uuid": null,
+          "public_id": "10000000-0000-4000-8000-000000000001",
+          "revision": 2,
+          "sort_order": 0,
+          "status": "active",
+          "title": "Health",
+          "updated_at": "2026-12-06T07:42:19.303092Z",
+          "visibility": "private"
+        },
+        "changed_at": "2026-12-06T07:42:19.308238Z",
+        "origin_device_id": "947cae72-bf38-420f-8538-da911a056b34"
+      }
+    ],
+    "next_cursor": 10,
+    "has_more": false,
+    "server_time": "2026-12-06T07:42:19.563891Z"
+  }
+}

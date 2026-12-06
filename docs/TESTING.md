@@ -3761,7 +3761,7 @@ ORM 数据进入响应时可使用 Pydantic `model_validate` 明确运行时校�
 
 协议、时间、账户、数据库或同步改动必须启动临时后端，至少覆盖：登录、设备注册、首次同步、增量 push/pull、重复提交幂等、创建/修改/删除、账户隔离、冲突、时间与计时、备份恢复。
 
-同步协议的仓库级 JSON 样例位于 `contracts/sync-v2/`。后端的 `test_sync_contract_matrix.py` 和 Android 的 `SyncV2ContractFixtureTest` 必须读取这些共享文件，不能在各自模块复制一份。修改 `contracts/` 会同时触发两个 CI 模块，避免只验证单端。
+正式轮次请求由后端 `test_sync_contract_matrix.py` 和 Android `ChallengeSyncContractTest` 共读 `contracts/next/first-release-journey.json`。历史 `contracts/sync-v2/` 样本保留用于拒绝旧报文、核对既有字段及持久指纹。修改共享合同会同时触发两端 CI。
 
 模型/校验依赖升级还须通过 `test_validation_upgrade_contract.py` 的既有规范 JSON 与操作指纹基线。基线只在明确审查的契约变更中更新，不能用新依赖的输出直接覆盖旧断言。OpenAPI 生成器的等价表达差异须逐项解释；同步外壳的通用 `payload` 是开放对象，其具体实体仍由领域模型严格校验，不能据此放宽未知字段或直接计时结果的拒绝规则。
 
@@ -3987,8 +3987,7 @@ Compose 布局测试使用合成 insets 验证嵌套标题、底栏、键盘开�
 
 ## 同步持久性真机回归（Issue #126）
 
-`SyncV2OutboxTest` 与 `SyncV2ContractFixtureTest` 已从 JVM 迁移到真机；后者从 instrumentation
-assets 读取同一份 `contracts/sync-v2` 样例，不复制或自动生成测试预期。
+Issue #126 当时将 outbox 和同步报文测试迁到真机。首发候选保留 `SyncV2OutboxTest`，由 `ChallengeSyncContractTest` 通过 instrumentation assets 读取正式轮次请求与历史拒绝样本。
 `SyncDurabilityTest` 通过真实 Room、DataStore、Retrofit 与同步仓库验证请求重放、分页恢复、
 确认边界、epoch 保护和合并失败，关键断言在关闭并重开存储后执行。
 传输边界模拟异常不代表真实服务器幂等已验证；游标与 Room 分属不同存储，也不能据此宣称跨存储原子性。

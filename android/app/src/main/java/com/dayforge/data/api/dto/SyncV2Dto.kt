@@ -157,31 +157,6 @@ data class SyncV2Operation(
 )
 
 @Serializable
-data class SyncV2PushRequest(
-    @SerialName("device_id") val deviceId: String,
-    val operations: List<SyncV2Operation>
-)
-
-@Serializable
-data class SyncV2OperationResult(
-    @SerialName("operation_id") val operationId: String,
-    @SerialName("entity_type") val entityType: String,
-    @SerialName("entity_uuid") val entityUuid: String,
-    val status: String,
-    val revision: Long? = null,
-    @SerialName("error_code") val errorCode: String? = null,
-    val message: String? = null,
-    val entity: JsonObject? = null,
-    @SerialName("base_entity") val baseEntity: JsonObject? = null,
-    @SerialName("local_entity") val localEntity: JsonObject? = null,
-    @SerialName("conflicting_fields") val conflictingFields: List<String> = emptyList(),
-    @SerialName("conflict_kind") val conflictKind: String? = null
-)
-
-@Serializable
-data class SyncV2PushResponse(val results: List<SyncV2OperationResult>)
-
-@Serializable
 data class SyncV2Change(
     val sequence: Long,
     @SerialName("entity_type") val entityType: String,
@@ -191,19 +166,4 @@ data class SyncV2Change(
     val payload: JsonObject,
     @SerialName("changed_at") val changedAt: String,
     @SerialName("origin_device_id") val originDeviceId: String? = null
-)
-
-@Serializable
-data class SyncV2PullResponse(
-    val changes: List<SyncV2Change>,
-    @SerialName("next_cursor") val nextCursor: Long,
-    @SerialName("has_more") val hasMore: Boolean,
-    @SerialName("server_time") val serverTime: String
-)
-
-@Serializable
-data class SyncV2BootstrapResponse(
-    val changes: List<SyncV2Change>,
-    @SerialName("next_cursor") val nextCursor: Long,
-    @SerialName("server_time") val serverTime: String
 )

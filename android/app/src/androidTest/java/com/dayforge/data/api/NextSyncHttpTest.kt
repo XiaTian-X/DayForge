@@ -295,7 +295,12 @@ class NextSyncHttpTest {
         assertEquals(context, capture())
         assertEquals(7L, http.session(context) { session ->
             assertEquals("INVALID_PAYLOAD", session.roundPush(metricPush()).results.single().errorCode)
-            val bootstrap = session.roundBootstrap(); assertEquals(1, bootstrap.oneTimeCheckpoints.single().state.version)
+            val bootstrap = session.roundBootstrap()
+            assertEquals(1, bootstrap.oneTimeCheckpoints.single().state.version)
+            assertEquals(7L, bootstrap.nextCursor)
+            val plan = bootstrap.changes.single { it.entityType == "plan_node" }
+            assertEquals(1L, plan.revision)
+            assertEquals("check", plan.payload.getValue("activity").jsonObject.getValue("tracking_mode").jsonPrimitive.content)
             assertEquals("applied", session.roundCommands(roundCommands()).results.single().status)
             assertEquals(id(10), session.roundActive().session!!.sessionId)
             assertEquals(id(10), session.roundStatus(id(10)).session!!.sessionId)
@@ -326,7 +331,10 @@ class NextSyncHttpTest {
         assertNull(tokens.localSyncAccess()); assertNull(tokens.serverInstanceId.first())
         val registration = requireNotNull(tokens.registrationSyncAccess(id(2), id(3)))
         val (http, server) = http { input, _ -> normal(input) }
-        assertEquals(id(4), http.session(registration) { it.register(DeviceRegisterRequest("installation", 5, "android", "interactive")) }!!.deviceId)
+        val request = DeviceRegisterRequest("installation", 5, "android", "interactive", "2.0", "Acceptance phone")
+        assertEquals(id(4), http.session(registration) { it.register(request) }!!.deviceId)
+        val received = parsed(server.requests.single { it.path == "/api/v2/devices/register" })
+        assertEquals(Json.parseToJsonElement("""{"installation_id":"installation","protocol_version":5,"platform":"android","device_class":"interactive","app_version":"2.0","display_name":"Acceptance phone","challenge_contract":1}"""), received)
         assertNull(tokens.syncDeviceId.first()); assertNull(tokens.serverInstanceId.first()); assertNull(tokens.syncEpoch.first())
         assertEquals(2, server.requests.size)
         tokens.saveServerIdentity(id(2), id(30))

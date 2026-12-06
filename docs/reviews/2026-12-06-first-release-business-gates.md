@@ -108,6 +108,18 @@
 保留了一个与旧实现不同的拒绝反例。隔离库中刻意留下一条处理中或缺少结果的持久回执后，轮次入口对其它操作也返回 `CHALLENGE_RECEIPT_INVALID`。通过实际 HTTP 会话核对了提交前后的数据库内容。回滚模拟的未完成写入后，按同一批命令身份重试能成功一次，再次请求得到原回执。单次事项由具备事实写入权限的次设备完成及撤销，通过结构权限检查的主设备可以单独删除；完成事实不会赋予次设备结构删除权限。
 
 
+### 旧 Android 报文用例的首发去向
+
+| 原方法（省略类名前缀） | 首发断言 |
+| --- | --- |
+| `android_device_registration_always_includes_required_platform` | `NextSyncHttpTest.firstRegistrationDoesNotInventDeviceOrPersistDiscoveredReplica` 直接核对正式登记连接收到的安装、平台、设备类别、应用版本、显示名称、数值协议 5 和轮次合同 1。 |
+| `android_decodes_a_canonical_backend_bootstrap_snapshot` | `NextSyncHttpTest.actualEightPathsCaptureHeadersKeepOriginalIdsAndDoNotPublishReplicaOrCursor` 经正式 bootstrap 核对页面游标、活动类型、修订和读取方式。 |
+| `android_encodes_offline_operations_with_backend_snake_case_fields`、`all_valid_client_push_fixtures_round_trip_without_wire_drift`、`ordered_timer_commands_round_trip_without_losing_command_preconditions`、`malformed_client_fixture_is_rejected_before_it_can_be_sent` | `ChallengeSyncContractTest.firstReleaseJourneyKeepsAllOperationsAndOrderedTimerPreconditions` 逐个往返七组共享 push、完整四条计时命令及其源上下文，并单独拒绝缺失 operation ID 的正式请求。 |
+| `android_decodes_missing_base_snapshot_as_a_recoverable_conflict`、`all_canonical_server_fixtures_decode_and_round_trip` | `formalPullMapsCrossDayObservationAndValidatesCompleteGoalTombstone` 使用从正式轮次接口截取的三份完整单项分页响应，由生产 mapper 验证指标定义、来源设备、UTC/业务日期、单位和目标墓碑；`missingBaseConflictPreservesTheLocalAndRemoteVersions` 独立核对缺基准冲突。独立的 `overlappingTitleConflictKeepsBaseRemoteAndLocalAgainstOriginalRequest` 将未改的正常字段冲突结果绑定原请求，核对修订、冲突字段及基准/远端/本地三份数据并往返完整报文。`completedTimerReceiptRoundTripsWithItsActualStopAndBothBirths` 绑定原 stop 请求、会话和完成事实两份出生证明，并完整往返原终态响应；正式 bootstrap、计时接受和原字节重放还由 `NextSyncHttpTest` 经真实回环传输覆盖。 |
+| `epoch_transition_fixtures_keep_server_identity_but_change_epoch`、上述旧响应外壳 | `retiredEnvelopesAndPriorEpochCannotAuthorizeTheCurrentReplica` 保留原两份身份样本和既有报文，验证同一实例换代、旧身份不具备首发资格，以及正式解析拒绝缺轮次合同的旧输入。 |
+
+上述整理移除仅由旧夹具实例化的五个 Android 普通报文类型。普通操作、变更行、原始计时命令与回执的共享类型仍有生产或历史读取调用。Room 与 Alembic 迁移、历史向量以及 SQLite/Keystore 回执与可信根断言均继续保留。该映射记录测试变更；真机成绩按实际候选另列。
+
 ### 独立复审发现的发布阻断
 
 | 场景 | 必须验证的业务结果 |
@@ -136,6 +148,8 @@
 从 104 到 208 条事实，首次同步多传了 114,192 字节，空页维持 2,280 字节。六个习惯的初始检查点数组为 2,137 字节，第一次、第二次重启后分别为 2,632 和 3,127 字节。这两次重启各使后续空页增加 495 字节。若从重启前的游标实际追赶，两次响应分别为 4,970 字节（3 项变化）和 5,041 字节（2 项变化），包含当次须交付的业务变化，首轮须发布初始轮次。
 
 Android 对普通轮次拉取使用 8 MiB（8,388,608 字节）的响应上限，首次同步使用 32 MiB（33,554,432 字节）。本样本最大拉取为 248,764 字节，约占普通上限的 2.97%。最大首次同步为 237,625 字节，约占其上限的 0.71%。上限来自当前客户端实现。本轮只测响应大小，未运行 Android 客户端或测量设备延迟。服务端每页都附带完整轮次记录，长期频繁重启、不同业务载荷或更多习惯需要另行取样，家庭最大容量不能从这两次增量推出。[Android 轮次读取和响应限制](../../android/app/src/main/java/com/dayforge/data/api/NextSyncHttp.kt) · [服务端检查点构造](../../backend/src/v2/challenge_profile_service.py)
+
+固定候选 `cc85c1af` 的首次导航围栏在 Mi 6（Android 15）完成整类 5/5，运行 `ac4c433279cd469fa7d2cb65b61209d2`。真实 Activity 在保存了私有详情的情况下重建，连续两次本地读取失败都未挂载详情，第三次仍在读取时也未显示，直到核验成功才在同一 Activity 恢复原详情。失败页的原登录和可用恢复入口均可达。另三项覆盖首次同步未提交、同一离线副本和另一次登录的详情隔离。[设备用例](../../android/app/src/androidTest/java/com/dayforge/ui/navigation/FirstReleaseNavigationGateTest.kt)
 
 ## 真实计时与两类设备控制权
 
@@ -206,6 +220,8 @@ Mi 6 候选 `e1f70223` 的计划删除未知响应与回执重放测试在最后
 正式结构 ACK 重放会更新同值轮次标记。永久触发器对这一笔实际写入精确推进资格代次，原有轮次副作用门禁也单独检查这条规则。修订后的测试分别验证冷开全库零变化，以及重放后仅 `count_trust_control` 单例的原生整数代次加一、脏标志为一。所有其余字段、表、schema、回执内容及已删除事实都参与完整比较。出现其他变化将报告表、行和列，避免整库文本超出报告上限。新断言等待固定候选真机复测。[轮次门禁](../../android/app/src/androidTest/java/com/dayforge/data/repository/NextChallengeTrustSideEffectTest.kt) · [计划删除回归](../../android/app/src/androidTest/java/com/dayforge/data/repository/NextPlanDeletionWorkflowTest.kt)
 
 Mi 6 首次执行四阶段候选 a9c66b5c 的前三阶段通过。第四阶段的业务 Worker 于 13:46:45.951 开始，13:48:15.961 触及原 90 秒限时。隔离服务端核对到 18 份不同操作的真实接纳回执，其中替换的 10 笔全部 applied，最后的新链接在 13:48:05.510 接纳。设备在服务端保存的拉取游标仍为 8，最后一次拉取发生于 13:46:00.215，早于此次 Worker；服务端最新变化序号为 18。远端末笔接纳与超时间隔约 10.45 秒。本轮没有本机末笔 ACK、末页合并、终态导出或重放成功证据。此前的观测器只处理 Worker 正常返回的结果，超时没有记录最后的客户端进度。下一候选在原超时先记录同一次调用的进度，在原外层仍有效时再用至多 3 秒只读核对本机游标及原 10 项排队、传输、接纳标记，并继续报告原始超时。
+
+从同一次 90 秒 Worker 的原始 logcat 还能分辨最后一笔接纳的等待位置。将 10 个不同请求的 `ACCOUNT_ACQUIRED` 与同线程、起止一致的账户持有区间逐笔核对，前 9 笔各持有 1.333 至 4.778 秒。最后一笔于 13:48:06.395 获得推送结果，13:48:07.312 获得账户锁，报告的排队为 0 毫秒；直到 13:48:15.758 才结束这段 8.446 秒的持有，距 Worker 到限约 0.2 秒。持锁结束日志也会在异常路径产生，不能据此签发本机最终回执或断言最后一页已经提交。前后样本应分别计量末笔 ACK 的组内接纳核对、同事务收尾及之后的拉取。原始 logcat 的 SHA-256 为 `62c4a164df47cce2fb0367a580670fbf3ce06bfed9e9a43aa81df5a2380b3fe6`。
 
 后续候选将替换阶段选择中重复读取的来源行限定在一次无写入的队列事务内。队列先按原顺序核对原生行摘要、实际键、账户、设备及轮次，再向同一调用内的导入审查复用结构来源。导入仍分别核对原队列 ID、来源哈希、目标副本、步骤和素材。一次最多保留 64 个计划、指标定义或关联的来源行，共计不超过 128 Ki 个 UTF-16 代码单元；超过限额或未保留时按原方式读取。计数事实、指标值及计时来源不会留在该集合。新的 Room 用例用真实绑定键统计原生摘要读取和 DAO 读取，并在事务结束后更改来源哈希，要求下一次调度和原导入审查均拒绝。该候选尚无真机耗时结论。[队列阶段选择](../../android/app/src/main/java/com/dayforge/data/repository/NextSyncRuntime.kt) · [来源读取与独立导入校验](../../android/app/src/main/java/com/dayforge/data/repository/NextConfigImportStore.kt) · [回归用例](../../android/app/src/androidTest/java/com/dayforge/data/repository/NextConfigReplacementRepositoryTest.kt)
 
