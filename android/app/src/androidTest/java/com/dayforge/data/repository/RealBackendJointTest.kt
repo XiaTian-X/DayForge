@@ -8,6 +8,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.api.NextSyncHttpFailure
 import com.dayforge.data.local.*
 import androidx.lifecycle.lifecycleScope
 import java.time.Instant
@@ -340,12 +341,12 @@ class RealBackendJointTest {
         val allocations = db.timeLogDao().getDayAllocations(log.uuid)
         assertEquals(complete.timerActiveElapsedMillis, allocations.sumOf { it.durationMillis })
         stage("local-duration-and-allocations-verified")
-        val remote = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundStatus(log.uuid) })
+        val remote = timerRead("status") { it.roundStatus(log.uuid) }
         val completedSession = requireNotNull(remote.session)
         assertEquals("completed", completedSession.state)
         assertEquals(complete.timerActiveElapsedMillis, completedSession.activeElapsedMs)
         stage("remote-status-verified")
-        val snapshot = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
+        val snapshot = timerRead("bootstrap") { it.roundBootstrap() }
         val duration = snapshot.changes.single { it.entityType == "activity_event" && it.entityUuid == log.uuid }.payload
         assertEquals(complete.timerActiveElapsedMillis, duration.getValue("duration_milliseconds").jsonPrimitive.long)
         stage("remote-bootstrap-duration-verified")
@@ -359,6 +360,21 @@ class RealBackendJointTest {
         stage("final-local-reread-verified")
         assertEquals(account, tokens.authenticationSnapshot()!!.session.userId)
         stage("replay-and-totals-verified")
+    }
+
+    private suspend fun <T : Any> timerRead(operation: String, read: suspend (NextSyncHttp.Session) -> T): T {
+        var entered = false
+        try {
+            return requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { session ->
+                entered = true
+                read(session)
+            })
+        } catch (failure: NextSyncHttpFailure) {
+            val phase = if (entered) operation else "identity-before-$operation"
+            val code = failure.code?.takeIf { it == "DATABASE_BUSY" || it == "SERVER_IDENTITY_UNAVAILABLE" } ?: "unclassified"
+            android.util.Log.w("TimerJoint", "read=$phase status=${failure.status} code=$code retry_after=${failure.retryAfterSeconds}")
+            throw failure
+        }
     }
     /** Only GETs after the real command ACK. The foreground TimerService must advance the lease. */
     private suspend fun assertHeartbeatFromForegroundService(uuid: String, state: String) {

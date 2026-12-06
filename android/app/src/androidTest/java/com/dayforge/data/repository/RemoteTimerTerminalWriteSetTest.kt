@@ -29,12 +29,28 @@ class RemoteTimerTerminalWriteSetTest : NextCoreRequestFixture() {
         return row to db.timeLogDao().getTimerSegments(row.sessionUuid)
     }
 
+    private fun installLargeSample() {
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("CREATE TABLE retained_large_material(id INTEGER PRIMARY KEY, content BLOB NOT NULL)")
+        sql.execSQL("INSERT INTO retained_large_material VALUES(1,zeroblob(3145728))")
+    }
+
+    private fun assertLargeSample() {
+        db.openHelper.writableDatabase.query(
+            "SELECT id,typeof(content),length(content),content=zeroblob(3145728) FROM main.retained_large_material"
+        ).use { row ->
+            assertTrue(row.moveToFirst())
+            assertEquals(1L, row.getLong(0)); assertEquals("blob", row.getString(1))
+            assertEquals(3_145_728L, row.getLong(2)); assertEquals(1, row.getInt(3))
+            assertFalse(row.moveToNext())
+        }
+    }
+
     @Test fun earlierMetricMutationDuringChunkInsertRollsBackAndLargeUnrelatedContentIsPreserved() = runBlocking<Unit> {
         val (row, segments) = withSegment()
         val sql = db.openHelper.writableDatabase
-        // A legitimate SQLite payload larger than a CursorWindow stays native and independently readable.
-        sql.execSQL("CREATE TABLE retained_large_material(id INTEGER PRIMARY KEY, content BLOB NOT NULL)")
-        sql.execSQL("INSERT INTO retained_large_material VALUES(1,zeroblob(3145728))")
+        // The write-set inspector must handle one real SQLite row larger than a CursorWindow.
+        installLargeSample()
         sql.execSQL("CREATE TRIGGER remote_stage_metric AFTER INSERT ON remote_timer_terminals BEGIN " +
             "UPDATE metrics SET name='interleaved metric' WHERE id=${metric.id}; END")
         val original = requireNotNull(db.metricDao().getMetricById(metric.id))
@@ -48,17 +64,24 @@ class RemoteTimerTerminalWriteSetTest : NextCoreRequestFixture() {
             throw blocked
         } }
         assertEquals("TIMER_REMOTE_WRITE_SET_CHANGED", failure.message)
+        assertLargeSample()
+        assertFalse(sql.inTransaction())
+        sql.execSQL("DROP TRIGGER main.remote_stage_metric")
+        sql.execSQL("DROP TABLE main.retained_large_material")
         storage.reopen()
         assertEquals(original, db.metricDao().getMetricById(metric.id))
         assertEquals(segments, db.timeLogDao().getTimerSegments(row.sessionUuid))
         db.withTransaction { assertNull(RemoteTimerTerminalStorage(db).read(row.sessionUuid)) }
-        val reopened = db.openHelper.writableDatabase
-        reopened.execSQL("DROP TRIGGER remote_stage_metric")
+        // Recreate only the large-row fixture; the successful original transaction must preserve it too.
+        installLargeSample()
         db.withTransaction { RemoteTimerTerminalWriteSet.capture(db, row, segments).apply() }
-        reopened.query("SELECT length(content),substr(content,3145728,1) FROM retained_large_material").use {
-            assertTrue(it.moveToFirst()); assertEquals(3_145_728L, it.getLong(0)); assertArrayEquals(byteArrayOf(0), it.getBlob(1))
-            assertFalse(it.moveToNext())
-        }
+        assertLargeSample()
+        val accepted = db.withTransaction { requireNotNull(RemoteTimerTerminalStorage(db).read(row.sessionUuid)) }
+        db.openHelper.writableDatabase.execSQL("DROP TABLE main.retained_large_material")
+        storage.reopen()
+        assertEquals(original, db.metricDao().getMetricById(metric.id))
+        assertTrue(db.timeLogDao().getTimerSegments(row.sessionUuid).isEmpty())
+        db.withTransaction { assertEquals(accepted, RemoteTimerTerminalStorage(db).read(row.sessionUuid)) }
     }
 
     @Test fun sameValueWriteToAnotherSessionOnSegmentDeletionCannotPassAsAnAllowedMutation() = runBlocking<Unit> {
@@ -72,8 +95,8 @@ class RemoteTimerTerminalWriteSetTest : NextCoreRequestFixture() {
         val sql = db.openHelper.writableDatabase
         sql.execSQL("CREATE TRIGGER remote_stage_same_value AFTER DELETE ON timer_segments BEGIN " +
             "UPDATE remote_timer_terminals SET evidenceHash=evidenceHash WHERE sessionUuid='${other.sessionUuid}'; END")
+        val generation = db.withTransaction { requireNotNull(CountTrustRecoveryControl.read(db)).generation }
         val failure = rejected { db.withTransaction {
-            val generation = requireNotNull(CountTrustRecoveryControl.read(db)).generation
             val guard = RemoteTimerTerminalWriteSet.capture(db, row, segments)
             val blocked = rejected { guard.apply() }
             assertEquals("TIMER_REMOTE_WRITE_SET_CHANGED", blocked.message)
@@ -83,6 +106,9 @@ class RemoteTimerTerminalWriteSetTest : NextCoreRequestFixture() {
             throw blocked
         } }
         assertEquals("TIMER_REMOTE_WRITE_SET_CHANGED", failure.message)
+        assertFalse(sql.inTransaction())
+        db.withTransaction { assertEquals(generation, requireNotNull(CountTrustRecoveryControl.read(db)).generation) }
+        sql.execSQL("DROP TRIGGER main.remote_stage_same_value")
         storage.reopen()
         assertEquals(segments, db.timeLogDao().getTimerSegments(row.sessionUuid))
         db.withTransaction {
