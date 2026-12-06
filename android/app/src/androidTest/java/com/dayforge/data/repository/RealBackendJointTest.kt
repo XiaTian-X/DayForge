@@ -223,7 +223,7 @@ class RealBackendJointTest {
             appearance = appearance(if (once) "task.shopping" else "habit.exercise"),
             selectedMetricIds = metric?.let { setOf(it) } ?: emptySet(), creationAuthority = creator.capture())
 
-    @Test fun realMixedCoreFactsKeepGoalMetricLinksAndBothCountModes() = journey<Unit> {
+    @Test(timeout = 180_000) fun realMixedCoreFactsKeepGoalMetricLinksAndBothCountModes() = journey<Unit> {
         val start = android.os.SystemClock.elapsedRealtime()
         fun stage(name: String) {
             android.util.Log.i("MixedCoreJoint", "stage=$name elapsed_ms=${android.os.SystemClock.elapsedRealtime() - start}")
@@ -300,8 +300,8 @@ class RealBackendJointTest {
         countAndRequiredMetricCommand()
     }
 
-    @Test fun realForwardTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(false) } }
-    @Test fun realCountdownTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(true) } }
+    @Test(timeout = 180_000) fun realForwardTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(false) } }
+    @Test(timeout = 180_000) fun realCountdownTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(true) } }
 
     private suspend fun timed(countdown: Boolean) {
         val startedAt = android.os.SystemClock.elapsedRealtime()

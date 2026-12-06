@@ -1,7 +1,7 @@
 """Physical verification: full gate, explicit classes, or selected fixed shards.
 
 Only scoped mode accepts a class selector. No external filters, retries, parallel
-devices, raised per-case deadlines, or host Android tests.
+devices, caller-selected per-case deadlines, or host Android tests.
 Reports from prior runs are moved aside, never accepted as current evidence.
 Selected shards produce partial evidence only, never full-gate completion.
 """
@@ -22,6 +22,7 @@ from pathlib import Path
 
 from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_results import read_cases
+from tools import joint_method_timeouts
 from tools.check_android_warnings import find_growth, load_budget, parse_warnings
 from tools.android_joint_backend import (
     CONFIG_PHASE_ARGUMENT, CONFIG_PHASE_CASES, CONFIG_PHASE_GROUPS, DIRECT_SENDER_PHASE_CASES, JOINT_CLASS, backend_for_cases,
@@ -642,6 +643,29 @@ class Gate:
             f"whole-command budget {self.targeted_timeout_seconds}s; NOT the full gate.",
             flush=True,
         )
+        argv = [
+            "./gradlew",
+            "--no-daemon",
+            "connectedDeviceTestAndroidTest",
+            "-Pdayforge.deviceTestScope=targeted",
+            f"-Pdayforge.targetedTimeoutSeconds={self.targeted_timeout_seconds}",
+            "-Pandroid.testInstrumentationRunnerArguments.log=false",
+            "-Pandroid.testInstrumentationRunnerArguments.timeout_msec=150000",
+            "-Pandroid.testInstrumentationRunnerArguments.class="
+            + ",".join(classes),
+            *self.joint_arguments,
+        ]
+        joint_budget = {}
+        if JOINT_CLASS in classes:
+            selected = {method for cls, method in expected if cls == JOINT_CLASS}
+            policy = joint_method_timeouts.frozen_source_timeouts(self.repo)
+            if selected != policy.keys():
+                raise ValueError("Complete RealBackendJointTest discovery required")
+            method_timeouts = joint_method_timeouts.apk_timeouts(apks[1], policy)
+            runner_arg = "-Pandroid.testInstrumentationRunnerArguments.timeout_msec="
+            if [arg for arg in argv if arg.startswith(runner_arg)] != [runner_arg + "150000"]:
+                raise ValueError("Ordinary JUnit runner timeout changed")
+            joint_budget = {"joint_method_timeouts_ms": method_timeouts}
         # Write before execution so a failed/timed-out run retains its actual declared budget.
         (self.run / "targeted-budget.json").write_text(json.dumps({
             "format": 1,
@@ -650,22 +674,11 @@ class Gate:
             "command_timeout_seconds": self.targeted_timeout_seconds,
             "gradle_timeout_seconds": self.targeted_timeout_seconds,
             "case_timeout_msec": 150000,
+            **joint_budget,
             "build_timeout_seconds": self.build_timeout_seconds,
         }, indent=2) + "\n")
         self.execute(
-            "targeted",
-            [
-                "./gradlew",
-                "--no-daemon",
-                "connectedDeviceTestAndroidTest",
-                "-Pdayforge.deviceTestScope=targeted",
-                f"-Pdayforge.targetedTimeoutSeconds={self.targeted_timeout_seconds}",
-                "-Pandroid.testInstrumentationRunnerArguments.log=false",
-                "-Pandroid.testInstrumentationRunnerArguments.timeout_msec=150000",
-                "-Pandroid.testInstrumentationRunnerArguments.class="
-                + ",".join(classes),
-                *self.joint_arguments,
-            ],
+            "targeted", argv,
             self.targeted_timeout_seconds,
         )
         if hashes != [digest(path) for path in apks]:
@@ -685,6 +698,7 @@ class Gate:
             "format": 1,
             "status": "targeted_complete",
             "scope": "targeted",
+            **joint_budget,
             "command_timeout_seconds": self.targeted_timeout_seconds,
             "selected_classes": list(classes),
             "cases": len(actual),

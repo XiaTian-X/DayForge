@@ -23,6 +23,7 @@ from zipfile import BadZipFile, ZipFile
 
 from tools import dual_timer_evidence as timer
 from tools import run_command_process_gates as P
+from tools import joint_method_timeouts as joint_timeouts
 from tools.android_joint_backend import JOINT_CLASS, backend_for_cases
 from tools.run_android_tests import check_global_arguments, verification_lock
 
@@ -30,12 +31,7 @@ TARGET, TEST = P.TARGET, P.TEST
 COMPONENT = TEST + "/com.dayforge.DualPhysicalDriver"
 APIS = {"A": 35, "B": 27}
 PHASES = ("A1", "B1", "B2", "B3", "A2", "B4", "A3", "B5", "A4")
-METHODS = frozenset({
-    "realMixedCoreFactsKeepGoalMetricLinksAndBothCountModes",
-    "realOnceUndoAndOfflineChallengeRestartRetainOriginalFacts",
-    "realDurableCountCommandRequiredMetricAckReplayAndColdDelivery",
-    "realForwardTimerContinuesAcrossActualSync", "realCountdownTimerContinuesAcrossActualSync",
-})
+METHODS = frozenset(joint_timeouts.METHOD_TIMEOUTS)
 SHARED = frozenset({"account", "server", "epoch", "installation_a", "device_a", "installation_b", "device_b",
                     "habit", "metric", "link", "count_fact", "metric_fact", "count_operation", "metric_operation", "new_metric"})
 ADDED = {"A1": {"account", "server", "epoch", "installation_a", "device_a", "habit", "metric", "link"},
@@ -154,6 +150,31 @@ def suite_device(blob):
     return fields[1], fields[2]
 
 
+def validate_joint_timeouts(root, run_root, pre, native, review, leaves, archive, admission):
+    """Each role's original native execution and APK must match the frozen source policy."""
+    field = "joint_method_timeouts_ms"
+    policy = joint_timeouts.frozen_source_timeouts(root)
+    artifact = admission["artifacts"][TEST][0]
+    test_apk = P.admitted_file(root, artifact["path"])
+    require(sha(test_apk) == artifact["sha256"], "Joint case budget APK changed")
+    joint_timeouts.apk_timeouts(test_apk, policy)
+    if policy != joint_timeouts.METHOD_TIMEOUTS and all(field not in row for row in (pre, native, review)):
+        return  # Historical five-default input: verified against that original APK.
+    require("targeted-budget.json" in leaves, "Original Q04A per-method budget missing")
+    budget_file = archive / "targeted-budget.json"
+    require(sha(budget_file) == leaves["targeted-budget.json"] == sha(run_root / "targeted-budget.json"),
+            "Native Q04A case budget archive differs")
+    budget = json.loads(budget_file.read_text())
+    require(budget.get("case_timeout_msec") == 150000 and budget.get("selected_classes") == [JOINT_CLASS],
+            "Native Q04A default timeout or scope differs")
+    for record in (pre, native, review, budget):
+        require(record.get(field) == policy and all(type(v) is int for v in record[field].values()),
+                "Wrong Q04A per-method timeout evidence")
+    sources = pinned(root, admission["q04a_sources"])[1]["files"]
+    for name in (joint_timeouts.SOURCE, "tools/joint_method_timeouts.py", "tools/run_android_tests.py"):
+        require(sources.get(name) == sha(root / name), "Joint case budget source not frozen")
+
+
 def validate_current_joint(root, role, item, admission):
     from tools.check_android_results import read_cases
     from tools.run_android_tests import discover
@@ -199,6 +220,7 @@ def validate_current_joint(root, role, item, admission):
             and native["selected_classes"] == [JOINT_CLASS] and native["cases"] == len(expected)
             and native["apk_sha256"] == [apk[TARGET], apk[TEST]] and
             sorted(native["discovered_cases"]) == sorted(map(list, expected)), "Wrong Q04A execution")
+    validate_joint_timeouts(root, run_root, pre, native, review, leaves, index_path.parent, admission)
     require(native["discovery_sha256"] == sha(original("discovery.log"))
             and discover(original("discovery.log").read_text()) == expected, "Q04A discovery differs")
     raw_target = P.admitted_file(root, str((run_root / "targeted.json").relative_to(root)))
@@ -301,6 +323,9 @@ def load_admission(path, digest, root, *, timer_mode=False):
             require(row["path"].endswith(".apk") and sha(P.admitted_file(root, row["path"])) == row["sha256"], "Local APK changed")
     verify_joint_ca(P.admitted_file(root, artifacts[TARGET][0]["path"]),
                     P.admitted_file(root, "android/app/build/first-release-test-tls/host/ca.pem"))
+    if legacy:
+        require(joint_timeouts.frozen_source_timeouts(root) != joint_timeouts.METHOD_TIMEOUTS,
+                "New joint method deadlines require both current Q04A phone runs")
     ordinary = (validate_ordinary(root, body["api27_joint"], files, artifacts, api27_serial=serials["B"])
                 if legacy else current_joints(root, body, files))
     return body, ordinary
