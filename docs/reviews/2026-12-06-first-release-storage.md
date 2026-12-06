@@ -49,3 +49,18 @@
 本次在隔离临时目录运行 `<固定工作树>/backend/.venv/bin/python -B rehearsal.py <固定工作树>`，退出码为 0。临时驱动 `rehearsal.py` 的 SHA-256 为 `85798a7233fc55dc8841f0197f82532164389ff3e8ca347ca7a3112c0e929bf2`，计时与断言结果 `evidence.json` 的 SHA-256 为 `d03a7b588398804d1f2997f1e74a5cd1a943b20cfb2a35e3b4677d046e79ba32`。临时数据库与素材目录已清理。仓库中另有持续运行的物理和逻辑完整测试，可从 `backend/` 用 `uv run --frozen python -m pytest tests/test_product_restore_http.py` 复验账户隔离、指标、计时、实际素材字节、恢复后重放及继续写入。先前固定后端完整门禁的这两例分别通过，用时 37.047 秒和 37.747 秒，计入了整个测试场景。[完整后端门禁](2026-12-06-first-release-business-gates.md#首发服务端完整门禁)
 
 同一候选的 GitHub 原生 amd64、arm64 容器作业均通过，覆盖镜像启动、同步、失败升级及卷内备份恢复。上述计时仅对应一次小数据集、同宿主独立目录和受控停服。独立故障域中的备份保存与转移、NAS 断电和停写切换、目标数据量下的恢复点及服务恢复时限仍待部署验收。[amd64 作业](https://github.com/XiaTian-X/DayForge/actions/runs/47616551486/job/145977884373) · [arm64 作业](https://github.com/XiaTian-X/DayForge/actions/runs/47616551486/job/145977884093) · [首发验收要求](../designs/2026-12-06-protocol5-first-release.md#分批实施与业务等价验收)
+
+## 同一图标包的下载字节与恢复后读取权限
+
+2026-12-06 在固定候选 `57eb7f73` 的 macOS 主机上，以临时夹具扩展 `tests/test_product_restore_http.py`。保留原用例的全部断言，并通过真实回环 HTTP 在首次下载与恢复后的下载之间直接比较。每次先停源服务，从备份恢复到独立数据库和素材目录，再以原签名密钥启动新服务。物理恢复和格式 5 逻辑恢复均通过，两个完整用例分别耗时 7.311 秒和 7.511 秒。[产品恢复用例](../../backend/tests/test_product_restore_http.py) · [图标包与内容接口](../../backend/src/v2/asset_router.py)
+
+两位已登记用户各自上传同一公开素材 ID 和图标包 ID，交换通用素材的明暗内容。分别以主编辑设备将账户默认包选为第 2 版和第 1 版。源端与恢复端均先读取账户默认选择，再按返回的版本获取图标包清单，解析习惯、目标、指标和任务角色，下载三个已声明变体。恢复后两账户的默认选择版本号仍为 1，均指向各自原选的图标包版本。六个下载分别与该账户的源端响应、上传样本和清单声明核对，响应体、长度、SHA-256 和媒体类型全部一致。
+
+| 账户与默认图标包 | 通用角色浅色 | 通用角色深色 | 任务角色浅色 |
+| --- | --- | --- | --- |
+| 账户 A，第 2 版 | SVG，60 字节 | PNG，70 字节 | SVG，60 字节 |
+| 账户 B，第 1 版 | PNG，70 字节 | SVG，60 字节 | SVG，60 字节 |
+
+PNG 的 SHA-256 为 `4ff6ab670a58c14270e034e2090d9a432caa263a14e0a25785386b0c12f880b5`，SVG 为 `36c323c2f58956eab58e96b584de2759756a3f0402e440a440343d7e5211b796`。成功下载均返回 `Cache-Control: private, no-store` 和 `X-Content-Type-Options: nosniff`。两种恢复中，两位用户各自用恢复前的访问令牌配合**当前**实例、epoch 和设备 ID 读取自己的清单及三个变体，四个请求均为 401。第三位用户正常登录并登记自己的设备，读取上述公开包 ID 的两个版本及通用素材的明暗变体，四个请求均为 404。已声明但尚未上传的素材在源端和恢复端均返回 409，错误码为 `ASSET_CONTENT_PENDING`。[PNG 样本](../../contracts/next/png.json) · [SVG 样本](../../backend/tests/asset_file_fixtures.py)
+
+此次定向命令为 `python -B -m pytest -p pack_probe -p no:cacheprovider -o addopts= -q --basetemp=<临时目录> --junitxml=<报告> tests/test_product_restore_http.py`，使用固定候选的锁定环境。临时插件保留原 `stored_bytes` 检查，并在其返回后增加默认包选择、按清单读取、摘要和权限核对，在第三账户重新登记后增加 404 核对。物理与逻辑各自的脱敏结果文件 SHA-256 同为 `08695ee22c107c7752e8eeeb70ca52247a6e7d6e8a55e4de42145868b1e0154b`，JUnit 报告为 `df5bfd2d0995148f216ef2e0e43f8705b3dd81b5fc29e436179602cf42ce3113`。容器作业验证镜像内 PNG 解码和卷内业务恢复，上一节的计时数据使用内置角色。此次补测覆盖服务端 HTTP 权限和素材字节；镜像内同包双格式恢复、Android 设备恢复后的双格式显示及 NAS 断电恢复仍待各自环境验收。[容器探针](../../tools/verify_container.py) · [Android 恢复用例](../../android/app/src/androidTest/java/com/dayforge/data/repository/RealBackendReplicaRecoveryJointTest.kt)
