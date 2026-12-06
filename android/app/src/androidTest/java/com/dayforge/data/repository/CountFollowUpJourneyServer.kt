@@ -16,7 +16,7 @@ import org.junit.Assert.*
 /** Fixed C wire peer derived from the existing formal journey server: actual discovery,
  * registration, empty-history bootstrap, COUNT SEND/ACK and original accepted restart plus
  * Plan pull. No database is supplied and no client head/birth/receipt is manually seeded. */
-internal class CountFollowUpJourneyServer(private val allowActivityDelete: Boolean = false) : AutoCloseable {
+internal class CountFollowUpJourneyServer(private val allowActivityDelete: Boolean = false) : AutoCloseable, FirstReleaseJourneyPeer {
     val zone: ZoneId = ZoneId.systemDefault()
     val today: LocalDate = LocalDate.now(zone)
     private val now = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
@@ -26,7 +26,7 @@ internal class CountFollowUpJourneyServer(private val allowActivityDelete: Boole
     private val births = linkedMapOf<String, ChallengeBirth>()
     private val results = linkedMapOf<String, NextSyncOperationResult>()
     private val caps = listOf("sync.read", "structure.write", "facts.append", "timer.control")
-    fun id(n: Int) = "ac610000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
+    override fun id(n: Int) = "ac610000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
     val goal = HabitEntity(uuid = id(9), name = "Journey group", habitType = HabitType.GOAL,
         iconResId = 0, colorHex = "#123456", schedule = HabitSchedule.Daily,
         createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(),
@@ -61,11 +61,11 @@ internal class CountFollowUpJourneyServer(private val allowActivityDelete: Boole
         ChallengeCheckpoint(records.last().head, records)
     }, births.values.toList())
     private fun reply(value: String) = MaterialSocketServer.Reply(value.toByteArray())
-    val server = MaterialSocketServer { input, _ -> synchronized(monitor) {
+    override val server = freshLoginServer { input, _ -> synchronized(monitor) {
         if (input.path.endsWith("/identity")) {
             assertNull(input.headers["authorization"])
             reply(buildJsonObject { put("server_instance_id", id(2)); put("sync_epoch", id(3)); put("protocol_version", 5)
-                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", now) }.toString())
+                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read"), JsonPrimitive(FIRST_RELEASE_CAPABILITY)))); put("server_time", now) }.toString())
         } else {
             assertEquals("5", input.headers["x-dayforge-protocol"])
             assertEquals(id(2), input.headers["x-dayforge-server-instance"]); assertEquals(id(3), input.headers["x-dayforge-sync-epoch"])

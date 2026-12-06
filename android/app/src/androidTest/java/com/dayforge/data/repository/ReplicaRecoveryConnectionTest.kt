@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.api.pinTestServer
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -51,15 +52,16 @@ class ReplicaRecoveryConnectionTest {
     private val peers = mutableListOf<MaterialSocketServer>()
     private val json = Json { encodeDefaults = true }
     private fun id(n: Int) = "a9800000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
-    private fun identity(epoch: String = id(5), server: String = id(2), protocol: Int = 5) =
-        json.encodeToString(ServerIdentityResponse(server, epoch, protocol, listOf("sync.read"), "2026-10-13T00:00:00Z"))
+    private fun identity(epoch: String = id(5), server: String = id(2), protocol: Int = 5,
+        capabilities: List<String> = listOf("sync.read", FIRST_RELEASE_CAPABILITY)) =
+        json.encodeToString(ServerIdentityResponse(server, epoch, protocol, capabilities, "2026-10-13T00:00:00Z"))
     private fun login(owner: String = id(1)) = json.encodeToString(TokenResponse("new-synthetic-access", "new-synthetic-refresh", "bearer", owner, "member", false))
     private fun reply(text: String, status: Int = 200) = MaterialSocketServer.Reply(text.toByteArray(), status)
     private fun peer(block: (MaterialSocketServer.Input, Socket) -> MaterialSocketServer.Reply?): MaterialSocketServer =
-        MaterialSocketServer(block).also { peers += it }
+        MaterialSocketServer(tls = true, respond = block).also { peers += it }
     private fun ordinaryPeer() = peer { input, _ -> when (input.path) {
         MaterialHttpRoute.IDENTITY_PATH -> reply(identity())
-        "/api/v1/auth/login" -> reply(login())
+        "/api/v2/auth/login" -> reply(login())
         else -> error("Unexpected ordinary request ${input.path}")
     } }
     private fun connection() = ReplicaRecoveryConnection(EndpointResolver(networks, preferences, tokens, json, selected),
@@ -79,6 +81,7 @@ class ReplicaRecoveryConnectionTest {
         tokens.saveDeviceRegistration(id(4), setOf("sync.read", "facts.append"), false, 2)
         tokens.saveSyncCursor(20)
         networks = mockk(); coEvery { networks.localNetworks() } returns emptyList()
+        every { networks.state } returns MutableStateFlow(NetworkMonitor.Snapshot())
         client = OkHttpClient.Builder().addInterceptor(BaseUrlInterceptor(preferences)).addInterceptor(AuthInterceptor(tokens)).build()
     }
     @After fun cleanup() = runBlocking<Unit> {
@@ -93,24 +96,24 @@ class ReplicaRecoveryConnectionTest {
         failure?.let { throw it }
     }
     private fun withoutCredentials(values: Preferences) = values.asMap().filterKeys { it.name !in
-        setOf("access_token", "refresh_token", "auth_session_generation", "user_email", "user_public_id", "is_admin") }
+        setOf("access_token", "refresh_token", "auth_session_generation", "authenticated_login_username", "user_email", "user_public_id", "is_admin") }
 
     @Test fun explicitSameOwnerLoginPreservesAllReplicaBytesAndNeverUsesOldBearerOrGlobalRoute() = runBlocking<Unit> {
         val wrong = peer { _, _ -> error("Captured route must not use ordinary selected URL") }
-        val server = ordinaryPeer(); preferences.setServerUrl(server.origin.toString()); preferences.setActiveServerUrl(wrong.origin.toString())
+        val server = ordinaryPeer(); preferences.pinTestServer(server.origin, id(2), remote = wrong.origin, active = wrong.origin)
         val old = data.data.first(); val oldSession = tokens.authenticationSnapshot()!!.session
         val authenticated = connection().reauthenticate("member", "synthetic-password")
         assertEquals(id(1), authenticated.userId); assertNotEquals(oldSession.generation, authenticated.generation)
         assertEquals(withoutCredentials(old), withoutCredentials(data.data.first()))
         assertEquals("new-synthetic-access", tokens.authenticationSnapshot()!!.accessToken)
         assertEquals(wrong.origin.toString(), preferences.activeServerUrl.first()); assertNull(selected.currentNetwork())
-        assertTrue(wrong.requests.isEmpty()); assertEquals(1, server.requests.count { it.path == "/api/v1/auth/login" })
+        assertTrue(wrong.requests.isEmpty()); assertEquals(1, server.requests.count { it.path == "/api/v2/auth/login" })
         assertTrue(server.requests.all { "authorization" !in it.headers && "cookie" !in it.headers })
         assertEquals(LoginRequest("member", "synthetic-password"), Json.decodeFromString<LoginRequest>(server.requests.single { it.method == "POST" }.body.toString(Charsets.UTF_8)))
     }
 
     @Test fun frozenSameOwnerLoginKeepsPointerOldReplicaAndStageAndAllowsNoOrdinaryWriter() = runBlocking<Unit> {
-        val server = ordinaryPeer(); preferences.setServerUrl(server.origin.toString())
+        val server = ordinaryPeer(); preferences.pinTestServer(server.origin, id(2))
         val stage = tokens.replicaStageFixture().copy(newEpoch = id(5))
         tokens.persistReplicaStage(null, stage); val old = data.data.first()
         connection().reauthenticate("member", "synthetic-password")
@@ -121,16 +124,48 @@ class ReplicaRecoveryConnectionTest {
 
     @Test fun anotherAccountLoginResponseCannotAdoptClearOrReplaceAnyLocalValue() = runBlocking<Unit> {
         val server = peer { input, _ -> if (input.method == "POST") reply(login(id(9))) else reply(identity()) }
-        preferences.setServerUrl(server.origin.toString()); val old = data.data.first()
+        preferences.pinTestServer(server.origin, id(2)); val old = data.data.first()
         assertEquals("SYNC_RECOVERY_LOGIN_ACCOUNT_MISMATCH", failure { connection().reauthenticate("another", "synthetic-password") }.message)
         assertEquals(old, data.data.first()); assertEquals(1, server.requests.count { it.method == "POST" })
+    }
+
+    @Test fun missingFirstReleaseCapabilityBeforeRecoveryLoginSendsNoPassword() = runBlocking<Unit> {
+        val discoveries = AtomicInteger()
+        val server = peer { input, _ ->
+            check(input.path == MaterialHttpRoute.IDENTITY_PATH && input.method == "GET")
+            if (discoveries.incrementAndGet() == 1) reply(identity()) else reply(identity(capabilities = listOf("sync.read")))
+        }
+        preferences.pinTestServer(server.origin, id(2))
+        val before = data.data.first()
+        assertEquals("SYNC_RECOVERY_ENDPOINT_CHANGED", failure { connection().reauthenticate("member", "synthetic-password") }.message)
+        assertEquals(listOf(MaterialHttpRoute.IDENTITY_PATH, MaterialHttpRoute.IDENTITY_PATH), server.requests.map { it.path })
+        assertTrue(server.requests.all { it.body.isEmpty() && "authorization" !in it.headers })
+        assertEquals(before, data.data.first())
+    }
+
+    @Test fun missingFirstReleaseCapabilityAfterRecoveryLoginCannotPublishReturnedCredentials() = runBlocking<Unit> {
+        val answered = AtomicBoolean()
+        val server = peer { input, _ -> when (input.path) {
+            MaterialHttpRoute.IDENTITY_PATH -> if (answered.get()) reply(identity(capabilities = listOf("sync.read"))) else reply(identity())
+            "/api/v2/auth/login" -> {
+                check(input.method == "POST" && answered.compareAndSet(false, true))
+                reply(login())
+            }
+            else -> error("Unexpected recovery login path")
+        } }
+        preferences.pinTestServer(server.origin, id(2))
+        val before = data.data.first()
+        assertEquals("SYNC_RECOVERY_ENDPOINT_CHANGED", failure { connection().reauthenticate("member", "synthetic-password") }.message)
+        assertEquals(listOf(MaterialHttpRoute.IDENTITY_PATH, MaterialHttpRoute.IDENTITY_PATH, "/api/v2/auth/login",
+            MaterialHttpRoute.IDENTITY_PATH), server.requests.map { it.path })
+        assertEquals(before, data.data.first())
     }
 
     @Test fun changedEpochDuringLoginCannotPublishAnyCredentialOrReplicaValue() = runBlocking<Unit> {
         val replied = AtomicBoolean(false)
         val server = peer { input, _ -> if (input.method == "POST") { replied.set(true); reply(login()) }
             else reply(identity(if (replied.get()) id(6) else id(5))) }
-        preferences.setServerUrl(server.origin.toString()); val old = data.data.first()
+        preferences.pinTestServer(server.origin, id(2)); val old = data.data.first()
         assertEquals("SYNC_RECOVERY_ENDPOINT_CHANGED", failure { connection().reauthenticate("member", "synthetic-password") }.message)
         assertEquals(old, data.data.first())
     }
@@ -140,7 +175,7 @@ class ReplicaRecoveryConnectionTest {
         val server = peer { input, _ -> if (input.method == "POST") {
             entered.countDown(); check(release.await(5, TimeUnit.SECONDS)); reply(login())
         } else reply(identity()) }
-        preferences.setServerUrl(server.origin.toString())
+        preferences.pinTestServer(server.origin, id(2))
         val pending = async(Dispatchers.IO) { failure { connection().reauthenticate("member", "synthetic-password") } }
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS))
@@ -155,7 +190,7 @@ class ReplicaRecoveryConnectionTest {
         val server = peer { input, _ -> if (input.method == "POST") {
             entered.countDown(); check(release.await(5, TimeUnit.SECONDS)); reply(login()).copy(allowClientClose = true)
         } else reply(identity()) }
-        preferences.setServerUrl(server.origin.toString()); val old = data.data.first()
+        preferences.pinTestServer(server.origin, id(2)); val old = data.data.first()
         val pending = async(Dispatchers.IO) { connection().reauthenticate("member", "synthetic-password") }
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS)); pending.cancel(); release.countDown(); pending.cancelAndJoin()
@@ -166,26 +201,31 @@ class ReplicaRecoveryConnectionTest {
     @Test fun mismatchedInstanceOrUnsupportedProtocolNeverReceivesPassword() = runBlocking<Unit> {
         val wrong = peer { _, _ -> reply(identity(server = id(7))) }
         val oldProtocol = peer { _, _ -> reply(identity(protocol = 4)) }
-        preferences.setServerUrl(wrong.origin.toString()); val old = data.data.first()
+        preferences.pinTestServer(wrong.origin, id(2)); val old = data.data.first()
         assertTrue(failure { connection().reauthenticate("member", "synthetic-password") } is EndpointIdentityMismatchException)
         assertEquals(old, data.data.first()); assertTrue(wrong.requests.all { it.method == "GET" })
-        preferences.setServerUrl(oldProtocol.origin.toString())
+        preferences.pinTestServer(oldProtocol.origin, id(2))
         assertTrue(failure { connection().reauthenticate("member", "synthetic-password") } is EndpointIdentityMismatchException)
         assertTrue(oldProtocol.requests.all { it.method == "GET" })
     }
 
     @Test fun unchangedEpochAndCleartextRemoteCannotTurnLoginIntoAutomaticRecovery() = runBlocking<Unit> {
         val same = peer { _, _ -> reply(identity(epoch = id(3))) }
-        preferences.setServerUrl(same.origin.toString()); val old = data.data.first()
+        preferences.pinTestServer(same.origin, id(2)); val old = data.data.first()
         assertEquals("SYNC_RECOVERY_NOT_REQUIRED", failure { connection().reauthenticate("member", "synthetic-password") }.message)
         assertEquals(old, data.data.first()); assertTrue(same.requests.all { it.method == "GET" })
-        preferences.setServerUrl(null); preferences.setRemoteServerUrl(same.origin.toString()); val count = same.requests.size
-        assertTrue(failure { connection().reauthenticate("member", "synthetic-password") } is java.io.IOException)
+        val count = same.requests.size
+        // Simulate corruption of the already trusted setting at rest. The remote candidate must stay unreachable.
+        data.edit {
+            it.remove(stringPreferencesKey("server_url"))
+            it[stringPreferencesKey("remote_server_url")] = same.origin.newBuilder().scheme("http").build().toString()
+        }
+        assertTrue(failure { connection().reauthenticate("member", "synthetic-password") } is IllegalArgumentException)
         assertEquals(count, same.requests.size)
     }
 
     @Test fun invalidOrUnknownDurableAccountOrOrphanPointerStopsBeforeNetworkAndIconInitialization() = runBlocking<Unit> {
-        val server = ordinaryPeer(); preferences.setServerUrl(server.origin.toString())
+        val server = ordinaryPeer(); preferences.pinTestServer(server.origin, id(2))
         val initial = data.data.first()
         data.edit { it[stringPreferencesKey("sync_account_id")] = id(8) }
         val changed = data.data.first(); failure { connection().reauthenticate("member", "synthetic-password") }
@@ -205,7 +245,7 @@ class ReplicaRecoveryConnectionTest {
             reply("", 302).copy(headers = mapOf("Location" to destination.origin.toString())),
             reply("", 401))) {
             val server = peer { input, _ -> if (input.method == "POST") bad else reply(identity()) }
-            preferences.setServerUrl(server.origin.toString()); val old = data.data.first()
+            preferences.pinTestServer(server.origin, id(2)); val old = data.data.first()
             failure { connection().reauthenticate("member", "synthetic-password") }
             assertEquals(old, data.data.first()); assertEquals(1, server.requests.count { it.method == "POST" })
             assertFalse(server.requests.any { it.path.endsWith("refresh") }); assertTrue(destination.requests.isEmpty())
@@ -221,7 +261,7 @@ class ReplicaRecoveryConnectionTest {
             RoundSyncBootstrapResponse(emptyList(), 20, "2026-10-13T00:00:00Z", emptyList(), 1, emptyList(), emptyList()), null)
         val server = peer { input, _ -> if (input.path == MaterialHttpRoute.IDENTITY_PATH) reply(identity())
             else reply(json.encodeToString(response)) }
-        preferences.setServerUrl(server.origin.toString()); preferences.setActiveServerUrl(wrong.origin.toString())
+        preferences.pinTestServer(server.origin, id(2), remote = wrong.origin, active = wrong.origin)
         val original = tokens.localSyncAccess()!!; val before = data.data.first()
         lateinit var escaped: NextSyncHttp
         connection().use { connected ->
@@ -236,7 +276,7 @@ class ReplicaRecoveryConnectionTest {
     }
 
     @Test fun missingOldCredentialsCanReauthenticateButFailedCipherWriteRollsBackTheWholeActorUpdate() = runBlocking<Unit> {
-        val server = ordinaryPeer(); preferences.setServerUrl(server.origin.toString())
+        val server = ordinaryPeer(); preferences.pinTestServer(server.origin, id(2))
         val stage = tokens.replicaStageFixture().copy(newEpoch = id(5)); tokens.persistReplicaStage(null, stage)
         tokens.clearAuthenticationTokens(); val missing = data.data.first()
         connection().reauthenticate("member", "synthetic-password")
@@ -255,7 +295,7 @@ class ReplicaRecoveryConnectionTest {
     }
 
     @Test fun failedWifiFallsThroughToVerifiedBoundLanWithoutChangingOrdinaryTransport() = runBlocking<Unit> {
-        val server = ordinaryPeer(); preferences.setServerUrl("http://nas.dayforge.invalid:${server.origin.port}/")
+        val server = ordinaryPeer(); preferences.pinTestServer(server.origin.newBuilder().host("nas.dayforge.invalid").build(), id(2))
         val broken = mockk<android.net.Network>(); every { broken.socketFactory } throws java.io.IOException("Synthetic lost Wi-Fi")
         val dns = AtomicInteger(); val lan = mockk<android.net.Network>()
         every { lan.socketFactory } returns javax.net.SocketFactory.getDefault()
@@ -273,7 +313,7 @@ class ReplicaRecoveryConnectionTest {
     }
 
     @Test fun missingObservedExternalNetworkCannotFollowALaterDefaultOrClearOrdinarySelection() = runBlocking<Unit> {
-        val server = ordinaryPeer(); preferences.setServerUrl("http://nas.dayforge.invalid:${server.origin.port}/")
+        val server = ordinaryPeer(); preferences.pinTestServer(server.origin.newBuilder().host("nas.dayforge.invalid").build(), id(2))
         every { networks.state } returns MutableStateFlow(NetworkMonitor.Snapshot(monitoring = false))
         val normal = mockk<android.net.Network>(); selected.select(normal); val old = data.data.first()
         assertTrue(failure { connection().reauthenticate("member", "synthetic-password") } is java.io.IOException)

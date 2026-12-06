@@ -7,10 +7,8 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NetworkMonitor
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.api.dto.LoginRequest
 import com.dayforge.data.appearance.AccountIconContext
 import com.dayforge.data.appearance.AccountIconDatabase
 import com.dayforge.data.appearance.AccountIconPackPreview
@@ -87,7 +85,7 @@ class RealBackendSchedulerJointTest {
     @Inject lateinit var tokens: TokenManager
     @Inject lateinit var sessions: AccountSessionCoordinator
     @Inject lateinit var preferences: PreferencesManager
-    @Inject lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     @Inject lateinit var business: BusinessSyncRepository
     @Inject lateinit var network: NetworkMonitor
     @Inject internal lateinit var http: NextSyncHttp
@@ -134,19 +132,16 @@ class RealBackendSchedulerJointTest {
         assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
         sessions.exclusive { tokens.clearTokens() }
         epochs.clearAndAwaitReplacement()
-        preferences.setActiveServerUrl(null); preferences.setRemoteServerUrl(null)
         val port = requireNotNull(InstrumentationRegistry.getArguments().getString("dayforgeJointPort")).toInt()
         require(port in 1024..65535)
-        preferences.setServerUrl("http://127.0.0.1:$port/")
         val name = when {
             testName.methodName == "realOrdinaryMaterialWakeKeepsRunningOwnerAndOneSuccessor" -> "joint-scheduler-coalesced"
             testName.methodName.contains("Replacement") -> "joint-scheduler-replace"
             else -> "joint-scheduler"
         }
-        val reply = auth.login(LoginRequest(name, "TestPassword123!")) // Synthetic seed-only fixture.
-        sessions.exclusive { tokens.saveLoginSession(reply.accessToken, reply.refreshToken, name, reply.userId, false) }
+        jointLogin.login(name)
         // Only initial registration/bootstrap is foreground. All work under test uses real schedules.
-        business.sync()
+        jointLogin.confirm(business)
         assertNotNull(tokens.localIconAccess())
     }
 
@@ -181,7 +176,7 @@ class RealBackendSchedulerJointTest {
             if (::icons.isInitialized) { icons.awaitImages(); icons.close() }
             if (::themes.isInitialized) withTimeout(5_000) { themes.close() }
             if (::preferences.isInitialized) {
-                preferences.setServerUrl(null); preferences.setActiveServerUrl(null); preferences.setRemoteServerUrl(null)
+                jointLogin.restoreRoutes()
             }
             check(app.packageName == "com.dayforge.testbed"); ownersClosed = true
         } catch (failure: Throwable) { ownerFailure = failure; throw failure }

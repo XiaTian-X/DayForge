@@ -15,9 +15,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.MainActivity
 import com.dayforge.R
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.api.dto.LoginRequest
 import com.dayforge.data.appearance.*
 import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.MetricEntity
@@ -72,7 +70,7 @@ class RealBackendReplicaRecoveryJointTest {
     @Inject lateinit var tokens: TokenManager
     @Inject lateinit var sessions: AccountSessionCoordinator
     @Inject lateinit var preferences: PreferencesManager
-    @Inject lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     @Inject lateinit var business: BusinessSyncRepository
     @Inject lateinit var presentation: ReplicaPresentationController
     @Inject lateinit var dataStore: DataStore<Preferences>
@@ -135,7 +133,7 @@ class RealBackendReplicaRecoveryJointTest {
         fun endpoint(key: String): String {
             val port = requireNotNull(args.getString(key)).toInt()
             require(port in 1024..65535)
-            return "http://127.0.0.1:$port/"
+            return "https://127.0.0.1:$port/"
         }
         val sourceUrl = endpoint("dayforgeRecoverySourcePort")
         restoredUrl = endpoint("dayforgeRecoveryRestoredPort")
@@ -149,10 +147,8 @@ class RealBackendReplicaRecoveryJointTest {
         assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
         // Public fixture installation only. Registration and all authority come from real APIs.
         dataStore.edit { it[stringPreferencesKey("sync_installation_id")] = installation }
-        preferences.setActiveServerUrl(null); preferences.setRemoteServerUrl(null); preferences.setServerUrl(sourceUrl)
-        val reply = auth.login(LoginRequest("joint-recovery", "TestPassword123!"))
-        sessions.exclusive { tokens.saveLoginSession(reply.accessToken, reply.refreshToken, "joint-recovery", reply.userId, false) }
-        step("source authenticated bootstrap") { business.sync() }
+        jointLogin.login("joint-recovery", recovery = true)
+        step("source authenticated bootstrap") { jointLogin.confirm(business) }
     }
 
     @After fun cleanup() = runBlocking<Unit> {
@@ -255,7 +251,7 @@ class RealBackendReplicaRecoveryJointTest {
             }
         }
         val oldProjection = control { ReplicaProjection.capture(db).hash }
-        preferences.setServerUrl(restoredUrl); preferences.setActiveServerUrl(null)
+        jointLogin.selectRecoveryPeer(restoredUrl)
         step("ordinary sync refuses changed epoch") {
             val failure = runCatching { business.sync() }.exceptionOrNull()
             assertTrue("Expected explicit recovery requirement, got ${failure?.javaClass?.simpleName}", failure is NextReplicaRecoveryRequired)

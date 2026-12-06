@@ -7,13 +7,16 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.core.app.ApplicationProvider
-import com.dayforge.data.api.AuthApi
+import com.dayforge.data.api.TrustedServer
+import com.dayforge.data.api.VerifiedLogin
+import com.dayforge.data.api.MaterialHttpRoute
+import com.dayforge.data.api.ReplicaRecoveryEndpoint
+import com.dayforge.data.api.dto.ServerIdentityResponse
+import com.dayforge.data.api.dto.FIRST_RELEASE_CAPABILITY
 import com.dayforge.data.api.EndpointResolver
-import com.dayforge.data.api.HealthResponse
-import com.dayforge.data.api.dto.LoginRequest
-import com.dayforge.data.api.dto.RefreshRequest
 import com.dayforge.data.api.dto.TokenResponse
 import com.dayforge.data.local.PreferencesManager
+import com.dayforge.data.local.PendingDeviceRegistration
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.TokenCipher
 import com.dayforge.data.repository.HabitRepository
@@ -36,7 +39,6 @@ import kotlinx.coroutines.runBlocking
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -63,13 +65,13 @@ class LoginViewModelTest {
     private var rejectCredentialWrite = false
     private val dispatcher = UnconfinedTestDispatcher()
 
-    private val response = TokenResponse("access", "refresh", userId = "new-account", username = "member", isAdmin = true)
+    private val settings = TrustedServer.from("https://official.example/", null, "00000000-0000-4000-8000-000000000001")
+    private val epoch = "00000000-0000-4000-8000-000000000002"
+    private val newAccount = "00000000-0000-4000-8000-000000000003"
+    private val oldAccount = "00000000-0000-4000-8000-000000000004"
+    private val response = TokenResponse("access", "refresh", userId = newAccount, username = "member", isAdmin = true)
     private var loginResponse = response
-    private val authApi = object : AuthApi {
-        override suspend fun login(request: LoginRequest) = loginResponse
-        override suspend fun refreshToken(request: RefreshRequest) = response
-        override suspend fun health() = HealthResponse(healthStatus)
-    }
+    private var emptyReplica = true
 
     @Before
     fun setup() {
@@ -91,11 +93,22 @@ class LoginViewModelTest {
         repository = mockk(relaxed = true)
         syncManager = mockk(relaxed = true)
         endpointResolver = mockk(relaxed = true)
-        coEvery { endpointResolver.resolve() } returns null
-        coEvery { syncManager.hasLocalData() } returns false
+        coEvery { endpointResolver.loginAtVerifiedOrigin(any(), any(), any()) } coAnswers {
+            check(healthStatus == "ok")
+            val target = firstArg<TrustedServer>()
+            check(target == settings)
+            VerifiedLogin(target, ReplicaRecoveryEndpoint(MaterialHttpRoute(requireNotNull(target.local), null),
+                ServerIdentityResponse(target.serverId, epoch, 5, listOf(FIRST_RELEASE_CAPABILITY), "2026-12-06T00:00:00Z")), loginResponse)
+        }
+        coEvery { endpointResolver.publishLoginOrigin(any()) } coAnswers {
+            val login = firstArg<VerifiedLogin>()
+            preferences.bindTrustedServer(login.settings, login.endpoint.route.origin)
+        }
+        coEvery { syncManager.requireEmptyFirstReleaseReplicaWhileAccountLocked() } coAnswers { check(emptyReplica) { "old data" } }
+        coEvery { syncManager.confirmDeviceAndSync(any(), settings.serverId, epoch, any(), settings.local.toString()) } returns Result.success(Unit)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns true
         coEvery { syncManager.syncForAuthentication(any()) } returns Result.success(Unit)
         viewModel = LoginViewModel(
-            authApi,
             endpointResolver,
             tokenManager,
             syncManager,
@@ -104,6 +117,8 @@ class LoginViewModelTest {
             AccountSessionCoordinator(),
             context
         )
+        viewModel.onExpectedServerChange(settings.serverId)
+        viewModel.onServerHostPortChange("official.example")
     }
 
     @After
@@ -116,325 +131,269 @@ class LoginViewModelTest {
         Dispatchers.resetMain()
     }
 
-    @Test
-    fun login_persists_server_identity_and_authoritative_admin_role() = runTest(dispatcher.scheduler) {
+    private suspend fun login() {
+        viewModel.onExpectedServerChange(settings.serverId)
+        viewModel.onServerHostPortChange("official.example")
         viewModel.onUsernameChange("member")
         viewModel.onPasswordChange("password123")
         viewModel.onLoginClick()
         awaitNotLoading()
-
-        assertEquals(viewModel.errorMessage.value, "new-account", tokenManager.userId.first())
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        assertTrue(tokenManager.isAdmin.first())
-        assertTrue(viewModel.showSyncPrompt.value)
     }
 
-    @Test
-    fun switching_account_clears_old_cache_before_credentials_become_active() = runTest(dispatcher.scheduler) {
-        tokenManager.prepareSyncAccount("old-account")
-        seedLegacyHabitPreferences()
-        preferences.setExpandedParentUuids(setOf("old-parent"))
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-
-        coVerify(exactly = 1) { repository.clearAllData(context) }
-        assertEquals("new-account", tokenManager.userId.first())
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        assertNull(testStore.data.first()[booleanPreferencesKey("never_ask_metric_42")])
-        assertNull(testStore.data.first()[booleanPreferencesKey("habit_notification_42")])
-        assertNull(testStore.data.first()[stringPreferencesKey("pending_metric_habits")])
-        assertTrue(preferences.expandedParentUuids.first().isEmpty())
-    }
-
-    @Test
-    fun legacy_unowned_local_changes_require_a_decision_and_can_be_merged() = runTest(dispatcher.scheduler) {
-        coEvery { syncManager.hasLocalData() } returns true
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-
-        viewModel.onLoginClick()
-        awaitNotLoading()
-
-        assertNull(tokenManager.accessToken.first())
-        assertEquals(viewModel.errorMessage.value, true, viewModel.localDataPrompt.value?.canMerge)
-        coVerify(exactly = 0) { repository.clearAllData(any()) }
-
-        viewModel.onMergeLocalData()
-        awaitNotLoading()
-
-        assertEquals("new-account", tokenManager.userId.first())
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        assertNull(viewModel.localDataPrompt.value)
-        assertTrue(viewModel.showSyncPrompt.value)
-        coVerify(exactly = 0) { repository.clearAllData(any()) }
-    }
-
-    @Test
-    fun changes_owned_by_another_account_cannot_be_merged_and_need_explicit_discard() = runTest(dispatcher.scheduler) {
-        tokenManager.prepareSyncAccount("old-account")
-        coEvery { syncManager.hasLocalData() } returns true
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-
-        viewModel.onLoginClick()
-        awaitNotLoading()
-
-        assertNull(tokenManager.accessToken.first())
-        assertEquals(viewModel.errorMessage.value, false, viewModel.localDataPrompt.value?.canMerge)
-        coVerify(exactly = 0) { repository.clearAllData(any()) }
-
-        viewModel.onMergeLocalData()
-        advanceUntilIdle()
-        assertNull(tokenManager.accessToken.first())
-
-        viewModel.onDiscardLocalData()
-        awaitNotLoading()
-
-        coVerify(exactly = 1) { repository.clearAllData(context) }
-        assertEquals("new-account", tokenManager.userId.first())
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        assertTrue(viewModel.showSyncPrompt.value)
-    }
-
-    @Test
-    fun skipping_first_sync_keeps_offline_data_owned_and_blocks_cross_account_merge() = runTest(dispatcher.scheduler) {
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        val event = async(start = CoroutineStart.UNDISPATCHED) { viewModel.loginEvent.first() }
-        viewModel.onSyncSkip()
-        assertEquals(LoginViewModel.LoginEvent.Success, event.await())
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        assertNull(tokenManager.syncDeviceId.first())
-        assertNull(tokenManager.syncEpoch.first())
-        assertFalse(tokenManager.isSyncBootstrapped.first())
-        coVerify(exactly = 0) { syncManager.sync(any()) }
-        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
-
-        // Model offline edits followed by expired credentials, before any registration/pull.
-        coEvery { syncManager.hasLocalData() } returns true
-        tokenManager.clearAuthenticationTokens()
-        loginResponse = response.copy(userId = "another-account", username = "another")
-        viewModel.onUsernameChange("another")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        assertEquals(false, viewModel.localDataPrompt.value?.canMerge)
-        viewModel.onMergeLocalData()
-        advanceUntilIdle()
-        assertNull(tokenManager.userId.first())
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        // Only the initial empty/unowned cache was cleared, not the subsequent offline data.
-        coVerify(exactly = 1) { repository.clearAllData(context) }
-    }
-
-    @Test
-    fun same_account_relogin_preserves_replica_progress_and_permissions() = runTest(dispatcher.scheduler) {
-        tokenManager.prepareSyncAccount("new-account")
-        tokenManager.saveServerIdentity("server", "epoch")
-        tokenManager.saveDeviceRegistration("device", setOf("facts.write"), false, 7)
+    private suspend fun registered(user: String) {
+        preferences.bindTrustedServer(settings, requireNotNull(settings.local))
+        tokenManager.prepareSyncAccount(user)
+        tokenManager.saveServerIdentity(settings.serverId, epoch)
+        tokenManager.saveDeviceRegistration("00000000-0000-4000-8000-000000000005", setOf("sync.read","facts.write"), false, 7)
         tokenManager.saveSyncCursor(42)
-        tokenManager.saveTokens("old-access", "old-refresh", "member", "new-account", false)
-        val oldSession = tokenManager.authenticationSnapshot()!!.session
-        coEvery { syncManager.hasLocalData() } returns true
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        assertEquals("server", tokenManager.serverInstanceId.first())
-        assertEquals("epoch", tokenManager.syncEpoch.first())
-        assertEquals("device", tokenManager.syncDeviceId.first())
-        assertEquals(42L, tokenManager.syncCursor.first())
-        assertTrue(tokenManager.isSyncBootstrapped.first())
-        assertFalse(tokenManager.canEditStructure.first())
-        assertEquals(setOf("facts.write"), tokenManager.deviceCapabilities.first())
-        assertNotEquals(oldSession, tokenManager.authenticationSnapshot()!!.session)
-        assertNull(viewModel.localDataPrompt.value)
-        assertTrue(viewModel.showSyncPrompt.value)
-        coVerify(exactly = 0) { repository.clearAllData(any()) }
+        tokenManager.saveTokens("old-access", "old-refresh", "member", user, false)
     }
 
     @Test
-    fun failed_legacy_adoption_does_not_partially_bind_owner_and_can_be_retried() = runTest(dispatcher.scheduler) {
-        coEvery { syncManager.hasLocalData() } returns true
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        rejectCredentialWrite = true
-        viewModel.onMergeLocalData()
-        awaitNotLoading()
-
+    fun credentialsAndRegistrationRequireTheOriginalExplicitChoice() = runTest(dispatcher.scheduler) {
+        login()
+        assertEquals(settings.local.toString(), viewModel.registrationOrigin.first())
         assertNull(tokenManager.authenticationSnapshot())
+        assertNull(preferences.trustedServer.first())
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+        viewModel.onSyncSkip()
+        assertNull(viewModel.registrationOrigin.first())
         assertNull(tokenManager.syncAccountId.first())
-        assertEquals(true, viewModel.localDataPrompt.value?.canMerge)
-        assertEquals("credential storage unavailable", viewModel.errorMessage.value)
-        assertFalse(viewModel.showSyncPrompt.value)
-
-        rejectCredentialWrite = false
-        viewModel.onMergeLocalData()
-        awaitNotLoading()
-        assertEquals("new-account", tokenManager.syncAccountId.first())
-        assertEquals("new-account", tokenManager.userId.first())
-        assertNull(viewModel.localDataPrompt.value)
-        assertTrue(viewModel.showSyncPrompt.value)
-        coVerify(exactly = 0) { repository.clearAllData(any()) }
-    }
-
-    @Test
-    fun cancelling_account_switch_preserves_the_active_account_and_local_changes() = runTest(dispatcher.scheduler) {
-        tokenManager.saveTokens("old-access", "old-refresh", "old-member", "old-account", false)
-        tokenManager.prepareSyncAccount("old-account")
-        coEvery { syncManager.hasLocalData() } returns true
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        viewModel.onCancelLocalDataDecision()
-
-        assertEquals("old-account", tokenManager.userId.first())
-        assertEquals("old-access", tokenManager.accessToken.first())
-        assertEquals("old-account", tokenManager.syncAccountId.first())
-        assertNull(viewModel.localDataPrompt.value)
-        assertFalse(viewModel.showSyncPrompt.value)
-        coVerify(exactly = 0) { repository.clearAllData(any()) }
-    }
-
-    @Test
-    fun failed_initial_sync_stays_on_login_and_retry_succeeds() = runTest(dispatcher.scheduler) {
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        val original = requireNotNull(tokenManager.authenticationSnapshot()).session
-        coEvery { syncManager.syncForAuthentication(original) } returns Result.failure(IllegalStateException("offline"))
-        val event = async(start = CoroutineStart.UNDISPATCHED) { viewModel.loginEvent.first() }
-
-        viewModel.onSyncConfirm()
-        awaitNotLoading()
-
-        assertFalse(event.isCompleted)
-        assertTrue(viewModel.showSyncPrompt.value)
-        assertNotNull(viewModel.syncErrorMessage.value)
-
-        coEvery { syncManager.syncForAuthentication(original) } returns Result.success(Unit)
-        viewModel.onSyncConfirm()
-        awaitNotLoading()
-
-        assertEquals(LoginViewModel.LoginEvent.Success, event.await())
-        assertFalse(viewModel.showSyncPrompt.value)
-        assertNull(viewModel.syncErrorMessage.value)
-        coVerify(exactly = 2) { syncManager.syncForAuthentication(original) }
-    }
-
-    @Test
-    fun savedLoginDeliversTheExplicitChoiceOnceAcrossCollectors() = runTest(dispatcher.scheduler) {
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        assertTrue(viewModel.canResumeLoginTransition())
         assertFalse(viewModel.canDeliverLoginSuccess())
 
-        // The original login screen is gone while the accepted transition owns its result.
+        login()
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertEquals(newAccount, tokenManager.userId.first())
+        assertEquals(newAccount, tokenManager.syncAccountId.first())
+        assertTrue(tokenManager.isAdmin.first())
+        assertEquals(settings, preferences.trustedServer.first())
+        val session = requireNotNull(tokenManager.authenticationSnapshot()).session
+        coVerify(exactly = 1) { syncManager.confirmDeviceAndSync(session, settings.serverId, epoch, any(), settings.local.toString()) }
+        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
+        assertTrue(viewModel.canDeliverLoginSuccess())
+    }
+
+    @Test
+    fun unownedDevelopmentRowsStayIsolatedWithoutAnAdoptionOrDiscardAction() = runTest(dispatcher.scheduler) {
+        emptyReplica = false
+        seedLegacyHabitPreferences()
+        login()
+        assertNull(tokenManager.authenticationSnapshot())
+        assertNull(preferences.trustedServer.first())
+        assertNull(viewModel.localDataPrompt.value)
+        assertNull(viewModel.registrationOrigin.first())
+        viewModel.onDiscardLocalData()
+        viewModel.onSyncConfirm()
+        assertTrue(testStore.data.first()[booleanPreferencesKey("never_ask_metric_42")] == true)
+        coVerify(exactly = 0) { repository.clearAllData(any()) }
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun previousDevelopmentIdentityCannotBeClaimedByMatchingUsernameOrPassword() = runTest(dispatcher.scheduler) {
+        tokenManager.prepareSyncAccount(newAccount)
+        login()
+        assertNull(tokenManager.authenticationSnapshot())
+        assertNull(preferences.trustedServer.first())
+        assertNull(viewModel.registrationOrigin.first())
+        assertEquals(newAccount,tokenManager.syncAccountId.first())
+        coVerify(exactly = 0) { repository.clearAllData(any()) }
+    }
+
+    @Test
+    fun switchingVerifiedAccountsRequiresSeparateCleanupAndRegistrationConsent() = runTest(dispatcher.scheduler) {
+        registered(oldAccount)
+        seedLegacyHabitPreferences()
+        login()
+        assertEquals("member", viewModel.localDataPrompt.value?.accountName)
+        assertEquals(oldAccount, tokenManager.userId.first())
+        viewModel.onCancelLocalDataDecision()
+        assertNull(viewModel.localDataPrompt.value)
+        login()
+        viewModel.onDiscardLocalData()
+        assertEquals(settings.local.toString(), viewModel.registrationOrigin.first())
+        viewModel.onSyncSkip()
+        coVerify(exactly = 0) { repository.clearAllData(any()) }
+        assertEquals("old-access", tokenManager.accessToken.first())
+
+        login()
+        viewModel.onDiscardLocalData()
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        coVerify(exactly = 1) { repository.clearAllData(context) }
+        assertNull(testStore.data.first()[booleanPreferencesKey("never_ask_metric_42")])
+        assertEquals(newAccount, tokenManager.syncAccountId.first())
+    }
+
+    @Test
+    fun sameAccountReloginPreservesReplicaProgressAndCanDeferSync() = runTest(dispatcher.scheduler) {
+        registered(newAccount)
+        val previous = tokenManager.authenticationSnapshot()!!.session
+        login()
+        assertNull(viewModel.registrationOrigin.first())
+        assertTrue(viewModel.showSyncPrompt.value)
         viewModel.onSyncSkip()
         awaitNotLoading()
-        assertEquals(LoginViewModel.LoginEvent.Success, viewModel.loginEvent.first())
         assertTrue(viewModel.canDeliverLoginSuccess())
+        assertEquals(epoch, tokenManager.syncEpoch.first())
+        assertEquals(42L, tokenManager.syncCursor.first())
+        assertEquals(setOf("sync.read","facts.write"), tokenManager.deviceCapabilities.first())
+        assertNotEquals(previous, tokenManager.authenticationSnapshot()?.session)
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { repository.clearAllData(any()) }
+    }
+
+    @Test
+    fun registeredDeviceCannotSkipUncommittedBootstrapAndRetryDoesNotRegisterAgain() = runTest(dispatcher.scheduler) {
+        registered(newAccount)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns false
+        login()
+        viewModel.onSyncSkip()
+        awaitNotLoading()
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        assertTrue(viewModel.showSyncPrompt.value)
+        assertNotNull(viewModel.syncErrorMessage.value)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns true
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertTrue(viewModel.canDeliverLoginSuccess())
+        coVerify(exactly = 1) { syncManager.syncForAuthentication(any()) }
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun reopenAfterRegistrationCanResumeBootstrapWithoutSendingAnotherPassword() = runTest(dispatcher.scheduler) {
+        registered(newAccount)
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns false
+        viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+        viewModel = LoginViewModel(endpointResolver, tokenManager, syncManager, repository, preferences,
+            AccountSessionCoordinator(), context)
+        viewModel.showSyncPrompt.first { it }
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        assertNull(viewModel.registrationOrigin.first())
+        coEvery { syncManager.firstReleaseReplicaReady(any()) } returns true
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertTrue(viewModel.canDeliverLoginSuccess())
+        coVerify(exactly = 0) { endpointResolver.loginAtVerifiedOrigin(any(), any(), any()) }
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { syncManager.syncForAuthentication(any()) }
+    }
+
+    @Test
+    fun unresolvedRegistrationAfterReopenRequiresAnotherChoiceForTheSameInstallationAndOrigin() = runTest(dispatcher.scheduler) {
+        viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+        preferences.bindTrustedServer(settings, requireNotNull(settings.local))
+        tokenManager.saveLoginSession("access", "refresh", "member", newAccount, false)
+        val install = tokenManager.getOrCreateInstallationId()
+        val original = PendingDeviceRegistration(newAccount, install, settings.serverId, epoch, settings.local.toString())
+        tokenManager.recordPendingRegistration(requireNotNull(tokenManager.localCoreWriteAccess()), original)
+        fun reopen() = LoginViewModel(endpointResolver, tokenManager, syncManager, repository, preferences, AccountSessionCoordinator(), context)
+        viewModel = reopen()
+        assertEquals(original.origin, viewModel.registrationOrigin.first { it != null })
+        coVerify(exactly = 0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
+        viewModel.onSyncSkip()
+        assertNull(viewModel.registrationOrigin.first())
+        assertEquals(original, tokenManager.pendingRegistration(newAccount))
+        viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+        viewModel = reopen()
+        viewModel.registrationOrigin.first { it != null }
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        val session = requireNotNull(tokenManager.authenticationSnapshot()).session
+        coVerify(exactly = 1) { syncManager.confirmDeviceAndSync(session, original.serverInstanceId, original.syncEpoch, install, original.origin) }
+        coVerify(exactly = 0) { endpointResolver.loginAtVerifiedOrigin(any(), any(), any()) }
+    }
+
+    @Test
+    fun lostRegistrationResponseRetriesOnlyOnExplicitConfirmationWithSameInstallation() = runTest(dispatcher.scheduler) {
+        val installs = mutableListOf<String>()
+        coEvery { syncManager.confirmDeviceAndSync(any(), settings.serverId, epoch, capture(installs), settings.local.toString()) } answers {
+            if (installs.size == 1) Result.failure(IllegalStateException("offline")) else Result.success(Unit)
+        }
+        login()
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        assertNotNull(viewModel.syncErrorMessage.value)
+        assertNotNull(viewModel.registrationOrigin.first())
+        viewModel.onSyncConfirm()
+        awaitNotLoading()
+        assertEquals(2, installs.size)
+        assertEquals(installs.first(), installs.last())
+        assertEquals(installs.last(),tokenManager.registeredInstallationId())
+        assertTrue(viewModel.canDeliverLoginSuccess())
+        assertEquals(LoginViewModel.LoginEvent.Success, viewModel.loginEvent.first())
         viewModel.acknowledgeLoginSuccess()
-        assertFalse(viewModel.retainsLoginTransition)
         assertFalse(viewModel.canDeliverLoginSuccess())
         val later = async(start = CoroutineStart.UNDISPATCHED) { viewModel.loginEvent.first() }
         try { assertFalse(later.isCompleted) } finally { later.cancelAndJoin() }
     }
 
     @Test
-    fun oldInitialSyncChoiceCannotUseANewLoginOfTheSameUser() = runTest(dispatcher.scheduler) {
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        val first = requireNotNull(tokenManager.authenticationSnapshot()).session
-        tokenManager.saveLoginSession("replacement", "refresh", "member", first.userId, false)
+    fun staleRegistrationPromptCannotActivateAfterAnotherLogin() = runTest(dispatcher.scheduler) {
+        login()
+        tokenManager.saveLoginSession("replacement", "refresh", "member", newAccount, false)
         val replacement = requireNotNull(tokenManager.authenticationSnapshot()).session
-        assertNotEquals(first, replacement)
-        assertFalse(viewModel.canResumeLoginTransition())
         viewModel.onSyncConfirm()
         awaitNotLoading()
-        coVerify(exactly = 0) { syncManager.syncForAuthentication(any()) }
         assertFalse(viewModel.canDeliverLoginSuccess())
         assertEquals(replacement, tokenManager.authenticationSnapshot()?.session)
+        coVerify(exactly=0) { syncManager.confirmDeviceAndSync(any(), any(), any(), any(), any()) }
     }
 
     @Test
-    fun acceptedInitialSyncCanFinishAcrossItsOwnDisplayInvalidation() = runTest(dispatcher.scheduler) {
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        val saved = requireNotNull(tokenManager.authenticationSnapshot()).session
-        coEvery { syncManager.syncForAuthentication(saved) } coAnswers {
+    fun confirmedRegistrationSurvivesItsOwnDisplayInvalidation() = runTest(dispatcher.scheduler) {
+        login()
+        coEvery { syncManager.confirmDeviceAndSync(any(), settings.serverId, epoch, any(), settings.local.toString()) } coAnswers {
             tokenManager.withLocalReplicaDisplayTransition {
                 assertTrue(viewModel.isActivationBusy)
-                assertTrue(viewModel.canResumeLoginTransition())
                 assertFalse(viewModel.canDeliverLoginSuccess())
-                assertEquals("", viewModel.username.value)
-                assertEquals("", viewModel.password.value)
+                assertEquals("",viewModel.password.value)
             }
             Result.success(Unit)
         }
         viewModel.onSyncConfirm()
         awaitNotLoading()
-        assertFalse(viewModel.isActivationBusy)
         assertTrue(viewModel.canDeliverLoginSuccess())
     }
 
     @Test
-    fun unhealthy_server_never_stores_credentials() = runTest(dispatcher.scheduler) {
+    fun unhealthyDestinationAndCipherFailureLeaveNoUsableCredentials() = runTest(dispatcher.scheduler) {
         healthStatus = "starting"
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
+        login()
+        assertNull(tokenManager.authenticationSnapshot())
+        assertNull(viewModel.registrationOrigin.first())
+        healthStatus = "ok"
+        login()
+        rejectCredentialWrite = true
+        viewModel.onSyncConfirm()
         awaitNotLoading()
-
-        assertNull(tokenManager.accessToken.first())
-        assertNotNull(viewModel.errorMessage.value)
+        assertNull(tokenManager.authenticationSnapshot())
+        assertNull(tokenManager.syncAccountId.first())
+        assertFalse(viewModel.canDeliverLoginSuccess())
+        coVerify(exactly=0) { syncManager.confirmDeviceAndSync(any(),any(),any(),any(),any()) }
     }
 
     @Test
-    fun failedCacheClearNeverActivatesNewCredentialsAndRetryCanComplete() = runTest(dispatcher.scheduler) {
-        tokenManager.saveTokens("old-access", "old-refresh", "old-member", "old-account", false)
-        tokenManager.prepareSyncAccount("old-account")
+    fun failedFormalAccountCleanupCannotActivateNewAuthority() = runTest(dispatcher.scheduler) {
+        registered(oldAccount)
         seedLegacyHabitPreferences()
-        var tokenAtCacheClear: String? = "not-called"
+        var tokenAtClear: String? = "not-called"
         coEvery { repository.clearAllData(context) } coAnswers {
-            tokenAtCacheClear = tokenManager.accessToken.first()
+            tokenAtClear = tokenManager.accessToken.first()
             throw IllegalStateException("cache unavailable")
         }
-        viewModel.onUsernameChange("member")
-        viewModel.onPasswordChange("password123")
-        viewModel.onLoginClick()
+        login()
+        viewModel.onDiscardLocalData()
+        viewModel.onSyncConfirm()
         awaitNotLoading()
-        assertNull("The old session must be invalidated before cache removal", tokenAtCacheClear)
-        assertNull(tokenManager.accessToken.first())
-        assertNull(tokenManager.userId.first())
-        assertEquals("old-account", tokenManager.syncAccountId.first())
-        assertEquals(true, testStore.data.first()[booleanPreferencesKey("never_ask_metric_42")])
-        assertEquals("cache unavailable", viewModel.errorMessage.value)
-        assertFalse(viewModel.showSyncPrompt.value)
-        coEvery { repository.clearAllData(context) } returns Unit
-        viewModel.onLoginClick()
-        awaitNotLoading()
-        assertEquals("new-account", tokenManager.userId.first())
-        assertNull(testStore.data.first()[booleanPreferencesKey("never_ask_metric_42")])
-        assertTrue(viewModel.showSyncPrompt.value)
-        coVerify(exactly = 2) { repository.clearAllData(context) }
+        assertNull(tokenAtClear)
+        assertNull(tokenManager.authenticationSnapshot())
+        assertEquals(oldAccount, tokenManager.syncAccountId.first())
+        assertTrue(testStore.data.first()[booleanPreferencesKey("never_ask_metric_42")] == true)
+        coVerify(exactly=0) { syncManager.confirmDeviceAndSync(any(),any(),any(),any(),any()) }
     }
 
     /** The cleanup contract also removes inert, untrusted pre-UUID test preferences. */

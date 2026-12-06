@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
+from tools.android_joint_backend import JOINT_ARGUMENT_NAMES
 from tools.run_android_tests import (
     COMPONENT,
     COVERAGE_INPUT,
@@ -294,17 +295,11 @@ def discover_ordinary(gate, partitions, apk_sha256):
 
 
 def _joint_arguments(arguments):
-    allowed = {
-        "dayforgeJointPort",
-        "dayforgeRecoverySourcePort",
-        "dayforgeRecoveryRestoredPort",
-        "dayforgeRecoveryInstallationId",
-    }
     seen = set()
     for argument in arguments:
         key, sep, value = argument.removeprefix(PREFIX).partition("=")
         _require(
-            argument.startswith(PREFIX) and sep and key in allowed and key not in seen,
+            argument.startswith(PREFIX) and sep and key in JOINT_ARGUMENT_NAMES and key not in seen,
             "Unexpected joint runner argument",
         )
         seen.add(key)
@@ -316,7 +311,7 @@ def _joint_arguments(arguments):
         else:
             _require(
                 re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value),
-                "Invalid recovery installation ID",
+                "Invalid public joint identity",
             )
     return list(arguments)
 

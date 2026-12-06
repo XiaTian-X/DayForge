@@ -6,12 +6,26 @@ import json
 import os
 import secrets
 import signal
+import ssl
 import subprocess
 import time
 from urllib.request import urlopen
 from uuid import UUID
 
 
+JOINT_ARGUMENT_NAMES = frozenset(
+    {
+        "dayforgeJointPort",
+        "dayforgeJointInstance",
+        "dayforgeJointEpoch",
+        "dayforgeRecoverySourcePort",
+        "dayforgeRecoveryRestoredPort",
+        "dayforgeRecoveryInstallationId",
+        "dayforgeRecoveryInstance",
+        "dayforgeRecoverySourceEpoch",
+        "dayforgeRecoveryRestoredEpoch",
+    }
+)
 JOINT_CLASS = "com.dayforge.data.repository.RealBackendJointTest"
 JOINT_MATERIAL_CLASS = "com.dayforge.data.repository.RealBackendMaterialJointTest"
 JOINT_SCHEDULER_CLASS = "com.dayforge.data.repository.RealBackendSchedulerJointTest"
@@ -60,7 +74,8 @@ def fixture_environment(repo):
 @contextlib.contextmanager
 def _ordinary_backend_for_cases(gate, expected):
     if not any(
-        name in {
+        name
+        in {
             JOINT_CLASS,
             JOINT_MATERIAL_CLASS,
             JOINT_SCHEDULER_CLASS,
@@ -70,6 +85,8 @@ def _ordinary_backend_for_cases(gate, expected):
     ):
         yield []
         return
+    tls_directory = gate.repo / "android/app/build/first-release-test-tls/host"
+    context = ssl.create_default_context(cafile=tls_directory / "ca.pem")
     directory = gate.run / "joint-backend"
     log = gate.run / "joint-backend-process.log"
     from backend.tests.owned_android_host import start_owned_host
@@ -78,7 +95,14 @@ def _ordinary_backend_for_cases(gate, expected):
         deadline = time.monotonic() + 45
         process = start_owned_host(
             gate.repo / "backend",
-            ["-m", "tests.android_joint_server", "--directory", str(directory)],
+            [
+                "-m",
+                "tests.android_joint_server",
+                "--tls-directory",
+                str(tls_directory),
+                "--directory",
+                str(directory),
+            ],
             cwd=gate.run,
             env=fixture_environment(gate.repo),
             log=output,
@@ -90,6 +114,7 @@ def _ordinary_backend_for_cases(gate, expected):
         try:
             if getattr(gate, "capture_companion_owners", False):
                 from tools.companion_full_recovery import record_owner
+
                 record_owner(log, process)
             while not (directory / "ready.json").exists():
                 if process.poll() is not None:
@@ -100,16 +125,32 @@ def _ordinary_backend_for_cases(gate, expected):
                     raise ValueError(f"Joint backend readiness timeout; see {log}")
                 time.sleep(0.05)
             ready = json.loads((directory / "ready.json").read_text())
+            for field in ("server_instance_id", "sync_epoch"):
+                if (
+                    not isinstance(ready[field], str)
+                    or str(UUID(ready[field])) != ready[field]
+                ):
+                    raise ValueError(
+                        "Joint backend requires canonical replica identity"
+                    )
             url = ready["url"]
-            prefix = "http://127.0.0.1:"
+            prefix = "https://127.0.0.1:"
             if not isinstance(url, str) or not url.startswith(prefix):
                 raise ValueError("Joint backend must be the owned loopback endpoint")
             port = int(url.removeprefix(prefix))
             if not 1024 <= port <= 65535 or url != prefix + str(port):
                 raise ValueError("Invalid joint backend port")
-            with urlopen(url + "/api/v2/system/identity", timeout=5) as response:
+            with urlopen(
+                url + "/api/v2/system/identity", timeout=5, context=context
+            ) as response:
                 identity = json.load(response)
-                if response.status != 200 or identity["protocol_version"] != 5:
+                if (
+                    response.status != 200
+                    or identity["protocol_version"] != 5
+                    or "dayforge_first_release_v1" not in identity["capabilities"]
+                    or identity["server_instance_id"] != ready["server_instance_id"]
+                    or identity["sync_epoch"] != ready["sync_epoch"]
+                ):
                     raise ValueError("Joint backend identity is not actual v5")
             # Never replace another reverse mapping or remove-all on the phone.
             gate.adb_command(
@@ -121,7 +162,11 @@ def _ordinary_backend_for_cases(gate, expected):
                 flush=True,
             )
             yield [
-                f"-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort={port}"
+                f"-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort={port}",
+                "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointInstance="
+                + ready["server_instance_id"],
+                "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointEpoch="
+                + ready["sync_epoch"],
             ]
             completed = True
         finally:
@@ -149,13 +194,15 @@ def _ordinary_backend_for_cases(gate, expected):
                 proof["valid"] is not True
                 or proof["active_timer_count"] != 0
                 or proof["protocol_version"] != 5
+                or proof["server_instance_id"] != ready["server_instance_id"]
+                or proof["sync_epoch"] != ready["sync_epoch"]
             ):
                 raise ValueError("Joint backend terminal database proof is missing")
             gate.evidence["joint_backend"] = proof
 
 
 def _loopback_port(url):
-    prefix = "http://127.0.0.1:"
+    prefix = "https://127.0.0.1:"
     if not isinstance(url, str) or not url.startswith(prefix):
         raise ValueError("Recovery peer must be the owned loopback endpoint")
     port = int(url.removeprefix(prefix))
@@ -188,6 +235,8 @@ def _recovery_backend_for_cases(gate, expected):
     if not any(name == JOINT_RECOVERY_CLASS for name, _ in expected):
         yield []
         return
+    tls_directory = gate.repo / "android/app/build/first-release-test-tls/host"
+    context = ssl.create_default_context(cafile=tls_directory / "ca.pem")
     directory = gate.run / "recovery-backend"
     log = gate.run / "recovery-backend-process.log"
     from backend.tests.owned_android_host import start_owned_host
@@ -196,7 +245,14 @@ def _recovery_backend_for_cases(gate, expected):
         deadline = time.monotonic() + 90
         process = start_owned_host(
             gate.repo / "backend",
-            ["-m", "tests.android_replica_recovery_server", "--directory", str(directory)],
+            [
+                "-m",
+                "tests.android_replica_recovery_server",
+                "--tls-directory",
+                str(tls_directory),
+                "--directory",
+                str(directory),
+            ],
             cwd=gate.run,
             env=fixture_environment(gate.repo),
             log=output,
@@ -207,6 +263,7 @@ def _recovery_backend_for_cases(gate, expected):
         try:
             if getattr(gate, "capture_companion_owners", False):
                 from tools.companion_full_recovery import record_owner
+
                 record_owner(log, process)
             while not (directory / "ready.json").exists():
                 if process.poll() is not None:
@@ -225,12 +282,15 @@ def _recovery_backend_for_cases(gate, expected):
                 raise ValueError("Recovery peers require distinct owned ports")
             for name, port in zip(("source", "restored"), ports):
                 with urlopen(
-                    ready[name + "_url"] + "/api/v2/system/identity", timeout=5
+                    ready[name + "_url"] + "/api/v2/system/identity",
+                    timeout=5,
+                    context=context,
                 ) as response:
                     identity = json.load(response)
                     if (
                         response.status != 200
                         or identity["protocol_version"] != 5
+                        or "dayforge_first_release_v1" not in identity["capabilities"]
                         or identity["server_instance_id"] != ready["server_instance_id"]
                         or identity["sync_epoch"] != ready[name + "_epoch"]
                     ):
@@ -252,6 +312,12 @@ def _recovery_backend_for_cases(gate, expected):
                 f"-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryRestoredPort={ports[1]}",
                 "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryInstallationId="
                 + ready["installation_id"],
+                "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryInstance="
+                + ready["server_instance_id"],
+                "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoverySourceEpoch="
+                + ready["source_epoch"],
+                "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryRestoredEpoch="
+                + ready["restored_epoch"],
             ]
             completed = True
         finally:

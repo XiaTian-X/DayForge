@@ -6,21 +6,11 @@ import java.io.IOException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Response
 import javax.inject.Inject
 
-/**
- * OkHttp interceptor that dynamically changes the base URL for API requests.
- * Reads custom server URL from PreferencesManager and rewrites request URLs accordingly.
- *
- * The interceptor replaces only scheme/host/port and preserves the request's API path.
- * This is required while authenticated endpoints use both /api/v1 and /api/v2.
- *
- * Reads DataStore synchronously at the request boundary so a just-saved NAS
- * address is always used by the very next login or sync request.
- */
+/** Route ordinary services to the same verified HTTPS origin used to establish the session. */
 class BaseUrlInterceptor @Inject constructor(
     private val preferencesManager: PreferencesManager
 ) : Interceptor {
@@ -28,30 +18,23 @@ class BaseUrlInterceptor @Inject constructor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
 
-        // Only the explicit recovery connection owns a fixed origin independent of frozen
-        // preferences. Ordinary calls retain their existing abort-on-config-change checks.
-        request.tag(MaterialHttpRoute::class.java)?.takeIf { it.preserveReplicaOrigin }?.let { route ->
-            if (!route.matches(request.url)) throw IOException("MATERIAL_ROUTE_CHANGED")
-            return chain.proceed(request)
+        if (request.url.pathSegments.take(2) == listOf("api", "v1")) throw IOException("API_ROUTE_RETIRED")
+        val access = request.tag(com.dayforge.data.local.LocalSyncAccess::class.java)
+        val route = request.tag(MaterialHttpRoute::class.java)
+        val customBaseUrl = try {
+            runBlocking {
+                if (route?.preserveReplicaOrigin == true) {
+                    val approved = preferencesManager.trustedServer.first()
+                    if (approved?.contains(route.origin) != true || !route.matches(request.url)) throw IOException("MATERIAL_ROUTE_CHANGED")
+                    route.origin
+                } else preferencesManager.trustedActiveOrigin(access?.session?.serverInstanceId)
+            }
+        } catch (error: IllegalArgumentException) {
+            throw IOException("FORMAL_SERVER_CONFIGURATION_REQUIRED", error)
+        } catch (error: IllegalStateException) {
+            throw IOException("FORMAL_SERVER_CONFIGURATION_CHANGED", error)
         }
-
-        val customServerUrl = runBlocking {
-            preferencesManager.activeServerUrl.first()
-                ?: preferencesManager.serverUrl.first()
-        }
-
-        // If no custom URL is set, proceed with the original request
-        if (customServerUrl.isNullOrBlank()) {
-            return chain.proceed(request)
-        }
-
-        // Parse the custom server URL
-        val customBaseUrl = customServerUrl.toHttpUrlOrNull()
-        if (customBaseUrl == null) {
-            throw IOException("Invalid configured DayForge server URL")
-        }
-
-        // Rebuild the request URL with the custom base URL
+        if (route != null && !route.matches(customBaseUrl)) throw IOException("MATERIAL_ROUTE_CHANGED")
         val newUrl = rebuildUrl(request.url, customBaseUrl)
 
         val newRequest = request.newBuilder()
@@ -61,15 +44,6 @@ class BaseUrlInterceptor @Inject constructor(
         return chain.proceed(newRequest)
     }
 
-    /**
-     * Rebuilds the request URL using the custom base URL.
-     * Extracts scheme, host, port from customBaseUrl (ignoring any path in it)
-     * and preserves the complete API endpoint path and query string.
-     *
-     * @param originalUrl The original request URL (e.g., http://default/api/v1/auth/tokens)
-     * @param customBaseUrl The custom base URL (e.g., http://192.168.1.1:8080 or http://192.168.1.1:8080/api/v1/)
-     * @return The rebuilt URL (e.g., http://192.168.1.1:8080/api/v1/auth/tokens)
-     */
     internal fun rebuildUrl(originalUrl: HttpUrl, customBaseUrl: HttpUrl): HttpUrl {
         return originalUrl.newBuilder()
             .scheme(customBaseUrl.scheme)

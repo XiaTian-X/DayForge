@@ -13,7 +13,8 @@ data class DeviceRegisterRequest(
     val platform: String,
     @SerialName("device_class") val deviceClass: String,
     @SerialName("app_version") val appVersion: String? = null,
-    @SerialName("display_name") val displayName: String? = null
+    @SerialName("display_name") val displayName: String? = null,
+    @kotlinx.serialization.Required @SerialName("challenge_contract") val challengeContract: Int = 1
 )
 
 @Serializable
@@ -35,6 +36,8 @@ data class DeviceResponse(
 data class DeviceEditingUpdate(
     @SerialName("structural_edit_enabled") val structuralEditEnabled: Boolean
 )
+
+internal const val FIRST_RELEASE_CAPABILITY = "dayforge_first_release_v1"
 
 @Serializable
 data class ServerIdentityResponse(

@@ -3,7 +3,6 @@ package com.dayforge.data.repository
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.*
 import com.dayforge.domain.model.*
@@ -17,9 +16,9 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Real local delete/confirmation, retained facts and original HTTP journals, without activation. */
+/** Real local delete/confirmation, retained facts and original round-bound HTTP journals. */
 @RunWith(AndroidJUnit4::class)
-class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
+class NextPlanDeletionWorkflowTest : NextDeletionRoundFixture() {
     private val nativeFault = NextPlanDeletionNativeFault()
     init { storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, nativeFault, storage.queryCallback) } }
     private fun installFaultOnFreshConnection() {
@@ -33,45 +32,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         nativeFault.requireColdFaultAbsent()
     }
     private suspend fun mainImage() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
-    private val canonical = mutableMapOf<String, JsonObject>()
-    private val replies = mutableMapOf<String, MaterialSocketServer.Reply>()
-
-    private fun response(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
-        if (input.path.endsWith("/identity")) return reply(input)
-        val op = wireOperation(input)
-        val operation = op.getValue("operation_id").jsonPrimitive.content
-        replies[operation]?.let { return it }
-        val uuid = op.getValue("entity_uuid").jsonPrimitive.content
-        val type = op.getValue("entity_type").jsonPrimitive.content
-        val old = canonical[uuid]
-        val revision = (old?.get("revision")?.jsonPrimitive?.long ?: 0L) + 1
-        val result = if (op.getValue("action") == JsonPrimitive("delete")) {
-            assertNotNull("Delete requires an existing authoritative entity", old)
-            assertEquals(old!!.getValue("revision"), op.getValue("base_revision"))
-            val body = JsonObject(old + mapOf("revision" to JsonPrimitive(revision),
-                "updated_at" to JsonPrimitive(time), "deleted_at" to JsonPrimitive(time)))
-            canonical[uuid] = body
-            MaterialSocketServer.Reply(buildJsonObject { put("results", JsonArray(listOf(buildJsonObject {
-                put("operation_id", operation); put("entity_type", type); put("entity_uuid", uuid)
-                put("status", "applied"); put("revision", revision); put("entity", body)
-            }))) }.toString().toByteArray())
-        } else successReply(input, revision) { body ->
-            val value = if (type == "activity_event" && body["one_time"] != null) {
-                val intent = body.getValue("one_time").jsonObject
-                JsonObject(body + ("one_time_state_after" to buildJsonObject {
-                    put("version", intent.getValue("expected_version").jsonPrimitive.int + 1)
-                    put("head_event_uuid", intent.getValue("event_uuid"))
-                    put("completion_event_uuid", if (intent.getValue("action") == JsonPrimitive("complete"))
-                        intent.getValue("event_uuid") else JsonNull)
-                }))
-            } else body
-            canonical[uuid] = value
-            value
-        }
-        replies[operation] = result
-        return result
-    }
-
     private fun reopen() {
         storage.reopen()
         editor = NextObjectEditor(db, tokens, sessions, icons)
@@ -111,6 +71,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun completedOnceDeletionRetainsOriginalFactReleasesNameAndWaitsForItsExactAckAcrossColdRestart() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val task = once()
         val repo = onceHabits(onceRepository())
         val completion = repo.logCompletion(app, task.id)
@@ -127,7 +88,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         val fresh = once(task.name)
         assertNotEquals(task.uuid, fresh.uuid)
         assertFalse(repo.getOneTimeStatus(fresh.id).completed)
-        val (http, _) = channel(::response)
         blocked(http, original)
         val origin = originalIntent(original)
         reopen()
@@ -150,6 +110,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun actualGoalConfirmationCascadesOnlyAfterChildFactsAndLinksAreAccepted() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val repo = onceHabits(onceRepository())
         val goal = HabitDraft(id = id(280), name = "Container", habitType = HabitType.GOAL,
             appearance = ObjectAppearance(IconReference.Role("goal.default"), "#123456", "theme"))
@@ -172,7 +133,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         val rootDelete = db.syncOutboxDao().getAll().single { it.entityUuid == root.uuid && it.action == "delete" }
         assertEquals(JsonPrimitive("cascade_children"), NextPlanDeletionStore.payload(rootDelete)!!["child_policy"])
         assertFalse(db.syncOutboxDao().getAll().any { it.recordType == "completion" && it.action == "delete" })
-        val (http, _) = channel(::response)
         structures(http)
         blocked(http, rootDelete)
         for (row in db.syncOutboxDao().getAll().filter { it.recordType in setOf("completion", "one_time_completion") }) accept(http, row)
@@ -186,6 +146,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun keepingChildrenLeavesThemVisibleAndBlocksParentBeforeOriginalAttachAndDetachFinish() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val repo = creatingHabits()
         val goal = HabitDraft(id = id(290), name = "Detach container", habitType = HabitType.GOAL,
             appearance = ObjectAppearance(IconReference.Role("goal.default"), "#123456", "theme"))
@@ -201,7 +162,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         assertTrue(repo.allHabits.first().any { it.id == item.id })
         val deletion = db.syncOutboxDao().getAll().single { it.entityUuid == root.uuid && it.action == "delete" }
         assertEquals(JsonPrimitive("detach_children"), NextPlanDeletionStore.payload(deletion)!!["child_policy"])
-        val (http, _) = channel(::response)
         accept(http, rootCreate)
         blocked(http, deletion)
         accept(http, db.syncOutboxDao().getAll().first { it.entityUuid == item.uuid && it.action == "upsert" })
@@ -247,6 +207,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun pendingPromptKeepsOriginalNameAndDraftAndBlocksLinkAndParentWithoutDiscardingInput() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val task = once(linked = true)
         val once = onceRepository(); val repo = onceHabits(once)
         repo.logCompletion(app, task.id)
@@ -254,7 +215,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         repo.deleteHabit(task, app)
         val stillPending = once.prompt(task.id)!!
         assertEquals(task.name, stillPending.habitName); assertEquals(prompt.snapshot.row, stillPending.snapshot.row)
-        val (http, _) = channel(::response)
         structures(http)
         accept(http, db.syncOutboxDao().getAll().single { it.recordType == "one_time_completion" })
         val deletes = db.syncOutboxDao().getAll().filter { it.action == "delete" }
@@ -271,12 +231,9 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun lostDeleteResponseAndLateAckFailureRetainHiddenRowsAndReplayIdenticalJournalAfterColdRestart() = runBlocking<Unit> {
         register()
-        val task = once()
         val lose = AtomicBoolean(false)
-        val (http, server) = channel { input ->
-            val value = response(input)
-            if (input.path.endsWith("/push") && wireOperation(input)["action"] == JsonPrimitive("delete") && lose.compareAndSet(true, false)) null else value
-        }
+        val (http, server) = deletionChannel(lose)
+        val task = once()
         structures(http)
         creatingHabits().deleteHabit(task, app)
         val deletion = db.syncOutboxDao().getAll().single()

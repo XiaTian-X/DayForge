@@ -2,7 +2,6 @@ package com.dayforge.data.repository
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.model.*
 import com.dayforge.domain.model.*
@@ -14,34 +13,9 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Actual repositories/Room/HTTP, retained IDs and ACK barriers; no formal protocol activation. */
+/** Actual repositories, Room, retained IDs and round-bound ACK barriers. */
 @RunWith(AndroidJUnit4::class)
-class NextMetricDeletionWorkflowTest : NextObjectEditorFixture() {
-    private val canonical = mutableMapOf<String, JsonObject>()
-    private val replies = mutableMapOf<String, MaterialSocketServer.Reply>()
-
-    private fun response(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
-        if (input.path.endsWith("/identity")) return reply(input)
-        val op = wireOperation(input)
-        val uuid = op.getValue("entity_uuid").jsonPrimitive.content
-        val operation = op.getValue("operation_id").jsonPrimitive.content
-        replies[operation]?.let { return it }
-        val old = canonical[uuid]
-        val revision = (old?.getValue("revision")?.jsonPrimitive?.long ?: 0L) + 1
-        val value = if (op["action"] == JsonPrimitive("delete")) {
-            assertNotNull(old); assertEquals(old!!.getValue("revision"), op.getValue("base_revision"))
-            val body = JsonObject(old + mapOf("revision" to JsonPrimitive(revision),
-                "updated_at" to JsonPrimitive("2026-10-07T00:00:00Z"), "deleted_at" to JsonPrimitive("2026-10-07T00:00:00Z")))
-            canonical[uuid] = body
-            MaterialSocketServer.Reply(buildJsonObject { put("results", JsonArray(listOf(buildJsonObject {
-                put("operation_id", operation); put("entity_type", op.getValue("entity_type")); put("entity_uuid", uuid)
-                put("status", "applied"); put("revision", revision); put("entity", body)
-            }))) }.toString().toByteArray())
-        } else successReply(input, revision) { body -> canonical[uuid] = body; body }
-        replies[operation] = value
-        return value
-    }
-
+class NextMetricDeletionWorkflowTest : NextDeletionRoundFixture() {
     private suspend fun accept(http: NextSyncHttp, row: SyncOutboxEntity) {
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
     }
@@ -102,7 +76,7 @@ class NextMetricDeletionWorkflowTest : NextObjectEditorFixture() {
     }
 
     @Test fun pendingMetricEditAndObservationAndLinkHaveRealResultsBeforeDeleteAndItsBaseIsRebased() = runBlocking<Unit> {
-        register(); val (http, server) = channel(::response); publish(http)
+        register(); val (http, server) = deletionChannel(); publish(http)
         val repo = creatingMetrics()
         val ticket = repo.getMetricForEditing(metric.id)
         repo.updateMetric(metric.copy(description = "pending"), ticket.authority)
@@ -126,14 +100,15 @@ class NextMetricDeletionWorkflowTest : NextObjectEditorFixture() {
         val replacement = db.nextStructuralCausalDao().supersession(root.operationId)!!
         assertNotEquals(root.operationId, replacement.replacementId)
         assertEquals(original, db.nextRequestDao().origin(NEXT_OPERATION, root.operationId))
-        assertEquals(JsonPrimitive(2), wireOperation(server.requests.last()).getValue("base_revision"))
+        // The formal baseline is revision 1, publication is 2, and the accepted pending edit is 3.
+        assertEquals(JsonPrimitive(3), wireOperation(server.requests.last()).getValue("base_revision"))
         assertNull(db.metricDao().getMetricById(metric.id)); assertEquals(0, db.metricLogDao().countAll())
         assertTrue(db.syncOutboxDao().getAll().isEmpty()); assertNotNull(db.habitDao().getHabitById(habit.id))
         reopen(); assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), root.operationId))
     }
 
     @Test fun standaloneUnlinkRemainsHiddenAndRetainedUntilExactAckWithoutDeletingMetricHistory() = runBlocking<Unit> {
-        register(); val (http, _) = channel(::response)
+        register(); val (http, _) = deletionChannel()
         creatingMetrics().linkHabits(metric, setOf(habit.id))
         val create = db.syncOutboxDao().getAll().single()
         val link = db.habitMetricLinkDao().getAllLinksForMetric(metric.id).single()
@@ -159,8 +134,8 @@ class NextMetricDeletionWorkflowTest : NextObjectEditorFixture() {
     }
 
     @Test fun planAndMetricDeletionReuseOneRetainedLinkIdentityAndBothWaitItsRealAck() = runBlocking<Unit> {
-        register(); val (http, _) = channel(::response); publish(http)
-        producer().write(local()) { habits().updateHabit(habit.copy(description = "Published plan")) }
+        register(); val (http, _) = deletionChannel(); publish(http)
+        writeFixtureSource { habits().updateHabit(habit.copy(description = "Published plan")) }
         accept(http, db.syncOutboxDao().getAll().single())
         habit = db.habitDao().getHabitById(habit.id)!!
         creatingMetrics().linkHabits(metric, setOf(habit.id))
@@ -227,11 +202,7 @@ class NextMetricDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun lostResponseAndRealDeferredAckCommitFailurePreserveRowAndSourceThenColdExactReplayRemovesIt() = runBlocking<Unit> {
         register(); val lose = AtomicBoolean(false)
-        val (http, server) = channel { input ->
-            val value = response(input)
-            if (!input.path.endsWith("/identity") && wireOperation(input)["action"] == JsonPrimitive("delete") &&
-                lose.compareAndSet(true, false)) null else value
-        }
+        val (http, server) = deletionChannel(lose)
         publish(http); creatingMetrics().deleteMetric(metric)
         val deletion = db.syncOutboxDao().getAll().single(); val original = originalIntent(deletion)
         lose.set(true); rejected { sender(http).sendAndAcceptOperation(access(), deletion.operationId) }

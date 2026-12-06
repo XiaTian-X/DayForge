@@ -23,7 +23,7 @@ internal object NextProtocolAdmission {
             database.syncOutboxDao().hasProtocolNextRecovery() || database.syncOutboxDao().hasProtocolNextRequests()
     }
 
-    suspend fun requireRoundsOrEmpty(database: HabitDatabase, access: LocalSyncAccess?) {
+    suspend fun requireRoundsOrEmpty(database: HabitDatabase, access: LocalSyncAccess?, requireCommitted: Boolean = false) {
         check(database.inTransaction())
         val sql = database.openHelper.writableDatabase
         val contracts = sql.query("SELECT id, challengeContract FROM main.next_sync_state").use { c ->
@@ -64,6 +64,7 @@ internal object NextProtocolAdmission {
                     "SYNC_CONTROLLED_REBUILD_REQUIRED"
                 }
             }
+            require(!requireCommitted) { "SYNC_CHALLENGE_CHECKPOINT_MISSING" }
         }
     }
 

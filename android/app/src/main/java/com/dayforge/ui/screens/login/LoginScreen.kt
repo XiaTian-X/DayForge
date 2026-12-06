@@ -46,7 +46,8 @@ fun LoginScreen(
     val showSyncPrompt by viewModel.showSyncPrompt.collectAsState()
     val syncErrorMessage by viewModel.syncErrorMessage.collectAsState()
     val localDataPrompt by viewModel.localDataPrompt.collectAsState()
-    val serverProtocol by viewModel.serverProtocol.collectAsState()
+    val expectedServer by viewModel.expectedServer.collectAsState()
+    val registrationOrigin by viewModel.registrationOrigin.collectAsState(initial = null)
     val serverHostPort by viewModel.serverHostPort.collectAsState()
     val remoteServerHostPort by viewModel.remoteServerHostPort.collectAsState()
     val showServerSettings by viewModel.showServerSettings.collectAsState()
@@ -259,46 +260,13 @@ fun LoginScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            if (serverProtocol == "http") {
-                                Text(
-                                    text = stringResource(R.string.login_server_http_warning),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                            // Protocol selector row
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(16.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    RadioButton(
-                                        selected = serverProtocol == "http",
-                                        onClick = { viewModel.onServerProtocolChange("http") },
-                                        enabled = !isLoading
-                                    )
-                                    Text(
-                                        text = "HTTP",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    RadioButton(
-                                        selected = serverProtocol == "https",
-                                        onClick = { viewModel.onServerProtocolChange("https") },
-                                        enabled = !isLoading
-                                    )
-                                    Text(
-                                        text = "HTTPS",
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                }
-                            }
+                            OutlinedTextField(
+                                value = expectedServer,
+                                onValueChange = viewModel::onExpectedServerChange,
+                                label = { Text(stringResource(R.string.login_formal_server_id)) },
+                                supportingText = { Text(stringResource(R.string.login_formal_server_id_hint)) },
+                                singleLine = true, enabled = !isLoading, modifier = Modifier.fillMaxWidth()
+                            )
                             // Host:port input
                             OutlinedTextField(
                                 value = serverHostPort,
@@ -309,9 +277,6 @@ fun LoginScreen(
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Uri,
                                     imeAction = ImeAction.Done
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onDone = { viewModel.saveServerUrl() }
                                 ),
                                 modifier = Modifier.fillMaxWidth(),
                                 enabled = !isLoading
@@ -329,30 +294,10 @@ fun LoginScreen(
                                     keyboardType = KeyboardType.Uri,
                                     imeAction = ImeAction.Done
                                 ),
-                                keyboardActions = KeyboardActions(
-                                    onDone = { viewModel.saveServerUrl() }
-                                ),
                                 modifier = Modifier.fillMaxWidth(),
                                 enabled = !isLoading
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                TextButton(
-                                    onClick = { viewModel.resetServerUrl() },
-                                    enabled = !isLoading
-                                ) {
-                                    Text(stringResource(R.string.login_reset_default))
-                                }
-                                Spacer(modifier = Modifier.weight(1f))
-                                Button(
-                                    onClick = { viewModel.saveServerUrl() },
-                                    enabled = !isLoading
-                                ) {
-                                    Text(stringResource(R.string.login_save))
-                                }
-                            }
+
                         }
                     }
                 }
@@ -361,7 +306,19 @@ fun LoginScreen(
     }
 
     // Sync prompt dialog - shown after successful login
-    if (showSyncPrompt) {
+    if (registrationOrigin != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::onSyncSkip,
+            title = { Text(stringResource(R.string.login_register_phone)) },
+            text = { Column {
+                Text(stringResource(R.string.login_register_phone_hint, registrationOrigin.orEmpty()))
+                syncErrorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            } },
+            confirmButton = { Button(onClick = viewModel::onSyncConfirm, enabled = !isLoading,
+                modifier = Modifier.testTag("confirm-device-registration")) { Text(stringResource(R.string.login_register_phone)) } },
+            dismissButton = { TextButton(onClick = viewModel::onSyncSkip) { Text(stringResource(R.string.action_cancel)) } }
+        )
+    } else if (showSyncPrompt) {
         SyncPromptDialog(
             errorMessage = syncErrorMessage,
             onSync = { viewModel.onSyncConfirm() },
@@ -369,11 +326,9 @@ fun LoginScreen(
         )
     }
 
-    localDataPrompt?.let { prompt ->
+    if (localDataPrompt != null) {
         LocalDataDecisionDialog(
-            prompt = prompt,
             enabled = !isLoading,
-            onMerge = viewModel::onMergeLocalData,
             onDiscard = viewModel::onDiscardLocalData,
             onCancel = viewModel::onCancelLocalDataDecision
         )
@@ -432,9 +387,7 @@ private fun SyncPromptDialog(
 
 @Composable
 private fun LocalDataDecisionDialog(
-    prompt: LoginViewModel.LocalDataPrompt,
     enabled: Boolean,
-    onMerge: () -> Unit,
     onDiscard: () -> Unit,
     onCancel: () -> Unit
 ) {
@@ -442,28 +395,13 @@ private fun LocalDataDecisionDialog(
         onDismissRequest = onCancel,
         title = { Text(stringResource(R.string.login_local_data_title)) },
         text = {
-            Text(
-                if (prompt.canMerge) {
-                    stringResource(R.string.login_local_data_unowned_message, prompt.accountName)
-                } else {
-                    stringResource(R.string.login_local_data_other_account_message)
-                }
-            )
+            Text(stringResource(R.string.login_local_data_other_account_message))
         },
         confirmButton = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                if (prompt.canMerge) {
-                    Button(
-                        onClick = onMerge,
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = enabled
-                    ) {
-                        Text(stringResource(R.string.login_local_data_merge))
-                    }
-                }
                 OutlinedButton(
                     onClick = onDiscard,
                     modifier = Modifier.fillMaxWidth(),

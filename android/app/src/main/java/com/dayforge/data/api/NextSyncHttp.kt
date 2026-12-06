@@ -41,35 +41,34 @@ internal class NextSyncReplyInvalid : IOException("SYNC_RESPONSE_INVALID")
 @Singleton
 internal class NextSyncHttp private constructor(
     private val shared: OkHttpClient, private val tokens: TokenManager,
-    private val captureRoute: suspend () -> MaterialHttpRoute,
+    private val captureRoute: suspend (String?) -> MaterialHttpRoute,
+    private val formalInstance: Boolean,
     private val requireConnection: suspend () -> Unit = {}
 ) {
     @Inject constructor(@ApplicationContext context: Context, shared: OkHttpClient, tokens: TokenManager,
-        preferences: PreferencesManager, selected: SelectedNetworkTransport) : this(shared, tokens, {
-        val base = (preferences.activeServerUrl.first() ?: preferences.serverUrl.first()
-            ?: "http://localhost:8000/").toHttpUrl()
-        require(base.username.isEmpty() && base.password.isEmpty())
+        preferences: PreferencesManager, selected: SelectedNetworkTransport) : this(shared, tokens, { instance ->
+        val base = preferences.trustedActiveOrigin(requireNotNull(instance) { "SYNC_ACCOUNT_PROOF_REQUIRED" })
         val network = if (base.host in setOf("localhost", "127.0.0.1", "::1")) null
             else selected.currentNetwork() ?: context.getSystemService(ConnectivityManager::class.java).activeNetwork
                 ?: throw IOException("SYNC_NETWORK_UNAVAILABLE")
-        MaterialHttpRoute(base.newBuilder().encodedPath("/").query(null).fragment(null).build(), network)
-    })
+        MaterialHttpRoute(base, network)
+    }, true)
 
     internal constructor(shared: OkHttpClient, tokens: TokenManager, origin: HttpUrl) :
-        this(shared, tokens, { MaterialHttpRoute(origin, null) })
+        this(shared, tokens, { MaterialHttpRoute(origin, null) }, origin.isHttps)
 
     internal fun onReplicaRoute(route: MaterialHttpRoute, requireOpen: suspend () -> Unit): NextSyncHttp =
-        NextSyncHttp(shared, tokens, { requireOpen(); route }, requireOpen)
+        NextSyncHttp(shared, tokens, { requireOpen(); route }, formalInstance, requireOpen)
 
     /** Only exact public v5 proof admits calls. Null means unsupported, never sync success. */
-    suspend fun <T> session(captured: LocalSyncAccess, block: suspend (Session) -> T): T? {
+    suspend fun <T> session(captured: LocalSyncAccess, requireFirstRelease: Boolean = false, block: suspend (Session) -> T): T? {
         return withSession(captured) { session, context ->
             val identity = session.identity()
             if (identity.serverInstanceId != context.session.serverInstanceId)
                 throw NextSyncHttpFailure(409, "SERVER_IDENTITY_MISMATCH")
             if (identity.syncEpoch != context.session.syncEpoch)
                 throw NextSyncHttpFailure(409, "SYNC_EPOCH_MISMATCH")
-            if (identity.protocolVersion != 5) null else block(session)
+            if (identity.protocolVersion != 5 || (formalInstance || requireFirstRelease) && FIRST_RELEASE_CAPABILITY !in identity.capabilities) null else block(session)
         }
     }
 
@@ -85,7 +84,7 @@ internal class NextSyncHttp private constructor(
             if (identity.serverInstanceId != context.session.serverInstanceId)
                 throw NextSyncHttpFailure(409, "SERVER_IDENTITY_MISMATCH")
             if (identity.syncEpoch != newEpoch) throw NextSyncHttpFailure(409, "SYNC_EPOCH_MISMATCH")
-            if (identity.protocolVersion != 5) throw NextSyncHttpFailure(426, "CLIENT_UPGRADE_REQUIRED")
+            if (identity.protocolVersion != 5 || formalInstance && FIRST_RELEASE_CAPABILITY !in identity.capabilities) throw NextSyncHttpFailure(426, "CLIENT_UPGRADE_REQUIRED")
             session.readRecoveryPreview(newEpoch, installation, includeMaterials, requestedPack)
         }
         authorize(tokens, captured, recoveryReadOnly = true)
@@ -100,7 +99,7 @@ internal class NextSyncHttp private constructor(
         check(destinationRead == null || noRefresh && destinationRead.access == context)
         destinationRead?.authorize(tokens)
         authorize(tokens, context, recoveryReadOnly = noRefresh)
-        val route = try { captureRoute() } catch (_: IllegalArgumentException) { throw IOException("SYNC_ROUTE_INVALID") }
+        val route = try { captureRoute(context.session.serverInstanceId) } catch (_: IllegalArgumentException) { throw IOException("SYNC_ROUTE_INVALID") }
         val builder = shared.newBuilder()
         builder.interceptors().removeAll { it is HttpLoggingInterceptor }
         builder.networkInterceptors().removeAll { it is HttpLoggingInterceptor }
@@ -136,7 +135,7 @@ internal class NextSyncHttp private constructor(
                 throw NextSyncHttpFailure(409, "SERVER_IDENTITY_MISMATCH")
             if (identity.syncEpoch != context.session.syncEpoch)
                 throw NextSyncHttpFailure(409, "SYNC_EPOCH_MISMATCH")
-            if (identity.protocolVersion != 5) throw NextSyncHttpFailure(426, "CLIENT_UPGRADE_REQUIRED")
+            if (identity.protocolVersion != 5 || formalInstance && FIRST_RELEASE_CAPABILITY !in identity.capabilities) throw NextSyncHttpFailure(426, "CLIENT_UPGRADE_REQUIRED")
             read.authorize(tokens)
             session.readRecoveryPreview(requireNotNull(context.session.syncEpoch), read.installationId, false, null)
         }
@@ -195,6 +194,9 @@ internal class NextSyncHttp private constructor(
             return response
         }
 
+        /** Actual frozen transport origin, used to compare an explicit registration choice. */
+        val origin: String get() = route.origin.toString()
+
         suspend fun register(body: DeviceRegisterRequest): DeviceResponse {
             require(context.deviceId == null && body.protocolVersion == 5)
             val response = value(post("/api/v2/devices/register", DeviceRegisterRequest.serializer(), body),
@@ -203,11 +205,17 @@ internal class NextSyncHttp private constructor(
             valid {
                 require(isContractUuid(response.deviceId) && response.installationId == body.installationId &&
                     response.platform == body.platform && response.deviceClass == body.deviceClass && response.capabilityRevision > 0)
-                require(response.capabilities.distinct().size == response.capabilities.size &&
-                    response.capabilities.all(String::isNotBlank) && "sync.read" in response.capabilities)
+                validateDeviceCapabilities(response)
                 Instant.parse(requireNotNull(response.lastSeenAt))
             }
             return response
+        }
+
+        private fun validateDeviceCapabilities(response: DeviceResponse) {
+            require(response.capabilities.distinct().size == response.capabilities.size &&
+                response.capabilities.all(String::isNotBlank) && "sync.read" in response.capabilities)
+            require(("structure.write" in response.capabilities) ==
+                (response.deviceClass == "interactive" && (response.isPrimaryEditor || response.structuralEditEnabled)))
         }
 
         suspend fun makePrimary(installation: String): DeviceResponse = managedDevice(
@@ -229,105 +237,14 @@ internal class NextSyncHttp private constructor(
                 require(response.deviceId == device() && response.installationId == installation &&
                     response.platform == "android" && response.deviceClass == "interactive" &&
                     response.capabilityRevision >= requireNotNull(context.capabilityRevision))
-                require(response.capabilities.distinct().size == response.capabilities.size &&
-                    response.capabilities.all(String::isNotBlank) && "sync.read" in response.capabilities)
+                validateDeviceCapabilities(response)
                 require(response.capabilityRevision != context.capabilityRevision ||
                     response.capabilities.toSet() == context.capabilities)
-                require(("structure.write" in response.capabilities) ==
-                    (response.isPrimaryEditor || response.structuralEditEnabled))
                 require(!primary || response.isPrimaryEditor)
                 require(editing == null || response.structuralEditEnabled == editing)
                 Instant.parse(requireNotNull(response.lastSeenAt))
             }
             return response
-        }
-
-        suspend fun push(body: NextSyncPushRequest): NextSyncPushResponse {
-            require(body.deviceId == device())
-            val frozen = freeze(NextSyncPushRequest.serializer(), body)
-            return pushBytes(frozen, encodeSyncRequest(NextSyncPushRequest.serializer(), frozen))
-        }
-
-        /** Replay the journal's original envelope, not a DTO re-encoding after an upgrade. */
-        suspend fun pushFrozen(body: ByteArray): NextSyncPushResponse {
-            val bytes = snapshotSyncRequest(body)
-            val frozen = decodeFrozenSyncRequest(bytes, NextSyncPushRequest.serializer())
-            return pushBytes(frozen, bytes)
-        }
-
-        private suspend fun pushBytes(frozen: NextSyncPushRequest, bytes: ByteArray): NextSyncPushResponse {
-            require(frozen.deviceId == device())
-            require(frozen.operations.map { it.operationId }.distinct().size == frozen.operations.size)
-            require(frozen.operations.all { isContractUuid(it.operationId) && isContractUuid(it.entityUuid) })
-            val response = value(request("/api/v2/sync/push").post(bytes.toRequestBody(JSON_TYPE)), NextSyncPushResponse.serializer())
-            valid {
-                val operations = frozen.operations.associateBy { it.operationId }
-                require(response.results.size == operations.size && response.results.map { it.operationId }.distinct().size == operations.size)
-                response.results.forEach { validateTaskResultBinding(requireNotNull(operations[it.operationId]), it) }
-            }
-            return response
-        }
-
-        suspend fun bootstrap(): NextSyncBootstrapResponse = value(
-            request("/api/v2/sync/bootstrap").queryDevice(), NextSyncBootstrapResponse.serializer(), BOOTSTRAP_REPLY
-        ).also { valid { require(it.nextCursor >= 0); Instant.parse(it.serverTime); it.changes.forEach { change -> validateChange(change) } } }
-
-        suspend fun pull(cursor: Long, limit: Int = 500): NextSyncPullResponse {
-            require(cursor >= 0 && limit in 1..1000)
-            val builder = request("/api/v2/sync/changes").queryDevice()
-            val response = value(builder.url(builder.build().url.newBuilder().addQueryParameter("cursor", cursor.toString())
-                .addQueryParameter("limit", limit.toString()).build()), NextSyncPullResponse.serializer())
-            valid {
-                require(response.nextCursor >= cursor && response.changes.size <= limit)
-                var previous = cursor
-                response.changes.forEach { change ->
-                    validateChange(change)
-                    require(change.sequence > previous && change.sequence <= response.nextCursor)
-                    previous = change.sequence
-                }
-                if (response.hasMore) require(response.changes.isNotEmpty() && previous == response.nextCursor)
-                Instant.parse(response.serverTime)
-            }
-            return response
-        }
-
-        suspend fun commands(body: TimerCommandBatchRequest): TimerCommandBatchResponse {
-            require(body.deviceId == device() && body.commands.size in 1..100)
-            val frozen = freeze(TimerCommandBatchRequest.serializer(), body)
-            return commandBytes(frozen, encodeSyncRequest(TimerCommandBatchRequest.serializer(), frozen))
-        }
-
-        suspend fun commandsFrozen(body: ByteArray): TimerCommandBatchResponse {
-            val bytes = snapshotSyncRequest(body)
-            val frozen = decodeFrozenSyncRequest(bytes, TimerCommandBatchRequest.serializer())
-            return commandBytes(frozen, bytes)
-        }
-
-        private suspend fun commandBytes(frozen: TimerCommandBatchRequest, bytes: ByteArray): TimerCommandBatchResponse {
-            require(frozen.deviceId == device() && frozen.commands.size in 1..100)
-            val commands = frozen.commands.associateBy { it.commandId }
-            require(commands.size == frozen.commands.size && commands.keys.all(::isContractUuid) && frozen.commands.all { isContractUuid(it.sessionId) })
-            val response = value(request("/api/v2/timers/commands").post(bytes.toRequestBody(JSON_TYPE)), TimerCommandBatchResponse.serializer())
-            valid {
-                require(response.results.size == commands.size && response.results.map { it.commandId }.distinct().size == commands.size)
-                response.results.forEach { result ->
-                    require(requireNotNull(commands[result.commandId]).sessionId == result.sessionId &&
-                        result.status in setOf("applied", "already_applied", "conflict", "rejected"))
-                    result.session?.let { validateTimer(it); require(it.sessionId == result.sessionId) }
-                }
-                Instant.parse(response.serverTime)
-            }
-            return response
-        }
-
-        suspend fun active(): TimerStatusResponse = value(request("/api/v2/timers/active").queryDevice(), TimerStatusResponse.serializer())
-            .also { valid { it.session?.let(::validateTimer); Instant.parse(it.serverTime) } }
-
-        suspend fun status(sessionId: String): TimerStatusResponse {
-            require(isContractUuid(sessionId))
-            return value(request("/api/v2/timers/$sessionId").queryDevice(), TimerStatusResponse.serializer()).also { valid {
-                it.session?.let { timer -> validateTimer(timer); require(timer.sessionId == sessionId) }; Instant.parse(it.serverTime)
-            } }
         }
 
         suspend fun heartbeat(sessionId: String, generation: Int): TimerHeartbeatResponse {

@@ -235,7 +235,7 @@ class NextReplicaArchiveTest : NextCoreRequestFixture() {
     private suspend fun recoveryCandidate() = validator().validate(access(), tokens.registeredInstallationId()!!,
         http.recoveryPreview(access(), id(99), tokens.registeredInstallationId()!!))
     private fun workflow(store: ReplicaPrivateArchiveStore = ReplicaPrivateArchiveStore(directory)): NextReplicaRecoveryWorkflow {
-        val coordinator = BusinessSyncRepository(io.mockk.mockk(), io.mockk.mockk(), db, tokens, sessions, http,
+        val coordinator = BusinessSyncRepository(io.mockk.mockk(), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
         return NextReplicaRecoveryWorkflow(coordinator, db, tokens, sessions, http, validator(), differences(), reader(), store)
     }

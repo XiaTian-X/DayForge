@@ -325,7 +325,7 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
             Triple(bytes,lease,requireNotNull(hash))
         } }
         val (bytes,lease,hash)=prepared
-        val response=timed("count_send_push") {channel.pushFrozen(bytes.copyOf())}
+        val response=timed("count_send_push") {G0HistoricalPush.send(http, channel.origin, registered, bytes.copyOf())}
         timed("count_send_after_response") {
             authenticate()
             account {gate.transaction(db,G0DomainSqlGate.Phase.READ) {current();authority.checkLease(lease);require(transmissionHashes[id]==hash && id in pending)}}

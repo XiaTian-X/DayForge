@@ -109,6 +109,8 @@ android {
             enableAndroidTestCoverage = !deviceTestCoverageCalibration.get()
         }
         release {
+            // The first supported installation has its own OS data, work queue and Keystore namespace.
+            applicationIdSuffix = ".mobile"
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")
         }
@@ -126,6 +128,11 @@ android {
     }
 
     sourceSets {
+        for (buildType in listOf("deviceTest", "releaseCalibration")) {
+            getByName(buildType).res.srcDir("src/testbed/res")
+            getByName(buildType).res.srcDir(layout.buildDirectory.dir("first-release-test-tls/res"))
+        }
+        getByName("androidTest").assets.srcDir(layout.buildDirectory.dir("first-release-test-tls/assets"))
         if (calibrationMode.get() == "debug-real") {
             getByName("deviceTest").manifest.srcFile("src/realWorkerDeviceTest/AndroidManifest.xml")
         }
@@ -134,6 +141,19 @@ android {
         getByName("androidTest").assets.srcDir(rootProject.file("../docs/designs/examples"))
     }
 }
+
+// Only the two isolated target APKs trust this checkout's loopback CA. Server credentials
+// are packaged solely in the instrumentation APK and generated on the test host.
+val prepareLoopbackTls by tasks.registering(Exec::class) {
+    val generator = rootProject.file("../tools/first_release_test_tls.py")
+    inputs.file(generator)
+    outputs.dir(layout.buildDirectory.dir("first-release-test-tls"))
+    outputs.upToDateWhen { false } // The generator also checks the certificate expiry.
+    commandLine("python3", generator.absolutePath, layout.buildDirectory.get().asFile.absolutePath)
+}
+tasks.matching { it.name == "preDeviceTestBuild" || it.name == "preReleaseCalibrationBuild" ||
+    it.name == "preDeviceTestAndroidTestBuild" || it.name == "preReleaseCalibrationAndroidTestBuild" }
+    .configureEach { dependsOn(prepareLoopbackTls) }
 
 kotlin {
     compilerOptions {

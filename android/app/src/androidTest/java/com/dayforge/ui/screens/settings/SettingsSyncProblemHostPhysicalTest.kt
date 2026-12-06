@@ -6,9 +6,6 @@ import androidx.room.withTransaction
 import androidx.sqlite.db.*
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.dayforge.data.api.dto.DeviceRegisterRequest
-import com.dayforge.data.api.dto.DeviceResponse
-import com.dayforge.data.api.dto.TimerStatusResponse
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.*
@@ -18,15 +15,12 @@ import com.dayforge.widget.IsolatedWidgetRefreshRule
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
@@ -47,61 +41,24 @@ class SettingsSyncProblemHostPhysicalTest {
     @get:Rule(order = 2) val epochs = PhysicalDatabaseEpochFixture().apply { nativeFactory = native }
     @get:Rule(order = 3) val hilt = HiltAndroidRule(this)
     @Inject lateinit var manager: SyncManager
-    @Inject lateinit var preferences: PreferencesManager
-    private val codec = Json { encodeDefaults = true }
     private lateinit var server: MaterialSocketServer
-    private lateinit var originalUrls: Triple<String?, String?, String?>
-    private val networkAllowed = AtomicBoolean()
-    private val statusEntered = CountDownLatch(1)
-    private val statusRelease = CountDownLatch(1)
-    private val pauseFirstStatus = AtomicBoolean()
-    private val tasks = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private fun id(n: Int) = "dc190000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
     private val caps = setOf("sync.read", "structure.write", "facts.append", "timer.control")
     @Before fun setup() = runBlocking<Unit> {
         hilt.inject(); epochs.connect()
-        originalUrls = Triple(preferences.serverUrl.first(), preferences.remoteServerUrl.first(), preferences.activeServerUrl.first())
-        server = MaterialSocketServer { input, _ ->
-            if (!networkAllowed.get()) MaterialSocketServer.Reply("Unexpected network".toByteArray(), 500)
-            else when {
-                input.method == "POST" && input.path == "/api/v2/devices/register" -> {
-                    val request = codec.decodeFromString<DeviceRegisterRequest>(input.body.toString(Charsets.UTF_8))
-                    MaterialSocketServer.Reply(codec.encodeToString(DeviceResponse(id(90), request.installationId,
-                        "android", isPrimaryEditor = true, capabilityRevision = 1, capabilities = caps.toList())).toByteArray())
-                }
-                input.method == "GET" && input.path == "/api/v2/timers/${id(30)}" -> {
-                    if (pauseFirstStatus.compareAndSet(true, false)) {
-                        statusEntered.countDown()
-                        check(statusRelease.await(5, TimeUnit.SECONDS)) { "Status response release timed out" }
-                    }
-                    MaterialSocketServer.Reply(codec.encodeToString(TimerStatusResponse(null, "2026-10-25T00:00:00Z")).toByteArray())
-                }
-                else -> MaterialSocketServer.Reply("Unexpected route".toByteArray(), 500)
-            }
+        server = MaterialSocketServer(tls = true) { _, _ ->
+            MaterialSocketServer.Reply("Unexpected network".toByteArray(), 500)
         }
-        // The actual Hilt Retrofit interceptors are retained, but no failure can reach a NAS.
-        preferences.setServerUrl(server.origin.toString()); preferences.setRemoteServerUrl(null)
-        preferences.setActiveServerUrl(server.origin.toString())
+        epochs.bindRetainedPeer(server.origin, id(91))
     }
-    @After fun teardown() = runBlocking<Unit> {
-        statusRelease.countDown()
-        var failure: Throwable? = null
-        suspend fun finish(block: suspend () -> Unit) {
-            try { block() } catch (error: Throwable) {
-                if (failure == null) failure = error else failure!!.addSuppressed(error)
-            }
-        }
-        finish { withTimeout(5_000) { tasks.coroutineContext[Job]!!.cancelAndJoin() } }
+
+    @After fun teardown() {
         if (::server.isInitialized) {
-            finish { server.close() }
-            finish { if (!networkAllowed.get()) assertTrue("A local row gate reached HTTP", server.requests.isEmpty()) }
+            server.close()
+            assertTrue("A local row gate reached HTTP", server.requests.isEmpty())
         }
-        if (::originalUrls.isInitialized) finish {
-            preferences.setServerUrl(originalUrls.first); preferences.setRemoteServerUrl(originalUrls.second)
-            preferences.setActiveServerUrl(originalUrls.third)
-        }
-        failure?.let { throw it }
     }
+
     private fun change(salt: Int = 0) = SyncOutboxEntity(id = 101, operationId = id(10 + salt), recordType = "habit",
         entityUuid = id(20 + salt), wireEntityUuid = id(20 + salt), action = "upsert", payloadJson = "{}",
         baseRevision = 1, basePayloadJson = "{}", attemptedAt = 900, attemptCount = 2,
@@ -247,21 +204,17 @@ class SettingsSyncProblemHostPhysicalTest {
         onlyChanged(beforeLocal, epochs.exactMain(), "habits", "sync_conflicts", "sync_outbox", "sync_entity_state", "sqlite_sequence")
     }
 
-    @Test fun rewrittenTimerRowRejectsBothOldActionsBeforeHttpAndFreshRetryUsesItsExactSession() = runBlocking<Unit> {
+    @Test fun rewrittenTimerRowRejectsStaleActionsAndCurrentHistoricalRowRemainsReadOnly() = runBlocking<Unit> {
         initialize(); val old = frame(); val row = old.rows().timers.single()
         mutate("UPDATE timer_command_outbox SET lastError='changed after capture' WHERE id=103")
         assertTrue(old.isCurrent())
         refused("SYNC_PROBLEM_CHANGED") { manager.retryRejectedTimerCommand(old, row) }
         refused("SYNC_PROBLEM_CHANGED") { manager.cancelRejectedTimerCommandAndUseServer(old, row) }
-        val current = frame(); val original = current.rows().timers.single(); val before = epochs.exactMain()
-        manager.retryRejectedTimerCommand(current, original)
-        epochs.current { graph ->
-            val saved = requireNotNull(graph.timeLogDao.getTimerCommand(original.id))
-            assertNotEquals(original.commandId, saved.commandId); UUID.fromString(saved.commandId)
-            assertEquals(original.copy(commandId = saved.commandId, attemptCount = 0, lastError = null,
-                errorCode = null, deadLetteredAt = null), saved)
-        }
-        onlyChanged(before, epochs.exactMain(), "timer_command_outbox")
+        val current = frame()
+        val original = current.rows().timers.single()
+        refused("SYNC_CONTROLLED_REBUILD_REQUIRED") { manager.retryRejectedTimerCommand(current, original) }
+        refused("SYNC_CONTROLLED_REBUILD_REQUIRED") { manager.cancelRejectedTimerCommandAndUseServer(current, original) }
+        assertEquals(original, epochs.current { it.timeLogDao.getTimerCommand(original.id) })
     }
 
     @Test fun sameDatabaseReloginRevokesOldFrameAndCannotPublishItsRowsUnderNewAuthority() = runBlocking<Unit> {
@@ -285,32 +238,19 @@ class SettingsSyncProblemHostPhysicalTest {
         onlyChanged(before, epochs.exactMain(), "sync_outbox")
     }
 
-    @Test fun realTimerHttpGapRechecksFullRowAndFreshStatusResolutionUsesOriginalTransaction() = runBlocking<Unit> {
+    @Test fun registeredDeviceCannotAdoptARejectedHistoricalCommandOrCancelItsServerTimer() = runBlocking<Unit> {
         initialize()
-        epochs.sessions.exclusive { epochs.tokens.saveDeviceRegistration(id(90), caps, true, 1); epochs.tokens.getOrCreateInstallationId() }
-        val original = frame(); val row = original.rows().timers.single()
-        networkAllowed.set(true); pauseFirstStatus.set(true)
-        val attempt = tasks.async { manager.cancelRejectedTimerCommandAndUseServer(original, row) }
-        try {
-            withContext(Dispatchers.IO) { assertTrue(statusEntered.await(5, TimeUnit.SECONDS)) }
-            assertTrue("Same registration must not re-sign or revoke the original frame", original.isCurrent())
-            // Deliberate controlled fault injection: normal users retain the account lock.
-            // HTTP holds no Room writer; the injected row replacement enters a real native TX.
-            mutate("UPDATE timer_command_outbox SET lastError='changed during HTTP' WHERE id=103")
-            val afterInjection = epochs.exactMain(); statusRelease.countDown()
-            val failure = try { withTimeout(5_000) { attempt.await() }; null } catch (error: Exception) { error }
-            assertTrue("Expected exact original-row refusal: $failure",
-                generateSequence<Throwable>(failure) { it.cause }.any { it.message == "SYNC_PROBLEM_CHANGED" })
-            assertEquals(afterInjection, epochs.exactMain())
-            assertEquals(listOf("/api/v2/devices/register", "/api/v2/timers/${row.sessionUuid}"), server.requests.map { it.path })
-            val current = frame(); val fresh = current.rows().timers.single(); val before = epochs.exactMain()
-            manager.cancelRejectedTimerCommandAndUseServer(current, fresh)
-            epochs.current { assertNull(it.timeLogDao.getTimerCommand(fresh.id)) }
-            onlyChanged(before, epochs.exactMain(), "timer_command_outbox")
-            assertEquals(4, server.requests.size)
-            assertEquals(listOf("/api/v2/devices/register", "/api/v2/timers/${row.sessionUuid}"), server.requests.takeLast(2).map { it.path })
-            assertTrue(server.requests.filter { it.method == "GET" }.all { it.target.contains("device_id=${id(90)}") })
-        } finally { statusRelease.countDown(); attempt.cancel(); withTimeout(5_000) { attempt.join() } }
+        epochs.sessions.exclusive {
+            epochs.tokens.getOrCreateInstallationId()
+            epochs.tokens.saveServerIdentity(id(91), id(92))
+            epochs.tokens.saveDeviceRegistration(id(90), caps, true, 1)
+        }
+        assertEquals(id(90), requireNotNull(epochs.tokens.localSyncAccess()).deviceId)
+        val current = frame()
+        val row = current.rows().timers.single()
+        refused("SYNC_CONTROLLED_REBUILD_REQUIRED") { manager.cancelRejectedTimerCommandAndUseServer(current, row) }
+        refused("SYNC_CONTROLLED_REBUILD_REQUIRED") { manager.retryRejectedTimerCommand(current, row) }
+        assertEquals(row, epochs.current { it.timeLogDao.getRejectedTimerCommand(row.id) })
     }
 
     private class RetryWriteProbe : SupportSQLiteOpenHelper.Factory {

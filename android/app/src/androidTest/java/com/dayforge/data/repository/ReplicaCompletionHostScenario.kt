@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.api.pinTestServer
 import android.os.Process
 import android.util.AtomicFile
 import androidx.datastore.core.DataStore
@@ -191,7 +192,7 @@ internal class ReplicaCompletionHostScenario(private val protocol: ReplicaComple
         val port = if (preparing) 0 else seed.getValue("port").jsonPrimitive.int.also { require(it in 1..65535) }
         peer = ReplicaCompletionProcessPeer(port, ::respond)
         if (preparing) {
-            preferences.setServerUrl(peer.origin.toString())
+            preferences.pinTestServer(peer.origin, id(2))
             seed = buildJsonObject {
                 put("format", 1); put("run", protocol.run); put("case", protocol.case.wire); put("nonce", protocol.nonce)
                 put("cipher_alias", alias); put("fixture_descriptor_sha256", descriptorHash())
@@ -225,7 +226,7 @@ internal class ReplicaCompletionHostScenario(private val protocol: ReplicaComple
         withContext(Dispatchers.IO) { check(client.dispatcher.executorService.awaitTermination(5, TimeUnit.SECONDS)) }
     }
     private fun workflow(): NextReplicaRecoveryWorkflow {
-        val coordinator = BusinessSyncRepository(io.mockk.mockk(), io.mockk.mockk(), db, tokens, sessions, http,
+        val coordinator = BusinessSyncRepository(io.mockk.mockk(), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
         val inputs = NextReplicaArchiveInputReader(app, db, tokens, sessions, preferences, http, iconDb,
             icons, transfers, files, dataStore, themes, builtIns)
@@ -454,7 +455,7 @@ internal class ReplicaCompletionHostScenario(private val protocol: ReplicaComple
             assertNull(input.headers["authorization"])
             return MaterialSocketServer.Reply(buildJsonObject {
                 put("server_instance_id", id(2)); put("sync_epoch", id(99)); put("protocol_version", 5)
-                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", time)
+                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read"), JsonPrimitive(com.dayforge.data.api.dto.FIRST_RELEASE_CAPABILITY)))); put("server_time", time)
             }.toString().toByteArray())
         }
         assertEquals("Bearer $expectedAccess", input.headers["authorization"])

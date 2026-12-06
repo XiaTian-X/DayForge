@@ -117,22 +117,37 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
         assertEquals(30L, runtime(http).refreshChallengeCache().cursor)
         assertTrue(requests.contains("/api/v2/sync/rounds/bootstrap"))
         rejected { store.state(access()) }
-        rejected { runtime(http).sync() }
         val before = count("sync_outbox")
         rejected { editMetric("Cannot use plain producer") }
         assertEquals(before, count("sync_outbox")); assertEquals(metric.name, db.metricDao().getMetricByUuid(metric.uuid)!!.name)
+    }
+
+    /** Represents the exact original ordinary-v5 bytes already on disk before first release. */
+    private suspend fun seedHistoricalJournal(row: com.dayforge.data.local.entity.SyncOutboxEntity) = db.withTransaction {
+        val origin = originalIntent(row)
+        val access = access()
+        require(roundOperationIntent(origin.intentJson) == null)
+        val device = requireNotNull(access.deviceId)
+        val bytes = com.dayforge.data.api.encodeSyncRequest(NextSyncPushRequest.serializer(),
+            NextSyncPushRequest(device, listOf(decodeNextOperationIntent(origin.intentJson))))
+        val tx = com.dayforge.data.local.entity.NextTransmissionEntity(NEXT_OPERATION, row.operationId, row.id, 5,
+            origin.accountId, requireNotNull(access.session.serverInstanceId), requireNotNull(access.session.syncEpoch),
+            device, nextRequestHash(bytes), bytes)
+        db.nextRequestDao().insertTransmission(tx)
+        requireNotNull(NextRequestSql.rowHash(db.openHelper.writableDatabase, "next_transmissions",
+            "kind=? AND requestId=?", arrayOf(NEXT_OPERATION, row.operationId)))
     }
 
     @Test fun originalFrozenQueueBlocksReadOnlyRefreshAndIsNeverConsumedOrRewrapped() = runBlocking {
         register()
         val row = editMetric("Keep frozen")
         val (http, _) = channel()
-        val delivery = sender(http).sendOperation(access(), row.operationId)!!
+        val originalHash = seedHistoricalJournal(row)
         val original = transmission(NEXT_OPERATION, row.operationId)
         rejected { runtime(http).refreshChallengeCache() }
         assertEquals(row, db.syncOutboxDao().getById(row.id)); assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
         assertArrayEquals(original.wireBytes, transmission(NEXT_OPERATION, row.operationId).wireBytes)
-        assertEquals(delivery.transmissionProof, db.withTransaction { NextRequestSql.rowHash(db.openHelper.writableDatabase,
+        assertEquals(originalHash, db.withTransaction { NextRequestSql.rowHash(db.openHelper.writableDatabase,
             "next_transmissions", "kind=? AND requestId=?", arrayOf(NEXT_OPERATION, row.operationId)) })
         assertNull(db.nextSyncStateDao().rows().singleOrNull()); assertFalse(db.nextChallengeDao().hasAny())
     }
@@ -142,7 +157,7 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
         val (http, _) = channel()
         val previous = plainInitialized(http)
         val row = editMetric("Local pending")
-        sender(http).sendOperation(access(), row.operationId)
+        seedHistoricalJournal(row)
         val original = transmission(NEXT_OPERATION, row.operationId)
         val store = merger(http)
         store.bootstrap(access(), previous, snapshot())
@@ -413,7 +428,7 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
         }
         assertEquals(1, before.challengeContract)
         rejected { store.state(access(), true) }; rejected { store.state(access()) }
-        rejected { runtime(http).sync() }; rejected { editMetric("Cannot guess a profile") }
+        rejected { runtime(http).syncRounds() }; rejected { editMetric("Cannot guess a profile") }
         assertEquals(before, db.nextSyncStateDao().rows().single()); assertEquals(0, count("sync_outbox"))
     }
 

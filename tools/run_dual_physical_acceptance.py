@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
+from zipfile import BadZipFile, ZipFile
 
 from tools import run_command_process_gates as P
 from tools.android_joint_backend import JOINT_CLASS, backend_for_cases
@@ -275,7 +276,7 @@ def load_admission(path, digest, root):
     required = {str(p.relative_to(root)) for folder in ("android/app/src", "android/app/schemas")
                 for p in (root / folder).rglob("*") if p.is_file() and p.suffix not in (".pyc",) and "__pycache__" not in p.parts and p.name != ".DS_Store"}
     required |= P.ADMISSION_BUILD_INPUTS | {DRIVER_SOURCE, SCENARIO_SOURCE, HOST_SOURCE, "tools/android_joint_backend.py",
-                "tools/run_command_process_gates.py", "tools/run_android_tests.py"}
+                "tools/run_command_process_gates.py", "tools/run_android_tests.py", "tools/first_release_test_tls.py"}
     require(required.issubset(files), "Full app/tool source omitted")
     for name, digest in files.items():
         require(re.fullmatch(r"[a-f0-9]{64}", digest) and sha(P.admitted_file(root, name)) == digest, "Frozen source changed")
@@ -296,9 +297,25 @@ def load_admission(path, digest, root):
         require(isinstance(rows, list) and len(rows) == 1, "Only current single-APK ordinary build supported")
         for row in rows:
             require(row["path"].endswith(".apk") and sha(P.admitted_file(root, row["path"])) == row["sha256"], "Local APK changed")
+    verify_joint_ca(P.admitted_file(root, artifacts[TARGET][0]["path"]),
+                    P.admitted_file(root, "android/app/build/first-release-test-tls/host/ca.pem"))
     ordinary = (validate_ordinary(root, body["api27_joint"], files, artifacts, api27_serial=serials["B"])
                 if legacy else current_joints(root, body, files))
     return body, ordinary
+
+
+def verify_joint_ca(target_apk, host_ca):
+    entry_name = "res/raw/dayforge_loopback_ca.pem"
+    try:
+        with ZipFile(target_apk) as archive:
+            entries = [entry for entry in archive.infolist() if entry.filename == entry_name]
+            require(len(entries) == 1 and 0 < entries[0].file_size <= 16384,
+                    "Target APK needs its unique isolated loopback CA")
+            digest = hashlib.sha256(archive.read(entries[0])).hexdigest()
+    except BadZipFile as error:
+        raise P.Failed("Invalid target APK") from error
+    require(digest == sha(host_ca), "Target APK and joint backend trust different test CAs")
+    return digest
 
 
 def result_bundle(text):
@@ -511,14 +528,15 @@ class Device(P.Host):
         if status["valid"]: self.pending_failure = None
         return status["valid"]
 
-    def phase(self, phase, run, nonce, previous, shared, port, artifacts):
+    def phase(self, phase, run, nonce, previous, shared, joint, artifacts):
         self.stage_deadline = time.monotonic() + PHASE_HOST_SECONDS
         self.stopped()  # Previous phase has already proved known close; never clears disk/keys.
         before = self.image(artifacts)
         folder = self.output / phase; folder.mkdir()
         argv = self.adb + ["shell", "am", "instrument", "-w", "-r", "-e", "timeout_msec", "150000",
             "-e", "df_dual_run", run, "-e", "df_dual_nonce", nonce, "-e", "df_dual_phase", phase,
-            "-e", "df_dual_previous", previous, "-e", "dayforgeJointPort", str(port),
+            "-e", "df_dual_previous", previous, "-e", "dayforgeJointPort", joint["port"],
+            "-e", "dayforgeJointInstance", joint["instance"], "-e", "dayforgeJointEpoch", joint["epoch"],
             "-e", "df_dual_shared", base64.b64encode(json.dumps(shared, sort_keys=True).encode()).decode(), COMPONENT]
         save(folder / "argv.json", {"argv": argv, "device_budget_ms": 150000, "host_seconds": PHASE_HOST_SECONDS})
         process = None
@@ -678,8 +696,14 @@ def run(args):
         states = [json.loads((d.output / "device.json").read_text()) for d in devices.values()]
         require(states[0]["date"] == states[1]["date"] and states[0]["zone"] == states[1]["zone"] and states[0]["zone"], "Same-day/timezone fixture requires matching actual device settings")
         with backend_for_cases(owner, {(JOINT_CLASS, "dualPhysicalOwnedBackend")}) as arguments:
-            require(len(arguments) == 1 and arguments[0].startswith("-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort="), "Wrong backend route argument")
+            require(len(arguments) == 3 and arguments[0].startswith("-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort="), "Expected public joint TLS port and replica identity")
             port = int(arguments[0].split("=", 1)[1]); require(1024 <= port <= 65535, "Bad owned endpoint")
+            ready = json.loads((output / "joint-backend/ready.json").read_text())
+            require(ready["url"] == f"https://127.0.0.1:{port}", "Both devices require the owned TLS endpoint")
+            joint = {"port": str(port), "instance": ready["server_instance_id"], "epoch": ready["sync_epoch"]}
+            require(arguments[1:] == ["-Pandroid.testInstrumentationRunnerArguments.dayforgeJointInstance=" + joint["instance"],
+                                      "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointEpoch=" + joint["epoch"]],
+                    "Device inputs differ from the captured replica")
             for phase in PHASES:
                 load_admission(args.admission.resolve(), args.admission_sha256, root)
                 if phase == "B2":
@@ -690,7 +714,7 @@ def run(args):
                     require(devices["B"].route is None, "B was not offline")
                     devices["B"].call("reverse", "--no-rebind", f"tcp:{port}", f"tcp:{port}"); devices["B"].route = f"tcp:{port}"
                 device = devices[phase[0]]
-                report, digest, shared = device.phase(phase, run_id, nonce, previous[phase[0]], shared, port, admission["artifacts"])
+                report, digest, shared = device.phase(phase, run_id, nonce, previous[phase[0]], shared, joint, admission["artifacts"])
                 if reports:
                     require(report["date"] == reports[0]["date"] and report["zone"] == reports[0]["zone"], "Business day changed")
                 previous[phase[0]] = digest; reports.append(report)
@@ -701,6 +725,9 @@ def run(args):
             [witness for report in reports for witness in report["request_witnesses"]])
         load_admission(args.admission.resolve(), args.admission_sha256, root)
         for device in devices.values(): device.image(admission["artifacts"])
+        require(shared["server"] == ready["server_instance_id"] and shared["epoch"] == ready["sync_epoch"],
+                "Both devices must finish on the TLS peer's captured replica")
+        proof["transport"] = {"scheme": "https", "ca_sha256": sha(root / "android/app/build/first-release-test-tls/host/ca.pem")}
         save(output / "server-proof.json", proof)
         success = True
     except BaseException as error:

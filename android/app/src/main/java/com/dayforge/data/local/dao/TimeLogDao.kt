@@ -53,42 +53,11 @@ interface TimeLogDao {
     @Query("SELECT * FROM timer_command_outbox WHERE id = :id AND deadLetteredAt IS NOT NULL LIMIT 1")
     suspend fun getRejectedTimerCommand(id: Long): TimerCommandEntity?
 
-    @Query("""
-        UPDATE timer_command_outbox
-        SET commandId = :newCommandId,
-            attemptCount = 0,
-            lastError = NULL,
-            errorCode = NULL,
-            deadLetteredAt = NULL
-        WHERE id = :id AND deadLetteredAt IS NOT NULL
-    """)
-    suspend fun retryRejectedTimerCommand(id: Long, newCommandId: String)
-
     @Query("DELETE FROM timer_command_outbox WHERE id = :id")
     suspend fun deleteTimerCommand(id: Long)
 
-    @Query("DELETE FROM timer_command_outbox WHERE sessionUuid = :sessionUuid")
-    suspend fun deleteTimerCommandsForSession(sessionUuid: String)
-
-    @Query("DELETE FROM timelogs WHERE uuid = :sessionUuid")
-    suspend fun deleteTimerSession(sessionUuid: String)
-
-    @Transaction
-    suspend fun resolveRejectedTimerCommand(
-        sessionUuid: String,
-        removeLocalSession: Boolean
-    ) {
-        // Choosing the server abandons the complete local command history for
-        // this session, not only the row the user happened to select.
-        deleteTimerCommandsForSession(sessionUuid)
-        if (removeLocalSession) deleteTimerSession(sessionUuid)
-    }
-
-    @Query("UPDATE timer_command_outbox SET attemptCount = attemptCount + 1, lastError = :message, errorCode = :errorCode WHERE id = :id")
-    suspend fun markTimerCommandAttempt(id: Long, errorCode: String?, message: String?)
-
-    @Query("UPDATE timer_command_outbox SET attemptCount = attemptCount + 1, lastError = :message, errorCode = :errorCode, deadLetteredAt = :now WHERE id = :id")
-    suspend fun deadLetterTimerCommand(id: Long, errorCode: String?, message: String?, now: Long)
+    @Query("SELECT EXISTS(SELECT 1 FROM timer_command_outbox WHERE sessionUuid = :sessionUuid)")
+    suspend fun hasQueuedCommandsForSession(sessionUuid: String): Boolean
 
     @Transaction
     @Insert(onConflict = OnConflictStrategy.ABORT)

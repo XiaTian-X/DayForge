@@ -31,3 +31,60 @@
 - 登录、显式刷新、401 后的普通及素材刷新、恢复登录按真实客户端构造测试。两处回环 HTTP 目的地核对原请求和发送次数，覆盖 307、308、503 要求重试及收到完整正文后的断连。
 - 后端完整测试 2,969 项通过，1 项本地开发密钥提示在原告警预算内。仓库工具 237 项、两份 OpenAPI 导出检查通过。从当前完整契约生成的客户端完成 JSON 登录、刷新、读取本人和错误凭据拒绝。SDK 生成器同时报告图片媒体类型告警，素材客户端另行验收。
 - 复审中保留了参数校验失败却提交暂存写入的反例。最终实现通过固定的 HTTP 异常返回 422，真实 UPDATE 在错误路径回滚。代理已剥离前缀、保留前缀及未设置前缀三种情况均验证应用的私有缓存头。
+
+## 分批实施与业务等价验收
+
+2026-12-06 确认按以下顺序交付。正常功能和业务行为是每批的验收条件。以合入 #407 的版本和首批已验证的凭据提交 `99a0b4b9` 为行为基线，记录输入、命令身份、授权范围、已提交事实、回执、outbox、界面与必要提示以及恢复结果。对受影响功能，用同一组合成场景分别核对基线合同和候选结果；对新旧实现共有的错误，仍以已批准业务合同和独立断言为准。
+
+| 批次 | 范围与顺序 | 进入下一批前的证据 |
+| --- | --- | --- |
+| 1. 隔离准备 | 保存现有真实运行路由及权限清单、正常业务断言、失败样本与正式制品来源约定。每项旧入口标出 Android、运维、外部集成和测试消费者 | 能区分仅用于开发版的兼容逻辑与运行中共用的业务职责 |
+| 2. 首次建库 | 用显式离线入口在独占的新空目录暂存区运行 Alembic；取本次实际创建的实例 UUID、epoch、迁移头，核对空库和素材。沿用现有业务表约束和提交持久性。只发布本次创建的候选；留下中断材料以便明确核实或隔离 | 全新实例是 5；错库、残留 SQLite/WAL、错挂素材、并发初始化及中断均保持目标安全。日常启动只核对实际生效的数据库路径、头和卷外预期身份，核对成功前禁止迁移、补身份或新建管理员。新建、日常启动和恢复分别验证 |
+| 3. 可信手机与首笔同步 | 部署者独立交付预期实例 UUID 和可信 HTTPS 来源。首登先无凭据绑定正式合同，再登录；由本人确认登记。把登记意图与安装、账户、实例、epoch 和当前会话绑定，手动同步、Worker 和重开走同一准入。试验室使用隔离配置 | 取消、误连、离线、切号、换副本、回包丢失及重装均不误发或冒认。新设备用实际生产入口完成首次注册、bootstrap、离线计数、outbox、ACK、卡片、提示和关联指标，主设备与副机行为符合原合同 |
+| 4. 统一地址 | 按功能组同时提交服务端操作、Android 调用、维护脚本、公开 UUID 与 OpenAPI。每组在切换调用方后删除旧地址；预生产期间服务端和 App 按同一候选配对使用 | 实际 54 项旧清单有明确去向；规范清单、客户端、运行路由一致。六个旧操作的每一项功能均有目标入口。保留正常动作、错误码、隐私、逐项结果及同一命令重放 |
+| 5. 退役协议和测试 | 在正式注册和读写全链可用后收紧协议及挑战合同。先覆盖独立心跳、计时接管、初始轮、迟到事实、临时未决与永久拒绝，再删除旧引擎与无调用的代码。按方法登记旧测试的原断言、替代验证及证据 | 旧请求拒绝后无业务副作用。仍支持的事务、日期、计时、指标、恢复、素材和角色行为有对应正反例，失败用例按原因逐项处理 |
+| 6. 候选与交付 | 固定最终源码和安装包。单机、同账户双机、独立故障域中的物理与逻辑恢复、素材读写、真实部署路径和目标使用环境分别记录。独立复审核对 diff、安全与业务结果；通过规定门禁后交付 PR | 测试结果附范围、来源、未通过项和豁免。真实数据操作、发布目标、备份保留及恢复目标在部署前单独确认 |
+
+**正常使用场景。** 保留打卡新增与撤销、正倒计数及防连点、跨日与跨时区计时、暂停/继续/接管、严格与宽松目标、父子汇总、指标录入精度和来源、必要提示、离线写入及重连、账户隔离、素材/图标选择、角色反馈和可达的小组件操作。优先以用户能读到并继续操作的结果核对业务；同时核实失败时点与实际事务写集合。
+
+**停止条件。** 任何未解释的数据丢失、重复贡献、错误归属、认证或授权失效、已保存结果误报、离线操作回退、无法恢复、必要提示丢失或旧数据误入正式副本，均阻止受影响批次合并。保留原样本，修复后重跑完整受影响测试类。首发不再支持的网络协议或测试库格式须在支持矩阵中明确，仍须覆盖其被拒时的行为。这项约定不授权清理真实库、切换 NAS 或删除测试环境。
+
+正式候选使用独立安装标识 `com.dayforge.mobile`，以便在同一台手机保留既有开发安装及其私有数据。代码命名空间沿用 `com.dayforge`，真机验收使用 `com.dayforge.testbed`。发布前另行确认包名归属和正式签名，并核对最终合并清单。
+
+### 首次接入的实现约束
+
+- 实例的预期身份应能独立于所加载的数据卷取得。使用同一组真实解析值核对初始化、进程实际使用的 SQLite 文件、素材根和就绪响应，包括 DATABASE_URL 的优先级。用独占创建的同文件系统暂存位置完成初始化，发布时防止覆盖，处理 WAL、素材目录与父目录持久化。仅首次建库可使用空基线断言；日常启动保留已有业务，恢复验证必须允许存在真实历史。
+- 由可信安装配置或管理员交付凭据发送之前可用的正式 HTTPS 来源和预期 UUID。验证来源、TLS、实例、代次、首发能力后冻结到这一次登录，不在密码发出前重新读取另一个可变基础 URL。过期候选只可重新探测。设备登记意图单独允许重试并核对原安装身份；明确取消、切号、换源及失效后，后台同步不能替用户批准新登记。测试回环明文和手工改库只用于对应的隔离夹具，不计入真实首发验收。
+- 在独立的容器 CI 与 Android 联合夹具中分别验证显式初始化。迁移头相同的旧测试库与空卷均不能被普通启动误领。容器验收的备份前后五类业务事实、计时及去重断言需在新路由上继续成立。活动计时、未知提交、完整已确认数据缺失、撤权及素材缺件分别演练，保留恢复失败和回退界限。
+- 首笔同步、心跳、接管和恢复均用正式生产调用构造，由测试服务记录实际请求与服务端提交。允许使用独立 testbed CA 验证回环 HTTPS。正式包保持受信 TLS 和明确的来源限制。外部测量的 UUIDv5 名称空间、数据库迁移编号及备份格式与 HTTP 路径各有用途，禁止按字符串全局替换。
+
+### 首发账户与授权地址对照
+
+以下 24 项按旧清单逐方法核对。账号标识由服务端公开 UUID 确定。撤销授权同时核对授权编号和 `X-DayForge-Grant-ID`。
+
+| 方法 | 原路径 | 首发路径 |
+| --- | --- | --- |
+| POST | `/api/v1/auth/login` | `/api/v2/auth/login` |
+| POST | `/api/v1/auth/refresh` | `/api/v2/auth/refresh` |
+| GET | `/api/v1/auth/users/me` | `/api/v2/me` |
+| POST | `/api/v1/admin/users` | `/api/v2/admin/users` |
+| GET | `/api/v1/admin/users` | `/api/v2/admin/users` |
+| POST | `/api/v1/admin/users/{user_id}/reset-password` | `/api/v2/admin/users/{user_uuid}/reset-password` |
+| PUT | `/api/v1/admin/users/{user_id}/status` | `/api/v2/admin/users/{user_uuid}/status` |
+| POST | `/api/v1/admin/households` | `/api/v2/admin/households` |
+| GET | `/api/v1/admin/households` | `/api/v2/admin/households` |
+| PATCH | `/api/v1/admin/households/{household_id}` | `/api/v2/admin/households/{household_uuid}` |
+| PUT | `/api/v1/admin/households/{household_id}/members` | `/api/v2/admin/households/{household_uuid}/members` |
+| DELETE | `/api/v1/admin/households/{household_id}/members/{user_id}` | `/api/v2/admin/households/{household_uuid}/members/{user_uuid}` |
+| GET | `/api/v1/admin/users/{user_id}/devices` | `/api/v2/admin/users/{user_uuid}/devices` |
+| POST | `/api/v1/admin/users/{user_id}/devices` | `/api/v2/admin/users/{user_uuid}/devices` |
+| POST | `/api/v1/admin/users/{user_id}/devices/{device_id}/make-primary` | `/api/v2/admin/users/{user_uuid}/devices/{device_id}/make-primary` |
+| PATCH | `/api/v1/admin/users/{user_id}/devices/{device_id}/editing` | `/api/v2/admin/users/{user_uuid}/devices/{device_id}/editing` |
+| DELETE | `/api/v1/admin/users/{user_id}/devices/{device_id}` | `/api/v2/admin/users/{user_uuid}/devices/{device_id}` |
+| GET | `/api/v1/auth/tokens/targets` | `/api/v2/grants/targets` |
+| POST | `/api/v1/auth/tokens/grants` | `/api/v2/grants` |
+| POST | `/api/v1/auth/tokens/observations` | `/api/v2/integrations/observations` |
+| GET | `/api/v1/auth/tokens` | `/api/v2/grants` |
+| DELETE | `/api/v1/auth/tokens/grants/{token_id}` | `/api/v2/grants/{token_id}` |
+| GET | `/api/v1/admin/users/{user_id}/tokens` | `/api/v2/admin/users/{user_uuid}/grants` |
+| DELETE | `/api/v1/admin/users/{user_id}/tokens/grants/{token_id}` | `/api/v2/admin/users/{user_uuid}/grants/{token_id}` |

@@ -13,10 +13,8 @@ import com.dayforge.data.local.TokenManager
 import com.dayforge.di.NetworkModule
 import io.mockk.coEvery
 import io.mockk.coVerify
-import io.mockk.every
 import io.mockk.mockk
 import java.io.IOException
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
@@ -37,15 +35,15 @@ class CredentialTransportTest {
     private val refreshJson = """{"refresh_token":"test-refresh"}"""
 
     private fun preferences(origin: HttpUrl): PreferencesManager = mockk {
-        every { activeServerUrl } returns flowOf(origin.toString())
+        coEvery { trustedActiveOrigin() } returns origin
     }
 
     private suspend fun verifySinglePost(
         path: String, json: String, call: suspend (origin: HttpUrl, status: Int?) -> Unit
     ) {
-        MaterialSocketServer { _, _ -> Reply("{}".toByteArray()) }.use { other ->
+        MaterialSocketServer(tls = true) { _, _ -> Reply("{}".toByteArray()) }.use { other ->
             for (status in listOf(307, 308, 503, null)) {
-                MaterialSocketServer { _, _ ->
+                MaterialSocketServer(tls = true) { _, _ ->
                     when (status) {
                         307, 308 -> Reply("{}".toByteArray(), status,
                             headers = mapOf("Location" to other.origin.resolve(path)!!.toString()))
@@ -68,12 +66,15 @@ class CredentialTransportTest {
 
     @Test fun loginAndExplicitRefreshUseOneExchangeAtTheSelectedOrigin() = runBlocking {
         for (isLogin in listOf(true, false)) {
-            verifySinglePost(if (isLogin) "/api/v1/auth/login" else "/api/v1/auth/refresh",
+            verifySinglePost(if (isLogin) "/api/v2/auth/login" else "/api/v2/auth/refresh",
                 if (isLogin) loginJson else refreshJson) { origin, status ->
                 val api = NetworkModule.provideAuthApi(NetworkModule.provideJson(), preferences(origin), SelectedNetworkTransport())
-                val failure = runCatching { if (isLogin) api.login(login) else api.refreshToken(refresh) }.exceptionOrNull()
+                val failure = runCatching {
+                    if (isLogin) ReplicaRecoveryHttp(OkHttpClient(), MaterialHttpRoute(origin, null)).use { it.login(login.username, login.password) }
+                    else api.refreshToken(refresh)
+                }.exceptionOrNull()
                 if (status == null) assertTrue(failure is IOException)
-                else assertEquals(status, (failure as? HttpException)?.code())
+                else assertEquals(status, if (isLogin) (failure as? NextSyncHttpFailure)?.status else (failure as? HttpException)?.code())
             }
         }
     }
@@ -86,8 +87,8 @@ class CredentialTransportTest {
             coEvery { authenticationSnapshot() } returns auth
         }
         for (material in listOf(false, true)) {
-            verifySinglePost("/api/v1/auth/refresh", refreshJson) { origin, _ ->
-                val req = Request.Builder().url(origin.resolve("/api/v1/auth/users/me")!!)
+            verifySinglePost("/api/v2/auth/refresh", refreshJson) { origin, _ ->
+                val req = Request.Builder().url(origin.resolve("/api/v2/me")!!)
                     .tag(AuthenticationSession::class.java, session)
                     .header("Authorization", "Bearer old")
                 if (material) req.tag(MaterialHttpRoute::class.java, MaterialHttpRoute(origin, null))
@@ -100,7 +101,7 @@ class CredentialTransportTest {
     }
 
     @Test fun recoveryLoginUsesOneExchangeAtTheFrozenOrigin() = runBlocking {
-        verifySinglePost("/api/v1/auth/login", loginJson) { origin, status ->
+        verifySinglePost("/api/v2/auth/login", loginJson) { origin, status ->
             ReplicaRecoveryHttp(OkHttpClient(), MaterialHttpRoute(origin, null).forReplicaRecovery()).use { api ->
                 val failure = runCatching { api.login(login.username, login.password) }.exceptionOrNull()
                 if (status == null) assertTrue(failure is IOException)

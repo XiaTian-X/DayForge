@@ -1,5 +1,7 @@
 package com.dayforge.data.local
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import com.dayforge.data.api.TrustedServer
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.MutablePreferences
@@ -59,6 +61,7 @@ class PreferencesManager @Inject constructor(
         private val BATTERY_GUIDANCE_SHOWN = booleanPreferencesKey("battery_guidance_shown")
         private val PENDING_METRIC_HABITS_KEY = stringPreferencesKey("pending_metric_habits")
         private val SERVER_URL_KEY = stringPreferencesKey("server_url")
+        private val FORMAL_SERVER_ID_KEY = stringPreferencesKey("formal_expected_server_uuid")
         private val REMOTE_SERVER_URL_KEY = stringPreferencesKey("remote_server_url")
         private val ACTIVE_SERVER_URL_KEY = stringPreferencesKey("active_server_url")
         private val EXPANDED_PARENT_UUIDS_KEY = stringPreferencesKey("expanded_parent_uuids")
@@ -231,14 +234,52 @@ class PreferencesManager @Inject constructor(
     val remoteServerUrl: Flow<String?> = dataStore.data.map { it[REMOTE_SERVER_URL_KEY] }
     val activeServerUrl: Flow<String?> = dataStore.data.map { it[ACTIVE_SERVER_URL_KEY] }
 
+    internal val trustedServer: Flow<TrustedServer?> = dataStore.data.map { values ->
+        values[FORMAL_SERVER_ID_KEY]?.let { TrustedServer.from(values[SERVER_URL_KEY], values[REMOTE_SERVER_URL_KEY], it) }
+    }
+
+    internal suspend fun trustedActiveOrigin(expectedInstance: String? = null): okhttp3.HttpUrl {
+        val values = dataStore.data.first()
+        val instance = requireNotNull(values[FORMAL_SERVER_ID_KEY]) { "FORMAL_SERVER_CONFIGURATION_REQUIRED" }
+        check(expectedInstance == null || instance == expectedInstance) { "SERVER_IDENTITY_MISMATCH" }
+        val settings = TrustedServer.from(values[SERVER_URL_KEY], values[REMOTE_SERVER_URL_KEY], instance)
+        val active = requireNotNull(values[ACTIVE_SERVER_URL_KEY]?.toHttpUrlOrNull()) { "FORMAL_SERVER_CONFIGURATION_REQUIRED" }
+        check(settings.contains(active)) { "FORMAL_SERVER_CONFIGURATION_CHANGED" }
+        return active
+    }
+
+    /** Publish a verified endpoint in one edit. An existing pin cannot be rebound by another login. */
+    internal suspend fun bindTrustedServer(settings: TrustedServer, active: okhttp3.HttpUrl) {
+        require(settings.contains(active))
+        editOrdinary { values ->
+            val pinned = values[FORMAL_SERVER_ID_KEY]
+            check(pinned == null || pinned == settings.serverId) { "SERVER_IDENTITY_MISMATCH" }
+            settings.local?.let { values[SERVER_URL_KEY] = it.toString() } ?: values.remove(SERVER_URL_KEY)
+            settings.remote?.let { values[REMOTE_SERVER_URL_KEY] = it.toString() } ?: values.remove(REMOTE_SERVER_URL_KEY)
+            values[FORMAL_SERVER_ID_KEY] = settings.serverId
+            values[ACTIVE_SERVER_URL_KEY] = active.toString()
+        }
+    }
+
+    internal suspend fun selectTrustedServer(expected: TrustedServer, active: okhttp3.HttpUrl) {
+        require(expected.contains(active))
+        editOrdinary { values ->
+            check(values[FORMAL_SERVER_ID_KEY] == expected.serverId &&
+                values[SERVER_URL_KEY] == expected.local?.toString() &&
+                values[REMOTE_SERVER_URL_KEY] == expected.remote?.toString()) { "FORMAL_SERVER_CONFIGURATION_CHANGED" }
+            values[ACTIVE_SERVER_URL_KEY] = active.toString()
+        }
+    }
+
     /**
      * Saves a custom server URL to DataStore.
      * Pass null to reset to the default server URL.
      *
-     * @param url The custom server URL (e.g., "https://api.example.com/api/v1/") or null for default
+     * @param url The custom server URL (e.g., "https://api.example.com/") or null for default
      */
     suspend fun setServerUrl(url: String?) {
         editOrdinary { preferences ->
+            check(preferences[FORMAL_SERVER_ID_KEY] == null) { "FORMAL_SERVER_CONFIGURATION_REQUIRED" }
             if (url.isNullOrBlank()) {
                 preferences.remove(SERVER_URL_KEY)
             } else {
@@ -250,6 +291,7 @@ class PreferencesManager @Inject constructor(
 
     suspend fun setRemoteServerUrl(url: String?) {
         editOrdinary { preferences ->
+            check(preferences[FORMAL_SERVER_ID_KEY] == null) { "FORMAL_SERVER_CONFIGURATION_REQUIRED" }
             if (url.isNullOrBlank()) preferences.remove(REMOTE_SERVER_URL_KEY)
             else preferences[REMOTE_SERVER_URL_KEY] = url
             preferences.remove(ACTIVE_SERVER_URL_KEY)
@@ -258,6 +300,7 @@ class PreferencesManager @Inject constructor(
 
     suspend fun setActiveServerUrl(url: String?) {
         editOrdinary { preferences ->
+            check(preferences[FORMAL_SERVER_ID_KEY] == null) { "FORMAL_SERVER_CONFIGURATION_REQUIRED" }
             if (url.isNullOrBlank()) preferences.remove(ACTIVE_SERVER_URL_KEY)
             else preferences[ACTIVE_SERVER_URL_KEY] = url
         }

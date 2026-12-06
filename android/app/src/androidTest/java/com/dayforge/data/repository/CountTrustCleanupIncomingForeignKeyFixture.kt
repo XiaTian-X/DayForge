@@ -152,7 +152,7 @@ abstract class CountTrustCleanupIncomingForeignKeyFixture : NextReplicaDestinati
     internal fun actualRecoveryRepository(): ReplicaRecoveryRepository {
         val context = object : ContextWrapper(app) { override fun getFilesDir() = directory }
         val networks = mockk<NetworkMonitor>(); coEvery { networks.localNetworks() } returns emptyList()
-        val business = BusinessSyncRepository(mockk(), mockk(), db, tokens, sessions, http,
+        val business = BusinessSyncRepository(mockk(), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
         val controller = AccountIconController({ runtimeInitializations.incrementAndGet(); runtime() }, tokens).also(controllers::add)
         val connection = ReplicaRecoveryConnection(EndpointResolver(networks, preferences, tokens, Json, SelectedNetworkTransport()),

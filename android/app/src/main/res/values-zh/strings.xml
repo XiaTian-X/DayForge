@@ -409,19 +409,14 @@
     <string name="login_server_address_label">服务器地址</string>
     <string name="login_remote_server_address_label">外网 HTTPS 地址（可选）</string>
     <string name="login_remote_server_address_hint">移动数据或局域网服务器不可达时使用</string>
-    <string name="login_server_address_hint">IP:端口 或 网址（留空使用默认）</string>
-    <string name="login_server_http_warning">HTTP 不加密，请仅在可信家庭局域网内使用；远程访问请优先配置 HTTPS。</string>
-    <string name="login_reset_default">恢复默认</string>
-    <string name="login_save">保存</string>
+    <string name="login_server_address_hint">请输入管理员提供的 HTTPS 主机名和端口（可选）。</string>
     <string name="login_sync_data_title">同步数据？</string>
     <string name="login_sync_data_message">是否上传本地修改，并从服务器下载最新数据？</string>
     <string name="login_sync_data_hint">您可以稍后在设置中手动同步</string>
     <string name="login_sync_button">同步</string>
     <string name="login_sync_failed">同步失败：%1$s。您可以重试，或跳过后稍后在设置中同步。</string>
     <string name="login_local_data_title">发现本地数据</string>
-    <string name="login_local_data_unowned_message">此设备上有尚未归属账户的数据。您可以将其合并到 %1$s、明确丢弃，或取消登录。</string>
     <string name="login_local_data_other_account_message">此设备上有属于另一个账户的未同步数据，不能合并到当前账户。仅在确认不再需要时丢弃，或取消登录。</string>
-    <string name="login_local_data_merge">合并到当前账户</string>
     <string name="login_local_data_discard">丢弃本地数据</string>
     <!-- Login errors -->
     <string name="login_error_enter_username">请输入用户名</string>
@@ -543,10 +538,7 @@
     <string name="sync_conflict_use_local">采用本地版本并重试</string>
     <string name="sync_rejected_unknown_error">服务器拒绝了此修改。</string>
     <string name="sync_rejected_timer_command">计时命令 %1$s · %2$s</string>
-    <string name="sync_rejected_timer_use_server">使用服务器状态</string>
-    <string name="sync_rejected_timer_cancel_title">按服务器状态解决？</string>
-    <string name="sync_rejected_timer_cancel_message">如果服务器上的该计时仍由本设备控制，会先取消服务器计时；随后清除被拒绝的本地计时记录，或用服务器已经完成的记录替换它。此操作无法撤销。</string>
-    <string name="sync_rejected_timer_cancel_confirm">解决并同步</string>
+    <string name="sync_historical_timer_read_only">这条计时命令来自旧版同步协议，已保留在本机供查看。</string>
     <string name="sync_rejected_retry">重试</string>
     <string name="sync_rejected_discard">放弃</string>
     <string name="sync_rejected_discard_title">放弃这条修改？</string>
@@ -1391,4 +1383,11 @@
     <string name="followup_timer_deliver">%1$s · 完成指标交付</string>
     <string name="companion_timer_duration">计时已保存 · %1$s</string>
     <string name="companion_metric_recorded">本条指标已记录</string>
+    <string name="login_formal_server_id">预期的服务器 UUID</string>
+    <string name="login_formal_server_id_hint">请输入管理员提供的 UUID 和可信 HTTPS 地址。</string>
+    <string name="login_register_phone">登记此手机</string>
+    <string name="login_register_phone_hint">向 %1$s 登记此安装并同步当前账户。</string>
+    <string name="login_formal_server_changed">服务器身份、版本或同步代次已改变。请向管理员核实地址，或使用副本恢复流程。</string>
+    <string name="login_formal_data_isolation">本机已有其他环境的数据。请使用独立安装连接正式服务。</string>
+    <string name="login_bootstrap_required">请先在这台手机上完成首次同步，再打开账户。</string>
 </resources>

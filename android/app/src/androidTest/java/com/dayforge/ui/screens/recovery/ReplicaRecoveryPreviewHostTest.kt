@@ -8,10 +8,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NextSyncHttpFailure
-import com.dayforge.data.api.dto.LoginRequest
-import com.dayforge.data.api.dto.RefreshRequest
 import com.dayforge.data.api.dto.ServerIdentityResponse
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.*
@@ -55,7 +52,7 @@ class ReplicaRecoveryPreviewHostTest {
     @Inject internal lateinit var tokens: TokenManager
     @Inject internal lateinit var sessions: AccountSessionCoordinator
     @Inject internal lateinit var settings: PreferencesManager
-    @Inject internal lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     @Inject internal lateinit var business: BusinessSyncRepository
     @Inject internal lateinit var facade: DatabaseRecoveryFacade
     @Inject internal lateinit var themes: DeviceThemeController
@@ -186,11 +183,8 @@ class ReplicaRecoveryPreviewHostTest {
         epochs.clearAndAwaitReplacement() // No enclosing lease; real empty local initialization.
         val port = requireNotNull(InstrumentationRegistry.getArguments().getString("dayforgeJointPort")).toInt()
         require(port in 1024..65535)
-        settings.setActiveServerUrl(null); settings.setRemoteServerUrl(null); settings.setServerUrl("http://127.0.0.1:$port/")
-        val login = auth.login(LoginRequest("joint-count-command", "TestPassword123!"))
-        val refreshed = auth.refreshToken(RefreshRequest(login.refreshToken)); assertTrue(login.userId == refreshed.userId)
-        sessions.exclusive { tokens.saveLoginSession(refreshed.accessToken, refreshed.refreshToken, "joint-count-command", login.userId, false) }
-        business.sync() // Real v5 registration, source proof and bootstrap; no hand-filled root.
+        jointLogin.login("joint-count-command")
+        jointLogin.confirm(business)
         withTimeout(45_000) { themes.current() }
         original = requireNotNull(tokens.localSyncAccess())
         assertTrue(tokens.isCurrentSyncAuthority(original)); assertNotNull(tokens.registeredInstallationId())
@@ -202,8 +196,8 @@ class ReplicaRecoveryPreviewHostTest {
         before = image()
         val injectedEpoch = UUID.randomUUID().toString(); check(injectedEpoch != original.session.syncEpoch)
         val identity = Json.encodeToString(ServerIdentityResponse(requireNotNull(original.session.serverInstanceId), injectedEpoch, 5,
-            listOf("sync.read"), Instant.now().toString()))
-        server = MaterialSocketServer { input, _ ->
+            listOf("sync.read", com.dayforge.data.api.dto.FIRST_RELEASE_CAPABILITY), Instant.now().toString()))
+        server = MaterialSocketServer(tls = true) { input, _ ->
             when (input.path) {
                 "/api/v2/system/identity" -> {
                     if (input.method != "GET") peerFailures += "identity_method"
@@ -223,7 +217,7 @@ class ReplicaRecoveryPreviewHostTest {
                 }
             }
         }
-        settings.setServerUrl(requireNotNull(server).origin.toString()); settings.setActiveServerUrl(null)
+        jointLogin.selectRecoveryPeer(requireNotNull(server).origin.toString())
         hostRegistration = epochs.host.observeMemory(hostListener)
         model = withContext(Dispatchers.Main) {
             ReplicaRecoveryViewModel(observedActions).also { models.put("recovery", it) }
@@ -315,7 +309,7 @@ class ReplicaRecoveryPreviewHostTest {
             if (connected) { shutdownTestHost(epochs.host); check(epochs.host.lifecycleEnded) }
             else check(!injectionStarted && DatabaseRuntimeHosts.snapshot().all { it.lifecycleEnded }) { "RECOVERY_401_INJECTION_OWNER_UNKNOWN" }
             if (::settings.isInitialized) {
-                settings.setServerUrl(null); settings.setActiveServerUrl(null); settings.setRemoteServerUrl(null)
+                jointLogin.restoreRoutes()
             }
             // Application DataStoreProvider is shared, not a test-created actor/file/key.
             // Do not cancel/delete it; EpochFixture performs original guarded token clearing.

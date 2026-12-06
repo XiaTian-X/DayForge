@@ -42,6 +42,10 @@ class AuthInterceptor @Inject constructor(
         val expected = request.tag(AuthenticationSession::class.java)
         val iconAccess = request.tag(LocalIconAccess::class.java)
         val syncAccess = request.tag(LocalSyncAccess::class.java)
+        val accountManagement = request.url.pathSegments.take(2) == listOf("api", "v2") &&
+            request.url.pathSegments.getOrNull(2) in setOf("admin", "grants")
+        if (accountManagement && (syncAccess?.deviceId == null || runBlocking { tokenManager.replicaSwitchPending() }))
+            throw IOException("ACCOUNT_MANAGEMENT_SESSION_CHANGED")
         // Fixed preview and verified destination GET/download only; never ordinary writes,
         // refresh, registration, timer commands or a query/header-only material exemption.
         if (request.url.pathSegments.take(2) == listOf("api", "v2") &&

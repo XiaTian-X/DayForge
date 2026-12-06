@@ -9,9 +9,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.ListenableWorker.Result
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.api.dto.LoginRequest
 import com.dayforge.data.appearance.*
 import com.dayforge.data.local.*
 import com.dayforge.data.local.PreferencesManager
@@ -73,7 +71,7 @@ class RealBackendMaterialJointTest {
     @Inject lateinit var tokens: TokenManager
     @Inject lateinit var sessions: AccountSessionCoordinator
     @Inject lateinit var preferences: PreferencesManager
-    @Inject lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     @Inject lateinit var business: BusinessSyncRepository
     @Inject internal lateinit var materialHttp: AccountIconHttp
     @Inject internal lateinit var http: NextSyncHttp
@@ -140,15 +138,12 @@ class RealBackendMaterialJointTest {
         hilt.inject(); epochs.connect(); connected = true
         sessions.exclusive { tokens.clearTokens() }
         epochs.clearAndAwaitReplacement()
-        preferences.setActiveServerUrl(null); preferences.setRemoteServerUrl(null)
-        preferences.setServerUrl("http://127.0.0.1:$port/")
         login(if (testName.methodName.contains("Config")) "joint-config" else "joint-material")
     }
 
     private suspend fun login(name: String) {
-        val reply = auth.login(LoginRequest(name, "TestPassword123!")) // Public synthetic seed-only fixture.
-        sessions.exclusive { tokens.saveLoginSession(reply.accessToken, reply.refreshToken, name, reply.userId, false) }
-        step("authenticated bootstrap", 60_000) { business.sync() }
+        jointLogin.login(name)
+        step("authenticated bootstrap", 60_000) { jointLogin.confirm(business) }
         assertNotNull(tokens.localIconAccess())
     }
 
@@ -169,7 +164,7 @@ class RealBackendMaterialJointTest {
             if (connected) { shutdownTestHost(epochs.host); check(epochs.host.lifecycleEnded) }
             if (::tokens.isInitialized) sessions.exclusive { tokens.clearTokens() }
             if (::preferences.isInitialized) {
-                preferences.setServerUrl(null); preferences.setActiveServerUrl(null); preferences.setRemoteServerUrl(null)
+                jointLogin.restoreRoutes()
             }
             check(app.packageName == "com.dayforge.testbed")
             ownersClosed = true

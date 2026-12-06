@@ -214,8 +214,6 @@ internal fun RejectedChangesDialog(
     timerCommands: List<TimerCommandEntity>,
     onDismiss: () -> Unit,
     onRetry: (Long) -> Unit,
-    onRetryTimerCommand: (Long) -> Unit,
-    onCancelTimerAndUseServer: (TimerCommandEntity) -> Unit,
     onUseServer: (Long) -> Unit,
     onUseLocal: (Long) -> Unit,
     onDiscard: (SyncOutboxEntity) -> Unit,
@@ -320,18 +318,12 @@ internal fun RejectedChangesDialog(
                             )
                         )
                         Text(
-                            command.lastError
+                            command.lastError ?: command.errorCode
                                 ?: stringResource(R.string.sync_rejected_unknown_error),
                             style = MaterialTheme.typography.bodySmall
                         )
-                        Row {
-                            TextButton(onClick = { onRetryTimerCommand(command.id) }) {
-                                Text(stringResource(R.string.sync_rejected_retry))
-                            }
-                            TextButton(onClick = { onCancelTimerAndUseServer(command) }) {
-                                Text(stringResource(R.string.sync_rejected_timer_use_server))
-                            }
-                        }
+                        Text(stringResource(R.string.sync_historical_timer_read_only),
+                            style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 }

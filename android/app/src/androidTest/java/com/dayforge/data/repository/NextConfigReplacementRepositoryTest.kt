@@ -4,14 +4,14 @@ import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.MaterialHttpRoute
+import com.dayforge.data.api.pinTestServer
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.*
-import com.dayforge.data.local.entity.NextSyncStateEntity
+import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.*
 import com.dayforge.data.repository.ConfigImportSqlFault.Point
 import java.util.concurrent.atomic.AtomicBoolean
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -28,7 +28,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     private val canonical = mutableMapOf<String, JsonObject>()
     private val responses = mutableMapOf<String, MaterialSocketServer.Reply>()
     private val json = Json { encodeDefaults = true }
-    private var roundMetadata: ChallengeMetadata? = null
+    private var roundMetadata = ChallengeMetadata(1, emptyList(), emptyList())
     private var materialHttp: AccountIconHttp? = null
     private var materialOrigin: okhttp3.HttpUrl? = null
     private val remoteAssets = mutableMapOf<String, IconAsset>()
@@ -94,7 +94,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val work = transfers.work(context)
         if (!work.pending) { assertFalse(work.blocked); return }
         val http = materialHttp ?: run {
-            val server = MaterialSocketServer { input, _ ->
+            val server = MaterialSocketServer(tls = true) { input, _ ->
                 if (input.path == MaterialHttpRoute.IDENTITY_PATH) reply(input) else {
                     assertEquals("5", input.headers["x-dayforge-protocol"])
                     assertEquals("PUT", input.method)
@@ -106,7 +106,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
                             val blob = if (variant == "light") asset.light else requireNotNull(asset.dark)
                             assertEquals(blob.sha256, ConfigFileFixture.hash(input.body))
                             assertEquals(blob.byteLength, input.body.size)
-                            val url = ("http://localhost" + input.target).toHttpUrl()
+                            val url = requireNotNull(materialOrigin).resolve(input.target)!!
                             val binding = AssetSyncContext(requireNotNull(url.queryParameter("server_instance_id")),
                                 requireNotNull(url.queryParameter("sync_epoch")), requireNotNull(url.queryParameter("device_id")))
                             json.encodeToString(AssetTransferReceipt(binding, assetId, variant, blob))
@@ -135,13 +135,13 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         // Both real TCP peers are fixture-owned. Pin the selected material endpoint while its
         // calls run, then restore the business endpoint after all actual IO has joined.
         // Keep BaseUrlInterceptor/AuthInterceptor and their route/session guards intact.
-        assertNull(preferences.activeServerUrl.first())
-        val previous = preferences.serverUrl.first()
+        val original = requireNotNull(preferences.trustedServer.first())
+        val active = preferences.trustedActiveOrigin(original.serverId)
         try {
-            preferences.setServerUrl(requireNotNull(materialOrigin).toString())
+            preferences.pinTestServer(requireNotNull(materialOrigin), original.serverId)
             repeat(3) { if (transfers.work(context).pending) processor.run(context, http) }
             assertFalse(transfers.work(context).pending); assertFalse(transfers.work(context).blocked)
-        } finally { withContext(NonCancellable) { preferences.setServerUrl(previous) } }
+        } finally { withContext(NonCancellable) { preferences.bindTrustedServer(original, active) } }
     }
 
     private suspend fun materialSender(http: NextSyncHttp): NextCoreRequestStore {
@@ -166,6 +166,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         "SELECT state FROM next_config_imports WHERE importId=?", arrayOf(id)).use { check(it.moveToFirst()); it.getString(0) }
     private fun response(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
         if (input.path.endsWith("/identity")) return reply(input)
+        if (input.path == "/api/v2/sync/rounds/bootstrap") {
+            require(canonical.isEmpty() && roundMetadata.checkpoints.isEmpty() && roundMetadata.births.isEmpty())
+            return MaterialSocketServer.Reply(json.encodeToString(
+                RoundSyncBootstrapResponse(emptyList(), 0, time, emptyList(), 1, emptyList(), emptyList())
+            ).toByteArray())
+        }
+        if (input.path == "/api/v2/sync/rounds/changes") return pageReply(emptyList())
+        assertEquals("/api/v2/sync/rounds/push", input.path)
         val op = wireOperation(input)
         val id = op.getValue("operation_id").jsonPrimitive.content
         responses[id]?.let { return it }
@@ -193,23 +201,29 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
             }
             canonical[uuid] = body; body
         }
-        val meta = roundMetadata
-        val wrapped = if (meta == null) result else {
-            assertEquals("/api/v2/sync/rounds/push", input.path)
-            val request = json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8))
-            val head = request.contexts.single().head
-            var updated = meta
-            if (head != null && updated.checkpoints.none { it.head.activityUuid == head.activityUuid }) {
-                val initial = ChallengeRoundRecord(head, null, null, null)
-                updated = updated.copy(checkpoints = updated.checkpoints + ChallengeCheckpoint(head, listOf(initial)))
-            }
-            roundMetadata = updated
-            val ordinary = json.decodeFromString<NextSyncPushResponse>(result.bytes.toString(Charsets.UTF_8))
-            MaterialSocketServer.Reply(json.encodeToString(RoundSyncPushResponse(ordinary.results, 1,
-                updated.checkpoints, updated.births)).toByteArray())
+        val request = json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8))
+        val head = request.contexts.single().head
+        if (head != null && roundMetadata.checkpoints.none { it.head.activityUuid == head.activityUuid }) {
+            val initial = ChallengeRoundRecord(head, null, null, null)
+            roundMetadata = roundMetadata.copy(checkpoints = roundMetadata.checkpoints + ChallengeCheckpoint(head, listOf(initial)))
         }
-        responses[id] = wrapped; return wrapped
+        if (type == "activity_event" && op.getValue("payload").jsonObject["one_time"] !is JsonObject) {
+            val birth = ChallengeBirth(type, uuid, requireNotNull(head))
+            roundMetadata = roundMetadata.copy(births = roundMetadata.births + birth)
+        }
+        val ordinary = json.decodeFromString<NextSyncPushResponse>(result.bytes.toString(Charsets.UTF_8))
+        val wrapped = MaterialSocketServer.Reply(json.encodeToString(
+            RoundSyncPushResponse(ordinary.results, 1, roundMetadata.checkpoints, roundMetadata.births)
+        ).toByteArray())
+        responses[id] = wrapped
+        return wrapped
     }
+
+    private fun pageReply(changes: List<SyncV2Change>): MaterialSocketServer.Reply = MaterialSocketServer.Reply(
+        json.encodeToString(RoundSyncPullResponse(changes, changes.lastOrNull()?.sequence ?: 0, false, time, 1,
+            roundMetadata.checkpoints, roundMetadata.births)).toByteArray()
+    )
+
     private suspend fun drain(http: NextSyncHttp) {
         while (db.syncOutboxDao().getAll().isNotEmpty()) {
             val row = db.syncOutboxDao().getAll().first()
@@ -218,13 +232,26 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     }
     private suspend fun graph(): Pair<ValidatedConfigBundle, NextSyncHttp> {
         register(); db.clearAllData() // Testbed only; no application reset or production data.
+        val (http, _) = channel(::response)
+        val runtime = NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons))
+        val checkpoint = runtime.refreshChallengeCache()
+        assertEquals(1, checkpoint.challengeContract)
+        assertEquals(0L, checkpoint.cursor)
         val source = source()
-        val id = service().confirm(service().preview(source)); service().resume(id, source)
-        val (http, _) = channel(::response); drain(http)
-        db.nextSyncStateDao().insert(NextSyncStateEntity(id(1), id(2), id(3), id(4), 1, 0,
-            "a".repeat(64), "b".repeat(64))) // Explicit local cursor fixture, not backend bootstrap.
+        val id = service().confirm(service().preview(source))
+        service().resume(id, source)
+        drain(http)
         return source to http
     }
+    private suspend fun recordCompletion(row: HabitEntity) {
+        val habits = creatingHabits()
+        val selected = habits.getHabitForEditing(row.id)
+        val authority = requireNotNull(selected.authority)
+        assertNotNull(authority.rounds)
+        assertEquals(row.uuid, selected.value?.uuid)
+        assertTrue(habits.logCompletion(app, row.id, authority = authority, expectedHabitUuid = row.uuid) > 0)
+    }
+
     private suspend fun confirm(source: ValidatedConfigBundle) = service().confirmReplacement(service().previewReplacement(source))
     private suspend fun blocked(http: NextSyncHttp, step: ConfigNetworkStep) {
         assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,
@@ -352,14 +379,10 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val attempted = canonical.toMap()
         // A scheduling hint may pick a later queued phase after corruption removes the earlier
         // row. It cannot authorize that phase: the actual sender still requires the missing ACK.
-        val (runtimeHttp, peer) = channel { input -> when (input.path) {
-            "/api/v2/sync/changes" -> MaterialSocketServer.Reply(json.encodeToString(
-                NextSyncPullResponse(emptyList(), 0, false, time)).toByteArray())
-            else -> response(input)
-        } }
-        val error = rejected { NextSyncRuntime(db, tokens, sessions, runtimeHttp, preferences, AccountMaterialDependencyGate(icons)).sync() }
+        val (runtimeHttp, peer) = channel(::response)
+        val error = rejected { NextSyncRuntime(db, tokens, sessions, runtimeHttp, preferences, AccountMaterialDependencyGate(icons)).syncRounds() }
         assertTrue(error is NextSyncRetryRequired)
-        assertTrue(peer.requests.any { it.path == "/api/v2/sync/changes" })
+        assertTrue(peer.requests.any { it.path == "/api/v2/sync/rounds/changes" })
         assertTrue(peer.requests.none { it.path.endsWith("/push") })
         assertEquals(attempted, canonical); assertNull(network(id).accepted)
     }
@@ -368,7 +391,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val (source, _) = graph(); val preview = service().previewReplacement(source)
         val id = service().confirmReplacement(preview); val saved = entry(id, source)
         val row = db.habitDao().getAllHabitsOnce().first { it.habitType == HabitType.CHECK_IN && it.completionPolicy == "recurring" }
-        creatingHabits().logCompletion(app, row.id)
+        recordCompletion(row)
         val work = db.syncOutboxDao().getAll(); val before = db.habitDao().getAllHabitsOnce()
         assertEquals("CONFIG_REPLACEMENT_PREVIEW_CHANGED", rejected { service().resume(id, source) }.message)
         assertEquals(work, db.syncOutboxDao().getAll()); assertEquals(before, db.habitDao().getAllHabitsOnce())
@@ -526,19 +549,15 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     @Test fun realRuntimeDefersNewCreatesDrainsDeletesThenPullsWithoutClaimingMaterialTransferSuccess() = runBlocking<Unit> {
         val (source, _) = graph(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
-        val (http, server) = channel { input -> when {
-            input.path == "/api/v2/sync/changes" -> MaterialSocketServer.Reply(json.encodeToString(
-                NextSyncPullResponse(emptyList(), 0, false, time)).toByteArray())
-            else -> response(input)
-        } }
+        val (http, server) = channel(::response)
         transferMaterials()
-        NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).sync()
+        NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).syncRounds()
         assertEquals("operations_accepted", state(id)); assertEquals(0, count("sync_outbox"))
         val sent = server.requests.filter { it.path.endsWith("/push") }.mapNotNull(::wireOrIdentity)
         assertEquals(steps.map { it.operationId }.toSet(), sent.toSet())
         val phases = sent.map { id -> steps.single { it.operationId == id }.phase }
         assertEquals(phases.sorted(), phases)
-        assertTrue(server.requests.any { it.path == "/api/v2/sync/changes" })
+        assertTrue(server.requests.any { it.path == "/api/v2/sync/rounds/changes" })
         // This is business operation acceptance only; material still has its separate real queue.
         assertTrue(iconMetadata.library(icons.capture()).packs.isNotEmpty())
         storage.reopen(); assertEquals(steps.map { it.operationId }.toSet(), network(id).accepted!!.keys)
@@ -550,10 +569,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val check = old.single { it.habitType == HabitType.CHECK_IN && it.completionPolicy == "recurring" }
         val counts = old.filter { it.habitType == HabitType.COUNTING }
         assertEquals(setOf(false, true), counts.map { it.isCountdown }.toSet())
-        creatingHabits().logCompletion(app, check.id)
-        for (row in counts) creatingHabits().logCompletion(app, row.id, value = 1)
+        recordCompletion(check)
+        for (row in counts) recordCompletion(row)
         val metric = db.metricDao().getAllMetricsOnce().single()
-        creatingMetrics().recordValue(metric.id, 21.125, "Original metric history")
+        val metrics = creatingMetrics()
+        val metricAuthority = requireNotNull(metrics.getMetricForEditing(metric.id).authority)
+        assertNotNull(metricAuthority.rounds)
+        metrics.recordValue(metric.id, 21.125, "Original metric history", authority = metricAuthority,
+            expectedMetricUuid = metric.uuid)
         val work = db.syncOutboxDao().getAll()
         assertEquals(4, work.size); timed("history initial fact ACKs") { drain(originalHttp) }
         val origins = work.associate { it.operationId to db.nextRequestDao().origin(NEXT_OPERATION, it.operationId)!! }
@@ -591,15 +614,15 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
             SyncV2Change(i + 1L, type, uuid, "upsert", body.getValue("revision").jsonPrimitive.long, body,
                 body.getValue("updated_at").jsonPrimitive.content)
         }
-        val (http, server) = channel { input -> if (input.path == "/api/v2/sync/changes")
-            MaterialSocketServer.Reply(json.encodeToString(NextSyncPullResponse(changes, changes.size.toLong(), false, time)).toByteArray())
+        val (http, server) = channel { input -> if (input.path == "/api/v2/sync/rounds/changes")
+            pageReply(changes)
             else response(input) }
         val parent = requireNotNull(db.syncOutboxDao().getState("metric", metric.uuid))
         assertTrue(parent.deleted)
         db.syncOutboxDao().deleteState("metric", metric.uuid)
         val before = db.nextSyncStateDao().rows().single()
         timed("history missing-parent pull rejection") {
-            rejected { NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).sync() }
+            rejected { NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).syncRounds() }
         }
         storage.reopen(); assertEquals(before, db.nextSyncStateDao().rows().single())
         assertNull(db.syncOutboxDao().getState("metric_observation", unseenId))
@@ -607,7 +630,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         db.syncOutboxDao().upsertState(parent)
         transferMaterials()
         timed("history exact-parent pull") {
-            NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).sync()
+            NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).syncRounds()
         }
         storage.reopen(); assertEquals(changes.size.toLong(), db.nextSyncStateDao().rows().single().cursor)
         assertEquals(unseen.toString(), db.syncOutboxDao().getState("metric_observation", unseenId)!!.payloadJson)
@@ -620,7 +643,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
             assertEquals(receipts[row.operationId], db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
             assertArrayEquals(wires[row.operationId], transmission(NEXT_OPERATION, row.operationId).wireBytes)
         }
-        assertEquals(2, server.requests.count { it.path == "/api/v2/sync/changes" })
+        assertEquals(2, server.requests.count { it.path == "/api/v2/sync/rounds/changes" })
         assertTrue(server.requests.none { it.path.endsWith("/push") })
     }
 
@@ -662,7 +685,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val merge = NextSyncMergeStore(db, tokens, sessions, OneTimeAcceptedEventStore(db, tokens, sessions,
             OneTimeLocalIntentStore(db, tokens, sessions, preferences), timerRequests = timers), timers)
         merge.bootstrap(access(), null, RoundSyncBootstrapResponse(changes, 20, time, emptyList(), 1,
-            roundMetadata!!.checkpoints, roundMetadata!!.births))
+            roundMetadata.checkpoints, roundMetadata.births))
         val source = source(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
         val goalDelete = steps.single { it.entityUuid == goal.uuid }

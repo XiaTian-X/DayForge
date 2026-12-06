@@ -2,14 +2,12 @@ package com.dayforge.data.repository
 
 import android.content.Intent
 import android.os.ParcelFileDescriptor
+import androidx.room.withTransaction
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.api.dto.LoginRequest
-import com.dayforge.data.api.dto.RefreshRequest
 import com.dayforge.data.local.*
 import androidx.lifecycle.lifecycleScope
 import java.time.Instant
@@ -70,7 +68,7 @@ class RealBackendJointTest {
     @Inject lateinit var timerManager: TimerManager
     @Inject lateinit var themes: com.dayforge.domain.service.DeviceThemeController
     @Inject internal lateinit var http: NextSyncHttp
-    @Inject lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext
     @Inject internal lateinit var factory: DatabaseEpochGraphFactory
@@ -130,9 +128,6 @@ class RealBackendJointTest {
         hilt.inject(); epochs.connect(); activeHost = epochs.host
         sessions.exclusive { tokens.clearTokens() }
         epochs.clearAndAwaitReplacement()
-        preferences.setRemoteServerUrl(null)
-        preferences.setActiveServerUrl(null)
-        preferences.setServerUrl("http://127.0.0.1:$port/")
         val name = when {
             testName.methodName == "realDurableCountCommandRequiredMetricAckReplayAndColdDelivery" -> "joint-count-command"
             testName.methodName.contains("Countdown") -> "joint-countdown"
@@ -140,17 +135,12 @@ class RealBackendJointTest {
             testName.methodName.contains("Once") -> "joint-once"
             else -> "joint-core"
         }
-        val login = auth.login(LoginRequest(name, "TestPassword123!")) // Synthetic seed-only fixture.
-        account = login.userId
-        val refreshed = auth.refreshToken(RefreshRequest(login.refreshToken))
-        assertEquals(account, refreshed.userId)
-        sessions.exclusive {
-            tokens.saveLoginSession(refreshed.accessToken, refreshed.refreshToken, name, account, false)
-        }
+        account = jointLogin.login(name)
         activity = ActivityScenario.launch(ComponentActivity::class.java)
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             instrumentation.uiAutomation.grantRuntimePermission(app.packageName, "android.permission.POST_NOTIFICATIONS")
         }
+        current { jointLogin.confirm(business) }
         sync()
         current { assertTrue(db.habitDao().getAllHabitsOnce().isEmpty()) }
         assertEquals(account, tokens.authenticationSnapshot()!!.session.userId)
@@ -185,9 +175,7 @@ class RealBackendJointTest {
         closeColdHost()
         if (::tokens.isInitialized) sessions.exclusive { tokens.clearTokens() }
         if (::preferences.isInitialized) {
-            preferences.setServerUrl(null)
-            preferences.setRemoteServerUrl(null)
-            preferences.setActiveServerUrl(null)
+            jointLogin.restoreRoutes()
         }
         testOwnersClosed = true
     }
@@ -299,12 +287,14 @@ class RealBackendJointTest {
         assertEquals(log.uuid, runningSession.sessionId)
         assertEquals("running", runningSession.state)
         assertNull(runningSession.completedEventId)
+        assertHeartbeatFromForegroundService(log.uuid, "running")
         assertTrue(db.timeLogDao().getDayAllocations(log.uuid).isEmpty())
         timerManager.pauseTimer(timer, 1, timerWriter.capture(timer))
         awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer)?.isPaused == true }
         sync()
         val paused = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundActive() })
         assertEquals("paused", requireNotNull(paused.session).state)
+        assertHeartbeatFromForegroundService(log.uuid, "paused")
         delay(1000)
         timerManager.resumeTimer(timer, 1, timerWriter.capture(timer))
         awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer)?.isPaused == false }
@@ -341,6 +331,31 @@ class RealBackendJointTest {
         assertEquals(allocations, db.timeLogDao().getDayAllocations(log.uuid))
         assertEquals(account, tokens.authenticationSnapshot()!!.session.userId)
     }
+    /** Only GETs after the real command ACK. The foreground TimerService must advance the lease. */
+    private suspend fun assertHeartbeatFromForegroundService(uuid: String, state: String) {
+        val access = requireNotNull(tokens.localSyncAccess())
+        val acknowledged = db.withTransaction {
+            val ids = db.openHelper.readableDatabase.query("SELECT requestId FROM next_acceptances WHERE kind=?", arrayOf(NEXT_TIMER))
+                .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            val receipts = NextAcceptedTimerProofStore(db)
+            ids.mapNotNull { receipts.read(access, it).result.session }
+                .single { it.sessionId == uuid && it.state == state }
+        }
+        val before = requireNotNull(acknowledged.lastHeartbeatAt).let(Instant::parse)
+        val original = requireNotNull(db.timeLogDao().getTimeLogByUuid(uuid))
+        withTimeout(25_000) {
+            while (true) {
+                val remote = requireNotNull(http.session(access) { it.roundActive() }?.session)
+                // Server-side heartbeat changes only the lease timestamp. No command can satisfy this assertion.
+                assertEquals(acknowledged, remote.copy(lastHeartbeatAt = acknowledged.lastHeartbeatAt))
+                if (requireNotNull(remote.lastHeartbeatAt).let(Instant::parse) > before) break
+                delay(750)
+            }
+        }
+        assertEquals(original, db.timeLogDao().getTimeLogByUuid(uuid))
+        assertFalse(db.timeLogDao().hasQueuedCommandsForSession(uuid))
+    }
+
     private suspend fun command(reference: CountCommandReference) =
         CountCommandStore(db, tokens, sessions).resolve(reference.native()).historical
 

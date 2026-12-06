@@ -22,11 +22,7 @@ import kotlinx.coroutines.sync.withLock
 internal class NextSyncAttention(val blockedRequests: Set<String>) : IllegalStateException("SYNC_REQUIRES_ATTENTION")
 internal class NextSyncRetryRequired : IllegalStateException("SYNC_RETRY_REQUIRED")
 
-/**
- * Complete v5 runtime. The shared formal entry selects rounds only after explicit server
- * v5 proof and registration; default server metadata remains v4 until coordinated release.
- * Only this runtime's mutex spans HTTP, never the account mutex or a Room transaction.
- */
+/** The formal rounds coordinator shares its sync mutex across HTTP. Account and Room locks remain local. */
 @Singleton
 internal class NextSyncRuntime internal constructor(
     private val database: HabitDatabase,
@@ -86,34 +82,30 @@ internal class NextSyncRuntime internal constructor(
         }
     }
 
-    /** Captures authority once. Failure, unsupported v5, pending/conflicting work are never success. */
-    suspend fun sync(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null) = syncProfile(false, progress, afterSync)
+    suspend fun syncRounds(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null) =
+        synchronizeRounds(progress, afterSync, null)
 
-    /** Explicit internal coordinator; formal dispatch also supplies the captured registration. */
-    suspend fun syncRounds(progress: (SyncProgress) -> Unit = {}, afterSync: (suspend () -> Unit)? = null) = syncProfile(true, progress, afterSync)
-
-    /** Formal registration and execution belong to the same original authority. */
     suspend fun syncRoundsCaptured(expected: LocalSyncAccess, progress: (SyncProgress) -> Unit = {},
-        afterSync: (suspend () -> Unit)? = null) = syncProfile(true, progress, afterSync, expected)
+        afterSync: (suspend () -> Unit)? = null) = synchronizeRounds(progress, afterSync, expected)
 
-    private suspend fun syncProfile(challengeProfile: Boolean, progress: (SyncProgress) -> Unit,
-        afterSync: (suspend () -> Unit)?, expected: LocalSyncAccess? = null) = mutex.withLock {
+    private suspend fun synchronizeRounds(progress: (SyncProgress) -> Unit,
+        afterSync: (suspend () -> Unit)?, expected: LocalSyncAccess?) = mutex.withLock {
         val access = sessions.exclusive {
             val captured = requireNotNull(tokens.localSyncAccess())
             check(expected == null || captured == expected) { "SYNC_ACCOUNT_CHANGED" }
             captured.copy(capabilities = captured.capabilities.toSet())
         }
         // A legacy/unknown queue cannot be converted to profile sources during bootstrap.
-        if (challengeProfile && merge.state(access, true) == null) {
+        if (merge.state(access, true) == null) {
             requireNoChallengeUpload(access)
             progress(SyncProgress.Recovering)
             val baseline = merge.challengeBootstrapExpectation(access)
             val snapshot = http.session(access) { it.roundBootstrap() } ?: unsupported()
             merge.bootstrap(access, baseline, snapshot, cacheOnly = true, emptyBaseline = expected != null && baseline == null)
-        } else merge.state(access, challengeProfile)
+        }
         var pages = 0
         suspend fun catchUpRounds() {
-            var state = requireNotNull(merge.state(access, true))
+            var state = requireNotNull(merge.state(access, true)) { "SYNC_CHALLENGE_CHECKPOINT_MISSING" }
             do {
                 require(++pages <= 100) { "SYNC_DOWNLOAD_LIMIT_REACHED" }
                 val page = http.session(access) { it.roundPull(state.cursor) } ?: unsupported()
@@ -122,7 +114,7 @@ internal class NextSyncRuntime internal constructor(
         }
         // A prior call can COMMIT the real restart ACK then lose its Plan catch-up response.
         // Recover that actual log before uploading dependents, within the same page budget.
-        if (challengeProfile && sessions.exclusive {
+        if (sessions.exclusive {
                 authorize(access)
                 database.withTransaction {
                     NextChallengeStore(database).activeInTransaction(access)
@@ -147,11 +139,11 @@ internal class NextSyncRuntime internal constructor(
         var materialPending = false
         var materialAttention = false
         var uploaded = 0
-        var total = queues(access, challengeProfile).let { it.operations.size + it.commands.size }
+        var total = queues(access).let { it.operations.size + it.commands.size }
         progress(SyncProgress.UploadingChanges(0, total))
         while (true) {
             currentCoroutineContext().ensureActive()
-            val queues = queues(access, challengeProfile)
+            val queues = queues(access)
             blocked += queues.rejectedIds
             if (queues.rejectedIds.isNotEmpty()) permanentBlock = true
             // Replacement deletions precede its new definitions, unlike ordinary structural
@@ -188,7 +180,6 @@ internal class NextSyncRuntime internal constructor(
                     }
                     timers.accept(delivery)
                 } else if (requireNotNull(operation).recordType == RESTART_RECORD) {
-                    require(challengeProfile)
                     when (restart.sendAndAccept(access, requestId) ?: unsupported()) {
                         NextRestartOutcome.COMMITTED, NextRestartOutcome.REPLAYED -> catchUpRounds()
                         NextRestartOutcome.REJECTED -> { permanentBlock = true; blocked += requestId; continue }
@@ -245,31 +236,13 @@ internal class NextSyncRuntime internal constructor(
                 blocked += requestId
             }
         }
-        var state = merge.state(access, challengeProfile)
-        if (state == null) {
-            require(!challengeProfile) { "SYNC_CHALLENGE_CHECKPOINT_MISSING" }
-            progress(SyncProgress.Recovering)
-            val snapshot = http.session(access) { it.bootstrap() } ?: unsupported()
-            state = merge.bootstrap(access, null, snapshot)
-        }
         progress(SyncProgress.Downloading)
-        do {
-            require(++pages <= 100) { "SYNC_DOWNLOAD_LIMIT_REACHED" }
-            val expected = requireNotNull(state)
-            val hasMore = if (challengeProfile) {
-                val page = http.session(access) { it.roundPull(expected.cursor) } ?: unsupported()
-                state = merge.page(access, expected, page); page.hasMore
-            } else {
-                val page = http.session(access) { it.pull(expected.cursor) } ?: unsupported()
-                state = merge.page(access, expected, page); page.hasMore
-            }
-        } while (hasMore)
+        catchUpRounds()
         sessions.exclusive {
             authorize(access)
             database.withTransaction {
                 NextRequestSql.requireOutboxEnabled(database.openHelper.writableDatabase)
-                if (challengeProfile) NextChallengeStore(database).activeInTransaction(access)
-                else NextChallengeStore(database).requirePlainInTransaction()
+                NextChallengeStore(database).activeInTransaction(access)
                 val outstanding = database.syncOutboxDao().getAll() + database.syncOutboxDao().getDeadLetters()
                 val retired = NextRecoveryAuditStore(database).validatedMembers(access)
                 val liveRejections = database.nextSyncStateDao().rejections().filter { NextRecoveryKey(it.kind, it.requestId) !in retired }
@@ -331,20 +304,16 @@ internal class NextSyncRuntime internal constructor(
     private data class Queues(val operations: List<SyncOutboxEntity>, val commands: List<TimerCommandEntity>,
         val rejectedIds: Set<String>, val importPhases: Map<String, Int>)
 
-    private suspend fun queues(access: LocalSyncAccess, challengeProfile: Boolean): Queues = sessions.exclusive {
+    private suspend fun queues(access: LocalSyncAccess): Queues = sessions.exclusive {
         authorize(access)
         database.withTransaction {
             val sql = database.openHelper.writableDatabase
             NextRequestSql.requireOutboxEnabled(sql)
-            if (challengeProfile) NextChallengeStore(database).activeInTransaction(access)
-            else NextChallengeStore(database).requirePlainInTransaction()
+            val metadata = NextChallengeStore(database).activeInTransaction(access).second
             NextRequestSql.sources(sql, "sync_outbox"); NextRequestSql.sources(sql, "timer_command_outbox")
             val retired = NextRecoveryAuditStore(database).validatedMembers(access)
             val causal = NextStructuralCausalStore(database)
-            if (challengeProfile) {
-                val metadata = NextChallengeStore(database).activeInTransaction(access).second
-                NextRestartStore(database).pending(access, metadata, NextRoundPendingInitialStore(database).read(access, metadata))
-            }
+            NextRestartStore(database).pending(access, metadata, NextRoundPendingInitialStore(database).read(access, metadata))
             val ordered = database.syncOutboxDao().getAll().map {
                 it to if (it.recordType == RESTART_RECORD) it.id else causal.logicalOrder(it)
             }.sortedBy { it.second }.map { it.first }
@@ -361,21 +330,19 @@ internal class NextSyncRuntime internal constructor(
                 }
             }
             val commands = database.timeLogDao().getPendingTimerCommands(10_001)
-            if (challengeProfile) {
-                val originals = (ordered + database.syncOutboxDao().getDeadLetters()).map { NEXT_OPERATION to it.operationId } +
-                    (commands + database.timeLogDao().getRejectedTimerCommands()).map { NEXT_TIMER to it.commandId } +
-                    database.nextSyncStateDao().rejections().filter { NextRecoveryKey(it.kind, it.requestId) !in retired }.map { it.kind to it.requestId }
-                for ((kind, id) in originals.distinct()) {
-                    requireNotNull(NextRequestSql.rowHash(sql, "next_request_origins", "kind=? AND requestId=?", arrayOf(kind, id)))
-                    val origin = requireNotNull(database.nextRequestDao().origin(kind, id))
-                    require(origin.protocol == 5 && origin.accountId == access.session.authentication.userId &&
-                        origin.serverInstanceId == access.session.serverInstanceId && origin.syncEpoch == access.session.syncEpoch)
-                    val device = if (kind == NEXT_OPERATION) restartProposal(origin.intentJson)?.let {
-                        NextRestartStore(database).original(access, id); it.deviceId
-                    } ?: roundOperationIntent(origin.intentJson)?.capturedDeviceId
-                        else roundTimerIntent(origin.intentJson)?.capturedDeviceId
-                    require(device == access.deviceId) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
-                }
+            val originals = (ordered + database.syncOutboxDao().getDeadLetters()).map { NEXT_OPERATION to it.operationId } +
+                (commands + database.timeLogDao().getRejectedTimerCommands()).map { NEXT_TIMER to it.commandId } +
+                database.nextSyncStateDao().rejections().filter { NextRecoveryKey(it.kind, it.requestId) !in retired }.map { it.kind to it.requestId }
+            for ((kind, id) in originals.distinct()) {
+                requireNotNull(NextRequestSql.rowHash(sql, "next_request_origins", "kind=? AND requestId=?", arrayOf(kind, id)))
+                val origin = requireNotNull(database.nextRequestDao().origin(kind, id))
+                require(origin.protocol == 5 && origin.accountId == access.session.authentication.userId &&
+                    origin.serverInstanceId == access.session.serverInstanceId && origin.syncEpoch == access.session.syncEpoch)
+                val device = if (kind == NEXT_OPERATION) restartProposal(origin.intentJson)?.let {
+                    NextRestartStore(database).original(access, id); it.deviceId
+                } ?: roundOperationIntent(origin.intentJson)?.capturedDeviceId
+                    else roundTimerIntent(origin.intentJson)?.capturedDeviceId
+                require(device == access.deviceId) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
             }
             Queues(ordered, commands, rejected, NextConfigImportBarrier(database).schedulingPhases(access))
         }

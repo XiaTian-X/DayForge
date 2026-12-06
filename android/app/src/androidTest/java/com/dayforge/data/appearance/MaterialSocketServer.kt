@@ -1,5 +1,12 @@
 package com.dayforge.data.appearance
 
+import androidx.test.platform.app.InstrumentationRegistry
+import java.security.KeyFactory
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import java.security.spec.PKCS8EncodedKeySpec
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
@@ -14,6 +21,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /** Real loopback HTTP/1.1 framing; no fake OkHttp chain or MockWebServer dependency. */
 internal class MaterialSocketServer(
+    tls: Boolean = false,
     private val respond: (Input, Socket) -> Reply?
 ) : Closeable {
     data class Input(val method: String, val target: String, val headers: Map<String, String>, val body: ByteArray) {
@@ -22,8 +30,31 @@ internal class MaterialSocketServer(
     data class Reply(val bytes: ByteArray, val status: Int = 200, val type: String = "application/json",
         val headers: Map<String, String> = emptyMap(), val length: Int = bytes.size,
         val allowClientClose: Boolean = false, val chunked: Boolean = false)
-    private val listener = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-    val origin = "http://127.0.0.1:${listener.localPort}/".toHttpUrl()
+    private val loopback = InetAddress.getByName("127.0.0.1")
+    private val listener = if (tls) tlsContext.serverSocketFactory.createServerSocket(0, 16, loopback)
+        else ServerSocket(0, 16, loopback)
+    private val scheme = if (tls) "https" else "http"
+    val origin = "$scheme://127.0.0.1:${listener.localPort}/".toHttpUrl()
+    companion object {
+        fun newUnboundTlsListener(): ServerSocket = tlsContext.serverSocketFactory.createServerSocket()
+
+        private val tlsContext by lazy {
+            val assets = InstrumentationRegistry.getInstrumentation().context.assets
+            val certificate = assets.open("dayforge-loopback.der").use {
+                CertificateFactory.getInstance("X.509").generateCertificate(it)
+            }
+            val bytes = assets.open("dayforge-loopback-key.der").use { it.readBytes() }
+            val key = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(bytes))
+            val password = CharArray(0)
+            val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null); setKeyEntry("loopback", key, password, arrayOf(certificate))
+            }
+            val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(store, password)
+            }
+            SSLContext.getInstance("TLS").apply { init(keys.keyManagers, null, null) }
+        }
+    }
     val requests = CopyOnWriteArrayList<Input>()
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
     private val workers = Executors.newFixedThreadPool(4)

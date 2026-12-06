@@ -55,16 +55,17 @@ class NextSyncHttpTest {
         }
     }
     private fun json(text: String, status: Int = 200) = MaterialSocketServer.Reply(text.toByteArray(), status)
-    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read","structure.write"],"server_time":"$time"}"""
+    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read","structure.write","dayforge_first_release_v1"],"server_time":"$time"}"""
     private fun registration() = """{"device_id":"${id(4)}","installation_id":"installation","platform":"android","device_class":"interactive","app_version":null,"display_name":null,"is_primary_editor":true,"structural_edit_enabled":true,"capability_revision":1,"capabilities":["sync.read","structure.write","facts.append","timer.control"],"last_seen_at":"$time"}"""
-    private fun timer(target: Int = 60, countdown: Boolean = true) = """{"session_id":"${id(10)}","activity_uuid":"${id(11)}","state":"running","controller_device_id":"${id(4)}","control_generation":1,"revision":1,"next_command_sequence":2,"started_at":"$time","state_changed_at":"$time","ended_at":null,"timezone":"Asia/Shanghai","is_countdown":$countdown,"target_seconds":$target,"max_duration_seconds":86400,"active_elapsed_ms":0,"last_heartbeat_at":null,"completed_event_id":null}"""
-    private fun status() = """{"session":${timer()},"server_time":"$time"}"""
-    private fun commandsReply() = """{"results":[{"command_id":"${id(12)}","session_id":"${id(10)}","status":"applied","error_code":null,"message":null,"session":${timer()}}],"server_time":"$time"}"""
-    private fun commands() = TimerCommandBatchRequest(id(4), listOf(TimerCommandRequest(id(12), id(10), 1, "start", time, 0,
-        activityUuid = id(11), timezone = "Asia/Shanghai")))
-    private fun push() = NextSyncPushRequest(id(4), listOf(SyncV2Operation(id(20), "metric", id(21), "upsert",
-        payload = buildJsonObject { put("deliberately_bad_domain", true) })))
-    private fun pushReply() = """{"results":[{"operation_id":"${id(20)}","entity_type":"metric","entity_uuid":"${id(21)}","status":"rejected","error_code":"INVALID_PAYLOAD","message":null,"entity":null}]}"""
+    private fun timer(target: Int = 60, countdown: Boolean = true, maximum: Int = 86400) = """{"session_id":"${id(10)}","activity_uuid":"${id(11)}","state":"running","controller_device_id":"${id(4)}","control_generation":1,"revision":1,"next_command_sequence":2,"started_at":"$time","state_changed_at":"$time","ended_at":null,"timezone":"Asia/Shanghai","is_countdown":$countdown,"target_seconds":$target,"max_duration_seconds":$maximum,"active_elapsed_ms":0,"last_heartbeat_at":null,"completed_event_id":null}"""
+    private fun status(value: String = timer()) = withRoundMetadata(
+        Json.parseToJsonElement("""{"session":$value,"server_time":"$time"}""").jsonObject,
+        listOf(ChallengeBirth("timer_session", id(10), roundRecords().last().head))
+    ).toString()
+    private val emptyEvidence = """"challenge_contract":1,"checkpoints":[],"births":[]"""
+    private fun pushReply() = """{$emptyEvidence,"results":[{"operation_id":"${id(20)}","entity_type":"metric","entity_uuid":"${id(21)}","status":"rejected","error_code":"INVALID_PAYLOAD","message":null,"entity":null}]}"""
+    private fun metricPush() = RoundSyncPushRequest(1, id(4), listOf(SyncV2Operation(id(20), "metric", id(21), "upsert",
+        payload = buildJsonObject { put("deliberately_bad_domain", true) })), listOf(ChallengeSourceContext(id(20), null)))
     private suspend fun login(owner: String = id(1), register: Boolean = true) {
         tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", owner, false)
         if (register) {
@@ -97,10 +98,35 @@ class NextSyncHttpTest {
         failure?.let { throw it }
     }
     private suspend fun http(respond: (MaterialSocketServer.Input, Socket) -> MaterialSocketServer.Reply?): Pair<NextSyncHttp, MaterialSocketServer> {
-        val server = MaterialSocketServer(respond); servers.add(server)
-        preferences.setServerUrl(server.origin.toString())
+        val server = MaterialSocketServer(tls = true, respond = respond); servers.add(server)
+        preferences.pinTestServer(server.origin, id(2))
         return NextSyncHttp(client, tokens, server.origin) to server
     }
+    @Test fun lostHeartbeatControlRequestsOnlyReconciliationAndDropsAnObsoleteReply() = runBlocking<Unit> {
+        val access = capture()
+        var invalidateDuringPost = false
+        val current = java.util.concurrent.atomic.AtomicBoolean(true)
+        val (channel, peer) = http { request, _ ->
+            if (request.path == MaterialHttpRoute.IDENTITY_PATH) json(identity()) else {
+                assertEquals("/api/v2/timers/${id(10)}/heartbeat", request.path)
+                assertEquals("POST", request.method)
+                if (invalidateDuringPost) current.set(false)
+                json("""{"detail":{"code":"CONTROL_LOST"}}""", 409)
+            }
+        }
+        // Binding the test server is setup. From here neither heartbeat may change any preference.
+        val before = data.data.first()
+        suspend fun renew() = com.dayforge.data.repository.renewTimerLease(channel, access, id(11), id(10), 1, false, current::get)
+        assertEquals(com.dayforge.data.repository.TimerLeaseResult.REFRESH_REQUIRED, renew())
+        assertEquals(before, data.data.first())
+        invalidateDuringPost = true
+        assertEquals(com.dayforge.data.repository.TimerLeaseResult.OBSOLETE, renew())
+        assertEquals(before, data.data.first())
+        assertEquals(access, capture())
+        assertEquals(2, peer.requests.count { it.method == "POST" })
+        assertTrue(peer.requests.all { it.path.endsWith("/identity") || it.path.endsWith("/heartbeat") })
+    }
+
     @Test fun freezePreventsNewSessionAndDiscardsAlreadySentOldResponseWithoutChangingCredentials() = runBlocking<Unit> {
         val context = capture(); val sent = CountDownLatch(1); val release = CountDownLatch(1)
         val (http, server) = http { input, _ ->
@@ -108,7 +134,7 @@ class NextSyncHttpTest {
                 sent.countDown(); check(release.await(10, TimeUnit.SECONDS)); json(pushReply())
             }
         }
-        val request = async(Dispatchers.IO) { runCatching { http.session(context) { it.push(push()) } } }
+        val request = async(Dispatchers.IO) { runCatching { http.session(context) { it.roundPush(metricPush()) } } }
         try {
             assertTrue(withContext(Dispatchers.IO) { sent.await(5, TimeUnit.SECONDS) })
             data.edit { it[ReplicaSwitchGuard.POINTER] = "missing-stage" }; val before = data.data.first()
@@ -134,11 +160,11 @@ class NextSyncHttpTest {
         return when (input.path) {
             "/api/v2/system/identity" -> json(identity())
             "/api/v2/devices/register" -> json(registration())
-            "/api/v2/sync/push" -> json(pushReply())
-            "/api/v2/sync/bootstrap" -> json(fixture.getValue("bootstrap").toString())
-            "/api/v2/sync/changes" -> json("""{"changes":[],"next_cursor":7,"has_more":false,"server_time":"$time"}""")
-            "/api/v2/timers/commands" -> json(commandsReply())
-            "/api/v2/timers/active", "/api/v2/timers/${id(10)}" -> json(status())
+            "/api/v2/sync/rounds/push" -> json(pushReply())
+            "/api/v2/sync/rounds/bootstrap" -> json(roundBootstrapReply().toString())
+            "/api/v2/sync/rounds/changes" -> json("""{$emptyEvidence,"changes":[],"next_cursor":7,"has_more":false,"server_time":"$time"}""")
+            "/api/v2/timers/rounds/commands" -> json(roundCommandReply().toString())
+            "/api/v2/timers/rounds/active", "/api/v2/timers/rounds/session/${id(10)}" -> json(status())
             "/api/v2/timers/${id(10)}/heartbeat" -> json("""{"accepted":true,"session":${timer()},"server_time":"$time"}""")
             else -> error("Unexpected path ${input.path}")
         }
@@ -152,27 +178,37 @@ class NextSyncHttpTest {
     private fun originalPushBytes() = """
         { "operations" : [{ "payload" : {"deliberately_bad_domain":true,"decimal":1.2300e-2},
           "base_revision":9007199254740993,"action":"upsert","entity_uuid":"${id(21)}",
-          "entity_type":"metric","operation_id":"${id(20)}" }], "device_id" : "${id(4)}" }
+          "entity_type":"metric","operation_id":"${id(20)}" }], "device_id" : "${id(4)}",
+          "challenge_contract":1, "contexts":[{"source_uuid":"${id(20)}","head":null}] }
     """.trimIndent().toByteArray()
 
     private fun originalCommandBytes() = """
         { "commands" : [{"timezone":"Asia/Shanghai","activity_uuid":"${id(11)}",
           "expected_control_generation":0,"occurred_at":"$time","command_type":"start",
-          "sequence":1,"session_id":"${id(10)}","command_id":"${id(12)}"}],"device_id":"${id(4)}" }
+          "sequence":1,"session_id":"${id(10)}","command_id":"${id(12)}",
+          "start_policy":{"target_seconds":60,"is_countdown":true,"max_duration_seconds":60}}],"device_id":"${id(4)}",
+          "challenge_contract":1,"contexts":[{"source_uuid":"${id(12)}","head":${Json.encodeToJsonElement(roundRecords().last().head)}}] }
     """.trimIndent().toByteArray()
 
     @Test fun frozenRequestsRetainOriginalWhitespaceOrderDecimalsAndOmittedDefaultsOnActualWire() = runBlocking<Unit> {
         val context = capture(); val (http, server) = http { input, _ -> normal(input) }
         val push = originalPushBytes(); val commands = originalCommandBytes()
         http.session(context) { session ->
-            assertEquals("INVALID_PAYLOAD", session.pushFrozen(push).results.single().errorCode)
-            assertEquals("applied", session.commandsFrozen(commands).results.single().status)
+            assertEquals("INVALID_PAYLOAD", session.roundPushFrozen(push).results.single().errorCode)
+            assertEquals("applied", session.roundCommandsFrozen(commands).results.single().status)
         }
         assertArrayEquals(push, server.requests.single { it.path.endsWith("/push") }.body)
         assertArrayEquals(commands, server.requests.single { it.path.endsWith("/commands") }.body)
-        assertEquals(9_007_199_254_740_993L, parsed(server.requests.single { it.path.endsWith("/push") })
-            .getValue("operations").jsonArray.single().jsonObject.getValue("base_revision").jsonPrimitive.long)
-        val sent = parsed(server.requests.single { it.path.endsWith("/commands") }).getValue("commands").jsonArray.single().jsonObject
+        val sentPush = parsed(server.requests.single { it.path.endsWith("/push") })
+        assertEquals(1, sentPush.getValue("challenge_contract").jsonPrimitive.int)
+        assertEquals(JsonNull, sentPush.getValue("contexts").jsonArray.single().jsonObject.getValue("head"))
+        assertEquals(9_007_199_254_740_993L,
+            sentPush.getValue("operations").jsonArray.single().jsonObject.getValue("base_revision").jsonPrimitive.long)
+        val sentBatch = parsed(server.requests.single { it.path.endsWith("/commands") })
+        assertEquals(1, sentBatch.getValue("challenge_contract").jsonPrimitive.int)
+        assertEquals(Json.encodeToJsonElement(roundRecords().last().head),
+            sentBatch.getValue("contexts").jsonArray.single().jsonObject.getValue("head"))
+        val sent = sentBatch.getValue("commands").jsonArray.single().jsonObject
         assertFalse("expected_revision" in sent); assertFalse("active_elapsed_ms" in sent)
         assertEquals(context, capture()); assertEquals(0L, tokens.syncCursor.first())
     }
@@ -186,9 +222,9 @@ class NextSyncHttpTest {
         val push = originalPushBytes(); val commands = originalCommandBytes()
         for ((body, timer) in listOf(push to false, commands to true)) {
             drop = true
-            assertTrue(rejected { http.session(context) { if (timer) it.commandsFrozen(body) else it.pushFrozen(body) } } is IOException)
+            assertTrue(rejected { http.session(context) { if (timer) it.roundCommandsFrozen(body) else it.roundPushFrozen(body) } } is IOException)
             drop = false
-            http.session(context) { if (timer) it.commandsFrozen(body) else it.pushFrozen(body) }
+            http.session(context) { if (timer) it.roundCommandsFrozen(body) else it.roundPushFrozen(body) }
             val sent = server.requests.filter { it.path.endsWith(if (timer) "/commands" else "/push") }
             assertEquals(2, sent.size); sent.forEach { assertArrayEquals(body, it.body) }
             assertEquals(context, capture()); assertEquals(0L, tokens.syncCursor.first())
@@ -215,7 +251,7 @@ class NextSyncHttpTest {
             command.replace("{ \"commands\"", "{\"device_id\":\"${id(4)}\", \"commands\"").toByteArray())
         for ((cases, timer) in listOf(badPush to false, badCommands to true)) for (body in cases) {
             val original = body.copyOf()
-            assertTrue(rejected { http.session(context) { if (timer) it.commandsFrozen(body) else it.pushFrozen(body) } } is IllegalArgumentException)
+            assertTrue(rejected { http.session(context) { if (timer) it.roundCommandsFrozen(body) else it.roundPushFrozen(body) } } is IllegalArgumentException)
             assertArrayEquals(original, body); assertEquals(context, capture()); assertEquals(0L, tokens.syncCursor.first())
         }
         assertEquals(badPush.size + badCommands.size, server.requests.size)
@@ -230,7 +266,7 @@ class NextSyncHttpTest {
             normal(input)
         }
         supervisorScope {
-            val task = async(Dispatchers.IO) { http.session(context) { it.pushFrozen(bytes) } }
+            val task = async(Dispatchers.IO) { http.session(context) { it.roundPushFrozen(bytes) } }
             try {
                 assertTrue(reached.await(5, TimeUnit.SECONDS)); bytes.fill(0); release.countDown()
                 assertEquals("INVALID_PAYLOAD", task.await()!!.results.single().errorCode)
@@ -244,9 +280,9 @@ class NextSyncHttpTest {
         val context = capture(); val (http, server) = http { input, _ -> normal(input) }
         var deep: JsonElement = JsonPrimitive(true)
         repeat(20) { deep = buildJsonObject { put("nested", deep) } }
-        val original = push().operations.single()
-        val body = push().copy(operations = listOf(original.copy(payload = buildJsonObject { put("bad_domain", deep) })))
-        assertEquals("INVALID_PAYLOAD", http.session(context) { it.push(body) }!!.results.single().errorCode)
+        val original = metricPush().operations.single()
+        val body = metricPush().copy(operations = listOf(original.copy(payload = buildJsonObject { put("bad_domain", deep) })))
+        assertEquals("INVALID_PAYLOAD", http.session(context) { it.roundPush(body) }!!.results.single().errorCode)
         assertEquals(body.operations.single().payload, parsed(server.requests.single { it.path.endsWith("/push") })
             .getValue("operations").jsonArray.single().jsonObject.getValue("payload"))
         assertEquals(context, capture()); assertEquals(0L, tokens.syncCursor.first())
@@ -258,13 +294,13 @@ class NextSyncHttpTest {
         assertEquals(id(4), http.session(registration) { it.register(DeviceRegisterRequest("installation", 5, "android", "interactive")) }!!.deviceId)
         assertEquals(context, capture())
         assertEquals(7L, http.session(context) { session ->
-            assertEquals("INVALID_PAYLOAD", session.push(push()).results.single().errorCode)
-            val bootstrap = session.bootstrap(); assertEquals(1, bootstrap.oneTimeCheckpoints.single().state.version)
-            assertEquals("applied", session.commands(commands()).results.single().status)
-            assertEquals(id(10), session.active().session!!.sessionId)
-            assertEquals(id(10), session.status(id(10)).session!!.sessionId)
+            assertEquals("INVALID_PAYLOAD", session.roundPush(metricPush()).results.single().errorCode)
+            val bootstrap = session.roundBootstrap(); assertEquals(1, bootstrap.oneTimeCheckpoints.single().state.version)
+            assertEquals("applied", session.roundCommands(roundCommands()).results.single().status)
+            assertEquals(id(10), session.roundActive().session!!.sessionId)
+            assertEquals(id(10), session.roundStatus(id(10)).session!!.sessionId)
             assertTrue(session.heartbeat(id(10), 1).accepted)
-            session.pull(7, 1000).nextCursor
+            session.roundPull(7, 1000).nextCursor
         })
         assertEquals(10, server.requests.size)
         assertEquals(0L, tokens.syncCursor.first()); assertEquals(context, capture())
@@ -273,11 +309,15 @@ class NextSyncHttpTest {
         assertEquals(id(20), sentPush.getValue("operations").jsonArray.single().jsonObject.getValue("operation_id").jsonPrimitive.content)
         assertTrue(sentPush.getValue("operations").jsonArray.single().jsonObject.getValue("payload").jsonObject.getValue("deliberately_bad_domain").jsonPrimitive.boolean)
         assertEquals("POST", server.requests.single { it.path.endsWith("/register") }.method)
-        assertEquals(5, parsed(server.requests.single { it.path.endsWith("/register") }).getValue("protocol_version").jsonPrimitive.int)
+        val registered = parsed(server.requests.single { it.path.endsWith("/register") })
+        assertEquals(5, registered.getValue("protocol_version").jsonPrimitive.int)
+        assertEquals(1, registered.getValue("challenge_contract").jsonPrimitive.int)
+        assertEquals(1, sentPush.getValue("challenge_contract").jsonPrimitive.int)
+        assertEquals(id(20), sentPush.getValue("contexts").jsonArray.single().jsonObject.getValue("source_uuid").jsonPrimitive.content)
         val pull = server.requests.single { it.path.endsWith("/changes") }
-        assertEquals("GET", pull.method); assertEquals("/api/v2/sync/changes?device_id=${id(4)}&cursor=7&limit=1000", pull.target)
+        assertEquals("GET", pull.method); assertEquals("/api/v2/sync/rounds/changes?device_id=${id(4)}&challenge_contract=1&cursor=7&limit=1000", pull.target)
         assertEquals(id(12), parsed(server.requests.single { it.path.endsWith("/commands") }).getValue("commands").jsonArray.single().jsonObject.getValue("command_id").jsonPrimitive.content)
-        assertEquals("/api/v2/timers/active?device_id=${id(4)}", server.requests.single { it.path.endsWith("/active") }.target)
+        assertEquals("/api/v2/timers/rounds/active?device_id=${id(4)}&challenge_contract=1", server.requests.single { it.path.endsWith("/active") }.target)
         assertEquals(1, parsed(server.requests.single { it.path.endsWith("/heartbeat") }).getValue("control_generation").jsonPrimitive.int)
     }
 
@@ -344,7 +384,7 @@ class NextSyncHttpTest {
 
     @Test fun typedCursorBooleanIntegersStringsUnknownAndDuplicateJsonFailClosed() = runBlocking<Unit> {
         val context = capture()
-        val good = """{"changes":[],"next_cursor":7,"has_more":false,"server_time":"$time"}"""
+        val good = """{$emptyEvidence,"changes":[],"next_cursor":7,"has_more":false,"server_time":"$time"}"""
         val broken = listOf(good.replace("\"next_cursor\":7", "\"next_cursor\":\"7\""),
             good.replace("\"next_cursor\":7", "\"next_cursor\":7.0"), good.replace("\"next_cursor\":7", "\"next_cursor\":9223372036854775808"),
             good.replace("\"next_cursor\":7", "\"next_cursor\":7e0"), good.replace("\"next_cursor\":7", "\"next_cursor\":70e-1"),
@@ -353,11 +393,12 @@ class NextSyncHttpTest {
             good.replace("\"has_more\":false", "\"has_more\":\"false\""), good.replace("\"$time\"", "5"),
             good.dropLast(1) + ",\"extra\":true}", good.dropLast(1) + ",\"next_cursor\":7}", good + " {}",
             good.replace("\"server_time\"", "\"server_\\u0074ime\"").dropLast(1) + ",\"server_time\":\"$time\"}",
-            good.replace(time, "\\ud800"), good.replace("[]", "[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]"))
+            good.replace(time, "\\ud800"), good.replace("\"changes\":[]", "\"changes\":[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]"))
         var reply = good
         val (http, _) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else json(reply) }
+        assertEquals(7L, http.session(context) { it.roundPull(7) }!!.nextCursor)
         for (raw in broken) {
-            reply = raw; assertTrue(rejected { http.session(context) { it.pull(7) } } is NextSyncReplyInvalid)
+            reply = raw; assertTrue(rejected { http.session(context) { it.roundPull(7) } } is NextSyncReplyInvalid)
             assertEquals(0L, tokens.syncCursor.first())
         }
     }
@@ -374,7 +415,7 @@ class NextSyncHttpTest {
             MaterialSocketServer.Reply(good, length = good.size + 1))
         var reply = replies.first()
         val (http, server) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else reply }
-        for (raw in replies) { reply = raw; assertTrue(rejected { http.session(context) { it.active() } } is IOException) }
+        for (raw in replies) { reply = raw; assertTrue(rejected { http.session(context) { it.roundActive() } } is IOException) }
         assertEquals(replies.size * 2, server.requests.size)
         assertTrue(server.requests.none { it.path == "/must-not-follow" }); assertEquals(context, capture())
     }
@@ -385,7 +426,7 @@ class NextSyncHttpTest {
             MaterialSocketServer.Reply(ByteArray(8 * 1024 * 1024 + 1) { 32 }, chunked = true, allowClientClose = true))
         var reply = replies.first()
         val (http, server) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else reply }
-        for (raw in replies) { reply = raw; assertTrue(rejected { http.session(context) { it.pull(7) } } is NextSyncReplyInvalid) }
+        for (raw in replies) { reply = raw; assertTrue(rejected { http.session(context) { it.roundPull(7) } } is NextSyncReplyInvalid) }
         assertEquals(4, server.requests.size); assertEquals(0L, tokens.syncCursor.first())
     }
 
@@ -393,9 +434,9 @@ class NextSyncHttpTest {
         val context = capture()
         val (http, server) = http { input, _ -> assertTrue(input.path.endsWith("/identity")); json(identity()) }
         for (text in listOf("a".repeat(1_048_576), "😀".repeat(300_000))) {
-            val request = push().copy(operations = listOf(push().operations.single().copy(
+            val request = metricPush().copy(operations = listOf(metricPush().operations.single().copy(
                 payload = buildJsonObject { put("oversized", text) })))
-            assertTrue(rejected { http.session(context) { it.push(request) } } is IllegalArgumentException)
+            assertTrue(rejected { http.session(context) { it.roundPush(request) } } is IllegalArgumentException)
             assertEquals(context, capture()); assertEquals(0L, tokens.syncCursor.first())
         }
         assertEquals(2, server.requests.size); assertTrue(server.requests.all { it.headers["authorization"] == null })
@@ -403,24 +444,25 @@ class NextSyncHttpTest {
 
     @Test fun separateTaskConflictAndFullBootstrapCheckpointsSurviveActualWire() = runBlocking<Unit> {
         val context = capture()
-        val push = Json.decodeFromJsonElement<NextSyncPushRequest>(fixture.getValue("push")).copy(deviceId = id(4))
+        val operations = Json.decodeFromJsonElement<List<SyncV2Operation>>(fixture.getValue("push").jsonObject.getValue("operations"))
+        val push = RoundSyncPushRequest(1, id(4), operations, operations.map { ChallengeSourceContext(it.operationId, null) })
         var result = fixture.getValue("conflict").toString()
         val (http, _) = http { input, _ -> when {
             input.path.endsWith("/identity") -> json(identity())
-            input.path.endsWith("/bootstrap") -> json(fixture.getValue("bootstrap").toString())
-            else -> json("""{"results":[$result]}""")
+            input.path.endsWith("/bootstrap") -> json(roundBootstrapReply().toString())
+            else -> json("""{$emptyEvidence,"results":[$result]}""")
         } }
-        val conflict = http.session(context) { it.push(push) }!!.results.single()
+        val conflict = http.session(context) { it.roundPush(push) }!!.results.single()
         assertNotNull(conflict.oneTimeConflict); assertNull(conflict.entity); assertNull(conflict.revision)
-        assertEquals(1, http.session(context) { it.bootstrap() }!!.oneTimeCheckpoints.single().state.version)
+        assertEquals(1, http.session(context) { it.roundBootstrap() }!!.oneTimeCheckpoints.single().state.version)
         result = fixture.getValue("accepted").toString()
-        assertNotNull(http.session(context) { it.push(push) }!!.results.single().entity)
+        assertNotNull(http.session(context) { it.roundPush(push) }!!.results.single().entity)
         result = JsonObject(fixture.getValue("accepted").jsonObject + ("operation_id" to JsonPrimitive(id(30)))).toString()
-        assertTrue(rejected { http.session(context) { it.push(push) } } is NextSyncReplyInvalid)
+        assertTrue(rejected { http.session(context) { it.roundPush(push) } } is NextSyncReplyInvalid)
     }
 
     @Test fun missingHistoryOrCheckpointAndPartialOldStructureCannotPretendRestored() = runBlocking<Unit> {
-        val context = capture(); val original = fixture.getValue("bootstrap").jsonObject
+        val context = capture(); val original = roundBootstrapReply()
         val changes = original.getValue("changes").jsonArray
         val node = changes.first().jsonObject
         val payload = node.getValue("payload").jsonObject
@@ -431,9 +473,10 @@ class NextSyncHttpTest {
             JsonObject(original + ("changes" to JsonArray(listOf(partialNode) + changes.drop(1)))))
         var reply = original.toString()
         val (http, _) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else json(reply) }
-        for (raw in broken) { reply = raw.toString(); assertTrue(rejected { http.session(context) { it.bootstrap() } } is NextSyncReplyInvalid) }
-        reply = """{"changes":[${JsonObject(partialNode + ("sequence" to JsonPrimitive(8)))}],"next_cursor":8,"has_more":false,"server_time":"$time"}"""
-        assertTrue(rejected { http.session(context) { it.pull(7) } } is NextSyncReplyInvalid)
+        assertEquals(1, http.session(context) { it.roundBootstrap() }!!.oneTimeCheckpoints.single().state.version)
+        for (raw in broken) { reply = raw.toString(); assertTrue(rejected { http.session(context) { it.roundBootstrap() } } is NextSyncReplyInvalid) }
+        reply = """{$emptyEvidence,"changes":[${JsonObject(partialNode + ("sequence" to JsonPrimitive(8)))}],"next_cursor":8,"has_more":false,"server_time":"$time"}"""
+        assertTrue(rejected { http.session(context) { it.roundPull(7) } } is NextSyncReplyInvalid)
         assertEquals(0L, tokens.syncCursor.first())
     }
 
@@ -446,22 +489,22 @@ class NextSyncHttpTest {
         var reply = original.toString()
         val (http, _) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else json(reply) }
         for (raw in broken) {
-            reply = JsonObject(mapOf("results" to raw)).toString()
-            assertTrue(rejected { http.session(context) { it.push(push()) } } is NextSyncReplyInvalid)
+            reply = JsonObject(original + ("results" to raw)).toString()
+            assertTrue(rejected { http.session(context) { it.roundPush(metricPush()) } } is NextSyncReplyInvalid)
         }
-        reply = pushReply(); assertEquals("rejected", http.session(context) { it.push(push()) }!!.results.single().status)
+        reply = pushReply(); assertEquals("rejected", http.session(context) { it.roundPush(metricPush()) }!!.results.single().status)
     }
 
     @Test fun sparseGlobalSequenceIsLegalButRepeatedReverseFutureEmptyMoreOrRetreatFail() = runBlocking<Unit> {
         val context = capture()
         fun change(sequence: Long) = """{"sequence":$sequence,"entity_type":"metric","entity_uuid":"${id(21)}","operation":"delete","revision":2,"payload":{},"changed_at":"$time","origin_device_id":null}"""
-        fun page(changes: String, cursor: Long, more: Boolean = false) = """{"changes":[$changes],"next_cursor":$cursor,"has_more":$more,"server_time":"$time"}"""
+        fun page(changes: String, cursor: Long, more: Boolean = false) = """{$emptyEvidence,"changes":[$changes],"next_cursor":$cursor,"has_more":$more,"server_time":"$time"}"""
         var reply = page(change(10) + "," + change(17), 17)
         val (http, _) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else json(reply) }
-        assertEquals(listOf(10L, 17L), http.session(context) { it.pull(7) }!!.changes.map { it.sequence })
+        assertEquals(listOf(10L, 17L), http.session(context) { it.roundPull(7) }!!.changes.map { it.sequence })
         for (raw in listOf(page(change(10) + "," + change(10), 10), page(change(17) + "," + change(10), 17),
             page(change(17), 10), page("", 7, true), page("", 6), page(change(10), 17, true))) {
-            reply = raw; assertTrue(rejected { http.session(context) { it.pull(7) } } is NextSyncReplyInvalid)
+            reply = raw; assertTrue(rejected { http.session(context) { it.roundPull(7) } } is NextSyncReplyInvalid)
         }
         assertEquals(0L, tokens.syncCursor.first())
     }
@@ -470,8 +513,8 @@ class NextSyncHttpTest {
         val context = capture(); var reply = status()
         val (http, _) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else json(reply) }
         for (countdown in listOf(true, false)) {
-            reply = """{"session":${timer(0, countdown).replace("\"active_elapsed_ms\":0", "\"active_elapsed_ms\":86400000")},"server_time":"$time"}"""
-            val received = http.session(context) { it.status(id(10)) }!!.session!!
+            reply = status(timer(0, countdown).replace("\"active_elapsed_ms\":0", "\"active_elapsed_ms\":86400000"))
+            val received = http.session(context) { it.roundStatus(id(10)) }!!.session!!
             assertEquals(0, received.targetSeconds); assertEquals(countdown, received.isCountdown); assertEquals(86_400_000L, received.activeElapsedMs)
         }
     }
@@ -481,12 +524,12 @@ class NextSyncHttpTest {
         val (http, _) = http { input, _ -> MaterialSocketServer.Reply(
             (if (input.path.endsWith("/identity")) identity() else status()).toByteArray(), type = type) }
         for (value in listOf("application/json", "application/json; charset=utf-8", "Application/JSON; CHARSET=\"UTF-8\"", "application/json; charset=utf8")) {
-            type = value; assertEquals(id(10), http.session(context) { it.active() }!!.session!!.sessionId)
+            type = value; assertEquals(id(10), http.session(context) { it.roundActive() }!!.session!!.sessionId)
         }
     }
 
     @Test fun timerWrongEchoAndCoercionOverflowOrUnknownStateCannotAcknowledgeCommand() = runBlocking<Unit> {
-        val context = capture(); var reply = commandsReply()
+        val context = capture(); var reply = roundCommandReply().toString()
         val broken = listOf(reply.replace(id(12), id(30)), reply.replace(id(10), id(30)),
             reply.replace("\"control_generation\":1", "\"control_generation\":\"1\""),
             reply.replace("\"revision\":1", "\"revision\":2147483648"), reply.replace("\"is_countdown\":true", "\"is_countdown\":\"true\""),
@@ -494,9 +537,9 @@ class NextSyncHttpTest {
             reply.replace("\"active_elapsed_ms\":0", "\"active_elapsed_ms\":86400001"), reply.replace("\"running\"", "\"unknown\""),
             reply.replace("Asia/Shanghai", "unknown/zone"))
         val (http, _) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else json(reply) }
-        for (raw in broken) { reply = raw; assertTrue(rejected { http.session(context) { it.commands(commands()) } } is NextSyncReplyInvalid) }
+        for (raw in broken) { reply = raw; assertTrue(rejected { http.session(context) { it.roundCommands(roundCommands()) } } is NextSyncReplyInvalid) }
         reply = status().replace(id(10), id(30))
-        assertTrue(rejected { http.session(context) { it.status(id(10)) } } is NextSyncReplyInvalid)
+        assertTrue(rejected { http.session(context) { it.roundStatus(id(10)) } } is NextSyncReplyInvalid)
         reply = """{"accepted":true,"session":${timer().replace(id(4), id(30))},"server_time":"$time"}"""
         assertTrue(rejected { http.session(context) { it.heartbeat(id(10), 1) } } is NextSyncReplyInvalid)
         reply = reply.replace("\"accepted\":true", "\"accepted\":false")
@@ -506,14 +549,14 @@ class NextSyncHttpTest {
     @Test fun responseLossKeepsExactOperationAndCommandBodiesWithoutImplicitRetry() = runBlocking<Unit> {
         val context = capture(); var drop = true
         val (http, server) = http { input, _ -> if (drop && !input.path.endsWith("/identity")) null else normal(input) }
-        assertTrue(rejected { http.session(context) { it.push(push()) } } is IOException)
+        assertTrue(rejected { http.session(context) { it.roundPush(metricPush()) } } is IOException)
         assertEquals(2, server.requests.size); drop = false
-        assertEquals("rejected", http.session(context) { it.push(push()) }!!.results.single().status)
+        assertEquals("rejected", http.session(context) { it.roundPush(metricPush()) }!!.results.single().status)
         val sent = server.requests.filter { it.path.endsWith("/push") }; assertEquals(2, sent.size)
         assertArrayEquals(sent[0].body, sent[1].body); assertEquals(sent[0].headers, sent[1].headers)
-        drop = true; assertTrue(rejected { http.session(context) { it.commands(commands()) } } is IOException)
+        drop = true; assertTrue(rejected { http.session(context) { it.roundCommands(roundCommands()) } } is IOException)
         assertEquals(6, server.requests.size); drop = false
-        assertEquals("applied", http.session(context) { it.commands(commands()) }!!.results.single().status)
+        assertEquals("applied", http.session(context) { it.roundCommands(roundCommands()) }!!.results.single().status)
         val commandBodies = server.requests.filter { it.path.endsWith("/commands") }
         assertArrayEquals(commandBodies[0].body, commandBodies[1].body); assertEquals(context, capture())
     }
@@ -524,7 +567,7 @@ class NextSyncHttpTest {
             headers(input)
             if (input.path.endsWith("/identity")) json(identity()) else json("""{"detail":{"code":"SYNC_EPOCH_MISMATCH"}}""", 409)
         }
-        val failure = rejected { http.session(context) { it.push(push()) } } as NextSyncHttpFailure
+        val failure = rejected { http.session(context) { it.roundPush(metricPush()) } } as NextSyncHttpFailure
         assertEquals(409, failure.status); assertEquals("SYNC_EPOCH_MISMATCH", failure.code)
         assertEquals(2, server.requests.size); assertEquals(context, capture()); assertEquals(0L, tokens.syncCursor.first())
     }
@@ -533,10 +576,10 @@ class NextSyncHttpTest {
         val context = capture(); var code = "DATABASE_BUSY"; var retry = "2"
         val (http, _) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else
             MaterialSocketServer.Reply("""{"detail":{"code":"$code","message":"private diagnostic"}}""".toByteArray(), 503, headers = mapOf("Retry-After" to retry)) }
-        val failure = rejected { http.session(context) { it.push(push()) } } as NextSyncHttpFailure
+        val failure = rejected { http.session(context) { it.roundPush(metricPush()) } } as NextSyncHttpFailure
         assertEquals("DATABASE_BUSY", failure.code); assertEquals(2, failure.retryAfterSeconds); assertEquals("SYNC_HTTP_503", failure.message)
         code = "unsafe private diagnostic"; retry = "999999"
-        val invalid = rejected { http.session(context) { it.push(push()) } } as NextSyncHttpFailure
+        val invalid = rejected { http.session(context) { it.roundPush(metricPush()) } } as NextSyncHttpFailure
         assertNull(invalid.code); assertNull(invalid.retryAfterSeconds); assertEquals("SYNC_HTTP_503", invalid.message)
     }
 
@@ -553,7 +596,7 @@ class NextSyncHttpTest {
                 normal(input)
             }
             supervisorScope {
-                val task = async(Dispatchers.IO) { rejected { http.session(context) { it.push(push()) } } }
+                val task = async(Dispatchers.IO) { rejected { http.session(context) { it.roundPush(metricPush()) } } }
                 try {
                     assertTrue(sent.await(5, TimeUnit.SECONDS)); change(); release.countDown()
                     assertTrue(task.await() is IOException)
@@ -566,18 +609,18 @@ class NextSyncHttpTest {
 
     @Test fun mutableOriginAndEscapedSessionNeverSendPrivateDataToReplacementServer() = runBlocking<Unit> {
         val context = capture()
-        val elsewhere = MaterialSocketServer { _, _ -> error("Must not send credentials") }; servers.add(elsewhere)
+        val elsewhere = MaterialSocketServer(tls = true) { _, _ -> error("Must not send credentials") }; servers.add(elsewhere)
         val (http, server) = http { input, _ ->
             assertTrue(input.path.endsWith("/identity")); headers(input)
-            runBlocking { preferences.setServerUrl(elsewhere.origin.toString()) }; json(identity())
+            runBlocking { preferences.pinTestServer(elsewhere.origin, id(2)) }; json(identity())
         }
-        assertTrue(rejected { http.session(context) { it.push(push()) } } is IOException)
+        assertTrue(rejected { http.session(context) { it.roundPush(metricPush()) } } is IOException)
         assertEquals(1, server.requests.size); assertTrue(elsewhere.requests.isEmpty())
         val (working, actual) = http { input, _ -> normal(input) }; var escaped: NextSyncHttp.Session? = null
         working.session(context) { escaped = it }
-        assertTrue(rejected { escaped!!.active() } is IllegalStateException); assertEquals(1, actual.requests.size)
+        assertTrue(rejected { escaped!!.roundActive() } is IllegalStateException); assertEquals(1, actual.requests.size)
         working.session(context) { session ->
-            val error = withContext(Dispatchers.IO) { rejected { session.active() } }
+            val error = withContext(Dispatchers.IO) { rejected { session.roundActive() } }
             assertTrue(error is IllegalStateException)
         }
         assertEquals(2, actual.requests.size)
@@ -588,7 +631,7 @@ class NextSyncHttpTest {
         val context = capture()
         val (http, server) = http { input, _ -> when (input.path) {
             "/api/v2/system/identity" -> normal(input)
-            "/api/v1/auth/refresh" -> {
+            "/api/v2/auth/refresh" -> {
                 assertNull(input.headers["authorization"]); assertEquals("synthetic-refresh", parsed(input).getValue("refresh_token").jsonPrimitive.content)
                 json(refreshReply())
             }
@@ -597,7 +640,7 @@ class NextSyncHttpTest {
                 if (input.headers["authorization"] == "Bearer fresh-access") json(pushReply()) else json("{}", 401)
             }
         } }
-        assertEquals("rejected", http.session(context) { it.push(push()) }!!.results.single().status)
+        assertEquals("rejected", http.session(context) { it.roundPush(metricPush()) }!!.results.single().status)
         assertEquals(context, capture()); assertEquals("fresh-access", tokens.authenticationSnapshot()!!.accessToken)
         assertEquals(4, server.requests.size)
         val bodies = server.requests.filter { it.path.endsWith("/push") }; assertArrayEquals(bodies[0].body, bodies[1].body)
@@ -612,11 +655,11 @@ class NextSyncHttpTest {
             login(); val context = capture(); val sent = CountDownLatch(1); val release = CountDownLatch(1)
             val (http, server) = http { input, _ -> when (input.path) {
                 "/api/v2/system/identity" -> normal(input)
-                "/api/v1/auth/refresh" -> { sent.countDown(); check(release.await(5, TimeUnit.SECONDS)); json(refreshReply()) }
+                "/api/v2/auth/refresh" -> { sent.countDown(); check(release.await(5, TimeUnit.SECONDS)); json(refreshReply()) }
                 else -> json("{}", 401)
             } }
             supervisorScope {
-                val task = async(Dispatchers.IO) { rejected { http.session(context) { it.push(push()) } } }
+                val task = async(Dispatchers.IO) { rejected { http.session(context) { it.roundPush(metricPush()) } } }
                 try {
                     assertTrue(sent.await(5, TimeUnit.SECONDS)); change(); release.countDown(); assertTrue(task.await() is IOException)
                 } finally { release.countDown(); withContext(NonCancellable) { task.cancelAndJoin() } }
@@ -656,11 +699,11 @@ class NextSyncHttpTest {
         val context = capture(); val sent = CountDownLatch(1); val release = CountDownLatch(1)
         val (http, server) = http { input, _ -> when (input.path) {
             "/api/v2/system/identity" -> json(identity())
-            "/api/v1/auth/refresh" -> { sent.countDown(); check(release.await(5, TimeUnit.SECONDS)); json("{}", 401) }
+            "/api/v2/auth/refresh" -> { sent.countDown(); check(release.await(5, TimeUnit.SECONDS)); json("{}", 401) }
             else -> json("{}", 401)
         } }
         supervisorScope {
-            val task = async(Dispatchers.IO) { rejected { http.session(context) { it.active() } } }
+            val task = async(Dispatchers.IO) { rejected { http.session(context) { it.roundActive() } } }
             try {
                 assertTrue(sent.await(5, TimeUnit.SECONDS)); tokens.saveServerIdentity(id(2), id(30))
                 release.countDown(); assertTrue(task.await() is IOException)
@@ -674,7 +717,7 @@ class NextSyncHttpTest {
     @Test fun currentDefinitivelyRejectedRefreshStillInvalidatesAuthenticationOnly() = runBlocking<Unit> {
         val context = capture()
         val (http, server) = http { input, _ -> if (input.path.endsWith("/identity")) json(identity()) else json("{}", 401) }
-        assertTrue(rejected { http.session(context) { it.active() } } is IOException)
+        assertTrue(rejected { http.session(context) { it.roundActive() } } is IOException)
         assertNull(tokens.authenticationSnapshot()); assertEquals(id(1), tokens.syncAccountId.first())
         assertEquals(id(4), tokens.syncDeviceId.first()); assertEquals(id(3), tokens.syncEpoch.first()); assertEquals(3, server.requests.size)
     }
@@ -689,11 +732,11 @@ class NextSyncHttpTest {
             MaterialSocketServer.Reply(byteArrayOf(), length = 65_537))
         val (http, server) = http { input, _ -> when (input.path) {
             "/api/v2/system/identity" -> json(identity())
-            "/api/v1/auth/refresh" -> reply
+            "/api/v2/auth/refresh" -> reply
             else -> json("{}", 401)
         } }
         for (raw in broken) {
-            reply = raw; assertTrue(rejected { http.session(context) { it.active() } } is IOException)
+            reply = raw; assertTrue(rejected { http.session(context) { it.roundActive() } } is IOException)
             assertEquals("synthetic-access", tokens.authenticationSnapshot()!!.accessToken)
             assertEquals("synthetic-refresh", tokens.authenticationSnapshot()!!.refreshToken); assertEquals(context, capture())
         }
@@ -709,7 +752,7 @@ class NextSyncHttpTest {
         val invalid = capture()
         // Public identity is anonymous even with a bad local token; private attachment refuses it.
         val (bad, actual) = http { input, _ -> assertTrue(input.path.endsWith("/identity")); json(identity()) }
-        assertTrue(rejected { bad.session(invalid) { it.active() } } is IOException)
+        assertTrue(rejected { bad.session(invalid) { it.roundActive() } } is IOException)
         assertEquals(1, actual.requests.size); assertNull(actual.requests.single().headers["authorization"])
     }
 
@@ -717,14 +760,14 @@ class NextSyncHttpTest {
         val context = capture(); val refreshing = AtomicInteger(); val expired = CountDownLatch(2)
         val (http, server) = http { input, _ -> when (input.path) {
             "/api/v2/system/identity" -> json(identity())
-            "/api/v1/auth/refresh" -> { refreshing.incrementAndGet(); json(refreshReply()) }
+            "/api/v2/auth/refresh" -> { refreshing.incrementAndGet(); json(refreshReply()) }
             else -> if (input.headers["authorization"] == "Bearer fresh-access") {
                 headers(input, "fresh-access"); json(status())
             } else { headers(input); expired.countDown(); check(expired.await(5, TimeUnit.SECONDS)); json("{}", 401) }
         } }
         supervisorScope {
-            val one = async(Dispatchers.IO) { http.session(context) { it.active() } }
-            val two = async(Dispatchers.IO) { http.session(context) { it.status(id(10)) } }
+            val one = async(Dispatchers.IO) { http.session(context) { it.roundActive() } }
+            val two = async(Dispatchers.IO) { http.session(context) { it.roundStatus(id(10)) } }
             try { assertNotNull(one.await()!!.session); assertNotNull(two.await()!!.session) }
             finally { withContext(NonCancellable) { one.cancelAndJoin(); two.cancelAndJoin() } }
         }
@@ -736,7 +779,7 @@ class NextSyncHttpTest {
             login(); val context = capture(); val sent = CountDownLatch(1); val closed = CountDownLatch(1)
             val (http, server) = http { input, socket -> when {
                 input.path.endsWith("/identity") -> json(identity())
-                refresh && input.path != "/api/v1/auth/refresh" -> json("{}", 401)
+                refresh && input.path != "/api/v2/auth/refresh" -> json("{}", 401)
                 else -> {
                     if (!refresh) socket.getOutputStream().apply {
                         write("HTTP/1.1 200 Fixture\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n".toByteArray()); flush()
@@ -744,7 +787,7 @@ class NextSyncHttpTest {
                     sent.countDown(); assertEquals(-1, socket.getInputStream().read()); closed.countDown(); null
                 }
             } }
-            val task = async(Dispatchers.IO) { http.session(context) { it.active() } }
+            val task = async(Dispatchers.IO) { http.session(context) { it.roundActive() } }
             try {
                 assertTrue(sent.await(5, TimeUnit.SECONDS)); withTimeout(5000) { task.cancelAndJoin() }
                 assertTrue(closed.await(5, TimeUnit.SECONDS)); assertTrue(task.isCompleted)
@@ -764,15 +807,15 @@ class NextSyncHttpTest {
         listOf(ChallengeCheckpoint(roundRecords().last().head, roundRecords())), births)
     private fun withRoundMetadata(body: JsonObject, births: List<ChallengeBirth> = emptyList()) =
         JsonObject(body + Json.encodeToJsonElement(roundMetadata(births)).jsonObject)
-    private fun roundPush() = RoundSyncPushRequest(1, id(4), push().operations,
-        listOf(ChallengeSourceContext(id(20), null)))
-    private fun roundCommands() = RoundTimerCommandBatchRequest(1, id(4), commands().commands.map {
-        it.copy(startPolicy = TimerStartPolicy(60, true, 60))
-    }, listOf(ChallengeSourceContext(id(12), roundRecords().last().head)))
-    private fun roundCommandReply() = withRoundMetadata(Json.parseToJsonElement(commandsReply().replace("86400", "60")).jsonObject,
-        listOf(ChallengeBirth("timer_session", id(10), roundRecords().last().head)))
-    private fun roundStatusReply() = withRoundMetadata(Json.parseToJsonElement(status().replace("86400", "60")).jsonObject,
-        listOf(ChallengeBirth("timer_session", id(10), roundRecords().last().head)))
+
+    private fun roundCommands() = RoundTimerCommandBatchRequest(1, id(4),
+        listOf(TimerCommandRequest(id(12), id(10), 1, "start", time, 0, activityUuid = id(11),
+            timezone = "Asia/Shanghai", startPolicy = TimerStartPolicy(60, true, 60))),
+        listOf(ChallengeSourceContext(id(12), roundRecords().last().head)))
+    private fun roundCommandReply() = withRoundMetadata(Json.parseToJsonElement(
+        """{"results":[{"command_id":"${id(12)}","session_id":"${id(10)}","status":"applied","error_code":null,"message":null,"session":${timer(maximum = 60)}}],"server_time":"$time"}"""
+    ).jsonObject, listOf(ChallengeBirth("timer_session", id(10), roundRecords().last().head)))
+    private fun roundStatusReply() = Json.parseToJsonElement(status(timer(maximum = 60))).jsonObject
     private fun roundBootstrapReply() = withRoundMetadata(fixture.getValue("bootstrap").jsonObject)
     private fun roundPullReply(): JsonObject {
         val record = roundRecords().last()
@@ -787,7 +830,7 @@ class NextSyncHttpTest {
         headers(input)
         return when (input.path) {
             "/api/v2/system/identity" -> json(identity())
-            "/api/v2/sync/rounds/push" -> json(withRoundMetadata(Json.parseToJsonElement(pushReply()).jsonObject).toString())
+            "/api/v2/sync/rounds/push" -> json(pushReply())
             "/api/v2/sync/rounds/bootstrap" -> json(roundBootstrapReply().toString())
             "/api/v2/sync/rounds/changes" -> json(roundPullReply().toString())
             "/api/v2/timers/rounds/commands" -> json(roundCommandReply().toString())
@@ -799,7 +842,7 @@ class NextSyncHttpTest {
     @Test fun sixChallengePathsUseExplicitProfileOriginalReplicaAndNeverPublishCursor() = runBlocking<Unit> {
         val context = capture(); val (http, server) = http { input, _ -> normalRound(input) }
         http.session(context) { session ->
-            assertEquals("INVALID_PAYLOAD", session.roundPush(roundPush()).results.single().errorCode)
+            assertEquals("INVALID_PAYLOAD", session.roundPush(metricPush()).results.single().errorCode)
             assertEquals(1, session.roundBootstrap().oneTimeCheckpoints.single().state.version)
             assertEquals("challenge_round", session.roundPull(7, 1000).changes.single().entityType)
             assertEquals(60, session.roundCommands(roundCommands()).results.single().session!!.maxDurationSeconds)
@@ -824,8 +867,9 @@ class NextSyncHttpTest {
             headers(input)
             if (!input.path.endsWith("/identity") && drop) null else normalRound(input)
         }
-        val operation = originalPushBytes().toString(Charsets.UTF_8).replaceFirst("{", """{ "challenge_contract":1,
-          "contexts":[{"source_uuid":"${id(20)}","head":null,"legacy_initial":false,"affected_heads":[]}],""").toByteArray()
+        val operation = originalPushBytes().toString(Charsets.UTF_8).replace(
+            """"head":null""", """"head":null,"legacy_initial":false,"affected_heads":[]"""
+        ).toByteArray()
         val command = encodeSyncRequest(RoundTimerCommandBatchRequest.serializer(), roundCommands())
             .toString(Charsets.UTF_8).replaceFirst("{", "{\n  ").toByteArray()
         for ((body, timer) in listOf(operation to false, command to true)) {
@@ -845,7 +889,7 @@ class NextSyncHttpTest {
         val context = capture(); val (http, server) = http { input, _ ->
             assertTrue(input.path.endsWith("/identity")); headers(input); json(identity())
         }
-        val push = encodeSyncRequest(RoundSyncPushRequest.serializer(), roundPush()).toString(Charsets.UTF_8)
+        val push = encodeSyncRequest(RoundSyncPushRequest.serializer(), metricPush()).toString(Charsets.UTF_8)
         val command = encodeSyncRequest(RoundTimerCommandBatchRequest.serializer(), roundCommands()).toString(Charsets.UTF_8)
         for ((raw, timer) in listOf(push to false, command to true)) {
             val bad = listOf(raw.replace("\"challenge_contract\":1", "\"challenge_contract\":\"1\""),
@@ -909,7 +953,7 @@ class NextSyncHttpTest {
         val (http, server) = http { input, _ ->
             assertTrue(input.path.endsWith("/identity")); headers(input); json(reply)
         }
-        assertNull(http.session(context) { it.roundPush(roundPush()) })
+        assertNull(http.session(context) { it.roundPush(metricPush()) })
         reply = identity().replace(id(3), id(40))
         val failure = rejected { http.session(context) { it.roundCommands(roundCommands()) } }
         assertEquals("SYNC_EPOCH_MISMATCH", (failure as NextSyncHttpFailure).code)

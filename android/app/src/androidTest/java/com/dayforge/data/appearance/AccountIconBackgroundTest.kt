@@ -1,5 +1,6 @@
 package com.dayforge.data.appearance
 
+import com.dayforge.data.api.pinTestServer
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -61,7 +62,7 @@ class AccountIconBackgroundTest {
     private fun id(n: Int) = "a9500000-0000-4000-8000-${n.toString(16).padStart(12,'0')}"
     private val hash get() = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     private fun asset(n: Int = 10) = IconAsset(id(n),"asset $n","general","template",IconBlob(hash,bytes.size,"image/svg+xml",1,1),null)
-    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read","structure.write"],"server_time":"2026-10-05T00:00:00Z"}"""
+    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read","structure.write","dayforge_first_release_v1"],"server_time":"2026-10-05T00:00:00Z"}"""
     private fun json(text: String, status: Int = 200) = MaterialSocketServer.Reply(text.toByteArray(),status)
     private fun page(entries: List<AppearanceCatalogEntry>, through: Long = entries.lastOrNull()?.sequence ?: 0L) =
         wire.encodeToString(AppearanceCatalogPage(AssetSyncContext(id(2),id(3),id(4)),entries,
@@ -92,13 +93,13 @@ class AccountIconBackgroundTest {
         val reader=metadata.capture(); queue.enqueueDownload(reader,id(n),"light"); return reader
     }
     private suspend fun http(reply: (MaterialSocketServer.Input,java.net.Socket) -> MaterialSocketServer.Reply?): Pair<AccountIconTransferService,MaterialSocketServer> {
-        val server=MaterialSocketServer { input,socket ->
+        val server=MaterialSocketServer(tls = true) { input,socket ->
             assertEquals("5",input.headers["x-dayforge-protocol"]); assertEquals("identity",input.headers["accept-encoding"])
             if (input.path.endsWith("/identity")) assertNull(input.headers["authorization"])
             else assertEquals("Bearer synthetic-access",input.headers["authorization"])
             reply(input,socket)
         }
-        servers.add(server); preferences.setServerUrl(server.origin.toString())
+        servers.add(server); preferences.pinTestServer(server.origin, id(2))
         return AccountIconTransferService(icons,AccountIconHttp(client,tokens,server.origin)) to server
     }
     private fun normal(input: MaterialSocketServer.Input): MaterialSocketServer.Reply = when {
@@ -136,7 +137,7 @@ class AccountIconBackgroundTest {
     @Test fun inactiveAuthorizationInitializesNeitherRuntimeNorHttpOrDatabase() = runBlocking<Unit> {
         tokens.clearTokens()
         val unused=AccountIconController({ throw AssertionError("Must not initialize") },tokens)
-        val server=MaterialSocketServer { _,_ -> throw AssertionError("Must not send") }; servers.add(server)
+        val server=MaterialSocketServer(tls = true) { _,_ -> throw AssertionError("Must not send") }; servers.add(server)
         val service=AccountIconTransferService(unused,AccountIconHttp(client,tokens,server.origin))
         assertEquals(IconMaterialOutcome.INACTIVE,service.synchronize()); assertTrue(server.requests.isEmpty())
         assertTrue(durable().values.all { it.isEmpty() })

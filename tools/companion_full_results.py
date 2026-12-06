@@ -12,6 +12,7 @@ from pathlib import Path
 
 from tools import companion_full_warnings
 from tools.android_joint_backend import (
+    JOINT_ARGUMENT_NAMES,
     JOINT_CLASS,
     JOINT_MATERIAL_CLASS,
     JOINT_RECOVERY_401_CLASS,
@@ -475,15 +476,9 @@ def original_execution(root, i, capture, plan, expected):
         "log": "false",
         "timeout_msec": "150000",
     }
-    joint_keys = {
-        "dayforgeJointPort",
-        "dayforgeRecoverySourcePort",
-        "dayforgeRecoveryRestoredPort",
-        "dayforgeRecoveryInstallationId",
-    }
     require(
         all(args.get(k) == v for k, v in fixed.items())
-        and set(args) <= set(fixed) | joint_keys,
+        and set(args) <= set(fixed) | JOINT_ARGUMENT_NAMES,
         "Unapproved runner filters or timeout",
     )
     originals = root / (prefix + "-results")

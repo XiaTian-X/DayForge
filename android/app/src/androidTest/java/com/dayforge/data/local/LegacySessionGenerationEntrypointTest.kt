@@ -191,7 +191,7 @@ class LegacySessionGenerationEntrypointTest {
             when (request.path) {
                 "/api/v2/system/identity" -> MaterialSocketServer.Reply(identity.toByteArray())
                 "/health" -> MaterialSocketServer.Reply("""{"status":"ok"}""".toByteArray())
-                "/api/v1/auth/login" -> {
+                "/api/v2/auth/login" -> {
                     check(request.method == "POST")
                     val login = kotlinx.serialization.json.Json.decodeFromString<com.dayforge.data.api.dto.LoginRequest>(request.body.decodeToString())
                     check(login.username == "first-member" && login.password == "synthetic-password")
@@ -244,7 +244,7 @@ class LegacySessionGenerationEntrypointTest {
             compose.onNodeWithText(app.getString(R.string.login_username)).assertDoesNotExist()
             compose.onNodeWithText(app.getString(R.string.login_sync_data_title)).assertDoesNotExist()
             assertEquals(session, requireNotNull(epochs.tokens.authenticationSnapshot()).session)
-            assertEquals(1, server.requests.count { it.path == "/api/v1/auth/login" })
+            assertEquals(1, server.requests.count { it.path == "/api/v2/auth/login" })
             // The display listener is weakly registered and remains owned by this method.
             assertTrue(observer.revoked.isCompleted)
         }

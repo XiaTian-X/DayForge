@@ -6,7 +6,6 @@ import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -22,11 +21,11 @@ internal class ReplicaCompletionProcessPeer(
     port: Int,
     private val respond: (MaterialSocketServer.Input) -> MaterialSocketServer.Reply
 ) : Closeable {
-    private val listener = ServerSocket().apply {
+    private val listener = MaterialSocketServer.newUnboundTlsListener().apply {
         reuseAddress = true
         bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 16)
     }
-    val origin = "http://127.0.0.1:${listener.localPort}/".toHttpUrl()
+    val origin = "https://127.0.0.1:${listener.localPort}/".toHttpUrl()
     val boundPort: Int = listener.localPort
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
     private val workers = Executors.newFixedThreadPool(4)

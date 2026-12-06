@@ -10,10 +10,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.room.withTransaction
 import androidx.test.platform.app.InstrumentationRegistry
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.api.dto.LoginRequest
-import com.dayforge.data.api.dto.RefreshRequest
 import com.dayforge.data.api.dto.RoundSyncPushRequest
 import com.dayforge.data.history.CountTrustIndex
 import com.dayforge.data.local.*
@@ -63,7 +60,7 @@ class DualPhysicalScenario {
     private val role = phase.take(1)
     private val previous = requireNotNull(args.getString("df_dual_previous")).also { check(it == "none" || it.matches(Regex("[a-f0-9]{64}"))) }
     private val port = requireNotNull(args.getString("dayforgeJointPort")).toInt().also { check(it in 1024..65535) }
-    private val endpoint = "http://127.0.0.1:$port/"
+    private val endpoint = "https://127.0.0.1:$port/"
     private val peer = CountCommandRecords.parse(Base64.decode(requireNotNull(args.getString("df_dual_shared")), Base64.NO_WRAP), 16_384, {})
         .also { value -> check(value.keys.all { it in SHARED_KEYS }); value.values.forEach { check(UUID.fromString(it.jsonPrimitive.content).toString() == it.jsonPrimitive.content) } }
     private val directory get() = File(app.filesDir, "dayforge-dual-physical/$run/$role")
@@ -81,7 +78,7 @@ class DualPhysicalScenario {
     @Inject internal lateinit var tokens: TokenManager
     @Inject internal lateinit var sessions: AccountSessionCoordinator
     @Inject internal lateinit var settings: PreferencesManager
-    @Inject internal lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     @Inject internal lateinit var http: NextSyncHttp
     @Inject internal lateinit var icons: AccountIconController
     @Inject internal lateinit var themes: DeviceThemeController
@@ -235,11 +232,8 @@ class DualPhysicalScenario {
     }
     private suspend fun login() {
         check(tokens.authenticationSnapshot() == null)
-        settings.setRemoteServerUrl(null); settings.setActiveServerUrl(null); settings.setServerUrl(endpoint)
-        val signed = auth.login(LoginRequest("joint-count-command", "TestPassword123!"))
-        val refreshed = auth.refreshToken(RefreshRequest(signed.refreshToken)); assertEquals(signed.userId, refreshed.userId)
-        sessions.exclusive { tokens.saveLoginSession(refreshed.accessToken, refreshed.refreshToken, "joint-count-command", signed.userId, false) }
-        sync()
+        jointLogin.login("joint-count-command")
+        current { jointLogin.confirm(graph.businessSyncRepository) }
         val access = requireNotNull(tokens.localSyncAccess()); val installation = requireNotNull(tokens.registeredInstallationId())
         val values = data.data.first()
         for (name in listOf("access_token", "refresh_token")) check(requireNotNull(values[stringPreferencesKey(name)]).startsWith("enc:v1:"))

@@ -41,9 +41,14 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
         Instant.parse(it.serverTime)
     }
 
-    suspend fun login(username: String, password: String): TokenResponse {
+    suspend fun requireHealthy() {
+        val health = value(Request.Builder().url(route.origin.resolve("/health")!!).get().build(), HealthResponse.serializer())
+        check(health.status == "ok") { "FORMAL_SERVER_NOT_READY" }
+    }
+
+    suspend fun login(username: String, password: String, encoder: Json = Json): TokenResponse {
         require(username.isNotBlank() && password.isNotEmpty()) { "SYNC_RECOVERY_LOGIN_INPUT_INVALID" }
-        val bytes = Json.encodeToString(LoginRequest(username, password)).toByteArray(Charsets.UTF_8)
+        val bytes = encoder.encodeToString(LoginRequest(username, password)).toByteArray(Charsets.UTF_8)
         require(bytes.size <= 16_384) { "SYNC_RECOVERY_LOGIN_INPUT_INVALID" }
         return value(Request.Builder().url(route.origin.newBuilder().encodedPath(LOGIN_PATH).build())
             .post(bytes.toRequestBody("application/json".toMediaType())).build(), TokenResponse.serializer()).also {

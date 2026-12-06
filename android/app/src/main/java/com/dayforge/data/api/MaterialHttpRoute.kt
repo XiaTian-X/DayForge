@@ -19,6 +19,8 @@ internal class MaterialHttpRoute private constructor(val origin: HttpUrl, privat
 
     fun matches(url: HttpUrl) = origin.scheme == url.scheme && origin.host == url.host && origin.port == url.port
 
+    internal fun select(transport: SelectedNetworkTransport) = transport.select(network)
+
     fun bind(builder: OkHttpClient.Builder): OkHttpClient.Builder = builder
         .socketFactory(network?.socketFactory ?: SocketFactory.getDefault())
         .dns(network?.let { captured -> object : Dns {

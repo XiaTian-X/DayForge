@@ -409,19 +409,14 @@
     <string name="login_server_address_label">Server Address</string>
     <string name="login_remote_server_address_label">Remote HTTPS address (optional)</string>
     <string name="login_remote_server_address_hint">Used on mobile data or when the local server is unavailable</string>
-    <string name="login_server_address_hint">IP:Port or URL (leave empty for default)</string>
-    <string name="login_server_http_warning">HTTP is not encrypted. Use it only on a trusted home network; prefer HTTPS for remote access.</string>
-    <string name="login_reset_default">Reset to Default</string>
-    <string name="login_save">Save</string>
+    <string name="login_server_address_hint">Enter the HTTPS host and optional port provided by your administrator.</string>
     <string name="login_sync_data_title">Sync Data?</string>
     <string name="login_sync_data_message">Upload local changes and download the latest data from the server?</string>
     <string name="login_sync_data_hint">You can sync manually later in Settings</string>
     <string name="login_sync_button">Sync</string>
     <string name="login_sync_failed">Sync failed: %1$s. Retry, or skip and sync later in Settings.</string>
     <string name="login_local_data_title">Local Data Found</string>
-    <string name="login_local_data_unowned_message">This device has data that is not assigned to an account. Merge it into %1$s, discard it, or cancel login.</string>
     <string name="login_local_data_other_account_message">This device has unsynced data belonging to another account. It cannot be merged into this account. Discard it only if you no longer need it, or cancel login.</string>
-    <string name="login_local_data_merge">Merge into this account</string>
     <string name="login_local_data_discard">Discard local data</string>
     <!-- Login errors -->
     <string name="login_error_enter_username">Please enter username</string>
@@ -543,10 +538,7 @@
     <string name="sync_conflict_use_local">Use local version and retry</string>
     <string name="sync_rejected_unknown_error">The server rejected this change.</string>
     <string name="sync_rejected_timer_command">Timer %1$s · %2$s</string>
-    <string name="sync_rejected_timer_use_server">Use server state</string>
-    <string name="sync_rejected_timer_cancel_title">Resolve with the server state?</string>
-    <string name="sync_rejected_timer_cancel_message">If the server timer is still active on this device, it will be cancelled. The rejected local timer record will then be cleared or replaced by the completed server record. This cannot be undone.</string>
-    <string name="sync_rejected_timer_cancel_confirm">Resolve and sync</string>
+    <string name="sync_historical_timer_read_only">This timer command belongs to an earlier sync protocol and is kept on this device for reference.</string>
     <string name="sync_rejected_retry">Retry</string>
     <string name="sync_rejected_discard">Discard</string>
     <string name="sync_rejected_discard_title">Discard this change?</string>
@@ -1402,4 +1394,11 @@
     <string name="followup_timer_deliver">%1$s · Finish delivery</string>
     <string name="companion_timer_duration">Time saved · %1$s</string>
     <string name="companion_metric_recorded">This measurement was recorded</string>
+    <string name="login_formal_server_id">Expected server UUID</string>
+    <string name="login_formal_server_id_hint">Use the UUID and HTTPS address supplied by your administrator.</string>
+    <string name="login_register_phone">Register this phone</string>
+    <string name="login_register_phone_hint">Register this installation with %1$s and sync this account.</string>
+    <string name="login_formal_server_changed">The server identity, supported release, or sync generation changed. Verify the address with your administrator or use replica recovery.</string>
+    <string name="login_formal_data_isolation">This installation already contains data from another environment. Use a separate installation to connect to the official server.</string>
+    <string name="login_bootstrap_required">Finish the first sync on this phone to open your account.</string>
 </resources>
