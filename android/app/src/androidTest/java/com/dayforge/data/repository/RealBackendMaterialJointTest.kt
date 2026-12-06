@@ -17,6 +17,7 @@ import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.MetricEntity
 import com.dayforge.data.model.*
+import com.dayforge.domain.appearance.SavedThemeSelection
 import com.dayforge.domain.appearance.ThemeVersionRef
 import com.dayforge.domain.model.*
 import com.dayforge.domain.service.*
@@ -92,11 +93,11 @@ class RealBackendMaterialJointTest {
     private var methodJob: Job? = null
     private var ownersClosed = false
     private var ownerFailure: Throwable? = null
-    private fun <T> journey(block: suspend CoroutineScope.() -> T): T = runBlocking {
+    internal fun <T> journey(block: suspend CoroutineScope.() -> T): T = runBlocking {
         val running = requireNotNull(currentCoroutineContext()[Job])
         synchronized(methodOwnerMonitor) {
             // JUnit timeout cleanup may run before this worker reaches registration.
-            check(!methodClosing && methodJob == null) { "JOINT_METHOD_REGISTRATION_CLOSED" }
+            check(!methodClosing && methodJob?.isCompleted != false) { "JOINT_METHOD_REGISTRATION_CLOSED" }
             methodJob = running
         }
         block()
@@ -132,7 +133,9 @@ class RealBackendMaterialJointTest {
             IconAsset(id(12), "Task SVG", "task", "template", blob(light), null)),
         mapOf("habit.exercise" to id(10), "metric.weight" to id(11), "task.shopping" to id(12)), null)
 
-    @Before fun setup() = runBlocking<Unit> {
+    @Before fun setup() = runBlocking { prepareAccount(if (testName.methodName.contains("Config")) "joint-config" else "joint-material") }
+
+    internal suspend fun prepareAccount(name: String) {
         check(app.packageName == "com.dayforge.testbed")
         val port = requireNotNull(InstrumentationRegistry.getArguments().getString("dayforgeJointPort")).toInt()
         require(port in 1024..65535)
@@ -140,7 +143,7 @@ class RealBackendMaterialJointTest {
         hilt.inject(); epochs.connect(); connected = true
         sessions.exclusive { tokens.clearTokens() }
         epochs.clearAndAwaitReplacement()
-        login(if (testName.methodName.contains("Config")) "joint-config" else "joint-material")
+        login(name)
     }
 
     private suspend fun login(name: String) {
@@ -340,92 +343,178 @@ class RealBackendMaterialJointTest {
     // User-approved complete-chain exception, measured local commit near 148s on MI6.
     // All other cases keep the runner default 150s; per-phase guards and batch budget stay bounded.
     @Test(timeout = 300_000) fun realConfigReplacementKeepsAppearanceDefinitionsButUsesNewIdentitiesAndActualBusinessAcks() = journey<Unit> {
-        val context = step("source pack installation") { install() }
-        step("source material acknowledgements", 60_000) { materialDone(context) }
-        val themeBefore = themes.current().saved
-        val metric = step("source metric creation") { metrics.createMetric(MetricEntity(name = "joint config metric", unit = "kg", decimalPlaces = 3,
-            iconResId = 0, colorHex = "#123456", appearance = ObjectAppearance(IconReference.Asset(id(11)), "#123456", "object")),
-            creationAuthority = creator.capture()) }
-        val goal = HabitDraft(name = "joint config goal", habitType = HabitType.GOAL,
-            appearance = ObjectAppearance(IconReference.Role("goal.default"), "#123456", "theme"))
-        step("source goal creation") { habits.createGoal(goal, emptyList(), creationAuthority = creator.capture()) }
-        val check = step("source habit creation") { habits.createHabit("joint config habit", "", HabitType.CHECK_IN, 0, "#123456", HabitSchedule.Daily,
-            parentHabitId = goal.id, targetCycles = 3, completionPolicy = "recurring",
-            appearance = ObjectAppearance(IconReference.Role("habit.exercise"), "#123456", "theme"),
-            selectedMetricIds = setOf(metric), creationAuthority = creator.capture()) }
-        val once = step("source one-time item creation") { habits.createHabit("joint config once", "", HabitType.CHECK_IN, 0, "#123456", HabitSchedule.Once(),
-            failMode = FailMode.LOOSE, completionPolicy = "one_and_done",
-            appearance = ObjectAppearance(IconReference.Role("task.shopping"), "#123456", "theme"), creationAuthority = creator.capture()) }
-        assertEquals(Result.success(), step("source structure acknowledgements", 90_000) { businessWorker() })
-        step("source historical facts") {
-            habits.logCompletion(app, check); habits.logCompletion(app, once)
-            metrics.recordValue(metric, 12.125, "excluded historical fact")
+        ConfigSteps().apply {
+            publishStructures()
+            publishFactsAndExport()
+            confirmAndCommitMaterials()
+            acceptAndVerify()
         }
-        assertEquals(Result.success(), step("source fact acknowledgements", 90_000) { businessWorker() })
-        val originalIds = current { db.habitDao().getAllHabitsOnce().map { it.uuid }.toSet() }
-        val onceId = current { requireNotNull(habits.getHabitById(once)).uuid }
-        val default = step("default configuration export") { exports.publish(exports.prepare()) { it } }
-        assertFalse(default.manifest.nodes.any { it.name == "joint config once" })
-        val source = step("explicit configuration export") {
-            exports.publish(exports.prepare(setOf(onceId), listOf(themeBefore.selection.light))) { it }
+    }
+
+    /** One set of real product operations and original assertions for both physical acceptance entrances. */
+    internal inner class ConfigSteps {
+        private lateinit var context: AccountIconContext
+        private lateinit var themeBefore: SavedThemeSelection
+        private var metric = 0L
+        private var check = 0L
+        private var once = 0L
+        private lateinit var originalIds: Set<String>
+        private lateinit var source: ValidatedConfigBundle
+        private lateinit var oldAssets: Set<String>
+        private lateinit var oldPackSelection: AccountIconSelection
+        private lateinit var importId: String
+        private lateinit var mappedTheme: ValidatedTheme
+        private lateinit var receipt: NextConfigImportReceipt
+
+        internal suspend fun publishStructures() {
+            context = step("source pack installation") { install() }
+            step("source material acknowledgements", 60_000) { materialDone(context) }
+            themeBefore = themes.current().saved
+            metric = step("source metric creation") { metrics.createMetric(MetricEntity(name = "joint config metric", unit = "kg", decimalPlaces = 3,
+                iconResId = 0, colorHex = "#123456", appearance = ObjectAppearance(IconReference.Asset(id(11)), "#123456", "object")),
+                creationAuthority = creator.capture()) }
+            val goal = HabitDraft(name = "joint config goal", habitType = HabitType.GOAL,
+                appearance = ObjectAppearance(IconReference.Role("goal.default"), "#123456", "theme"))
+            step("source goal creation") { habits.createGoal(goal, emptyList(), creationAuthority = creator.capture()) }
+            check = step("source habit creation") { habits.createHabit("joint config habit", "", HabitType.CHECK_IN, 0, "#123456", HabitSchedule.Daily,
+                parentHabitId = goal.id, targetCycles = 3, completionPolicy = "recurring",
+                appearance = ObjectAppearance(IconReference.Role("habit.exercise"), "#123456", "theme"),
+                selectedMetricIds = setOf(metric), creationAuthority = creator.capture()) }
+            once = step("source one-time item creation") { habits.createHabit("joint config once", "", HabitType.CHECK_IN, 0, "#123456", HabitSchedule.Once(),
+                failMode = FailMode.LOOSE, completionPolicy = "one_and_done",
+                appearance = ObjectAppearance(IconReference.Role("task.shopping"), "#123456", "theme"), creationAuthority = creator.capture()) }
+            assertEquals(Result.success(), step("source structure acknowledgements", 90_000) { businessWorker() })
         }
-        assertEquals(3, source.manifest.nodes.size)
-        assertEquals(1, source.manifest.metrics.size); assertEquals(1, source.manifest.links.size)
-        val oldAssets = source.manifest.iconPack!!.assets.map { it.assetId }.toSet()
-        val oldPackSelection = icons.library(context).selection
-        val preview = step("replacement preview") { imports.previewReplacement(source) }
-        assertTrue(preview.eligible)
-        val importId = step("replacement confirmation") { imports.confirmReplacement(preview) }
-        val themesToInstall = step("mapped theme preparation") {
-            imports.prepareThemeInstall(importId, source, setOf(themeBefore.selection.light), context)
+
+        internal suspend fun publishFactsAndExport() {
+            step("source historical facts") {
+                habits.logCompletion(app, check); habits.logCompletion(app, once)
+                metrics.recordValue(metric, 12.125, "excluded historical fact")
+            }
+            assertEquals(Result.success(), step("source fact acknowledgements", 90_000) { businessWorker() })
+            originalIds = current { db.habitDao().getAllHabitsOnce().map { it.uuid }.toSet() }
+            val onceId = current { requireNotNull(habits.getHabitById(once)).uuid }
+            val default = step("default configuration export") { exports.publish(exports.prepare()) { it } }
+            assertFalse(default.manifest.nodes.any { it.name == "joint config once" })
+            source = step("explicit configuration export") {
+                exports.publish(exports.prepare(setOf(onceId), listOf(themeBefore.selection.light))) { it }
+            }
+            assertEquals(3, source.manifest.nodes.size)
+            assertEquals(1, source.manifest.metrics.size); assertEquals(1, source.manifest.links.size)
+            oldAssets = source.manifest.iconPack!!.assets.map { it.assetId }.toSet()
+            oldPackSelection = icons.library(context).selection
         }
-        val mappedTheme = themesToInstall.single()
-        assertNotEquals(themeBefore.selection.light.themeId, mappedTheme.definition.themeId)
-        step("mapped theme installation") { themes.install(mappedTheme) }
-        installedTheme = ThemeVersionRef(mappedTheme.definition.themeId, 1)
-        val receipt = step("replacement local commit") {
-            imports.resume(importId, ValidatedConfigBundle.parse(source.exportBytes()), context)
+
+        internal suspend fun confirmAndCommitMaterials() {
+            val preview = step("replacement preview") { imports.previewReplacement(source) }
+            assertTrue(preview.eligible)
+            importId = step("replacement confirmation") { imports.confirmReplacement(preview) }
+            val themesToInstall = step("mapped theme preparation") {
+                imports.prepareThemeInstall(importId, source, setOf(themeBefore.selection.light), context)
+            }
+            mappedTheme = themesToInstall.single()
+            assertNotEquals(themeBefore.selection.light.themeId, mappedTheme.definition.themeId)
+            step("mapped theme installation") { themes.install(mappedTheme) }
+            installedTheme = ThemeVersionRef(mappedTheme.definition.themeId, 1)
+            receipt = step("replacement local commit") {
+                imports.resume(importId, ValidatedConfigBundle.parse(source.exportBytes()), context)
+            }
+            assertEquals(3, receipt.nodes); assertEquals(1, receipt.metrics); assertEquals(1, receipt.links)
+            assertEquals(ConfigImportPhase.LOCAL_COMMITTED, current { imports.progress(importId)!!.phase })
+            step("replacement delete waits for content") {
+                val first = sessions.exclusive { db.withTransaction { NextConfigImportStore(db).network(importId).plan.steps.first() } }
+                val sender = NextCoreRequestStore(db, tokens, sessions, http, AccountMaterialDependencyGate(icons))
+                try {
+                    sender.sendOperation(requireNotNull(tokens.localSyncAccess()), first.operationId)
+                    fail("Delete must wait for the cloned material content")
+                } catch (_: NextMaterialPending) { /* Local waiting, not a server rejection. */ }
+                assertTrue(current { db.nextSyncStateDao().rejections().isEmpty() })
+                val before = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
+                assertEquals(originalIds, before.changes.filter { it.entityType == "plan_node" }.map { it.entityUuid }.toSet())
+            }
+            step("replacement material acknowledgements", 60_000) { materialDone(context) }
         }
-        assertEquals(3, receipt.nodes); assertEquals(1, receipt.metrics); assertEquals(1, receipt.links)
-        assertEquals(ConfigImportPhase.LOCAL_COMMITTED, current { imports.progress(importId)!!.phase })
-        step("replacement delete waits for content") {
-            val first = sessions.exclusive { db.withTransaction { NextConfigImportStore(db).network(importId).plan.steps.first() } }
-            val sender = NextCoreRequestStore(db, tokens, sessions, http, AccountMaterialDependencyGate(icons))
-            try {
-                sender.sendOperation(requireNotNull(tokens.localSyncAccess()), first.operationId)
-                fail("Delete must wait for the cloned material content")
-            } catch (_: NextMaterialPending) { /* Local waiting, not a server rejection. */ }
-            assertTrue(current { db.nextSyncStateDao().rejections().isEmpty() })
-            val before = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
-            assertEquals(originalIds, before.changes.filter { it.entityType == "plan_node" }.map { it.entityUuid }.toSet())
+
+        internal suspend fun acceptAndVerify() {
+            // Multiple original requests plus profile validation, not one potentially stuck HTTP call.
+            requireReplacementWorkerSuccess(importId)
+            val accepted = step("replacement progress") { imports.progress(importId)!! }
+            assertEquals(ConfigImportPhase.OPERATIONS_ACCEPTED, accepted.phase)
+            assertEquals(accepted.total, accepted.accepted)
+            assertTrue(current { db.syncOutboxDao().getAll().isEmpty() })
+            val replaced = current { db.habitDao().getAllHabitsOnce() }
+            assertEquals(3, replaced.size); assertTrue(replaced.none { it.uuid in originalIds })
+            assertTrue(current { db.completionDao().getAllCompletionsOnce().isEmpty() })
+            assertEquals(0, current { db.metricLogDao().countAll() })
+            val importedOnce = replaced.single { it.completionPolicy == "one_and_done" }
+            assertFalse(current { habits.getOneTimeStatus(importedOnce.id).completed })
+            assertEquals(oldPackSelection, icons.library(context).selection)
+            assertEquals(themeBefore, themes.current().saved)
+            assertEquals(mappedTheme.definition, themes.export(requireNotNull(installedTheme)).definition)
+            val snapshot = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
+            assertEquals(replaced.map { it.uuid }.toSet(), snapshot.changes.filter { it.entityType == "plan_node" }.map { it.entityUuid }.toSet())
+            assertTrue(snapshot.changes.none { it.entityType in setOf("activity_event", "metric_observation") })
+            val nextExport = step("replaced configuration export") { exports.publish(exports.prepare()) { it } }
+            assertEquals(source.manifest.nodes.map { it.name }.toSet(), nextExport.manifest.nodes.map { it.name }.toSet())
+            val importedAsset = (nextExport.manifest.metrics.single().appearance.icon as IconReference.Asset).assetId
+            assertTrue(importedAsset !in oldAssets)
+            assertArrayEquals(png, nextExport.readBlob(nextExport.manifest.iconPack!!.assets.single { it.assetId == importedAsset }.light.sha256))
+            assertEquals(receipt, step("replacement exact replay") { imports.resume(importId, source, context) })
+            assertEquals(Result.success(), step("replacement repeated business sync", 90_000) { businessWorker() })
+            assertEquals(replaced, current { db.habitDao().getAllHabitsOnce() })
+            assertEquals(accepted, current { imports.progress(importId) })
         }
-        step("replacement material acknowledgements", 60_000) { materialDone(context) }
-        // Multiple original requests plus profile validation, not one potentially stuck HTTP call.
-        requireReplacementWorkerSuccess(importId)
-        val accepted = step("replacement progress") { imports.progress(importId)!! }
-        assertEquals(ConfigImportPhase.OPERATIONS_ACCEPTED, accepted.phase)
-        assertEquals(accepted.total, accepted.accepted)
-        assertTrue(current { db.syncOutboxDao().getAll().isEmpty() })
-        val replaced = current { db.habitDao().getAllHabitsOnce() }
-        assertEquals(3, replaced.size); assertTrue(replaced.none { it.uuid in originalIds })
-        assertTrue(current { db.completionDao().getAllCompletionsOnce().isEmpty() })
-        assertEquals(0, current { db.metricLogDao().countAll() })
-        val importedOnce = replaced.single { it.completionPolicy == "one_and_done" }
-        assertFalse(current { habits.getOneTimeStatus(importedOnce.id).completed })
-        assertEquals(oldPackSelection, icons.library(context).selection)
-        assertEquals(themeBefore, themes.current().saved)
-        assertEquals(mappedTheme.definition, themes.export(requireNotNull(installedTheme)).definition)
-        val snapshot = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
-        assertEquals(replaced.map { it.uuid }.toSet(), snapshot.changes.filter { it.entityType == "plan_node" }.map { it.entityUuid }.toSet())
-        assertTrue(snapshot.changes.none { it.entityType in setOf("activity_event", "metric_observation") })
-        val nextExport = step("replaced configuration export") { exports.publish(exports.prepare()) { it } }
-        assertEquals(source.manifest.nodes.map { it.name }.toSet(), nextExport.manifest.nodes.map { it.name }.toSet())
-        val importedAsset = (nextExport.manifest.metrics.single().appearance.icon as IconReference.Asset).assetId
-        assertTrue(importedAsset !in oldAssets)
-        assertArrayEquals(png, nextExport.readBlob(nextExport.manifest.iconPack!!.assets.single { it.assetId == importedAsset }.light.sha256))
-        assertEquals(receipt, step("replacement exact replay") { imports.resume(importId, source, context) })
-        assertEquals(Result.success(), step("replacement repeated business sync", 90_000) { businessWorker() })
-        assertEquals(replaced, current { db.habitDao().getAllHabitsOnce() })
-        assertEquals(accepted, current { imports.progress(importId) })
+
+        internal fun exportedBytes() = source.exportBytes()
+
+        internal suspend fun reopenExport(bytes: ByteArray) {
+            assertArrayEquals(source.exportBytes(), bytes)
+            source = ValidatedConfigBundle.parse(bytes)
+        }
+
+        internal suspend fun checkWireEvidence(stage: Int, publishedDigest: String?): ConfigStageEvidence = current {
+            if (publishedDigest != null) assertEquals(publishedDigest, hash(exportedBytes()))
+            sessions.exclusive {
+                val access = requireNotNull(tokens.localSyncAccess())
+                val installation = requireNotNull(tokens.registeredInstallationId())
+                val proof = db.withTransaction {
+                    val sql = db.openHelper.writableDatabase
+                    val expected = when (stage) { 1 -> 5; 2 -> 8; 3, 4 -> 18; else -> error("Unknown stage") }
+                    val evidence = listOf("next_request_origins", "next_transmissions", "next_acceptances").associateWith { table ->
+                        sql.query("SELECT kind,requestId FROM $table ORDER BY kind,requestId").use { rows ->
+                            buildMap {
+                                while (rows.moveToNext()) {
+                                    val kind = rows.getString(0)
+                                    val request = rows.getString(1)
+                                    require(kind == NEXT_OPERATION && isContractUuid(request))
+                                    put(request, requireNotNull(NextRequestSql.rowHash(sql, table,
+                                        "kind=? AND requestId=?", arrayOf(kind, request))))
+                                }
+                            }
+                        }
+                    }
+                    assertEquals(expected, evidence.getValue("next_request_origins").size)
+                    val accepted = evidence.getValue("next_acceptances").keys
+                    assertEquals(if (stage == 3) 8 else expected, accepted.size)
+                    val transmitted = evidence.getValue("next_transmissions").keys
+                    assertTrue(evidence.getValue("next_request_origins").keys.containsAll(transmitted))
+                    assertTrue(transmitted.containsAll(accepted))
+                    if (stage != 3) assertEquals(accepted, transmitted)
+                    if (stage >= 3) {
+                        val assigned = NextConfigImportStore(db).network(importId).plan.steps.map { it.operationId }.toSet()
+                        assertEquals(10, assigned.size)
+                        assertTrue(evidence.getValue("next_request_origins").keys.containsAll(assigned))
+                        assertEquals(8, (accepted - assigned).size)
+                        assertEquals(if (stage == 3) emptySet() else assigned, accepted.intersect(assigned))
+                    }
+                    evidence
+                }
+                check(tokens.isCurrentSyncAuthority(access) && tokens.registeredInstallationId() == installation)
+                ConfigStageEvidence(db, access, installation, proof)
+            }
+        }
     }
 }
+
+internal data class ConfigStageEvidence(val room: HabitDatabase, val authority: LocalSyncAccess,
+    val installation: String, val rows: Map<String, Map<String, String>>)

@@ -1,6 +1,7 @@
 """Real, owned temporary FastAPI peer for the explicitly discovered joint class."""
 
 import ast
+from collections import Counter
 import contextlib
 import json
 import os
@@ -16,6 +17,7 @@ from uuid import UUID
 JOINT_ARGUMENT_NAMES = frozenset(
     {
         "dayforgeJointPort",
+        "dayforgeConfigStageContract",
         "dayforgeJointInstance",
         "dayforgeJointEpoch",
         "dayforgeRecoverySourcePort",
@@ -27,6 +29,15 @@ JOINT_ARGUMENT_NAMES = frozenset(
     }
 )
 JOINT_CLASS = "com.dayforge.data.repository.RealBackendJointTest"
+JOINT_CONFIG_PHASE_CLASS = "com.dayforge.data.repository.RealBackendConfigPhasesTest"
+CONFIG_PHASE_METHODS = (
+    "phase1PublishSourceStructures",
+    "phase2PublishFactsAndExport",
+    "phase3ConfirmReplacementAndMaterials",
+    "phase4AcceptAndVerifyReplacement",
+)
+CONFIG_PHASE_CASES = frozenset((JOINT_CONFIG_PHASE_CLASS, name) for name in CONFIG_PHASE_METHODS)
+CONFIG_PHASE_ARGUMENT = "-Pandroid.testInstrumentationRunnerArguments.dayforgeConfigStageContract=1"
 JOINT_MATERIAL_CLASS = "com.dayforge.data.repository.RealBackendMaterialJointTest"
 JOINT_SCHEDULER_CLASS = "com.dayforge.data.repository.RealBackendSchedulerJointTest"
 JOINT_RECOVERY_401_CLASS = (
@@ -35,6 +46,45 @@ JOINT_RECOVERY_401_CLASS = (
 JOINT_RECOVERY_CLASS = (
     "com.dayforge.data.repository.RealBackendReplicaRecoveryJointTest"
 )
+
+
+ORDINARY_JOINT_CLASSES = frozenset({
+    JOINT_CLASS, JOINT_CONFIG_PHASE_CLASS, JOINT_MATERIAL_CLASS, JOINT_SCHEDULER_CLASS, JOINT_RECOVERY_401_CLASS,
+})
+
+
+def config_phase_shard(partitions, *, required):
+    members = {
+        index: {case for case in cases if case[0] == JOINT_CONFIG_PHASE_CLASS}
+        for index, cases in partitions.items()
+    }
+    owners = [index for index, cases in members.items() if cases]
+    if not required and not owners:
+        return None
+    if len(owners) != 1 or members[owners[0]] != CONFIG_PHASE_CASES:
+        raise ValueError("All four configuration phases must be discovered together in one physical shard")
+    return owners[0]
+
+
+def validate_config_receipts(rows):
+    """Terminal SQLite receipts in commit order for the dedicated synthetic account."""
+    if len(rows) != 18 or len({row["operation_id"] for row in rows}) != 18:
+        raise ValueError("Expected 18 distinct configuration phase receipts")
+    for row in rows:
+        if row["status"] != "applied" or any(str(UUID(row[key])) != row[key] for key in ("operation_id", "entity_uuid")):
+            raise ValueError("Expected canonical applied configuration phase receipts")
+    old, replacement = rows[:8], rows[8:]
+    definitions = Counter(plan_node=3, metric=1, activity_metric_link=1)
+    if (Counter(row["entity_type"] for row in old) != definitions + Counter(activity_event=2, metric_observation=1)
+            or any(row["action"] != "upsert" for row in old)):
+        raise ValueError("Configuration source structures or historical facts differ")
+    old_ids = {(row["entity_type"], row["entity_uuid"]) for row in old if row["entity_type"] in definitions}
+    deleted = {(row["entity_type"], row["entity_uuid"]) for row in replacement if row["action"] == "delete"}
+    created = {(row["entity_type"], row["entity_uuid"]) for row in replacement if row["action"] == "upsert"}
+    if (len({(row["entity_type"], row["entity_uuid"]) for row in old}) != 8 or len(old_ids) != 5
+            or deleted != old_ids or len(created) != 5 or old_ids & created
+            or Counter(kind for kind, _ in created) != definitions):
+        raise ValueError("Replacement must delete the original five definitions and accept five new identities")
 
 
 def fixture_environment(repo):
@@ -73,18 +123,23 @@ def fixture_environment(repo):
 
 @contextlib.contextmanager
 def _ordinary_backend_for_cases(gate, expected):
-    if not any(
-        name
-        in {
-            JOINT_CLASS,
-            JOINT_MATERIAL_CLASS,
-            JOINT_SCHEDULER_CLASS,
-            JOINT_RECOVERY_401_CLASS,
-        }
-        for name, _ in expected
-    ):
+    phase_cases = {case for case in expected if case[0] == JOINT_CONFIG_PHASE_CLASS}
+    if phase_cases and phase_cases != CONFIG_PHASE_CASES:
+        raise ValueError("The complete four configuration phases must share one owned peer")
+    if not any(name in ORDINARY_JOINT_CLASSES for name, _ in expected):
         yield []
         return
+    if phase_cases:
+        # The class rule owns its resources until teardown completes. The shared host
+        # service and APK setup have separate run-level budgets.
+        budget = {
+            "methods": list(CONFIG_PHASE_METHODS),
+            "phase_seconds": 150,
+            "replacement_worker_seconds": 90,
+            "class_seconds_including_setup_handoffs_and_cleanup": 630,
+        }
+        with (gate.run / "config-phases-budget.json").open("x") as stream:
+            json.dump(budget, stream, indent=2)
     tls_directory = gate.repo / "android/app/build/first-release-test-tls/host"
     context = ssl.create_default_context(cafile=tls_directory / "ca.pem")
     directory = gate.run / "joint-backend"
@@ -167,6 +222,7 @@ def _ordinary_backend_for_cases(gate, expected):
                 + ready["server_instance_id"],
                 "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointEpoch="
                 + ready["sync_epoch"],
+                *([CONFIG_PHASE_ARGUMENT] if phase_cases else []),
             ]
             completed = True
         finally:
@@ -198,6 +254,8 @@ def _ordinary_backend_for_cases(gate, expected):
                 or proof["sync_epoch"] != ready["sync_epoch"]
             ):
                 raise ValueError("Joint backend terminal database proof is missing")
+            if phase_cases:
+                validate_config_receipts(proof["config_phase_receipts"])
             gate.evidence["joint_backend"] = proof
 
 

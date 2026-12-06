@@ -60,6 +60,9 @@ CASES = [("Test", "one"), ("Test", "two[param=UTC]"), ("AnotherTest", "three")]
 
 
 class FakeGate(Gate):
+    # This runner models only CASES, with no Android APK or configuration suite.
+    required_full_cases = frozenset(CASES)
+
     def __init__(self, repo, fault=None):
         super().__init__(repo)
         self.calls = []

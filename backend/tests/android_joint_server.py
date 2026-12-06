@@ -1,10 +1,12 @@
 """Owned real backend for physical testbed integration; never a deployment tool."""
 
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import secrets
 import signal
+import sqlite3
 import time
 
 from sqlalchemy import create_engine
@@ -40,6 +42,7 @@ def serve(directory: Path, tls_directory: Path) -> None:
                 "joint-count-command",
                 "joint-material",
                 "joint-config",
+                "joint-config-phases",
                 "joint-scheduler",
                 "joint-scheduler-replace",
                 "joint-scheduler-coalesced",
@@ -93,6 +96,19 @@ def serve(directory: Path, tls_directory: Path) -> None:
         or inspected.sync_epoch != instance.sync_epoch
     ):
         raise ValueError("Joint backend did not finish with valid terminal data")
+    with closing(
+        sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+    ) as connection:
+        connection.row_factory = sqlite3.Row
+        config_receipts = [
+            dict(row)
+            for row in connection.execute(
+                "SELECT o.operation_id, o.entity_type, o.entity_uuid, o.action, o.status "
+                "FROM sync_operations o JOIN users u ON u.id=o.user_id "
+                "WHERE u.username=? ORDER BY o.id",
+                ("joint-config-phases",),
+            )
+        ]
     (directory / "complete.json").write_text(
         json.dumps(
             {
@@ -103,6 +119,7 @@ def serve(directory: Path, tls_directory: Path) -> None:
                 "sync_epoch": inspected.sync_epoch,
                 "alembic_head": inspected.alembic_head,
                 "row_counts": inspected.row_counts,
+                "config_phase_receipts": config_receipts,
             },
             indent=2,
         )

@@ -23,7 +23,10 @@ from pathlib import Path
 from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_results import read_cases
 from tools.check_android_warnings import find_growth, load_budget, parse_warnings
-from tools.android_joint_backend import backend_for_cases
+from tools.android_joint_backend import (
+    CONFIG_PHASE_ARGUMENT, CONFIG_PHASE_CASES, JOINT_CLASS, JOINT_CONFIG_PHASE_CLASS, backend_for_cases,
+    config_phase_shard,
+)
 
 SHARDS = 3
 SHARD_TIMEOUT_SECONDS = 10800
@@ -265,6 +268,8 @@ def command(
 
 
 class Gate:
+    required_full_cases = CONFIG_PHASE_CASES
+
     def __init__(self, repo: Path, *, build_timeout: int | None = None,
                  existing_run_id: str | None = None):
         self.build_timeout_seconds = build_timeout_seconds(
@@ -414,7 +419,12 @@ class Gate:
             timeout=150,
         )
         expected = discover(log.read_text())
-        partitions = self.discover_shards(expected) if shards else {}
+        has_phases = any(cls == JOINT_CONFIG_PHASE_CLASS for cls, _ in expected)
+        if (JOINT_CONFIG_PHASE_CLASS in classes or has_phases) and not CONFIG_PHASE_CASES <= expected:
+            raise ValueError("Configuration phase discovery is incomplete")
+        if not classes and not self.required_full_cases <= expected:
+            raise ValueError("Full discovery lacks a required configuration phase")
+        partitions = self.discover_shards(expected, phase_probe=bool(classes)) if shards or has_phases else {}
         selected = (
             set().union(*(partitions[index][0] for index in shards))
             if shards
@@ -429,7 +439,10 @@ class Gate:
                 classes, expected, apks, hashes, log, shards, partitions
             )
 
-    def discover_shards(self, expected):
+    def discover_shards(self, expected, *, phase_probe=False):
+        # The targeted phase probe includes Joint5 solely in log-only discovery so
+        # empty non-owner slices still provide paired instrumentation events.
+        scope = (["-e", "class", JOINT_CONFIG_PHASE_CLASS + "," + JOINT_CLASS] if phase_probe else [])
         # Ask the installed runner for its own partitioning; do not reimplement
         # its hash, trust old XML, or guess which methods are in an omitted shard.
         partitions, found = {}, set()
@@ -453,18 +466,31 @@ class Gate:
                 "-e",
                 "shardIndex",
                 str(index),
+                *scope,
                 COMPONENT,
                 timeout=150,
             )
             cases = discover(log.read_text())
-            if found & cases or not cases <= expected:
+            outside = (any(cls not in {JOINT_CONFIG_PHASE_CLASS, JOINT_CLASS} for cls, _ in cases)
+                       if phase_probe else not cases <= expected)
+            if found & cases or outside:
                 raise ValueError(
                     "Shard discovery overlaps or contains unexpected cases"
                 )
             partitions[index] = (cases, log)
             found.update(cases)
-        if found != expected:
+        if not phase_probe and (found != expected or not self.required_full_cases <= found):
             raise ValueError("Shard discovery does not cover full discovery")
+        owner = config_phase_shard({i: cases for i, (cases, _) in partitions.items()},
+                                   required=phase_probe or CONFIG_PHASE_CASES <= self.required_full_cases)
+        if owner is not None:
+            record = {
+                "class": JOINT_CONFIG_PHASE_CLASS,
+                "methods": sorted(name for _, name in CONFIG_PHASE_CASES),
+                "owner_shard": owner,
+                "partition_logs_sha256": {log.name: digest(log) for _, log in partitions.values()},
+            }
+            (self.run / "config-phases-discovery.json").write_text(json.dumps(record, indent=2) + "\n")
         return partitions
 
     def run_discovered(
@@ -500,7 +526,8 @@ class Gate:
                     f"-Pandroid.testInstrumentationRunnerArguments.shardIndex={index}",
                     "-Pandroid.testInstrumentationRunnerArguments.log=false",
                     "-Pandroid.testInstrumentationRunnerArguments.timeout_msec=150000",
-                    *self.joint_arguments,
+                    *(arg for arg in self.joint_arguments if arg != CONFIG_PHASE_ARGUMENT or
+                      CONFIG_PHASE_CASES <= partitions[index][0]),
                 ],
                 SHARD_TIMEOUT_SECONDS,
             )
@@ -510,7 +537,7 @@ class Gate:
             cases, errors = read_cases(reports[-1])
             if errors or not cases or not cases <= expected:
                 raise ValueError("; ".join(errors) or "Empty shard")
-            if shards and cases != partitions[index][0]:
+            if partitions and cases != partitions[index][0]:
                 raise ValueError("Selected shard discovered/executed identity mismatch")
             source = self.rotate(COVERAGE_INPUT, f"shard-{index}-coverage")
             files = sorted(source.rglob("*.ec"))

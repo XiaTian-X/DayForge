@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tools import companion_full_results as audit
 from tools import companion_full_warnings as warnings
-from tools.android_joint_backend import JOINT_CLASS
+from tools.android_joint_backend import CONFIG_PHASE_CASES, JOINT_CLASS
 from tools.check_android_coverage import CANARIES
 from tools.run_android_tests import (
     COVERAGE_INPUT,
@@ -399,6 +399,30 @@ class CompanionFullResultsTest(unittest.TestCase):
             coverage=calibrated,
             cleanup=True,
         )
+
+    def test_frozen_source_catches_entire_phase_class_missing_from_all_discoveries(self):
+        repo = self.gate.repo
+        relative = "android/" + audit.CONFIG_PHASE_SOURCE
+        write(repo / relative, "class RealBackendConfigPhasesTest")
+        subprocess.run(["git", "-C", repo, "add", "--", relative], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "add configuration phases"], check=True)
+        self.plan["source_commit"] = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+        tree = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD:android"], text=True).strip()
+        self.plan["android_tree"] = self.plan["source_trees"]["android"] = tree
+        write(self.root / "special-plan.json", self.plan)
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("Discovery reconciliation: All four configuration phases" in issue for issue in report["issues"]))
+
+    def test_offline_discovery_rejects_partial_or_split_configuration_phases(self):
+        phases = sorted(CONFIG_PHASE_CASES)
+        for subsets in ([phases[:-1], [], []], [phases[:1], [], phases[1:]]):
+            with self.subTest(subsets=subsets):
+                parts = {i: set(subset) for i, subset in enumerate(subsets)}
+                with self.assertRaisesRegex(ValueError, "four configuration phases"):
+                    audit.config_phase_shard(parts, required=True)
+        self.assertEqual(2, audit.config_phase_shard({0: set(), 1: set(), 2: set(phases)}, required=True))
 
     def test_joint_green_requires_real_partitions_and_only_special_certificate(self):
         report = self.run_audit()

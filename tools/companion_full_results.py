@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -13,11 +14,11 @@ from pathlib import Path
 from tools import companion_full_warnings
 from tools.android_joint_backend import (
     JOINT_ARGUMENT_NAMES,
-    JOINT_CLASS,
-    JOINT_MATERIAL_CLASS,
-    JOINT_RECOVERY_401_CLASS,
+    JOINT_CONFIG_PHASE_CLASS,
     JOINT_RECOVERY_CLASS,
-    JOINT_SCHEDULER_CLASS,
+    ORDINARY_JOINT_CLASSES,
+    config_phase_shard,
+    validate_config_receipts,
 )
 from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_profile_ledger import decode_json, valid_hash, xml_outcomes
@@ -56,6 +57,7 @@ COVERAGE_COMMAND = [
 ]
 EVIDENCE_ERRORS = (
     OSError,
+    subprocess.SubprocessError,
     ValueError,
     KeyError,
     IndexError,
@@ -349,12 +351,7 @@ def backend_proof(root, i, methods):
     capture = read_json(root, f"shard-{i}-backend/backend-capture.json")
     classes = {cls for cls, _ in methods}
     needs = {}
-    if classes & {
-        JOINT_CLASS,
-        JOINT_MATERIAL_CLASS,
-        JOINT_SCHEDULER_CLASS,
-        JOINT_RECOVERY_401_CLASS,
-    }:
+    if classes & ORDINARY_JOINT_CLASSES:
         needs["joint_backend"] = "joint-backend"
     if JOINT_RECOVERY_CLASS in classes:
         needs["recovery_backend"] = "recovery-backend"
@@ -372,6 +369,8 @@ def backend_proof(root, i, methods):
             "Backend capture and original terminal disagree",
         )
         if key == "joint_backend":
+            if JOINT_CONFIG_PHASE_CLASS in classes:
+                validate_config_receipts(terminal["config_phase_receipts"])
             require(
                 terminal["valid"] is True
                 and terminal["active_timer_count"] == 0
@@ -477,7 +476,8 @@ def original_execution(root, i, capture, plan, expected):
         "timeout_msec": "150000",
     }
     require(
-        all(args.get(k) == v for k, v in fixed.items())
+        args.get("dayforgeConfigStageContract") == ("1" if any(cls == JOINT_CONFIG_PHASE_CLASS for cls, _ in expected) else None)
+        and all(args.get(k) == v for k, v in fixed.items())
         and set(args) <= set(fixed) | JOINT_ARGUMENT_NAMES,
         "Unapproved runner filters or timeout",
     )
@@ -741,6 +741,24 @@ def verify_cleanup(root, session_id, cleanup):
     }
 
 
+CONFIG_PHASE_SOURCE = "app/src/androidTest/java/com/dayforge/data/repository/RealBackendConfigPhasesTest.kt"
+
+
+def frozen_config_phases(repo, plan):
+    # Consult the original Git tree even if every phase is missing from the supplied logs.
+    commit, tree = plan["source_commit"], plan["android_tree"]
+    require(all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (commit, tree)), "Invalid configuration source freeze")
+    actual = subprocess.check_output(["git", "-C", repo, "rev-parse", f"{commit}:android"], text=True, timeout=15)
+    require(actual.strip() == tree, "Configuration discovery source tree differs")
+    entry = subprocess.check_output(["git", "-C", repo, "ls-tree", tree, "--", CONFIG_PHASE_SOURCE],
+                                    text=True, timeout=15)
+    if not entry:
+        return False
+    require(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(CONFIG_PHASE_SOURCE) + r"\n", entry),
+            "Invalid configuration phase class in the frozen Android tree")
+    return True
+
+
 def finalize(
     gate,
     *,
@@ -833,6 +851,11 @@ def finalize(
             union == whole and sum(map(len, raw_partitions.values())) == len(whole),
             "Original partitions overlap or omit discovered methods",
         )
+        source_has_phases = frozen_config_phases(gate.repo, plan)
+        owner = config_phase_shard(raw_partitions, required=source_has_phases)
+        require(source_has_phases == (owner is not None), "Configuration discovery differs from frozen source")
+        if owner is not None:
+            report["config_phases_owner_shard"] = owner
         require(
             {case for case in whole if case[0] == C25} == C25_METHODS,
             "Original C25 class membership changed",

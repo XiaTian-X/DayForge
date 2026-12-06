@@ -12,12 +12,14 @@ import time
 import pytest
 from urllib.error import URLError
 from urllib.request import urlopen
+from uuid import uuid4
 
-from scripts.sync_acceptance_fixture import AcceptanceClient
+from scripts.sync_acceptance_fixture import AcceptanceClient, Replica
 from src.config import Settings
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
 from tests.android_replica_recovery_server import USERNAME
 from tests.owned_android_host import start_owned_host
+from tests.test_next_structural_sync import metric, operation
 from tests.test_android_replica_recovery_server import write_new_metric
 
 
@@ -127,6 +129,42 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                     me["public_id"],
                     count_me["public_id"],
                 }
+                client.replica = Replica(
+                    ready["server_instance_id"], ready["sync_epoch"]
+                )
+                config_ids = set()
+                receipts = {}
+                shared_metric_uuid = str(uuid4())
+                for username in ("joint-config", "joint-config-phases"):
+                    login = client.login(username, TEST_ACCOUNT_PASSWORD)
+                    config_me = client.request(
+                        "GET", "/api/v2/me", token=login["access_token"]
+                    )
+                    assert config_me["public_id"] == login["user_id"]
+                    config_ids.add(config_me["public_id"])
+                    token = login["access_token"]
+                    device = client.register_device(token, str(uuid4()))
+                    item = operation(
+                        metric(),
+                        identity=shared_metric_uuid,
+                        kind="metric",
+                        revision=None,
+                    )
+                    accepted = client.push(token, device, [item], set())["results"]
+                    assert len(accepted) == 1 and accepted[0]["status"] == "applied"
+                    receipts[username] = {
+                        key: accepted[0][key]
+                        for key in (
+                            "operation_id",
+                            "entity_type",
+                            "entity_uuid",
+                            "status",
+                        )
+                    } | {"action": "upsert"}
+                assert len(config_ids) == 2
+                assert config_ids.isdisjoint(
+                    {me["public_id"], count_me["public_id"], coalesced_me["public_id"]}
+                )
             if recovery:
                 asyncio.run(write_new_metric(ready, tls))
             assert int((tmp_path / "owner.pid").read_text()) == process.pid
@@ -152,7 +190,11 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                 assert proof["protocol_version"] == 5
                 assert proof["server_instance_id"] == ready["server_instance_id"]
                 assert proof["sync_epoch"] == ready["sync_epoch"]
-                assert proof["row_counts"]["users"] == 11
+                assert proof["row_counts"]["users"] == 12
+                assert receipts["joint-config"] != receipts["joint-config-phases"]
+                assert proof["config_phase_receipts"] == [
+                    receipts["joint-config-phases"]
+                ]
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)

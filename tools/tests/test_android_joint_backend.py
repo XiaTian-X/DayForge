@@ -9,14 +9,18 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from tools.android_joint_backend import (
+    CONFIG_PHASE_ARGUMENT,
+    CONFIG_PHASE_CASES,
     JOINT_CLASS,
     JOINT_MATERIAL_CLASS,
     JOINT_SCHEDULER_CLASS,
     JOINT_RECOVERY_CLASS,
     backend_for_cases,
     fixture_environment,
+    validate_config_receipts,
 )
 
 
@@ -163,6 +167,50 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         self.gate.adb_command.assert_any_call(
             "joint-reverse-remove", "reverse", "--remove", "tcp:45001"
         )
+
+    def config_receipts(self):
+        structures = ["metric", "plan_node", "plan_node", "activity_metric_link", "plan_node"]
+        def create(kind):
+            return dict(operation_id=str(uuid4()), entity_uuid=str(uuid4()), entity_type=kind,
+                        status="applied", action="upsert")
+        old = [create(kind) for kind in structures]
+        facts = [create(kind) for kind in ["activity_event", "metric_observation", "activity_event"]]
+        deleted = [row | {"operation_id": str(uuid4()), "action": "delete"} for row in old]
+        return old + facts + deleted + [create(kind) for kind in structures]
+
+    def test_server_phase_receipts_reject_incomplete_swapped_and_unrelated_replacements(self):
+        rows = self.config_receipts()
+        validate_config_receipts(rows)
+        for bad in (
+            rows[:-1], rows[:7] + rows[8:9] + rows[7:8] + rows[9:],
+            rows[:-1] + [rows[-1] | {"status": "rejected"}],
+            rows[:-1] + [rows[-1] | {"operation_id": rows[0]["operation_id"]}],
+            rows[:8] + [rows[8] | {"entity_uuid": str(uuid4())}] + rows[9:],
+            rows[:-1] + [rows[-1] | {"entity_uuid": rows[4]["entity_uuid"]}],
+        ):
+            with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
+                validate_config_receipts(bad)
+
+    def test_complete_config_phases_alone_own_peer_and_freeze_limits(self):
+        self.proof["config_phase_receipts"] = self.config_receipts()
+        with backend_for_cases(self.gate, CONFIG_PHASE_CASES) as args:
+            self.assertEqual(4, len(args))
+            self.assertEqual(CONFIG_PHASE_ARGUMENT, args[-1])
+            budget = json.loads((self.root / "config-phases-budget.json").read_text())
+            self.assertEqual(sorted(name for _, name in CONFIG_PHASE_CASES), budget["methods"])
+            self.assertEqual(150, budget["phase_seconds"])
+            self.assertEqual(90, budget["replacement_worker_seconds"])
+            self.assertEqual(630, budget["class_seconds_including_setup_handoffs_and_cleanup"])
+        self.assertEqual(self.proof, self.gate.evidence["joint_backend"])
+
+    def test_incomplete_config_class_cannot_start_a_peer_even_alongside_other_tests(self):
+        partial = set(CONFIG_PHASE_CASES)
+        partial.pop()
+        with self.assertRaisesRegex(ValueError, "complete four configuration phases"):
+            with backend_for_cases(self.gate, partial | self.expected):
+                self.fail("Incomplete configuration phases yielded a peer")
+        self.gate.adb_command.assert_not_called()
+        self.assertFalse((self.root / "joint-backend").exists())
 
     def test_environment_cannot_import_deployment_data_or_supervisor_flags(self):
         with patch.dict(
