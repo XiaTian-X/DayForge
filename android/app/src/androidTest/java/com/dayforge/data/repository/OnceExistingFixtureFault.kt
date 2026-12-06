@@ -308,9 +308,9 @@ internal class OnceExistingFixtureFault(
                 check(scalar(raw, "SELECT count(*) FROM main.count_days") == 1L)
                 check(scalar(raw, "SELECT count(*) FROM main.count_days d JOIN main.habits h ON h.id=d.habitId " +
                     "WHERE d.habitId=? AND h.uuid=? AND d.targetValue=10 AND d.isCountdown=0",
-                    arrayOf(t.habitId, t.activityUuid)) == 1L)
+                    arrayOf<Any?>(t.habitId, t.activityUuid)) == 1L)
                 check(scalar(raw, "SELECT count(*) FROM main.sync_outbox WHERE id=? AND operationId=? AND entityUuid=?",
-                    arrayOf(t.queueId, t.requestId, t.eventUuid)) == 1L)
+                    arrayOf<Any?>(t.queueId, t.requestId, t.eventUuid)) == 1L)
             }
             Kind.COUNT_ORIGIN_DAY_UPDATE -> {
                 check(before.tables.getValue("count_days").values.isEmpty())
