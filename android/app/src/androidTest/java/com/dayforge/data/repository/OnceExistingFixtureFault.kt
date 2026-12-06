@@ -41,7 +41,7 @@ internal class OnceExistingFixtureFault(
         RECEIPT_ABORT, RECEIPT_IGNORE, QUEUE_IGNORE, RECEIPT_SUBMISSION, RECEIPT_FACT,
         JOURNAL_IGNORE, ORIGIN_IGNORE, SUBMISSION_IGNORE, RECEIPT_PARENT, RECEIPT_PARENT_QUEUE_MARKER,
         ROUND_IGNORE, ROUND_FACT, RECEIPT_METADATA, RECEIPT_CURSORS, DEFERRED_END,
-        ORIGIN_CURSORS, JOURNAL_CURSORS, WIDGET_ORIGIN_ABORT, COUNT_ORIGIN_DAY_UPDATE,
+        ORIGIN_CURSORS, JOURNAL_CURSORS, WIDGET_ORIGIN_ABORT, REACTIVATED_COUNT_ORIGIN_ABORT, COUNT_ORIGIN_DAY_UPDATE,
         RECEIPT_COUNT_DAY_UPDATE, RECEIPT_COUNT_DAY_DELETE, QUEUE_COUNT_DAY_DIRECTION,
         CURSOR_ABORT, CURSOR_IGNORE, CURSOR_METRIC, CURSOR_DAY_UPDATE, CURSOR_DAY_DELETE
     }
@@ -84,7 +84,8 @@ internal class OnceExistingFixtureFault(
         Kind.REJECTION_ABORT -> Actor.QUEUE_REJECT
         Kind.SECOND_HISTORY_ABORT, Kind.FIRST_HISTORY_IGNORE -> Actor.FACT_INSERT
         Kind.PROMPT_ABORT -> Actor.PROMPT_INSERT
-        Kind.ORIGIN_IGNORE, Kind.ORIGIN_CURSORS, Kind.WIDGET_ORIGIN_ABORT, Kind.COUNT_ORIGIN_DAY_UPDATE -> Actor.ORIGIN_INSERT
+        Kind.ORIGIN_IGNORE, Kind.ORIGIN_CURSORS, Kind.WIDGET_ORIGIN_ABORT, Kind.REACTIVATED_COUNT_ORIGIN_ABORT,
+        Kind.COUNT_ORIGIN_DAY_UPDATE -> Actor.ORIGIN_INSERT
         Kind.SUBMISSION_IGNORE -> Actor.SUBMISSION_INSERT
         Kind.JOURNAL_IGNORE, Kind.JOURNAL_CURSORS -> Actor.JOURNAL_INSERT
         Kind.ROUND_IGNORE, Kind.ROUND_FACT -> Actor.ROUND_INSERT
@@ -94,11 +95,13 @@ internal class OnceExistingFixtureFault(
     }
     private fun abort(kind: Kind) = kind in setOf(Kind.LOCAL_OUTBOX_ABORT, Kind.ACK_QUEUE_ABORT,
         Kind.PREPARE_ABORT, Kind.REJECTION_ABORT, Kind.SECOND_HISTORY_ABORT, Kind.PROMPT_ABORT,
-        Kind.LAST_OBSERVATION_ABORT, Kind.RECEIPT_ABORT, Kind.WIDGET_ORIGIN_ABORT, Kind.CURSOR_ABORT)
+        Kind.LAST_OBSERVATION_ABORT, Kind.RECEIPT_ABORT, Kind.WIDGET_ORIGIN_ABORT, Kind.REACTIVATED_COUNT_ORIGIN_ABORT,
+        Kind.CURSOR_ABORT)
     private fun ignore(kind: Kind) = kind in setOf(Kind.FIRST_HISTORY_IGNORE, Kind.RECEIPT_IGNORE,
         Kind.QUEUE_IGNORE, Kind.JOURNAL_IGNORE, Kind.ORIGIN_IGNORE, Kind.SUBMISSION_IGNORE,
         Kind.ROUND_IGNORE, Kind.CURSOR_IGNORE)
-    private fun matchesCountOrigin(kind: Kind) = kind == Kind.WIDGET_ORIGIN_ABORT || kind == Kind.COUNT_ORIGIN_DAY_UPDATE
+    private fun matchesCountOrigin(kind: Kind) = kind == Kind.WIDGET_ORIGIN_ABORT ||
+        kind == Kind.REACTIVATED_COUNT_ORIGIN_ABORT || kind == Kind.COUNT_ORIGIN_DAY_UPDATE
 
     private fun message(kind: Kind) = when (kind) {
         Kind.LOCAL_OUTBOX_ABORT -> "intent write unavailable"
@@ -110,6 +113,7 @@ internal class OnceExistingFixtureFault(
         Kind.LAST_OBSERVATION_ABORT -> "outbox unavailable"
         Kind.RECEIPT_ABORT -> "receipt"
         Kind.WIDGET_ORIGIN_ABORT -> "widget origin"
+        Kind.REACTIVATED_COUNT_ORIGIN_ABORT -> "fact origin unavailable"
         Kind.CURSOR_ABORT -> "cursor failed"
         else -> error("Not an ABORT actor")
     }
@@ -312,6 +316,13 @@ internal class OnceExistingFixtureFault(
                 check(scalar(raw, "SELECT count(*) FROM main.sync_outbox WHERE id=? AND operationId=? AND entityUuid=?",
                     arrayOf<Any?>(t.queueId, t.requestId, t.eventUuid)) == 1L)
             }
+            Kind.REACTIVATED_COUNT_ORIGIN_ABORT -> {
+                val original = previous(a, "habits", "id", requireNotNull(t.habitId))
+                check(original.values.single()[original.columns.indexOf("isActive")].value == 0L)
+                check(scalar(raw, "SELECT count(*) FROM main.habits WHERE id=? AND uuid=? AND isActive=1",
+                    arrayOf<Any?>(t.habitId, t.activityUuid)) == 1L)
+                check(scalar(raw, "SELECT count(*) FROM main.completions WHERE habitId=? AND value=2", arrayOf(t.habitId)) == 1L)
+            }
             Kind.COUNT_ORIGIN_DAY_UPDATE -> {
                 check(before.tables.getValue("count_days").values.isEmpty())
                 check(scalar(raw, "SELECT count(*) FROM main.count_days") == 1L)
@@ -402,6 +413,11 @@ internal class OnceExistingFixtureFault(
         if (a == null || a.closed || a.cleared || a.native !== raw || actor(a.kind) != which) return original()
         val values = keys(which, bound)
         if (!matches(a, values)) return original()
+        // Reactivation may journal the habit before the count. Only the fact's own bound
+        // queue/origin insert is covered by this fault's SQL WHEN clause and its witness.
+        if (a.kind == Kind.REACTIVATED_COUNT_ORIGIN_ABORT && scalar(raw,
+                "SELECT count(*) FROM main.sync_outbox WHERE id=? AND operationId=? AND referenceUuid=? AND recordType='completion'",
+                arrayOf(values["queueId"], values["requestId"], a.targets.activityUuid)) != 1L) return original()
         a.actors.incrementAndGet()
         if (!a.claimed.compareAndSet(false, true)) { observe(a) { error("Fixed actor repeated") }; return original() }
         val frame = frames.get()
