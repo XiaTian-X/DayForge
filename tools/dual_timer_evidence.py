@@ -58,8 +58,13 @@ def validate_phase(report):
                 "Missing cold history or wrong original identities")
         for key, expected in (("open_segments", 0), ("cursor", witness["replay_cursor"]),
                               ("generation", witness["replay_generation"]), ("duration_ms", witness["duration_ms"]),
-                              ("started_at_ms", witness["started_at_ms"]), ("ended_at_ms", witness["ended_at_ms"])):
+                              ("started_at_ms", witness["started_at_ms"]), ("ended_at_ms", witness["ended_at_ms"]),
+                              ("original_segment_start_ms", witness["started_at_ms"]),
+                              ("terminal_control_generation", 2), ("terminal_next_sequence", 4),
+                              ("terminal_command_at_ms", witness["ended_at_ms"])):
             require(type(cold.get(key)) is int and cold[key] == expected, "Cold history or Room cursor differs")
+        require("original_segment_end_ms" in cold and cold["original_segment_end_ms"] is None,
+                "Missing original open interval or invented takeover time")
         require(type(cold.get("metric_value")) is float and cold["metric_value"] == witness["metric_value"]
                 and reported_days(cold) == warm_days, "Cold metric or displayed day allocation differs")
         for key in ("start_proof_sha256", "start_wire_sha256"):

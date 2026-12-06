@@ -75,8 +75,9 @@ abstract class CountCommandNodeGcFixture : NextObjectEditorFixture() {
         CountCommandPrimarySchema.requireStatisticsPreflight(sql)
         val physical = owner.schemaSnapshot()
         val rows = TimerMetricStopV21Schema.commandSchema(sql.version, physical)
-        if (sql.version == 21) {
-            val (stopObjects, retained) = physical.partition { it[2] == "timer_metric_stops" }
+        val throughV21 = if (sql.version == CURRENT_HABIT_VERSION) RemoteTimerTerminalMigration.previousSchema(physical) else physical
+        if (sql.version in 21..CURRENT_HABIT_VERSION) {
+            val (stopObjects, retained) = throughV21.partition { it[2] == "timer_metric_stops" }
             assertEquals(6, stopObjects.size)
             assertEquals(setOf(
                 "table" to "timer_metric_stops",

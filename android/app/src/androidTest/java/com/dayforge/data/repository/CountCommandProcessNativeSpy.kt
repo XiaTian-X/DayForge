@@ -45,7 +45,7 @@ internal class CountCommandProcessNativeSpy(private val protocol: CountCommandPr
             .addMigrations(FactTimeMigration, OneTimePreparationMigration, CompletionFollowUpMigration, OneTimeTransmissionMigration,
                 ObjectAppearanceMigration, PlanMetadataMigration, NextRecoveryMigration, NextRequestMigration, NextAcceptanceMigration,
                 NextStructuralCausalMigration, NextSyncStateMigration, CountDayMigration, NextChallengeMigration, NextRestartMigration,
-                NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, com.dayforge.data.local.TimerMetricStopMigration)
+                NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, com.dayforge.data.local.TimerMetricStopMigration, com.dayforge.data.local.RemoteTimerTerminalMigration)
             .openHelperFactory(owner).addCallback(SyncSchemaCallback).build().also { CountTrustRuntime.attach(it, owner) }
     }
 

@@ -81,7 +81,7 @@ internal object NextReplicaSourceClosure {
         syncPayloadHash(JsonObject(manifest + ("business_hash" to JsonPrimitive(storageHash))).toString())
 
     private fun previousStorage(proof: ReplicaStorageProof, actual: NextReplicaFenceEntity?): String {
-        if (proof.contents.getValue("user_version") in setOf(JsonPrimitive(19), JsonPrimitive(20))) return storage(proof, actual)
+        if (proof.contents.getValue("user_version") in setOf(JsonPrimitive(19), JsonPrimitive(20), JsonPrimitive(21))) return storage(proof, actual)
         val tables = proof.contents.getValue("tables").jsonObject
         require(proof.contents.getValue("user_version") == JsonPrimitive(18) &&
             tables.keys.none { it in com.dayforge.data.local.CountTrustSchema.LOCAL_TABLES } &&

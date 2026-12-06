@@ -103,7 +103,7 @@ class CountTrustMigrationTest {
         var control: List<List<String?>>? = null
         repeat(2) {
             val db = open()
-            assertEquals(21, db.version); assertEquals(before, snapshot(db)); assertEquals(ddl, oldDdl(db))
+            assertEquals(CURRENT_HABIT_VERSION, db.version); assertEquals(before, snapshot(db)); assertEquals(ddl, oldDdl(db))
             CountTrustSchema.validate(db)
             assertTrue(rows(db, "SELECT 1 FROM timer_metric_stops").isEmpty())
             assertEquals(listOf(listOf("1:1")), rows(db, "SELECT dirty FROM count_trust_control"))

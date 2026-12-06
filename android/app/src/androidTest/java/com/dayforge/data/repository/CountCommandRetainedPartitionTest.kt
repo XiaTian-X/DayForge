@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
+
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
@@ -58,7 +60,7 @@ class CountCommandRetainedPartitionTest : CountCommandRetainedFixture() {
         }
         // Use the actual production Room20 provider and original19->20 migration.
         val database = openCurrent(); val sql = database.openHelper.writableDatabase
-        assertEquals(21, sql.version)
+        assertEquals(CURRENT_HABIT_VERSION, sql.version)
         val migrated = root(database)
         assertEquals("LEGACY_UNENROLLED", migrated.mode)
         assertEquals("MIGRATION_19_20", migrated.initializationSource)

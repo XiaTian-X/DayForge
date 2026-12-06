@@ -55,7 +55,7 @@ internal class NextReplicaRecoveryReader(private val database: HabitDatabase, pr
         }
         return run {
             val sql = database.openHelper.writableDatabase
-            require(sql.version == 21) { "SYNC_REPLICA_RECOVERY_SCHEMA_REVIEW_REQUIRED" }
+            require(sql.version == 22) { "SYNC_REPLICA_RECOVERY_SCHEMA_REVIEW_REQUIRED" }
             val tables = sql.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").use { c ->
                 buildSet { while (c.moveToNext()) {
                     require(c.getType(0) == Cursor.FIELD_TYPE_STRING)
@@ -118,6 +118,7 @@ internal class NextReplicaRecoveryReader(private val database: HabitDatabase, pr
     companion object {
         // Exhaustive current Room inventory. Unknown future collections require explicit review.
         internal val BUSINESS_TABLES = com.dayforge.data.local.CountTrustSchema.BUSINESS_TABLES
-        internal val TABLES = BUSINESS_TABLES + com.dayforge.data.local.CountCommandV20Schema.currentLocalTables + com.dayforge.data.local.TimerMetricStopMigration.TABLE
+        internal val TABLES = BUSINESS_TABLES + com.dayforge.data.local.CountCommandV20Schema.currentLocalTables +
+            com.dayforge.data.local.TimerMetricStopMigration.TABLE + com.dayforge.data.local.RemoteTimerTerminalMigration.TABLE
     }
 }

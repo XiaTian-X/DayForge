@@ -496,6 +496,24 @@ internal class NextStructuralCausalStore(private val database: HabitDatabase,
         return requireNotNull(proof.result.entity)
     }
 
+    /** Historical timer inspection requires the actual accepted plan, without issuing structure-write authority. */
+    internal suspend fun recoveryAcceptedPlan(id: String, access: LocalSyncAccess): Pair<JsonObject, String> =
+        readOnlyProof(requirePermission = false) {
+            val chain = java.security.MessageDigest.getInstance("SHA-256")
+            val actual = resolveInSnapshot(id, access) { dependency, origin, replacement ->
+                // Fixed-width source and link hashes, including explicit absence of a replacement.
+                val fields = listOf(requireNotNull(requestHash("next_request_origins", origin.requestId)),
+                    requireNotNull(hash("next_structural_dependencies", "operationId", dependency.operationId)),
+                    replacement?.let { requireNotNull(hash("next_structural_supersessions", "originalId", it.originalId)) } ?: "-")
+                fields.forEach { chain.update(it.toByteArray(Charsets.US_ASCII)) }
+            }
+            require(requestHash("next_rejections", actual) == null)
+            val receipt = accepted(actual, access)
+            require(receipt.operation.entityType == "plan_node" && receipt.operation.action == "upsert")
+            chain.update(receipt.hash.toByteArray(Charsets.US_ASCII))
+            requireNotNull(receipt.result.entity) to nextRequestHash(chain.digest())
+        }
+
     /** A goal's frozen child transition uses the original audited replacement chain and full ACK. */
     internal suspend fun acceptedPlanTransition(id: String, access: LocalSyncAccess): Pair<SyncV2Operation, JsonObject> {
         check(database.inTransaction())

@@ -64,7 +64,9 @@ class DualTimerEvidenceTest(unittest.TestCase):
                          "allocations": [{"date": "2026-12-06", "zone": "Asia/Shanghai", "milliseconds": 61000}]}
         cold = shared | {"cursor": 4, "generation": 9, "open_segments": 0, "metric_value": 12.125, "duration_ms": 61000,
                          "allocations": good["allocations"], "start_proof_sha256": "a" * 64, "start_wire_sha256": "b" * 64,
-                         "started_at_ms": 1000, "ended_at_ms": 62000}
+                         "started_at_ms": 1000, "ended_at_ms": 62000, "original_segment_start_ms": 1000,
+                         "original_segment_end_ms": None, "terminal_control_generation": 2,
+                         "terminal_next_sequence": 4, "terminal_command_at_ms": 62000}
         with self.assertRaisesRegex(dual.P.Failed, "Missing cold history"):
             timer.validate_phase(report | {"timer": good})
         good["cold_history"] = cold
@@ -76,9 +78,13 @@ class DualTimerEvidenceTest(unittest.TestCase):
                 timer.validate_phase(report | {"timer": good | change})
         for change in ({"open_segments": 1}, {"open_segments": False}, {"round": "other"}, {"observation": "other"},
                        {"cursor": 3}, {"generation": 8}, {"ended_at_ms": 62001}, {"metric_value": 10.125}, {"start_proof_sha256": "c" * 64},
+                       {"original_segment_start_ms": 1001}, {"original_segment_end_ms": 61000}, {"terminal_control_generation": 1},
+                       {"terminal_next_sequence": 2}, {"terminal_command_at_ms": 61999},
                        {"start_wire_sha256": ""}, {"allocations": [cold["allocations"][0] | {"date": "2026-12-07"}]}):
             with self.subTest(cold=change), self.assertRaises(dual.P.Failed):
                 timer.validate_phase(report | {"timer": good | {"cold_history": cold | change}})
+        with self.assertRaisesRegex(dual.P.Failed, "Missing original open interval"):
+            timer.validate_phase(report | {"timer": good | {"cold_history": {k: v for k, v in cold.items() if k != "original_segment_end_ms"}}})
         with self.assertRaisesRegex(dual.P.Failed, "Incomplete dual timer phases"):
             timer.terminal_database(Path("never-opened.sqlite"), shared,
                                     [{"phase": phase} for phase in timer.PHASES[:4]])

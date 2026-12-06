@@ -17,7 +17,7 @@ import org.junit.Assert.*
 /** A newly constructed historical test input, never a downgrade/repair of a production DB.
  * Real KSP18 creates all old tables and indices. Copy only this small fixture's complete old
  * native rows/rowids, then install its original callbacks. Capture the actual18 image before
- * the normal production builder performs18->19->20->21. No current Root is re-signed or reused.
+ * the normal production builder performs18->19->20->21->22. No current Root is re-signed or reused.
  */
 internal object ReplicaV18SourceFixture {
     suspend fun <T> withDatabase(context: Context, storage: PhysicalDatabaseRule,
@@ -29,12 +29,15 @@ internal object ReplicaV18SourceFixture {
         val names = entities.map { it.getValue("tableName").jsonPrimitive.content }
         require(names.all { it.matches(Regex("[a-z_]+")) } && names.distinct().size == names.size)
         val before = storage.database.withTransaction {
-            CountCommandMigrationFixture.snapshot(storage.database.openHelper.writableDatabase)
+            val db = storage.database.openHelper.writableDatabase
+            com.dayforge.data.local.assertCurrentHabitSchema(db)
+            com.dayforge.data.local.RemoteTimerTerminalMigration.requireEmpty(db)
+            CountCommandMigrationFixture.snapshot(db).also { requireNotNull(NextReplicaV21StorageView.project(it)) }
         }
         val oldRows = before.contents.getValue("tables").jsonObject
         // This helper must not erase a real current command while constructing a historical case.
         for (table in listOf("count_command_intents", "count_command_status", "count_command_nodes", "count_command_results",
-            TimerMetricStopMigration.TABLE))
+            TimerMetricStopMigration.TABLE, com.dayforge.data.local.RemoteTimerTerminalMigration.TABLE))
             assertTrue("Historical input requires no retained rows in $table", oldRows.getValue(table).jsonArray.isEmpty())
         storage.snapshotClosedDatabase() // Original real checkpoint/close; no live WAL copy.
         storage.database.close(); HabitDatabaseProvider.clearInstanceForTesting()

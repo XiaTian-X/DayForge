@@ -75,7 +75,7 @@ internal object NextProtocolAdmission {
      * the original empty scan. Unowned and older databases retain that original scan exactly.
      */
     private fun emptyGenesis(sql: SupportSQLiteDatabase, control: CountTrustRecoveryControl?): EmptyGenesis? {
-        if (control == null || sql.version !in 20..21) return null
+        if (control == null || sql.version !in 20..22) return null
         val fullControl = CountCommandRootAnchor.read(sql)
         require(fullControl.storage == control.storageId && fullControl.generation == control.generation &&
             fullControl.dirty == control.dirty) { "SYNC_CONTROLLED_REBUILD_REQUIRED" }

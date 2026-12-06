@@ -216,7 +216,7 @@ internal class NextReplicaCommitStore(private val database: HabitDatabase, priva
         val owner = requireNotNull(CountTrustRuntime.forDatabase(database))
         val primaryReset = owner.preparePrimaryReset(database)
         val replaced = ReplicaProjection.TABLES + com.dayforge.data.local.CountCommandV20Schema.localTables(sql.version) +
-            com.dayforge.data.local.TimerMetricStopMigration.TABLE
+            com.dayforge.data.local.TimerMetricStopMigration.TABLE + com.dayforge.data.local.RemoteTimerTerminalMigration.TABLE
         val expected = replaced.flatMap { table -> listOf("insert", "update", "delete").map {
             "replica_fence_${table}_$it"
         } }.toSet()
@@ -228,6 +228,7 @@ internal class NextReplicaCommitStore(private val database: HabitDatabase, priva
         }
         require(guards.keys == expected) { "SYNC_REPLICA_FENCE_CHANGED" }
         guards.keys.forEach { sql.execSQL("DROP TRIGGER `$it`") }
+        sql.execSQL("DELETE FROM remote_timer_terminals")
         sql.execSQL("DELETE FROM timer_metric_stops")
         CountTrustSchema.resetLocalInTransaction(sql)
         owner.initializePrimaryReset(primaryReset)

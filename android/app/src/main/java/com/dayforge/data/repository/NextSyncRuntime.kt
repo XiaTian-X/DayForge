@@ -108,9 +108,9 @@ internal class NextSyncRuntime internal constructor(
             var state = requireNotNull(merge.state(access, true)) { "SYNC_CHALLENGE_CHECKPOINT_MISSING" }
             do {
                 require(++pages <= 100) { "SYNC_DOWNLOAD_LIMIT_REACHED" }
-                val page = http.session(access) { it.roundPull(state.cursor) } ?: unsupported()
-                state = merge.page(access, state, page)
-            } while (page.hasMore)
+                val (next, hasMore) = merge.pull(access, state, http) ?: unsupported()
+                state = next
+            } while (hasMore)
         }
         // A prior call can COMMIT the real restart ACK then lose its Plan catch-up response.
         // Recover that actual log before uploading dependents, within the same page budget.
@@ -287,9 +287,9 @@ internal class NextSyncRuntime internal constructor(
         do {
             require(++pages <= 100) { "SYNC_DOWNLOAD_LIMIT_REACHED" }
             val expected = requireNotNull(state)
-            val page = http.session(access) { it.roundPull(expected.cursor) } ?: unsupported()
-            state = merge.page(access, expected, page, cacheOnly = true)
-        } while (page.hasMore)
+            val (next, hasMore) = merge.pull(access, expected, http, cacheOnly = true) ?: unsupported()
+            state = next
+        } while (hasMore)
         requireNoChallengeUpload(access)
         requireNotNull(state)
     }

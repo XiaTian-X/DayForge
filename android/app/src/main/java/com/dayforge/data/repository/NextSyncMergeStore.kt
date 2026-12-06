@@ -2,9 +2,11 @@ package com.dayforge.data.repository
 
 import android.database.Cursor
 import androidx.room.withTransaction
+import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.LocalSyncAccess
+import com.dayforge.data.local.RemoteTimerTerminalStorage
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.NextSyncStateEntity
 import com.dayforge.domain.service.AccountSessionCoordinator
@@ -134,8 +136,79 @@ internal class NextSyncMergeStore(
             syncPayloadHash(json.encodeToString(frozen)), frozen.metadata(), cacheOnly)
     }
 
+    private data class DownloadedPage(val page: RoundSyncPullResponse, val hash: String,
+        val terminals: Map<String, RemoteTimerStatusEvidence>)
+
+    /** Keep the original transport route through the status GET; never hold Room/account resources over HTTP. */
+    suspend fun pull(access: LocalSyncAccess, expected: NextSyncStateEntity, http: NextSyncHttp,
+        cacheOnly: Boolean = false): Pair<NextSyncStateEntity, Boolean>? {
+        val result = http.sessionWithIdentity(access) { wire, identity ->
+            val content = json.encodeToString(wire.roundPull(expected.cursor))
+            val page = json.decodeFromString<RoundSyncPullResponse>(content)
+            val hash = syncPayloadHash(content)
+            val foreign = remoteDurations(access, page.changes)
+            val resolved = mutableMapOf<String, RemoteTimerStatusEvidence>()
+            if (foreign.isNotEmpty()) {
+                val local = sessions.exclusive {
+                    authorize(access)
+                    database.withTransaction {
+                        check(readState(access) == expected && expected.challengeContract == 1) { "SYNC_CURSOR_CHANGED" }
+                        val active = activeCandidates(foreign)
+                        if (active.isEmpty()) return@withTransaction null
+                        val rounds = NextChallengeStore(database)
+                        requireNotNull(rounds.readInTransaction(access, expected))
+                        if (cacheOnly) rounds.requireQuiescentInTransaction(access)
+                        val installation = requireNotNull(tokens.registeredInstallationId())
+                        val captures = captureTerminals(access, active, page.metadata())
+                        authorize(access)
+                        check(tokens.registeredInstallationId() == installation) { "SYNC_ACCOUNT_CHANGED" }
+                        installation to captures
+                    }
+                }
+                if (local != null) {
+                    val (installation, captures) = local
+                    for ((id, capture) in captures) {
+                        resolved[id] = RemoteTimerStatusEvidence.query(wire, identity, access, expected, hash, capture.first,
+                            installation, capture.second)
+                    }
+                }
+            }
+            DownloadedPage(page, hash, resolved)
+        } ?: return null
+        val page = result.page
+        val state = pagePrepared(access, expected, NextSyncPullResponse(page.changes, page.nextCursor, page.hasMore,
+            page.serverTime), result.hash, page.metadata(), cacheOnly, result.terminals)
+        return state to page.hasMore
+    }
+
+    private fun remoteDurations(access: LocalSyncAccess, changes: List<SyncV2Change>) = changes.filter {
+        it.operation == "upsert" && it.entityType == "activity_event" && it.payload["event_type"] == JsonPrimitive("duration_session") &&
+            it.originDeviceId != null && it.originDeviceId != access.deviceId && it.payload["source_device_id"] == JsonPrimitive(it.originDeviceId)
+    }
+
+    private suspend fun activeCandidates(changes: List<SyncV2Change>): List<SyncV2Change> {
+        check(database.inTransaction())
+        val active = changes.map { it.entityUuid }.distinct().chunked(128).flatMap {
+            database.timeLogDao().activeTimerIds(it)
+        }.toSet()
+        return changes.filter { it.entityUuid in active }
+    }
+
+    private suspend fun captureTerminals(access: LocalSyncAccess, changes: List<SyncV2Change>,
+        metadata: ChallengeMetadata): Map<String, Pair<SyncV2Change, RemoteTimerPrefix>> {
+        check(database.inTransaction())
+        val values = mutableMapOf<String, Pair<SyncV2Change, RemoteTimerPrefix>>()
+        for (change in changes) {
+            require(!database.timeLogDao().hasQueuedCommandsForSession(change.entityUuid)) { "TIMER_TERMINAL_LOCAL_PENDING" }
+            val prefix = RemoteTimerTerminalVerifier(database).capture(access, change, metadata)
+            check(values.put(change.entityUuid, change to prefix) == null) { "TIMER_TERMINAL_DUPLICATE" }
+        }
+        return values
+    }
+
     private suspend fun pagePrepared(access: LocalSyncAccess, expected: NextSyncStateEntity, frozen: NextSyncPullResponse,
-        hash: String, metadata: ChallengeMetadata?, cacheOnly: Boolean = false): NextSyncStateEntity {
+        hash: String, metadata: ChallengeMetadata?, cacheOnly: Boolean = false,
+        observed: Map<String, RemoteTimerStatusEvidence> = emptyMap()): NextSyncStateEntity {
         require(frozen.nextCursor >= expected.cursor && frozen.changes.size <= 1000)
         Instant.parse(frozen.serverTime)
         var previous = expected.cursor
@@ -167,6 +240,18 @@ internal class NextSyncMergeStore(
                     else requireNotNull(rounds.readInTransaction(access, current))
                 if (current == next) return@withOnceCapture current
                 require(current == expected) { "SYNC_CURSOR_CHANGED" }
+                val terminalStore = RemoteTimerTerminalStore(database, tokens)
+                if (observed.isNotEmpty()) {
+                    val actual = captureTerminals(access, activeCandidates(remoteDurations(access, frozen.changes)), requireNotNull(metadata))
+                    check(actual.keys == observed.keys)
+                    for ((id, evidence) in observed) {
+                        check(evidence.expected == current && evidence.pageHash == hash &&
+                            actual.getValue(id) == (evidence.change to evidence.prefix) &&
+                            tokens.registeredInstallationId() == evidence.installationId) { "TIMER_TERMINAL_PREFIX_CHANGED" }
+                    }
+                }
+                val sealed = mutableSetOf<String>()
+                val removals = mutableMapOf<String, SyncV2Change>()
                 auditShadows()
                 // The original plain empty same-cursor page is MAIN read-only; keep its
                 // complete audits below without manufacturing a metadata write.
@@ -185,6 +270,7 @@ internal class NextSyncMergeStore(
                     // updated_at belongs to the frozen entity revision (possibly offline).
                     // Sequence orders transport; never rewrite or equate these instants.
                     change.payload.getValue("updated_at").let { require(it is JsonPrimitive && it.isString); Instant.parse(it.content) }
+                    val removalTargets = terminalStore.projectedRemovalTargets(access, change, retainedMetadata, removals.keys)
                     if (change.operation == "delete") NextRemoteDeletionStore(database).applyInTransaction(change)
                     else {
                         require(change.operation == "upsert")
@@ -193,12 +279,24 @@ internal class NextSyncMergeStore(
                             "plan_node", "metric" -> NextStructureStore(database).restoreInTransaction(listOf(change), incremental = true)
                             "activity_event" -> if (change.payload["one_time"].let { it != null && it != JsonNull })
                                 once.applyInTransaction(context(access), listOf(change), contiguous = true, trust = update)
-                            else restoreFacts(access, change)
+                            else {
+                                val terminal = observed[change.entityUuid]?.let { evidence ->
+                                    check(sealed.add(change.entityUuid))
+                                    SealedRemoteTimer.issue(database, tokens, access, change, requireNotNull(metadata), evidence)
+                                }
+                                restoreFacts(access, change, terminal)
+                            }
                             "metric_observation", "activity_metric_link" -> restoreFacts(access, change)
                             else -> error("Unsupported sync entity")
                         }
                     }
+                    for (id in removalTargets) {
+                        if (database.timeLogDao().getTimeLogByUuid(id) == null) {
+                            check(removals.put(id, change) == null) { "TIMER_REMOTE_TERMINAL_REMOVAL_REPEATED" }
+                        }
+                    }
                 }
+                check(sealed == observed.keys) { "TIMER_TERMINAL_PAGE_CHANGED" }
                 check(pendingSources() == sources)
                 if (metadata != null) {
                     prepareOncePageMarker(update, current, next, requireNotNull(retainedMetadata), metadata)
@@ -216,6 +314,22 @@ internal class NextSyncMergeStore(
                 // All original source/cache/round/cursor and terminal checks precede signing.
                 // In particular once.apply never signs for this outer page's later writes.
                 trust.finishOnce(capture, update?.freeze())
+                val touched = observed.keys + removals.keys
+                if (touched.isNotEmpty()) {
+                    // A later standalone removal page need not repeat the original timer birth.
+                    val finalMetadata = if (removals.keys.all { it in observed }) requireNotNull(metadata)
+                        else requireNotNull(rounds.readInTransaction(access, result))
+                    for (id in touched) {
+                        val row = requireNotNull(RemoteTimerTerminalStorage(database).read(id))
+                        val fact = observed[id]?.change ?: json.decodeFromString<SyncV2Change>(row.eventJson)
+                        val log = database.timeLogDao().getTimeLogByUuid(id)
+                        if (log == null) terminalStore.requirePageRemoval(row, fact, requireNotNull(removals[id]) {
+                            "TIMER_REMOTE_TERMINAL_PROJECTION_MISSING"
+                        }, finalMetadata)
+                        terminalStore.audit(access, row, log, fact, finalMetadata)
+                    }
+                    authorize(access)
+                }
                 result
             } }
         }
@@ -262,9 +376,9 @@ internal class NextSyncMergeStore(
         update.record("next_sync_state", before, expected)
     }
 
-    private suspend fun restoreFacts(access: LocalSyncAccess, change: SyncV2Change) {
+    private suspend fun restoreFacts(access: LocalSyncAccess, change: SyncV2Change, terminal: SealedRemoteTimer? = null) {
         NextCommonFactStore(database).restoreInTransaction(listOf(change), requireNotNull(access.deviceId),
-            acceptedTimerCompletion = { timers.completionProofInTransaction(access, it) }, incremental = true)
+            acceptedTimerCompletion = { timers.completionProofInTransaction(access, it) }, incremental = true, remoteTerminal = terminal)
     }
 
     /** Historical log pages may precede a parent tombstone already ACKed locally. */
@@ -459,7 +573,7 @@ internal class NextSyncMergeStore(
     }
 
     /** Detect late cursor triggers altering data or durable work after their merge validation. */
-    private val cacheTables = listOf("habits", "metrics", "completions", "count_days", "timelogs", "timer_segments", "timelog_day_allocations",
+    private val cacheTables = listOf("habits", "metrics", "completions", "count_days", "timelogs", "timer_segments", "timelog_day_allocations", "remote_timer_terminals",
         "metric_logs", "habit_metric_links", "sync_entity_state", "sync_outbox", "timer_command_outbox", "sync_conflicts",
         "local_fact_submissions", "completion_metric_prompts", "one_time_transmissions", "next_request_origins",
         "next_transmissions", "next_acceptances", "next_structural_dependencies", "next_structural_supersessions", "next_recovery_state", "next_rejections",

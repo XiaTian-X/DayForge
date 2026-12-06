@@ -13,6 +13,7 @@ import com.dayforge.data.api.dto.*
 import com.dayforge.data.api.encodeSyncRequest
 import com.dayforge.data.local.DatabaseEpochGraph
 import com.dayforge.data.local.LocalSyncAccess
+import com.dayforge.data.local.RemoteTimerTerminalStorage
 import com.dayforge.data.local.entity.MetricEntity
 import com.dayforge.data.local.entity.MetricLogEntity
 import com.dayforge.data.local.entity.NextSyncStateEntity
@@ -405,6 +406,19 @@ internal class DualTimerProtocol(
             ack.command.commandType == "start" && ack.command.sessionId == session && ack.result.session?.controllerDeviceId == device &&
             requireNotNull(ack.challengeMetadata).requireBirth("timer_session", session, habit.uuid).head == round)
         val sent = requireNotNull(db.nextRequestDao().transmission(NEXT_TIMER, ack.command.commandId))
+        val terminal = requireNotNull(RemoteTimerTerminalStorage(db).read(session))
+        val (former, intervals) = RemoteTimerPrefixCodec.decode(terminal.prefixJson)
+        val originalInterval = intervals.single()
+        check(former.id == finished.id && former.uuid == session && former.endTime == null &&
+            originalInterval.sessionUuid == session && originalInterval.sequence == ack.command.sequence &&
+            originalInterval.startedAt == finished.startTime && originalInterval.endedAt == null)
+        val originalSource = Json.parseToJsonElement(terminal.originalProofJson).jsonArray.single().jsonObject
+        check(originalSource.getValue("requestId").jsonPrimitive.content == ack.command.commandId &&
+            originalSource.getValue("proof").jsonPrimitive.content == ack.proof)
+        val remote = requireNotNull(Json.decodeFromString(RoundActiveTimerResponse.serializer(), terminal.statusJson).session)
+        check(remote.controllerDeviceId == shared.getValue("device_b") && remote.controlGeneration == finished.timerControlGeneration &&
+            remote.nextCommandSequence == finished.timerNextCommandSequence &&
+            Instant.parse(remote.stateChangedAt).toEpochMilli() == finished.timerLastCommandAt)
         buildJsonObject {
             put("session", finished.uuid); put("round", round.roundUuid); put("open_segments", openSegments)
             put("started_at_ms", finished.startTime); put("ended_at_ms", requireNotNull(finished.endTime))
@@ -413,6 +427,10 @@ internal class DualTimerProtocol(
             put("cursor", cursor.cursor); put("generation", cursor.generation)
             put("start_command", ack.command.commandId); put("start_proof_sha256", ackHash)
             put("start_wire_sha256", nextRequestHash(sent.wireBytes))
+            put("original_segment_start_ms", originalInterval.startedAt); put("original_segment_end_ms", JsonNull)
+            put("terminal_control_generation", finished.timerControlGeneration)
+            put("terminal_next_sequence", finished.timerNextCommandSequence)
+            put("terminal_command_at_ms", requireNotNull(finished.timerLastCommandAt))
         }
     }
 }

@@ -37,7 +37,7 @@ internal class CountNodeGcNativeSpy : SupportSQLiteOpenHelper.Factory {
             .addMigrations(FactTimeMigration, OneTimePreparationMigration, CompletionFollowUpMigration, OneTimeTransmissionMigration,
                 ObjectAppearanceMigration, PlanMetadataMigration, NextRecoveryMigration, NextRequestMigration, NextAcceptanceMigration,
                 NextStructuralCausalMigration, NextSyncStateMigration, CountDayMigration, NextChallengeMigration, NextRestartMigration,
-                NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, com.dayforge.data.local.TimerMetricStopMigration)
+                NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, com.dayforge.data.local.TimerMetricStopMigration, com.dayforge.data.local.RemoteTimerTerminalMigration)
             .openHelperFactory(factory).addCallback(SyncSchemaCallback).build().also { CountTrustRuntime.attach(it, factory) }
     }
     override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {

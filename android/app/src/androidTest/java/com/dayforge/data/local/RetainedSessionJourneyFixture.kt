@@ -221,7 +221,7 @@ abstract class RetainedSessionJourneyFixture {
         requireObservation()
         current { graph ->
             assertTrue(epochs.host.sessionPreparation.value is SessionPreparationState.Satisfied)
-            assertEquals(21, graph.database.openHelper.writableDatabase.version)
+            assertEquals(CURRENT_HABIT_VERSION, graph.database.openHelper.writableDatabase.version)
             val authRoot = CountCommandStorageInitialization.verifyRootAnchor(graph.database.openHelper.writableDatabase)
             assertEquals(CountCommandRootCodec.Mode.LEGACY_UNENROLLED, authRoot.header.mode)
             assertEquals(1L, authRoot.header.revision)

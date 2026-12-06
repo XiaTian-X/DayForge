@@ -61,14 +61,18 @@ internal class NextSyncHttp private constructor(
         NextSyncHttp(shared, tokens, { requireOpen(); route }, formalInstance, requireOpen)
 
     /** Only exact public v5 proof admits calls. Null means unsupported, never sync success. */
-    suspend fun <T> session(captured: LocalSyncAccess, requireFirstRelease: Boolean = false, block: suspend (Session) -> T): T? {
+    suspend fun <T> session(captured: LocalSyncAccess, requireFirstRelease: Boolean = false, block: suspend (Session) -> T): T? =
+        sessionWithIdentity(captured, requireFirstRelease) { session, _ -> block(session) }
+
+    internal suspend fun <T> sessionWithIdentity(captured: LocalSyncAccess, requireFirstRelease: Boolean = false,
+        block: suspend (Session, ServerIdentityResponse) -> T): T? {
         return withSession(captured) { session, context ->
             val identity = session.identity()
             if (identity.serverInstanceId != context.session.serverInstanceId)
                 throw NextSyncHttpFailure(409, "SERVER_IDENTITY_MISMATCH")
             if (identity.syncEpoch != context.session.syncEpoch)
                 throw NextSyncHttpFailure(409, "SYNC_EPOCH_MISMATCH")
-            if (identity.protocolVersion != 5 || (formalInstance || requireFirstRelease) && FIRST_RELEASE_CAPABILITY !in identity.capabilities) null else block(session)
+            if (identity.protocolVersion != 5 || (formalInstance || requireFirstRelease) && FIRST_RELEASE_CAPABILITY !in identity.capabilities) null else block(session, identity)
         }
     }
 

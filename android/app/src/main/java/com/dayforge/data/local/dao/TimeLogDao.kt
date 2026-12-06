@@ -11,7 +11,7 @@ import kotlinx.coroutines.flow.Flow
 interface TimeLogDao {
     /** Evidence invalidation only; a new round or receipt need not modify duration rows. */
     @Query("""SELECT (SELECT COUNT(*) FROM timelogs) + (SELECT COUNT(*) FROM timer_segments) +
-        (SELECT COUNT(*) FROM timelog_day_allocations) + (SELECT COUNT(*) FROM timer_command_outbox) +
+        (SELECT COUNT(*) FROM remote_timer_terminals) + (SELECT COUNT(*) FROM timelog_day_allocations) + (SELECT COUNT(*) FROM timer_command_outbox) +
         (SELECT COUNT(*) FROM habits) + (SELECT COUNT(*) FROM next_sync_state) +
         (SELECT COUNT(*) FROM next_challenge_state) + (SELECT COUNT(*) FROM next_challenge_rounds) +
         (SELECT COUNT(*) FROM next_challenge_births) + (SELECT COUNT(*) FROM next_request_origins) +
@@ -244,6 +244,9 @@ interface TimeLogDao {
 
     @Delete
     suspend fun delete(timeLog: TimeLogEntity): Int
+
+    @Query("SELECT uuid FROM timelogs WHERE uuid IN (:uuids) AND endTime IS NULL")
+    suspend fun activeTimerIds(uuids: List<String>): List<String>
 
     @Query("SELECT * FROM timelogs WHERE uuid = :uuid LIMIT 1")
     suspend fun getTimeLogByUuid(uuid: String): TimeLogEntity?
