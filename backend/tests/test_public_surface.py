@@ -41,13 +41,13 @@ def dependencies(node: Any) -> str:
 def policy(path: str) -> str:
     if path in PUBLIC:
         return "public"
-    if path == "/api/v1/auth/login":
+    if path == "/api/v2/auth/login":
         return "password"
-    if path == "/api/v1/auth/refresh":
+    if path == "/api/v2/auth/refresh":
         return "refresh JWT"
-    if path == "/api/v1/auth/tokens/observations":
+    if path == "/api/v2/integrations/observations":
         return "append grant"
-    if path.startswith("/api/v1/admin/"):
+    if path.startswith("/api/v2/admin/"):
         return "admin JWT"
     return "access JWT"
 
@@ -85,6 +85,26 @@ def inventory() -> str:
 
 def test_all_mounted_methods_are_reviewed():
     assert inventory() == MANIFEST.read_text()
+
+
+async def test_retired_account_routes_cannot_mutate_a_logged_in_account(runtime_http):
+    client, engine, bearer, _, _ = runtime_http
+    before = await database_state(engine)
+    for method, suffix in [
+        ("POST", "auth/login"),
+        ("POST", "auth/refresh"),
+        ("GET", "auth/users/me"),
+        ("POST", "auth/tokens/observations"),
+        ("POST", "auth/tokens/grants"),
+        ("DELETE", "auth/tokens/grants/1"),
+        ("PUT", "admin/users/1/status"),
+    ]:
+        response = await client.request(
+            method, f"/api/v1/{suffix}", headers=bearer, follow_redirects=False
+        )
+        assert response.status_code == 404
+        assert response.headers["cache-control"] == "private, no-store"
+    assert await database_state(engine) == before
 
 
 def test_openapi_declares_the_credential_of_every_published_operation():
@@ -125,9 +145,9 @@ async def test_documented_json_login_and_refresh_issue_a_working_bearer(
         )
     spec = (await client.get("/openapi.json")).json()
     paths = spec["paths"]
-    login_path = "/api/v1/auth/login"
-    refresh_path = "/api/v1/auth/refresh"
-    me_path = "/api/v1/auth/users/me"
+    login_path = "/api/v2/auth/login"
+    refresh_path = "/api/v2/auth/refresh"
+    me_path = "/api/v2/me"
     for path in [login_path, refresh_path]:
         assert set(paths[path]["post"]["requestBody"]["content"]) == {
             "application/json"
@@ -167,7 +187,7 @@ async def test_only_owner_can_see_grant_choices_and_no_account_route_accepts_sco
     client, engine, headers, _ = production_v5
     target = await setup_grant(production_v5)
     _, restricted = await issue(production_v5, target)
-    choices = await client.get("/api/v1/auth/tokens/targets", headers=headers)
+    choices = await client.get("/api/v2/grants/targets", headers=headers)
     assert choices.status_code == 200
     assert [d["device_id"] for d in choices.json()["devices"]] == [target["device_id"]]
     assert [m["metric_uuid"] for m in choices.json()["metrics"]] == [
@@ -176,22 +196,29 @@ async def test_only_owner_can_see_grant_choices_and_no_account_route_accepts_sco
     # A different authenticated owner sees neither the metric nor the source.
     credentials = {"username": "grant_other", "password": TEST_ACCOUNT_PASSWORD}
     created = await client.post(
-        "/api/v1/admin/users", headers=headers, json={**credentials, "is_admin": False}
+        "/api/v2/admin/users", headers=headers, json={**credentials, "is_admin": False}
     )
     assert created.status_code == 201
-    login = await client.post("/api/v1/auth/login", json=credentials)
+    login = await client.post("/api/v2/auth/login", json=credentials)
     assert login.status_code == 200
     other = await client.get(
-        "/api/v1/auth/tokens/targets",
+        "/api/v2/grants/targets",
         headers={"Authorization": "Bearer " + login.json()["access_token"]},
     )
     assert other.status_code == 200 and other.json() == {"devices": [], "metrics": []}
-    root = tmp_path / "appearance"
-    root.mkdir()
+    root = tmp_path / "runtime-material"
+    from src.storage.database_adapter import build_database_adapter
+
+    monkeypatch.setattr(
+        "src.main.DATABASE_ADAPTER",
+        build_database_adapter("sqlite", None, engine.url.database),
+    )
     monkeypatch.setattr(
         "src.main.get_settings",
         lambda: SimpleNamespace(
-            ASSET_ROOT=root, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
+            ASSET_ROOT=root,
+            DAYFORGE_EXPECTED_INSTANCE_ID=headers["X-DayForge-Server-Instance"],
+            DAYFORGE_EXPECTED_SYNC_EPOCH=headers["X-DayForge-Sync-Epoch"],
         ),
     )
     async with app.router.lifespan_context(app):

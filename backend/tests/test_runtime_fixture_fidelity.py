@@ -72,7 +72,7 @@ async def test_admin_creation_login_refresh_token_isolation_and_disable_are_dura
 
     async def login(username):
         response = await client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={
                 "username": username,
                 "password": TEST_ACCOUNT_PASSWORD,
@@ -86,7 +86,7 @@ async def test_admin_creation_login_refresh_token_isolation_and_disable_are_dura
     accounts = []
     for username in ("runtime_alice", "runtime_bob"):
         response = await client.post(
-            "/api/v1/admin/users",
+            "/api/v2/admin/users",
             headers=admin,
             json={
                 "username": username,
@@ -106,16 +106,14 @@ async def test_admin_creation_login_refresh_token_isolation_and_disable_are_dura
 
     alice, tokens = accounts[0]
     refreshed = await client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+        "/api/v2/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
     )
     assert refreshed.status_code == 200
     assert refreshed.json()["user_id"] == tokens["user_id"]
     alice_auth = {"Authorization": "Bearer " + refreshed.json()["access_token"]}
     bob_auth = {"Authorization": "Bearer " + accounts[1][1]["access_token"]}
     target = await create_target(client, admin, alice_auth, alice["public_id"])
-    created = await client.post(
-        "/api/v1/auth/tokens/grants", headers=alice_auth, json=target
-    )
+    created = await client.post("/api/v2/grants", headers=alice_auth, json=target)
     assert created.status_code == 201, created.text
     token = created.json()
     api_auth = {"Authorization": "Token " + token["token"]}
@@ -127,7 +125,7 @@ async def test_admin_creation_login_refresh_token_isolation_and_disable_are_dura
             )
         ).scalar_one()
         assert token["token"] not in stored
-    me = await client.get("/api/v1/auth/users/me", headers=api_auth)
+    me = await client.get("/api/v2/me", headers=api_auth)
     assert me.status_code == 401
     reading = await submit_reading(client, api_auth, "initial")
     assert reading.status_code == 200 and reading.json()["status"] == "applied"
@@ -135,12 +133,12 @@ async def test_admin_creation_login_refresh_token_isolation_and_disable_are_dura
         owner = (
             await connection.execute(
                 text(
-                    "SELECT owner_user_id FROM metric_observations WHERE public_id=:id"
+                    "SELECT u.public_id FROM metric_observations o JOIN users u ON o.owner_user_id=u.id WHERE o.public_id=:id"
                 ),
                 {"id": reading.json()["entity_uuid"]},
             )
         ).scalar_one()
-        assert owner == alice["id"]
+        assert owner == alice["public_id"]
     async with runtime_engine.connect() as connection:
         assert (
             await connection.execute(
@@ -148,34 +146,32 @@ async def test_admin_creation_login_refresh_token_isolation_and_disable_are_dura
                 {"id": token["id"]},
             )
         ).scalar_one() is not None
-    listed = await client.get("/api/v1/auth/tokens", headers=bob_auth)
+    listed = await client.get("/api/v2/grants", headers=bob_auth)
     assert listed.status_code == 200
     assert listed.json() == []
     denied = await client.delete(
-        f"/api/v1/auth/tokens/grants/{token['id']}",
+        f"/api/v2/grants/{token['id']}",
         headers=bob_auth | {"X-DayForge-Grant-ID": token["revocation_id"]},
     )
     assert denied.status_code == 404
     again = await submit_reading(client, api_auth, "initial")
     assert again.status_code == 200 and again.json()["status"] == "already_applied"
     disabled = await client.put(
-        f"/api/v1/admin/users/{alice['id']}/status",
+        f"/api/v2/admin/users/{alice['public_id']}/status",
         headers=admin,
         json={"is_active": False},
     )
     assert disabled.status_code == 200, disabled.text
     for headers in (alice_auth, api_auth):
-        assert (
-            await client.get("/api/v1/auth/users/me", headers=headers)
-        ).status_code == 401
+        assert (await client.get("/api/v2/me", headers=headers)).status_code == 401
     assert (
         await client.post(
-            "/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+            "/api/v2/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
         )
     ).status_code == 401
     assert (await submit_reading(client, api_auth, "during-disable")).status_code == 401
     restored = await client.put(
-        f"/api/v1/admin/users/{alice['id']}/status",
+        f"/api/v2/admin/users/{alice['public_id']}/status",
         headers=admin,
         json={"is_active": True},
     )
@@ -192,7 +188,7 @@ async def test_admin_creation_login_refresh_token_isolation_and_disable_are_dura
         await submit_reading(client, replacement, "before-reset")
     ).status_code == 200
     changed = await client.post(
-        f"/api/v1/admin/users/{alice['id']}/reset-password",
+        f"/api/v2/admin/users/{alice['public_id']}/reset-password",
         headers=admin,
         json={"new_password": TEST_ACCOUNT_PASSWORD},
     )

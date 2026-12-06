@@ -393,13 +393,13 @@ async def test_real_http_rejects_bad_credentials_without_500_or_database_writes(
         token = _bad_token(kind, case, identity)
         if kind == "access":
             response = await runtime_client.get(
-                "/api/v1/auth/users/me", headers={"Authorization": "Bearer " + token}
+                "/api/v2/me", headers={"Authorization": "Bearer " + token}
             )
             assert response.headers["www-authenticate"] == "Bearer"
             assert response.json() == {"detail": "Could not validate credentials"}
         else:
             response = await runtime_client.post(
-                "/api/v1/auth/refresh", json={"refresh_token": token}
+                "/api/v2/auth/refresh", json={"refresh_token": token}
             )
             assert response.json() == {"detail": "Invalid refresh token"}
         assert response.status_code == 401
@@ -416,13 +416,13 @@ async def test_real_http_rejects_legacy_access_and_refresh_after_identity_upgrad
 ):
     await _seed(runtime_engine)
     me = await runtime_client.get(
-        "/api/v1/auth/users/me",
+        "/api/v2/me",
         headers={"Authorization": "Bearer " + _legacy("access")},
     )
     assert me.status_code == 401
     assert me.headers["www-authenticate"] == "Bearer"
     refreshed = await runtime_client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": _legacy("refresh")}
+        "/api/v2/auth/refresh", json={"refresh_token": _legacy("refresh")}
     )
     assert refreshed.status_code == 401
     async with AsyncSession(runtime_engine) as session:

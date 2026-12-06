@@ -136,18 +136,18 @@ async def test_jwt_refresh_require_active_account_and_legacy_api_token_always_de
     expected = 200 if state == "active" else 401
     for credentials in [f"Bearer {create_access_token(claims)}", f"Token {raw_token}"]:
         response = await test_client.get(
-            "/api/v1/auth/users/me", headers={"Authorization": credentials}
+            "/api/v2/me", headers={"Authorization": credentials}
         )
         wanted = expected if credentials.startswith("Bearer ") else 401
         assert response.status_code == wanted
         if wanted == 200:
-            assert response.json()["id"] == 17
+            assert "id" not in response.json()
             assert response.json()["public_id"] == user.public_id
             assert "password_hash" not in response.json()
         else:
             assert response.headers["www-authenticate"] == "Bearer"
     refreshed = await test_client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": create_refresh_token(claims)}
+        "/api/v2/auth/refresh", json={"refresh_token": create_refresh_token(claims)}
     )
     assert refreshed.status_code == expected
     if expected == 200:
@@ -171,7 +171,7 @@ async def test_expired_api_token_is_rejected_without_updating_last_used(
     async_session.add(token)
     await async_session.commit()
     response = await test_client.get(
-        "/api/v1/auth/users/me", headers={"Authorization": f"Token {raw_token}"}
+        "/api/v2/me", headers={"Authorization": f"Token {raw_token}"}
     )
     assert response.status_code == 401
     await async_session.refresh(token)

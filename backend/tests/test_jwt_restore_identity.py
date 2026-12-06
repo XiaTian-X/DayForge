@@ -55,7 +55,7 @@ async def reopened_client(path):
 
 async def login(client, username):
     response = await client.post(
-        "/api/v1/auth/login", json={"username": username, "password": PASSWORD}
+        "/api/v2/auth/login", json={"username": username, "password": PASSWORD}
     )
     assert response.status_code == 200, response.text
     return response.json()
@@ -63,13 +63,13 @@ async def login(client, username):
 
 async def rejected_pair(client, tokens):
     access = await client.get(
-        "/api/v1/auth/users/me",
+        "/api/v2/me",
         headers={"Authorization": "Bearer " + tokens["access_token"]},
     )
     assert access.status_code == 401
     assert access.headers["www-authenticate"] == "Bearer"
     refresh = await client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+        "/api/v2/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
     )
     assert refresh.status_code == 401
 
@@ -144,18 +144,18 @@ async def test_authorization_uses_current_identity_scope_and_revocation(
     await rejected_pair(client, tokens)
     # A legacy unscoped token remains inadmissible even if its digest survives.
     api = await client.get(
-        "/api/v1/auth/users/me",
+        "/api/v2/me",
         headers={"Authorization": "Token df_synthetic_scope_probe"},
     )
     assert api.status_code == 401
     fresh = await login(client, user.username)
     me = await client.get(
-        "/api/v1/auth/users/me",
+        "/api/v2/me",
         headers={"Authorization": "Bearer " + fresh["access_token"]},
     )
     assert me.status_code == 200 and me.json()["public_id"] == fresh["user_id"]
     refreshed = await client.post(
-        "/api/v1/auth/refresh", json={"refresh_token": fresh["refresh_token"]}
+        "/api/v2/auth/refresh", json={"refresh_token": fresh["refresh_token"]}
     )
     assert (
         refreshed.status_code == 200 and refreshed.json()["user_id"] == fresh["user_id"]
@@ -177,7 +177,7 @@ async def test_missing_server_identity_cannot_issue_or_accept_tokens(signed_sess
         ).scalar_one() == 0
     await rejected_pair(client, tokens)
     response = await client.post(
-        "/api/v1/auth/login", json={"username": "session-owner", "password": PASSWORD}
+        "/api/v2/auth/login", json={"username": "session-owner", "password": PASSWORD}
     )
     assert response.status_code == 503
     assert response.json() == {"detail": "SERVER_IDENTITY_UNAVAILABLE"}
@@ -291,7 +291,7 @@ async def test_restored_family_rejects_old_jwts_preserves_api_owners_and_real_by
                     },
                 )
             api = await client.get(
-                "/api/v1/auth/users/me",
+                "/api/v2/me",
                 headers={"Authorization": f"Token df_synthetic_restore_owner_{owner}"},
             )
             assert api.status_code == 401
@@ -300,12 +300,12 @@ async def test_restored_family_rejects_old_jwts_preserves_api_owners_and_real_by
             assert fresh_claims is not None
             assert fresh_claims["uid"] == public and fresh_claims["epoch"] == epoch
             me = await client.get(
-                "/api/v1/auth/users/me",
+                "/api/v2/me",
                 headers={"Authorization": "Bearer " + fresh["access_token"]},
             )
             assert me.status_code == 200 and me.json()["public_id"] == public
             refreshed = await client.post(
-                "/api/v1/auth/refresh", json={"refresh_token": fresh["refresh_token"]}
+                "/api/v2/auth/refresh", json={"refresh_token": fresh["refresh_token"]}
             )
             assert (
                 refreshed.status_code == 200 and refreshed.json()["user_id"] == public

@@ -10,7 +10,7 @@ from src.database import get_session
 from src.auth.models import User
 from src.auth.http_privacy import AccountRoute, check_account_input
 from src.auth.service import get_password_hash
-from src.admin.dependencies import get_admin_user
+from src.admin.dependencies import get_admin_user, managed_user
 from src.admin.household_permissions import require_replacement_owner
 from src.admin.schemas import (
     AdminDeviceEditingUpdate,
@@ -79,22 +79,15 @@ async def list_users(
     return users
 
 
-@router.post("/users/{user_id}/reset-password")
+@router.post("/users/{user_uuid}/reset-password")
 async def reset_user_password(
-    user_id: int,
+    user_uuid: UUID,
     reset_data: AdminPasswordReset,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ):
     """Reset a user's password. Requires admin role."""
-    result = await session.execute(select(User).where(User.id == user_id))
-    user = result.scalar()
-
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
-        )
+    user = await managed_user(session, user_uuid)
 
     user.password_hash = get_password_hash(reset_data.new_password)
     user.auth_version += 1
@@ -103,22 +96,15 @@ async def reset_user_password(
     return {"message": "Password reset successfully"}
 
 
-@router.put("/users/{user_id}/status", response_model=AdminUserResponse)
+@router.put("/users/{user_uuid}/status", response_model=AdminUserResponse)
 async def update_user_status(
-    user_id: int,
+    user_uuid: UUID,
     status_data: UserStatusUpdate,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ):
     """Enable or disable a user account. Requires admin role."""
-    result = await session.execute(select(User).where(User.id == user_id))
-    user = result.scalar()
-
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
-        )
+    user = await managed_user(session, user_uuid)
 
     if user.id == admin.id and not status_data.is_active:
         raise HTTPException(
@@ -223,14 +209,14 @@ async def list_households(
     ]
 
 
-@router.patch("/households/{household_id}", response_model=AdminHouseholdResponse)
+@router.patch("/households/{household_uuid}", response_model=AdminHouseholdResponse)
 async def update_household(
-    household_id: UUID,
+    household_uuid: UUID,
     request: AdminHouseholdUpdate,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AdminHouseholdResponse:
-    household = await _household_or_404(session, household_id)
+    household = await _household_or_404(session, household_uuid)
     changed = False
     if request.name is not None and request.name != household.name:
         household.name = request.name
@@ -247,22 +233,17 @@ async def update_household(
 
 
 @router.put(
-    "/households/{household_id}/members",
+    "/households/{household_uuid}/members",
     response_model=AdminHouseholdResponse,
 )
 async def upsert_household_member(
-    household_id: UUID,
+    household_uuid: UUID,
     request: AdminHouseholdMemberUpsert,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AdminHouseholdResponse:
-    household = await _household_or_404(session, household_id)
-    user_result = await session.execute(
-        select(User).where(User.public_id == str(request.user_id))
-    )
-    user = user_result.scalar_one_or_none()
-    if user is None:
-        raise HTTPException(status_code=404, detail="User not found")
+    household = await _household_or_404(session, household_uuid)
+    user = await managed_user(session, request.user_uuid)
     member_result = await session.execute(
         select(HouseholdMembership).where(
             HouseholdMembership.household_id == household.id,
@@ -296,22 +277,22 @@ async def upsert_household_member(
 
 
 @router.delete(
-    "/households/{household_id}/members/{user_id}",
+    "/households/{household_uuid}/members/{user_uuid}",
     response_model=AdminHouseholdResponse,
 )
 async def remove_household_member(
-    household_id: UUID,
-    user_id: UUID,
+    household_uuid: UUID,
+    user_uuid: UUID,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AdminHouseholdResponse:
-    household = await _household_or_404(session, household_id)
+    household = await _household_or_404(session, household_uuid)
     result = await session.execute(
         select(HouseholdMembership)
         .join(User, col(HouseholdMembership.user_id) == col(User.id))
         .where(
             HouseholdMembership.household_id == household.id,
-            User.public_id == str(user_id),
+            User.public_id == str(user_uuid),
             HouseholdMembership.status == "active",
         )
     )
@@ -328,14 +309,6 @@ async def remove_household_member(
     household.updated_at = now
     await session.flush()
     return await _household_response(session, household)
-
-
-async def _user_by_public_id(session: AsyncSession, user_id: UUID) -> User:
-    result = await session.execute(select(User).where(User.public_id == str(user_id)))
-    user = result.scalar_one_or_none()
-    if user is None:
-        raise HTTPException(status_code=404, detail="User not found")
-    return user
 
 
 async def _admin_device(
@@ -358,13 +331,13 @@ async def _admin_device(
     return device
 
 
-@router.get("/users/{user_id}/devices", response_model=list[DeviceResponse])
+@router.get("/users/{user_uuid}/devices", response_model=list[DeviceResponse])
 async def list_user_devices(
-    user_id: UUID,
+    user_uuid: UUID,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> list[DeviceResponse]:
-    user = await _user_by_public_id(session, user_id)
+    user = await managed_user(session, user_uuid)
     rows = await session.execute(
         select(ClientDevice)
         .where(ClientDevice.user_id == user.id)
@@ -376,17 +349,17 @@ async def list_user_devices(
 
 
 @router.post(
-    "/users/{user_id}/devices",
+    "/users/{user_uuid}/devices",
     response_model=DeviceResponse,
     status_code=status.HTTP_201_CREATED,
 )
 async def provision_user_device(
-    user_id: UUID,
+    user_uuid: UUID,
     request: AdminDeviceProvision,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> DeviceResponse:
-    user = await _user_by_public_id(session, user_id)
+    user = await managed_user(session, user_uuid)
     existing = await session.execute(
         select(ClientDevice).where(
             ClientDevice.user_id == user.id,
@@ -410,15 +383,15 @@ async def provision_user_device(
 
 
 @router.post(
-    "/users/{user_id}/devices/{device_id}/make-primary", response_model=DeviceResponse
+    "/users/{user_uuid}/devices/{device_id}/make-primary", response_model=DeviceResponse
 )
 async def admin_make_device_primary(
-    user_id: UUID,
+    user_uuid: UUID,
     device_id: UUID,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> DeviceResponse:
-    user = await _user_by_public_id(session, user_id)
+    user = await managed_user(session, user_uuid)
     device = await _admin_device(session, user, device_id)
     try:
         await make_primary(session, device)
@@ -428,16 +401,16 @@ async def admin_make_device_primary(
 
 
 @router.patch(
-    "/users/{user_id}/devices/{device_id}/editing", response_model=DeviceResponse
+    "/users/{user_uuid}/devices/{device_id}/editing", response_model=DeviceResponse
 )
 async def admin_update_device_editing(
-    user_id: UUID,
+    user_uuid: UUID,
     device_id: UUID,
     request: AdminDeviceEditingUpdate,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> DeviceResponse:
-    user = await _user_by_public_id(session, user_id)
+    user = await managed_user(session, user_uuid)
     device = await _admin_device(session, user, device_id)
     try:
         await set_structural_editing(session, device, request.structural_edit_enabled)
@@ -447,14 +420,14 @@ async def admin_update_device_editing(
 
 
 @router.delete(
-    "/users/{user_id}/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT
+    "/users/{user_uuid}/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT
 )
 async def admin_revoke_device(
-    user_id: UUID,
+    user_uuid: UUID,
     device_id: UUID,
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
-    user = await _user_by_public_id(session, user_id)
+    user = await managed_user(session, user_uuid)
     device = await _admin_device(session, user, device_id)
     await revoke(session, device)

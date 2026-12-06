@@ -1,11 +1,15 @@
 """Database session management over the configured storage adapter."""
 
+from pathlib import Path
+from sqlalchemy import event
 from sqlmodel import SQLModel
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.exc import OperationalError
 from typing import AsyncGenerator
 
 from src.config import get_database_adapter
+from src.storage.release_marker import APPLICATION_ID
+from src.storage.errors import StorageValidationError
 from src.storage.database_adapter import DatabaseBusyError, is_sqlite_busy
 
 
@@ -15,6 +19,38 @@ DATABASE_URL = DATABASE_ADAPTER.async_url
 
 # Async engine for SQLModel - can be overridden for testing
 _engine: AsyncEngine | None = None
+# Set only by the validated ASGI lifespan. A --lifespan off launch cannot
+# create/open a database just because an incoming endpoint requests a session.
+_release: tuple[Path, str, str] | None = None
+
+
+def set_runtime_release(target: tuple[Path, str, str] | None) -> None:
+    global _release
+    _release = target
+
+
+def _open_existing_database(_dialect, _record, args, params):
+    if _release is None:
+        raise StorageValidationError("formal storage has not passed startup")
+    args[:] = [_release[0].as_uri() + "?mode=rw"]
+    params["uri"] = True
+
+
+def _check_opened_identity(connection, _record):
+    if _release is None:
+        raise StorageValidationError("formal storage has not passed startup")
+    cursor = connection.cursor()
+    try:
+        cursor.execute("PRAGMA application_id")
+        if cursor.fetchone() != (APPLICATION_ID,):
+            raise StorageValidationError("database replaced after startup")
+        cursor.execute(
+            "SELECT id,instance_uuid,sync_epoch,protocol_version FROM server_instances LIMIT 2"
+        )
+        if cursor.fetchall() != [(1, _release[1], _release[2], 5)]:
+            raise StorageValidationError("database identity changed after startup")
+    finally:
+        cursor.close()
 
 
 def get_engine() -> AsyncEngine:
@@ -22,6 +58,10 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         _engine = DATABASE_ADAPTER.create_async_engine()
+        event.listen(_engine.sync_engine, "do_connect", _open_existing_database)
+        event.listen(
+            _engine.sync_engine, "connect", _check_opened_identity, insert=True
+        )
     return _engine
 
 

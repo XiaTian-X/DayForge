@@ -37,7 +37,7 @@ COPY alembic ./alembic
 COPY alembic.ini ./alembic.ini
 
 # The default app UID/GID is 1000. Compose can override the runtime IDs for NAS hosts.
-RUN mkdir -p /app/data && chown -R app:app /app /home/app
+RUN mkdir -p /app/data /app/backups && chown -R app:app /app /home/app
 
 # Set environment variables
 ENV PATH=/app/.venv/bin:$PATH \
@@ -51,5 +51,5 @@ USER app
 # Expose port
 EXPOSE 8000
 
-# Apply migrations before starting one SQLite writer process.
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn src.main:app --host 0.0.0.0 --port 8000 --workers 1"]
+# Serving opens only an explicitly initialized, verified instance.
+CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--lifespan", "on"]

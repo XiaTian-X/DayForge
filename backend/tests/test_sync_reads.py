@@ -9,18 +9,19 @@ from sqlmodel import col, select
 from src.auth.models import User
 from src.v2.models import ClientDevice, SyncChange, SyncCursor
 from src.v2.read_service import bootstrap, pull_changes
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.test_sync_persistence import snapshot_setup as snapshot_setup
 from tests.test_sync_v2 import goal_operation, push, register_account, register_device
 
 
 async def read(test_client, token, device, *, cursor=None, limit=500):
     path = "bootstrap" if cursor is None else "changes"
-    params = {"device_id": device}
+    params = {"challenge_contract": 1, "device_id": device}
     if cursor is not None:
         params.update(cursor=cursor, limit=limit)
     response = await test_client.get(
-        f"/api/v2/sync/{path}",
-        headers={"Authorization": f"Bearer {token}"},
+        f"/api/v2/sync/rounds/{path}",
+        headers=scoped_headers(token),
         params=params,
     )
     assert response.status_code == 200, response.text
@@ -121,7 +122,22 @@ async def test_bootstrap_filters_deleted_dependencies_but_pull_preserves_tombsto
         "base_revision": 1,
         "payload": {"child_policy": "cascade_children"} if deleted_index == 0 else {},
     }
-    result = await push(test_client, token, writer, [deletion])
+    result = await push(
+        test_client,
+        token,
+        writer,
+        [deletion],
+        captured_recurring=[batch["operations"][1]["entity_uuid"]]
+        if deleted_index == 1
+        else (),
+        affected_heads={
+            deletion["operation_id"]: [
+                batch["operations"][i]["entity_uuid"] for i in (1, 2)
+            ]
+        }
+        if deleted_index == 0
+        else None,
+    )
     assert result.json()["results"][0]["status"] == "applied"
     reader = await register_device(test_client, token, "read-filter-device")
     recovery = await read(test_client, token, reader)
@@ -222,9 +238,9 @@ async def test_empty_account_reads_ignore_foreign_history(
         assert body["changes"] == [] and body["next_cursor"] == 0
         assert body["server_time"].endswith("Z")
     denied = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device, "cursor": 1},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device, "cursor": 1},
     )
     assert (
         denied.status_code == 400

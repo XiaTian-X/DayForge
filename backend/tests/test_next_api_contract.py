@@ -262,13 +262,15 @@ def test_guarded_openapi_is_reproducible_has_no_dangling_refs_and_matches_mounte
     assert result.returncode == 0, result.stdout + result.stderr
     document = json.loads((root / "contracts/next/openapi.json").read_text())
     assert (
-        document["openapi"] == "3.1.0" and document["x-activation-state"] == "guarded"
+        document["openapi"] == "3.1.0"
+        and document["x-activation-state"] == "first-release"
     )
     # Mounted paths do not establish which protocol a deployed instance accepts.
     live = app.openapi()["paths"]
-    assert live["/api/v2/sync/push"]["post"]["requestBody"]["content"][
+    assert "/api/v2/sync/push" not in live
+    assert live["/api/v2/sync/rounds/push"]["post"]["requestBody"]["content"][
         "application/json"
-    ]["schema"] == {"$ref": "#/components/schemas/SyncPushRequest"}
+    ]["schema"] == {"$ref": "#/components/schemas/RoundSyncPushRequest"}
     for path, operations in live.items():
         if "/appearance/" in path:
             for operation in operations.values():
@@ -311,8 +313,9 @@ def test_guarded_openapi_is_reproducible_has_no_dangling_refs_and_matches_mounte
                         item["schema"]["minLength"] == item["schema"]["maxLength"] == 36
                     )
                     assert "a-f" in item["schema"]["pattern"]
-    registration = document["components"]["schemas"]["NextDeviceRegisterRequest"]
-    assert "protocol_version" in registration["required"]
+    registration = document["components"]["schemas"]["DeviceRegisterRequest"]
+    assert {"protocol_version", "challenge_contract"}.issubset(registration["required"])
+    assert registration["properties"]["challenge_contract"]["const"] == 1
     assert registration["properties"]["protocol_version"]["const"] == 5
 
     def visit(value):
@@ -328,9 +331,9 @@ def test_guarded_openapi_is_reproducible_has_no_dangling_refs_and_matches_mounte
 
     visit(document)
     assert {
-        "/api/v2/sync/push",
-        "/api/v2/sync/bootstrap",
-        "/api/v2/sync/changes",
+        "/api/v2/sync/rounds/push",
+        "/api/v2/sync/rounds/bootstrap",
+        "/api/v2/sync/rounds/changes",
         "/api/v2/appearance/catalog",
         "/api/v2/appearance/quota",
         "/api/v2/appearance/default-pack",

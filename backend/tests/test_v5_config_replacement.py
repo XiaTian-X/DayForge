@@ -13,7 +13,17 @@ from uuid import uuid4
 from httpx import AsyncClient
 from sqlalchemy import text
 
-from src.v2.next_sync_contract import NextSyncBootstrapResponse, NextSyncPullResponse
+from src.v2.challenge_round import initial_round_head
+from src.v2.challenge_sync_contract import RoundSyncPullResponse
+from tests.test_challenge_profile import (
+    COMMANDS,
+    PULL,
+    PUSH,
+    batch,
+    call_push,
+    snapshot,
+    timer_batch,
+)
 from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
 from tests.test_jwt_runtime_server import isolated_server
@@ -23,22 +33,36 @@ from tests.test_one_time_storage import ACTIVITY
 from tests.test_timer_sync import timer_command
 from tests.test_v5_production_sync import (
     production_v5 as production_v5,
-    push,
     registration,
 )
 
 
-async def snapshot(client, headers, device):
-    response = await client.get(
-        "/api/v2/sync/bootstrap", headers=headers, params=dict(device_id=device)
-    )
-    assert response.status_code == 200, response.text
-    NextSyncBootstrapResponse.model_validate(response.json())
-    return response.json()
+def replacement_batch(device, operations, recurring_ids):
+    # The frozen replacement plan only contains initial rounds. Its six phases
+    # delete every child independently before deleting the empty parent.
+    heads = {}
+    for item in operations:
+        if item["entity_type"] == "activity_event":
+            activity = item["payload"]["activity_uuid"]
+        elif item["entity_type"] == "plan_node":
+            activity = item["entity_uuid"]
+        else:
+            continue
+        if activity in recurring_ids:
+            heads[item["operation_id"]] = initial_round_head(activity).model_dump(
+                mode="json"
+            )
+    return batch(device, operations, heads)
 
 
-async def applied(client, headers, device, operations):
-    results = await push(client, headers, device, operations)
+async def push(client, headers, device, operations, recurring_ids):
+    body = replacement_batch(device, operations, recurring_ids)
+    response = await call_push(client, headers, body)
+    return response["results"]
+
+
+async def applied(client, headers, device, operations, recurring_ids):
+    results = await push(client, headers, device, operations, recurring_ids)
     assert [item["status"] for item in results] == ["applied"] * len(operations), (
         results
     )
@@ -59,6 +83,7 @@ async def seed_history(client, headers, device):
             "link",
         )
     }
+    recurring = {ids[key] for key in ("check", "up", "down", "time_up", "time_down")}
     ids["once"] = ACTIVITY
     payloads = {"goal": goal(), "metric": metric()}
     for name, mode, countdown in (
@@ -98,6 +123,7 @@ async def seed_history(client, headers, device):
             )
             for name in payloads
         ],
+        recurring,
     )
     facts = []
     for name in ("check", "up", "down"):
@@ -134,7 +160,7 @@ async def seed_history(client, headers, device):
             ),
         ]
     )
-    receipts = await applied(client, headers, device, facts)
+    receipts = await applied(client, headers, device, facts, recurring)
     start = datetime.now(UTC) - timedelta(minutes=5)
     for name in ("time_up", "time_down"):
         timer = str(uuid4())
@@ -166,10 +192,12 @@ async def seed_history(client, headers, device):
             is_countdown=countdown,
             max_duration_seconds=60 if countdown else 180,
         )
+        head = initial_round_head(ids[name]).model_dump(mode="json")
+        body = timer_batch(device, commands, head)
         response = await client.post(
-            "/api/v2/timers/commands",
+            COMMANDS,
             headers=headers,
-            json=dict(device_id=device, commands=commands),
+            json=body,
         )
         assert response.status_code == 200, response.text
         results = response.json()["results"]
@@ -177,15 +205,18 @@ async def seed_history(client, headers, device):
         assert results[-1]["session"]["state"] == "completed"
         assert results[-1]["session"]["active_elapsed_ms"] == 60000
         replay = await client.post(
-            "/api/v2/timers/commands",
+            COMMANDS,
             headers=headers,
-            json=dict(device_id=device, commands=commands),
+            json=body,
         )
         assert replay.status_code == 200
         assert replay.json()["results"] == [
             {**item, "status": "already_applied"} for item in results
         ]
     before = await snapshot(client, headers, device)
+    assert {
+        item["head"]["activity_uuid"] for item in before["checkpoints"]
+    } == recurring
     changes = {item["entity_uuid"]: item for item in before["changes"]}
     history = {
         key: value
@@ -205,6 +236,11 @@ async def replace_history(client, headers, device):
         client, headers, device
     )
     new = {name: str(uuid4()) for name in old}
+    recurring = {
+        mapping[name]
+        for mapping in (old, new)
+        for name in ("check", "up", "down", "time_up", "time_down")
+    }
     replacement = deepcopy(payloads)
     for name in old:
         if name not in {"goal", "metric", "link"}:
@@ -235,12 +271,12 @@ async def replace_history(client, headers, device):
         [creation("link")],
     ]
     for phase in phases:
-        first = await applied(client, headers, device, phase)
+        first = await applied(client, headers, device, phase, recurring)
         # A lost HTTP response must retry these same operations, not a second deletion/create.
-        assert await push(client, headers, device, phase) == [
+        assert await push(client, headers, device, phase, recurring) == [
             {**item, "status": "already_applied"} for item in first
         ]
-    assert await push(client, headers, device, facts) == [
+    assert await push(client, headers, device, facts, recurring) == [
         {**item, "status": "already_applied"} for item in receipts
     ]
     after = await snapshot(client, headers, device)
@@ -257,13 +293,13 @@ async def replace_history(client, headers, device):
     cursor, pulled = 0, []
     while True:
         response = await client.get(
-            "/api/v2/sync/changes",
+            PULL,
             headers=headers,
-            params=dict(device_id=device, cursor=cursor),
+            params=dict(device_id=device, cursor=cursor, challenge_contract="1"),
         )
         assert response.status_code == 200, response.text
         page = response.json()
-        NextSyncPullResponse.model_validate(page)
+        RoundSyncPullResponse.model_validate(page)
         pulled.extend(page["changes"])
         if not page["has_more"]:
             break
@@ -323,22 +359,28 @@ async def test_early_same_name_creation_and_fresh_fact_on_deleted_parent_are_not
     client, _, headers, device = production_v5
     old = str(uuid4())
     create = operation(node(title="retained-name"), identity=old, revision=None)
-    await applied(client, headers, device, [create])
+    await applied(client, headers, device, [create], {create["entity_uuid"]})
     fresh = operation(node(title="retained-name"), identity=str(uuid4()), revision=None)
-    rejected = (await push(client, headers, device, [fresh]))[0]
+    rejected = (await push(client, headers, device, [fresh], {fresh["entity_uuid"]}))[0]
     assert (
         rejected["status"] == "rejected" and rejected["error_code"] == "DUPLICATE_TITLE"
     )
     await applied(
-        client, headers, device, [operation(identity=old, revision=1, action="delete")]
+        client,
+        headers,
+        device,
+        [operation(identity=old, revision=1, action="delete")],
+        {old},
     )
     # Rejected operations are also immutable idempotent outcomes. A legitimate
     # journal avoids the rejection by waiting for the old deletion acceptance.
-    assert (await push(client, headers, device, [fresh]))[0] == rejected
+    assert (await push(client, headers, device, [fresh], {fresh["entity_uuid"]}))[
+        0
+    ] == rejected
     correct = operation(
         node(title="retained-name"), identity=str(uuid4()), revision=None
     )
-    await applied(client, headers, device, [correct])
+    await applied(client, headers, device, [correct], {correct["entity_uuid"]})
     fact = operation(
         dict(
             activity_uuid=old,
@@ -351,10 +393,10 @@ async def test_early_same_name_creation_and_fresh_fact_on_deleted_parent_are_not
         kind="activity_event",
         revision=None,
     )
-    rejected_fact = (await push(client, headers, device, [fact]))[0]
+    rejected_fact = (await push(client, headers, device, [fact], {old}))[0]
     assert rejected_fact["status"] == "rejected"
     assert rejected_fact["error_code"] == "ENTITY_DELETED"
-    assert (await push(client, headers, device, [fact]))[0] == rejected_fact
+    assert (await push(client, headers, device, [fact], {old}))[0] == rejected_fact
     current = await snapshot(client, headers, device)
     assert {item["entity_uuid"] for item in current["changes"]} == {
         correct["entity_uuid"]
@@ -371,9 +413,10 @@ async def test_new_creation_final_commit_failure_keeps_previous_deletion_and_exa
         headers,
         device,
         [operation(node(title="same-name"), identity=old, revision=None)],
+        {old},
     )
     deletion = operation(identity=old, revision=1, action="delete")
-    deleted = await applied(client, headers, device, [deletion])
+    deleted = await applied(client, headers, device, [deletion], {old})
     create = operation(node(title="same-name"), identity=new, revision=None)
     async with engine.begin() as connection:
         await connection.execute(
@@ -388,9 +431,9 @@ async def test_new_creation_final_commit_failure_keeps_previous_deletion_and_exa
         )
     before = await database_state(engine)
     failed = await client.post(
-        "/api/v2/sync/push",
+        PUSH,
         headers=headers,
-        json=dict(device_id=device, operations=[create]),
+        json=replacement_batch(device, [create], {new}),
     )
     assert (
         failed.status_code == 500
@@ -400,11 +443,11 @@ async def test_new_creation_final_commit_failure_keeps_previous_deletion_and_exa
     assert await database_state(engine) == before
     async with engine.begin() as connection:
         await connection.execute(text("DROP TRIGGER replacement_commit_fault"))
-    assert await push(client, headers, device, [deletion]) == [
+    assert await push(client, headers, device, [deletion], {old}) == [
         {**deleted[0], "status": "already_applied"}
     ]
-    first = await applied(client, headers, device, [create])
-    assert await push(client, headers, device, [create]) == [
+    first = await applied(client, headers, device, [create], {create["entity_uuid"]})
+    assert await push(client, headers, device, [create], {new}) == [
         {**first[0], "status": "already_applied"}
     ]
     assert {
@@ -416,10 +459,7 @@ async def test_new_creation_final_commit_failure_keeps_previous_deletion_and_exa
 async def test_real_tcp_server_nonempty_history_replacement(tmp_path):
     with isolated_server(tmp_path) as (server, _, password):
         account = server.login("jwt_acceptance_admin", password)
-        # Only this fresh isolated acceptance DB activates the v5 production dispatch.
         database = tmp_path / "jwt-acceptance.sqlite"
-        with sqlite3.connect(database) as connection:
-            connection.execute("UPDATE server_instances SET protocol_version=5")
         async with AsyncClient(base_url=server.base_url) as client:
             identity = await client.get("/api/v2/system/identity")
             assert (

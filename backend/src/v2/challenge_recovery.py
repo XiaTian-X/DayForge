@@ -1,7 +1,6 @@
 """Read-only durable lineage validation, including tombstones and old facts.
 
-Unbound legacy facts are not assigned to the current head. They can only be
-interpreted as the explicit initial baseline by coordinated future consumers.
+Formal read and restore paths additionally require original fact births and receipts.
 """
 
 from collections.abc import Mapping, Sequence
@@ -294,9 +293,11 @@ async def require_roundless_view(session: AsyncSession, owner_user_id: int) -> N
         )
 
 
-async def require_challenge_history(session: AsyncSession, owner_user_id: int) -> None:
+async def require_challenge_history(
+    session: AsyncSession, owner_user_id: int
+) -> dict[int, tuple[ChallengeRoundHead, tuple[ChallengeRoundRecord, ...]]]:
     try:
-        await session.run_sync(
+        return await session.run_sync(
             lambda current: read_connection_challenges(
                 current.connection(), owner_user_id=owner_user_id
             )

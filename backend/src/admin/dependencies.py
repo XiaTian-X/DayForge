@@ -1,5 +1,9 @@
 """Admin dependencies for protected admin routes."""
 
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 from fastapi import Depends, HTTPException, status
 
 from src.auth.dependencies import get_current_user
@@ -26,3 +30,15 @@ async def get_admin_user(
             detail="Admin access required",
         )
     return current_user
+
+
+async def find_user_by_uuid(session: AsyncSession, user_uuid: UUID) -> User | None:
+    result = await session.execute(select(User).where(User.public_id == str(user_uuid)))
+    return result.scalar_one_or_none()
+
+
+async def managed_user(session: AsyncSession, user_uuid: UUID) -> User:
+    user = await find_user_by_uuid(session, user_uuid)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user

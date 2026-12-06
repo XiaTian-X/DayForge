@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 from types import SimpleNamespace
 
 import pytest
@@ -14,23 +14,39 @@ from sqlmodel import col
 
 from src import database, main
 from src.auth.models import User
+from src.storage.first_release import initialize_instance
+from src.v2.asset_lifecycle import AppearanceLifecycle
 from src.storage.database_adapter import build_database_adapter
 
 
 @pytest.fixture
 def isolated_runtime(monkeypatch, tmp_path):
     """Do not create, close or replace a previous test's runtime engine."""
+    directory = tmp_path.resolve()
+    target, assets = directory / "lifecycle.db", directory / "assets"
+    identity = initialize_instance(target, assets)
+    adapter = build_database_adapter("sqlite", None, str(target))
     monkeypatch.setattr(database, "_engine", None)
     monkeypatch.setattr(
-        database,
-        "DATABASE_ADAPTER",
-        build_database_adapter("sqlite", None, str(tmp_path / "lifecycle.db")),
+        database, "_release", (target, identity.server_instance_id, identity.sync_epoch)
     )
-    monkeypatch.setattr(main, "_create_admin_if_missing", AsyncMock())
-    # This fixture isolates database lifecycle, not deployment configuration.
-    # Do not inherit an actual asset root or reload a default JWT configuration
-    # after the separately isolated Settings tests have cleared their cache.
-    monkeypatch.setattr(main, "get_settings", lambda: SimpleNamespace(ASSET_ROOT=None))
+    monkeypatch.setattr(database, "DATABASE_ADAPTER", adapter)
+    monkeypatch.setattr(main, "DATABASE_ADAPTER", adapter)
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: SimpleNamespace(
+            ASSET_ROOT=assets,
+            DAYFORGE_EXPECTED_INSTANCE_ID=identity.server_instance_id,
+            DAYFORGE_EXPECTED_SYNC_EPOCH=identity.sync_epoch,
+        ),
+    )
+    # Pool ownership tests isolate appearance's separately tested background worker.
+    monkeypatch.setattr(
+        main,
+        "AppearanceLifecycle",
+        lambda session, root: AppearanceLifecycle(session, None),
+    )
 
 
 async def test_unused_lifespan_does_not_create_engine(isolated_runtime, monkeypatch):
@@ -59,7 +75,9 @@ async def test_lifespan_closes_real_pooled_connection(
     )
     failure = asyncio.CancelledError if phase.endswith("cancel") else RuntimeError
 
-    async def startup():
+    verify = main._verify_runtime_storage
+
+    async def startup(ownership):
         async with engine.begin() as connection:
             await connection.execute(
                 text("CREATE TABLE lifecycle_probe (value INTEGER)")
@@ -67,8 +85,9 @@ async def test_lifespan_closes_real_pooled_connection(
             await connection.execute(text("INSERT INTO lifecycle_probe VALUES (7)"))
         if phase.startswith("startup"):
             raise failure("startup interrupted")
+        return await verify(ownership)
 
-    monkeypatch.setattr(main, "_create_admin_if_missing", startup)
+    monkeypatch.setattr(main, "_verify_runtime_storage", startup)
 
     async def exercise():
         async with main.lifespan(main.app):
@@ -109,12 +128,15 @@ async def test_lifespans_recreate_engine_without_losing_file_data(isolated_runti
                 async with engine.begin() as connection:
                     if index == 0:
                         await connection.execute(
-                            text("CREATE TABLE durable (value INTEGER)")
+                            text(
+                                "UPDATE server_instances SET created_at='2030-01-01 00:00:00' WHERE id=1"
+                            )
                         )
-                        await connection.execute(text("INSERT INTO durable VALUES (9)"))
                     assert (
-                        await connection.execute(text("SELECT value FROM durable"))
-                    ).scalar_one() == 9
+                        await connection.execute(
+                            text("SELECT created_at FROM server_instances WHERE id=1")
+                        )
+                    ).scalar_one() == "2030-01-01 00:00:00"
             assert database._engine is None
         assert engines[0] is not engines[1]
         assert disposed == [True, True]

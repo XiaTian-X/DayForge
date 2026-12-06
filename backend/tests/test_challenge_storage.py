@@ -1,6 +1,6 @@
 """Real migrated storage; this is not restart API/protocol activation evidence."""
 
-from copy import deepcopy
+import json
 from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
@@ -21,6 +21,7 @@ from src.v2.challenge_models import (
     ActivityChallengeRound,
     ActivityChallengeEventBinding,
 )
+from tests.round_http_fixtures import initial_timers
 from src.v2.challenge_round import ChallengeRestartIntent, initial_round_head
 from src.v2.challenge_recovery import read_connection_challenges
 from src.v2.challenge_storage import bind_created_event, restart_stored_challenge
@@ -460,30 +461,72 @@ async def test_recovery_same_public_id_is_owner_scoped_and_foreign_binding_is_sq
     assert await business_state(runtime_engine) == before
 
 
+async def stored_round_journey(production_v5, *, restarts):
+    from tests.test_challenge_profile import (
+        seed,
+        call_push,
+        batch,
+        restart as restart_op,
+        fact,
+    )
+
+    client, _, headers, device = production_v5
+    activity, _, head = await seed(production_v5)
+    for revision in range(1, restarts + 1):
+        event = fact(activity)
+        result = await call_push(
+            client, headers, batch(device, [event], {event["operation_id"]: head})
+        )
+        assert result["results"][0]["status"] == "applied"
+        restarted = await call_push(
+            client, headers, batch(device, [restart_op(activity, head, revision)])
+        )
+        head = restarted["results"][0]["entity"]["head"]
+        assert head["generation"] == revision
+
+
 @pytest.mark.parametrize("kind", ["logical", "physical"])
 async def test_rounds_original_facts_and_heads_survive_actual_backup_and_restore(
-    runtime_engine, tmp_path, kind
+    production_v5, tmp_path, kind
 ):
-    factory, contexts = await seeded(runtime_engine)
-    await append_fact(factory)
-    first = await restart(factory, contexts[1], await intent_for(factory), str(uuid4()))
-    await append_fact(factory, round_uuid=first.head.round_uuid)
-    await restart(factory, contexts[1], await intent_for(factory), str(uuid4()))
     from pathlib import Path
+    from src.storage.release_marker import create_restore_asset_root
+    from src.v2.replica_context import INSTANCE_HEADER
 
-    source = Path(runtime_engine.url.database)
+    _, engine, headers, _ = production_v5
+    instance = headers[INSTANCE_HEADER]
+    assets = tmp_path / "runtime-material"
+    target_root = tmp_path / "restored-material"
+    create_restore_asset_root(target_root, instance)
+    await stored_round_journey(production_v5, restarts=2)
+    source = Path(engine.url.database)
     before = database_dump(source)
-    assert inspect_database(source).valid
+    assert inspect_database(source, asset_root=assets).valid
     target = tmp_path / "restored.db"
     if kind == "physical":
-        backup, _ = create_backup(source, tmp_path / "backups", kind="manual")
-        restore_backup(backup, target, expected_alembic_head="000000000010")
+        backup, _ = create_backup(
+            source, tmp_path / "backups", kind="manual", asset_root=assets
+        )
+        restore_backup(
+            backup,
+            target,
+            expected_alembic_head="000000000010",
+            expected_instance_id=instance,
+            asset_root=target_root,
+        )
     else:
-        archive = export_archive(f"sqlite:///{source}", tmp_path / "rounds.zip")
+        archive = export_archive(
+            f"sqlite:///{source}", tmp_path / "rounds.zip", asset_root=assets
+        )
         bundle = read_bundle(archive)
-        assert bundle["manifest"]["format_version"] == 4
-        import_archive(migrate(target), archive)
-    assert inspect_database(target).valid
+        assert bundle["manifest"]["format_version"] == 5
+        import_archive(
+            migrate(target),
+            archive,
+            expected_instance_id=instance,
+            asset_root=target_root,
+        )
+    assert inspect_database(target, asset_root=target_root).valid
     import sqlite3
     from contextlib import closing
 
@@ -522,17 +565,23 @@ async def test_rounds_original_facts_and_heads_survive_actual_backup_and_restore
     ],
 )
 async def test_rechecksummed_round_corruption_is_rejected_and_import_is_atomic(
-    runtime_engine, tmp_path, corruption
+    production_v5, tmp_path, corruption
 ):
-    import json
+    from src.storage.release_marker import create_restore_asset_root
+    from src.v2.replica_context import INSTANCE_HEADER
 
-    factory, contexts = await seeded(runtime_engine)
-    await append_fact(factory)
-    first = await restart(factory, contexts[1], await intent_for(factory), str(uuid4()))
-    await append_fact(factory, round_uuid=first.head.round_uuid)
-    source = runtime_engine.url.database
-    archive = export_archive(f"sqlite:///{source}", tmp_path / "original.zip")
-    bundle = deepcopy(read_bundle(archive))
+    _, engine, headers, _ = production_v5
+    await stored_round_journey(production_v5, restarts=1)
+    assets = tmp_path / "runtime-material"
+    instance = headers[INSTANCE_HEADER]
+    target_root = tmp_path / "restore-material"
+    create_restore_asset_root(target_root, instance)
+    archive = export_archive(
+        "sqlite:///" + str(engine.url.database),
+        tmp_path / "valid.zip",
+        asset_root=assets,
+    )
+    bundle = read_bundle(archive)
     table = "activity_challenge_rounds"
     records = [json.loads(line) for line in bundle["collections"][table].splitlines()]
     if corruption == "intent":
@@ -572,7 +621,9 @@ async def test_rechecksummed_round_corruption_is_rejected_and_import_is_atomic(
     url = migrate(target)
     before = database_dump(target)
     with pytest.raises(StorageValidationError):
-        import_archive(url, damaged)
+        import_archive(
+            url, damaged, asset_root=target_root, expected_instance_id=instance
+        )
     assert database_dump(target) == before
 
 
@@ -629,9 +680,9 @@ async def test_actual_timer_http_freezes_birth_rejects_running_or_paused_restart
         )
     for index, command in enumerate(commands):
         response = await client.post(
-            "/api/v2/timers/commands",
+            "/api/v2/timers/rounds/commands",
             headers=headers,
-            json=dict(device_id=device, commands=[command]),
+            json=initial_timers(dict(device_id=device, commands=[command]), ACTIVITY),
         )
         assert (
             response.status_code == 200
@@ -669,15 +720,25 @@ async def test_actual_timer_http_freezes_birth_rejects_running_or_paused_restart
         )
         assert allocations == [20_000, 40_000 if countdown else 45_000]
     stop_result = response.json()["results"][0]
+    from tests.test_challenge_profile import batch, call_push
+
     intent = await intent_for(factory)
-    async with factory.begin() as session:
-        after = await restart_stored_challenge(session, 1, device, str(uuid4()), intent)
-    assert after.head.generation == 1
+    restart_op = dict(
+        entity_type="challenge_round",
+        entity_uuid=intent.round_uuid,
+        operation_id=str(uuid4()),
+        action="upsert",
+        base_revision=None,
+        payload=intent.model_dump(mode="json"),
+    )
+    after = await call_push(client, headers, batch(device, [restart_op]))
+    assert after["results"][0]["status"] == "applied"
+    assert after["results"][0]["entity"]["head"]["generation"] == 1
     before = await business_state(engine)
     replay = await client.post(
-        "/api/v2/timers/commands",
+        "/api/v2/timers/rounds/commands",
         headers=headers,
-        json=dict(device_id=device, commands=[commands[-1]]),
+        json=initial_timers(dict(device_id=device, commands=[commands[-1]]), ACTIVITY),
     )
     assert replay.status_code == 200 and replay.json()["results"][0] == {
         **stop_result,

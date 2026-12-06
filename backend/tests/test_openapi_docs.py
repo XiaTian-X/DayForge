@@ -49,16 +49,20 @@ async def test_openapi_has_auth_paths():
         assert response.status_code == 200
         data = response.json()
         paths = data.get("paths", {})
-        assert "/api/v1/auth/login" in paths, "Missing /api/v1/auth/login path"
-        assert "/api/v1/admin/users" in paths, "Missing admin user management path"
-        assert "/api/v1/auth/register" not in paths
-        assert "/api/v1/auth/password-reset/request" not in paths
+        assert "/api/v2/auth/login" in paths, "Missing /api/v2/auth/login path"
+        assert "/api/v2/admin/users" in paths, "Missing admin user management path"
+        assert not any(path.startswith("/api/v1/") for path in paths)
+        assert "/api/v2/auth/register" not in paths
+        assert "/api/v2/auth/password-reset/request" not in paths
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "path",
     [
+        "/api/v2/auth/register",
+        "/api/v2/auth/password-reset/request",
+        "/api/v2/auth/password-reset/confirm",
         "/api/v1/auth/register",
         "/api/v1/auth/password-reset/request",
         "/api/v1/auth/password-reset/confirm",

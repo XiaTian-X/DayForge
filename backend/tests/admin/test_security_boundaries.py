@@ -20,14 +20,14 @@ from tests.test_http_commit_boundary import runtime_http as runtime_http
 async def test_only_owner_cannot_be_demoted_or_removed(runtime_http):
     client, engine, admin, _, _ = runtime_http
     response = await client.post(
-        "/api/v1/admin/households", headers=admin, json={"name": "Example"}
+        "/api/v2/admin/households", headers=admin, json={"name": "Example"}
     )
     assert response.status_code == 201
     home = response.json()
-    members = f"/api/v1/admin/households/{home['household_id']}/members"
+    members = f"/api/v2/admin/households/{home['household_id']}/members"
     owner = home["members"][0]["user_id"]
     other = await client.post(
-        "/api/v1/admin/users",
+        "/api/v2/admin/users",
         headers=admin,
         json={"username": "second", "password": TEST_ACCOUNT_PASSWORD},
     )
@@ -36,10 +36,20 @@ async def test_only_owner_cannot_be_demoted_or_removed(runtime_http):
 
     async def role(user_id, role):
         return await client.put(
-            members, headers=admin, json={"user_id": user_id, "role": role}
+            members, headers=admin, json={"user_uuid": user_id, "role": role}
         )
 
     before = await database_state(engine)
+    for invalid_member in (
+        {"user_id": second},
+        {"user_uuid": 1},
+        {"user_uuid": second, "user_id": second},
+    ):
+        refused = await client.put(
+            members, headers=admin, json={**invalid_member, "role": "owner"}
+        )
+        assert refused.status_code == 422
+    assert await database_state(engine) == before
     for downgrade in ("member", "admin"):
         denied = await role(owner, downgrade)
         assert denied.status_code == 409
@@ -55,7 +65,7 @@ async def test_only_owner_cannot_be_demoted_or_removed(runtime_http):
     for result in outcomes:
         if result.status_code == 503:
             assert result.json()["detail"]["code"] == "DATABASE_BUSY"
-    stored = (await client.get("/api/v1/admin/households", headers=admin)).json()[0]
+    stored = (await client.get("/api/v2/admin/households", headers=admin)).json()[0]
     assert (
         sum(m["role"] == "owner" and m["status"] == "active" for m in stored["members"])
         == 1
@@ -77,13 +87,13 @@ async def test_sensitive_account_validation_is_redacted_and_not_cacheable(
             ("admin/users", {"username": "a", "password": "private"}),
             ("admin/users/1/reset-password", {"new_password": "private"}),
         ]:
-            response = await client.post("api/v1/" + path, headers=admin, json=payload)
+            response = await client.post("api/v2/" + path, headers=admin, json=payload)
             assert response.status_code == 422
             assert "private" not in response.text
             assert response.json()["detail"][0]["type"] == "invalid_request"
             assert response.headers["cache-control"] == "private, no-store"
         login = await client.post(
-            "api/v1/auth/login",
+            "api/v2/auth/login",
             json={"username": "commit-owner", "password": TEST_ACCOUNT_PASSWORD},
         )
         assert login.status_code == 200
@@ -144,11 +154,11 @@ async def test_login_privacy_survives_remount_and_framework_rejection(
 async def test_disable_and_reset_never_revive_access_or_refresh(runtime_http):
     client, _, admin, _, _ = runtime_http
     credentials = dict(username="member", password=TEST_ACCOUNT_PASSWORD)
-    account = await client.post("/api/v1/admin/users", headers=admin, json=credentials)
+    account = await client.post("/api/v2/admin/users", headers=admin, json=credentials)
     assert account.status_code == 201
-    path = f"/api/v1/admin/users/{account.json()['id']}"
+    path = f"/api/v2/admin/users/{account.json()['public_id']}"
     for step in ("disable", "reset"):
-        login = await client.post("/api/v1/auth/login", json=credentials)
+        login = await client.post("/api/v2/auth/login", json=credentials)
         assert login.status_code == 200
         pair = login.json()
         if step == "disable":
@@ -165,11 +175,11 @@ async def test_disable_and_reset_never_revive_access_or_refresh(runtime_http):
             )
             assert result.status_code == 200
         access = await client.get(
-            "/api/v1/auth/users/me",
+            "/api/v2/me",
             headers={"Authorization": "Bearer " + pair["access_token"]},
         )
         refresh = await client.post(
-            "/api/v1/auth/refresh", json={"refresh_token": pair["refresh_token"]}
+            "/api/v2/auth/refresh", json={"refresh_token": pair["refresh_token"]}
         )
         assert access.status_code == refresh.status_code == 401
 
@@ -184,14 +194,14 @@ async def test_ambiguous_management_fields_do_not_change_accounts(runtime_http):
         b'{"owner_id":7}',
     ):
         response = await client.post(
-            "/api/v1/admin/users",
+            "/api/v2/admin/users",
             headers=admin | {"content-type": "application/json"},
             content=b'{"username":"candidate","password":"private-fixture",' + raw[1:],
         )
         assert response.status_code == 422
         assert "private-fixture" not in response.text
     login = await client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         headers={"content-type": "application/json"},
         content=b'{"username":"commit-owner","password":"private","password":"other"}',
     )

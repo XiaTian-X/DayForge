@@ -44,7 +44,7 @@ async def regular_user(async_session: AsyncSession) -> User:
 async def admin_token(test_client: AsyncClient, admin_user: User) -> str:
     """Get auth token for admin user."""
     response = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": "admin", "password": "AdminPass123!"},
     )
     assert response.status_code == 200
@@ -55,7 +55,7 @@ async def admin_token(test_client: AsyncClient, admin_user: User) -> str:
 async def user_token(test_client: AsyncClient, regular_user: User) -> str:
     """Get auth token for regular user."""
     response = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": "regular", "password": "UserPass123!"},
     )
     assert response.status_code == 200
@@ -67,7 +67,7 @@ class TestListUsers:
 
     async def test_list_users_requires_auth(self, test_client: AsyncClient):
         """Test that list users requires authentication."""
-        response = await test_client.get("/api/v1/admin/users")
+        response = await test_client.get("/api/v2/admin/users")
         assert response.status_code == 401
 
     async def test_list_users_requires_admin(
@@ -75,7 +75,7 @@ class TestListUsers:
     ):
         """Test that list users requires admin role."""
         response = await test_client.get(
-            "/api/v1/admin/users",
+            "/api/v2/admin/users",
             headers={"Authorization": f"Bearer {user_token}"},
         )
         assert response.status_code == 403
@@ -89,7 +89,7 @@ class TestListUsers:
     ):
         """Test that admin can list all users."""
         response = await test_client.get(
-            "/api/v1/admin/users",
+            "/api/v2/admin/users",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
@@ -105,7 +105,7 @@ class TestCreateUser:
         self, test_client: AsyncClient, admin_token: str
     ):
         response = await test_client.post(
-            "/api/v1/admin/users",
+            "/api/v2/admin/users",
             json={"username": "family_member", "password": "MemberPass123!"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -117,7 +117,7 @@ class TestCreateUser:
         assert body["status"] == "active"
 
         login = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "family_member", "password": "MemberPass123!"},
         )
         assert login.status_code == 200
@@ -127,7 +127,7 @@ class TestCreateUser:
         self, test_client: AsyncClient, user_token: str
     ):
         response = await test_client.post(
-            "/api/v1/admin/users",
+            "/api/v2/admin/users",
             json={"username": "forbidden", "password": "MemberPass123!"},
             headers={"Authorization": f"Bearer {user_token}"},
         )
@@ -137,7 +137,7 @@ class TestCreateUser:
         self, test_client: AsyncClient, admin_token: str, regular_user: User
     ):
         response = await test_client.post(
-            "/api/v1/admin/users",
+            "/api/v2/admin/users",
             json={"username": regular_user.username, "password": "MemberPass123!"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -145,14 +145,14 @@ class TestCreateUser:
 
 
 class TestResetUserPassword:
-    """Test POST /admin/users/{user_id}/reset-password endpoint."""
+    """Test POST /admin/users/{user_uuid}/reset-password endpoint."""
 
     async def test_reset_password_requires_auth(
         self, test_client: AsyncClient, regular_user: User
     ):
         """Test that reset password requires authentication."""
         response = await test_client.post(
-            f"/api/v1/admin/users/{regular_user.id}/reset-password",
+            f"/api/v2/admin/users/{regular_user.public_id}/reset-password",
             json={"new_password": "NewPass123!"},
         )
         assert response.status_code == 401
@@ -162,7 +162,7 @@ class TestResetUserPassword:
     ):
         """Test that reset password requires admin role."""
         response = await test_client.post(
-            f"/api/v1/admin/users/{regular_user.id}/reset-password",
+            f"/api/v2/admin/users/{regular_user.public_id}/reset-password",
             json={"new_password": "NewPass123!"},
             headers={"Authorization": f"Bearer {user_token}"},
         )
@@ -173,7 +173,7 @@ class TestResetUserPassword:
     ):
         """Test reset password for non-existent user returns 404."""
         response = await test_client.post(
-            "/api/v1/admin/users/99999/reset-password",
+            "/api/v2/admin/users/11111111-1111-4111-8111-111111111111/reset-password",
             json={"new_password": "NewPass123!"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -187,13 +187,13 @@ class TestResetUserPassword:
     ):
         """Test admin can reset user password."""
         old_login = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "regular", "password": "UserPass123!"},
         )
         old_access_token = old_login.json()["access_token"]
 
         response = await test_client.post(
-            f"/api/v1/admin/users/{regular_user.id}/reset-password",
+            f"/api/v2/admin/users/{regular_user.public_id}/reset-password",
             json={"new_password": "NewPass123!"},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -202,27 +202,27 @@ class TestResetUserPassword:
 
         # Verify new password works
         login_response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "regular", "password": "NewPass123!"},
         )
         assert login_response.status_code == 200
 
         revoked = await test_client.get(
-            "/api/v1/auth/users/me",
+            "/api/v2/me",
             headers={"Authorization": f"Bearer {old_access_token}"},
         )
         assert revoked.status_code == 401
 
 
 class TestUpdateUserStatus:
-    """Test PUT /admin/users/{user_id}/status endpoint."""
+    """Test PUT /admin/users/{user_uuid}/status endpoint."""
 
     async def test_update_status_requires_auth(
         self, test_client: AsyncClient, regular_user: User
     ):
         """Test that update status requires authentication."""
         response = await test_client.put(
-            f"/api/v1/admin/users/{regular_user.id}/status",
+            f"/api/v2/admin/users/{regular_user.public_id}/status",
             json={"is_active": False},
         )
         assert response.status_code == 401
@@ -232,7 +232,7 @@ class TestUpdateUserStatus:
     ):
         """Test that update status requires admin role."""
         response = await test_client.put(
-            f"/api/v1/admin/users/{regular_user.id}/status",
+            f"/api/v2/admin/users/{regular_user.public_id}/status",
             json={"is_active": False},
             headers={"Authorization": f"Bearer {user_token}"},
         )
@@ -243,7 +243,7 @@ class TestUpdateUserStatus:
     ):
         """Test update status for non-existent user returns 404."""
         response = await test_client.put(
-            "/api/v1/admin/users/99999/status",
+            "/api/v2/admin/users/11111111-1111-4111-8111-111111111111/status",
             json={"is_active": False},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -257,14 +257,15 @@ class TestUpdateUserStatus:
     ):
         """Test admin can disable a user."""
         response = await test_client.put(
-            f"/api/v1/admin/users/{regular_user.id}/status",
+            f"/api/v2/admin/users/{regular_user.public_id}/status",
             json={"is_active": False},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
         data = response.json()
         assert data["is_active"] is False
-        assert data["id"] == regular_user.id
+        assert "id" not in data
+        assert data["public_id"] == regular_user.public_id
 
     async def test_enable_user(
         self,
@@ -279,7 +280,7 @@ class TestUpdateUserStatus:
         await async_session.commit()
 
         response = await test_client.put(
-            f"/api/v1/admin/users/{regular_user.id}/status",
+            f"/api/v2/admin/users/{regular_user.public_id}/status",
             json={"is_active": True},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -296,14 +297,14 @@ class TestUpdateUserStatus:
         """Test that disabled user cannot login."""
         # Disable the user
         await test_client.put(
-            f"/api/v1/admin/users/{regular_user.id}/status",
+            f"/api/v2/admin/users/{regular_user.public_id}/status",
             json={"is_active": False},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
 
         # Try to login
         login_response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "regular", "password": "UserPass123!"},
         )
         assert login_response.status_code == 403
@@ -312,8 +313,40 @@ class TestUpdateUserStatus:
         self, test_client: AsyncClient, admin_token: str, admin_user: User
     ):
         response = await test_client.put(
-            f"/api/v1/admin/users/{admin_user.id}/status",
+            f"/api/v2/admin/users/{admin_user.public_id}/status",
             json={"is_active": False},
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 400
+
+
+@pytest.mark.parametrize("action", ["status", "reset-password"])
+async def test_internal_account_number_is_never_an_administration_address(
+    test_client, admin_token, regular_user, async_session, action
+):
+    header = {"Authorization": f"Bearer {admin_token}"}
+    action_call = test_client.put if action == "status" else test_client.post
+    body = (
+        {"is_active": False}
+        if action == "status"
+        else {"new_password": "AnotherValidTestPassword"}
+    )
+    before = (
+        regular_user.password_hash,
+        regular_user.auth_version,
+        regular_user.is_active,
+    )
+    response = await action_call(
+        f"/api/v2/admin/users/{regular_user.id}/{action}", headers=header, json=body
+    )
+    assert response.status_code == 422
+    await async_session.refresh(regular_user)
+    assert (
+        regular_user.password_hash,
+        regular_user.auth_version,
+        regular_user.is_active,
+    ) == before
+    target = await test_client.get("/api/v2/admin/users", headers=header)
+    assert target.status_code == 200
+    assert all("id" not in row for row in target.json())
+    assert any(row["public_id"] == regular_user.public_id for row in target.json())

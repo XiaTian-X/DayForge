@@ -40,8 +40,10 @@ class Settings(BaseSettings):
     DATABASE_TYPE: str = "sqlite"
     DATABASE_URL: Optional[str] = None
     SQLITE_DB_PATH: str = "./dev.db"
-    # Optional private, pre-created root. Absence disables bytes, not ordinary sync.
+    # Formal startup requires an initialized private root and an off-volume identity.
     ASSET_ROOT: Path | None = None
+    DAYFORGE_EXPECTED_INSTANCE_ID: str | None = None
+    DAYFORGE_EXPECTED_SYNC_EPOCH: str | None = None
 
     # JWT settings
     JWT_SECRET_KEY: str = DEFAULT_JWT_SECRET

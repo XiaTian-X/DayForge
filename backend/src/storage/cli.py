@@ -24,6 +24,27 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m src.storage.cli")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    for name, help_text in [
+        (
+            "sqlite-first-install",
+            "explicitly create a new protocol 5 database and material root",
+        ),
+        ("sqlite-verify-startup", "verify existing first-release identity and schema"),
+    ]:
+        setup = commands.add_parser(name, help=help_text)
+        setup.add_argument("--database", type=Path, required=True)
+        setup.add_argument("--asset-root", type=Path, required=True)
+        if name == "sqlite-verify-startup":
+            setup.add_argument("--expected-instance", required=True)
+            setup.add_argument("--expected-epoch", required=True)
+
+    root = commands.add_parser(
+        "sqlite-prepare-restore-root",
+        help="prepare an absent material directory for a verified restore",
+    )
+    root.add_argument("--asset-root", type=Path, required=True)
+    root.add_argument("--expected-instance", required=True)
+
     backup = commands.add_parser(
         "sqlite-backup", help="create a verified SQLite backup"
     )
@@ -39,6 +60,9 @@ def _parser() -> argparse.ArgumentParser:
     restore.add_argument("--backup-file", type=Path, required=True)
     restore.add_argument("--cancel-active-timers", action="store_true")
     restore.add_argument("--asset-root", type=Path)
+
+    restore.add_argument("--expected-instance")
+    restore.add_argument("--safety-backup-dir", type=Path)
 
     verify = commands.add_parser("sqlite-verify", help="verify a live SQLite database")
     verify.add_argument("--database", type=Path, required=True)
@@ -71,6 +95,7 @@ def _parser() -> argparse.ArgumentParser:
     logical_import.add_argument("--database-url", required=True)
     logical_import.add_argument("--archive", type=Path, required=True)
     logical_import.add_argument("--asset-root", type=Path)
+    logical_import.add_argument("--expected-instance")
     return parser
 
 
@@ -81,6 +106,56 @@ def _current_alembic_head() -> str | None:
 def main() -> int:
     args = _parser().parse_args()
     try:
+        if args.command == "sqlite-prepare-restore-root":
+            from src.storage.release_marker import create_restore_asset_root
+
+            create_restore_asset_root(args.asset_root, args.expected_instance)
+            return 0
+        if args.command in {"sqlite-first-install", "sqlite-verify-startup"}:
+            from src.storage.first_release import initialize_instance, verify_startup
+
+            if args.command == "sqlite-first-install":
+                from src.config import get_database_adapter, get_settings
+                from src.storage.first_release import runtime_database_path
+
+                settings = get_settings()
+                configured = settings.model_fields_set
+                if (
+                    configured & {"DATABASE_URL", "SQLITE_DB_PATH"}
+                    and runtime_database_path(get_database_adapter().async_url)
+                    != args.database
+                ):
+                    raise StorageValidationError(
+                        "first-install target differs from configured runtime database"
+                    )
+                if (
+                    settings.ASSET_ROOT is not None
+                    and settings.ASSET_ROOT != args.asset_root
+                ):
+                    raise StorageValidationError(
+                        "first-install material root differs from configured runtime root"
+                    )
+                if settings.ENVIRONMENT.strip().lower() != "development" and not (
+                    settings.ADMIN_USERNAME and settings.ADMIN_PASSWORD
+                ):
+                    raise StorageValidationError(
+                        "production first install requires explicit administrator credentials"
+                    )
+                result = initialize_instance(
+                    args.database,
+                    args.asset_root,
+                    admin_username=settings.ADMIN_USERNAME or None,
+                    admin_password=settings.ADMIN_PASSWORD or None,
+                )
+            else:
+                result = verify_startup(
+                    args.database,
+                    args.asset_root,
+                    args.expected_instance,
+                    args.expected_epoch,
+                )
+            print(json.dumps(asdict(result), sort_keys=True))
+            return 0
         if args.command == "sqlite-v5-preflight":
             report = preflight_v5(args.database, asset_root=args.asset_root)
             print(
@@ -108,6 +183,8 @@ def main() -> int:
                 args.database,
                 cancel_active_timers=args.cancel_active_timers,
                 expected_alembic_head=_current_alembic_head(),
+                expected_instance_id=args.expected_instance,
+                safety_backup_directory=args.safety_backup_dir,
                 asset_root=args.asset_root,
             )
             print(f"pre_restore_backup={safety or ''}")
@@ -125,7 +202,7 @@ def main() -> int:
             )
         elif args.command == "logical-import":
             print(
-                f"sync_epoch={import_archive(args.database_url, args.archive, asset_root=args.asset_root)}"
+                f"sync_epoch={import_archive(args.database_url, args.archive, asset_root=args.asset_root, expected_instance_id=args.expected_instance)}"
             )
     except StorageValidationError as error:
         raise SystemExit(f"storage validation failed: {error}") from error

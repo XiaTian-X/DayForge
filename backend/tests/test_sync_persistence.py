@@ -20,9 +20,12 @@ from src.v2.models import (
     SyncCursor,
     SyncOperation,
 )
-from src.v2.schemas import SyncOperationRequest, SyncPushRequest
+from src.v2.schemas import SyncOperationRequest
 from src.v2.service import process_push
-from tests.test_sync_contract_matrix import fixture, with_device
+from src.v2.challenge_sync_contract import RoundSyncPushRequest
+from src.v2.replica_context import ReplicaIdentity, INSTANCE_HEADER, EPOCH_HEADER
+from tests.round_http_fixtures import initial_push, journey_batch
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.test_sync_v2 import goal_operation, push, register_account, register_device
 
 
@@ -31,7 +34,7 @@ async def snapshot_setup(test_client, async_session):
     account = await register_account(test_client, async_session, "snapshot_owner")
     token = account["access_token"]
     device = await register_device(test_client, token, "snapshot-owner-phone")
-    batch = with_device(fixture("client/push-all-entities.json"), device)
+    batch = journey_batch("push", device)
     response = await push(test_client, token, device, batch["operations"])
     assert response.status_code == 200, response.text
     results = response.json()["results"]
@@ -66,7 +69,9 @@ async def test_authoritative_snapshot_is_scoped_by_owner_even_with_identical_pub
             select(User).where(User.username == "other_snapshot_owner")
         )
     ).scalar_one()
-    assert await current_entity_snapshot(async_session, other.id, operation) == (
+    assert await current_entity_snapshot(
+        async_session, other.id, operation, next_protocol=True
+    ) == (
         None,
         None,
     )
@@ -102,7 +107,7 @@ async def test_authoritative_snapshot_is_scoped_by_owner_even_with_identical_pub
         (other.id, other_results[index]),
     ):
         revision, payload = await current_entity_snapshot(
-            async_session, user_id, operation
+            async_session, user_id, operation, next_protocol=True
         )
         assert revision == expected["revision"] == 1
         assert payload == expected["entity"]
@@ -131,7 +136,22 @@ async def test_authoritative_snapshot_keeps_tombstones_for_conflict_resolution(
         "base_revision": 1,
         "payload": {"child_policy": "cascade_children"} if index == 0 else {},
     }
-    response = await push(test_client, token, device, [deletion])
+    response = await push(
+        test_client,
+        token,
+        device,
+        [deletion],
+        captured_recurring=[batch["operations"][1]["entity_uuid"]]
+        if index == 1
+        else (),
+        affected_heads={
+            deletion["operation_id"]: [
+                batch["operations"][i]["entity_uuid"] for i in (1, 2)
+            ]
+        }
+        if index == 0
+        else None,
+    )
     assert response.status_code == 200, response.text
     result = response.json()["results"][0]
     assert result["status"] == "applied", result
@@ -140,6 +160,7 @@ async def test_authoritative_snapshot_keeps_tombstones_for_conflict_resolution(
         async_session,
         owner,
         SyncOperationRequest.model_validate(deletion),
+        next_protocol=True,
     )
     assert revision == result["revision"] == 2
     assert payload == result["entity"]
@@ -153,10 +174,10 @@ async def test_timer_snapshot_preserves_sorted_day_allocations_and_journal_paylo
     snapshot_setup,
 ):
     owner, token, device, _, _ = snapshot_setup
-    commands = with_device(fixture("client/timer-commands.json"), device)
+    commands = journey_batch("timer", device)
     response = await test_client.post(
-        "/api/v2/timers/commands",
-        headers={"Authorization": f"Bearer {token}"},
+        "/api/v2/timers/rounds/commands",
+        headers=scoped_headers(token),
         json=commands,
     )
     assert response.status_code == 200, response.text
@@ -170,7 +191,9 @@ async def test_timer_snapshot_preserves_sorted_day_allocations_and_journal_paylo
         action="upsert",
         entity_uuid=commands["commands"][0]["session_id"],
     )
-    revision, payload = await current_entity_snapshot(async_session, owner, operation)
+    revision, payload = await current_entity_snapshot(
+        async_session, owner, operation, next_protocol=True
+    )
     assert revision == 1
     assert payload is not None
     assert payload["day_allocations"] == [
@@ -238,6 +261,7 @@ async def test_revert_snapshot_keeps_its_original_event_reference(
         async_session,
         owner,
         SyncOperationRequest.model_validate(revert),
+        next_protocol=True,
     )
     assert revision == 1
     assert payload == result["entity"]
@@ -340,9 +364,11 @@ async def test_outer_rollback_removes_entity_history_cursor_and_idempotency_resu
     user_id = user.id
     await async_session.commit()
     operation = goal_operation()
-    request = SyncPushRequest.model_validate(
-        {"device_id": device, "operations": [operation]}
+    request = RoundSyncPushRequest.model_validate(
+        initial_push({"device_id": device, "operations": [operation]})
     )
+    signed = scoped_headers(account["access_token"])
+    replica = ReplicaIdentity(signed[INSTANCE_HEADER], signed[EPOCH_HEADER])
 
     class AbortRequest(Exception):
         pass
@@ -352,7 +378,9 @@ async def test_outer_rollback_removes_entity_history_cursor_and_idempotency_resu
         async with sessions.begin() as transaction:
             owner = await transaction.get(User, user_id)
             assert owner is not None
-            result = await process_push(owner, request, transaction)
+            result = await process_push(
+                owner, request, transaction, next_protocol=True, replica=replica
+            )
             assert result.results[0].status == "applied"
             for model in (
                 PlanNode,

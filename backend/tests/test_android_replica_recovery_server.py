@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import ssl
 
 from httpx import AsyncClient
 
@@ -21,8 +22,10 @@ from tests.test_next_structural_sync import metric, operation
 from tests.test_product_restore_http import accepted, authenticated
 
 
-async def write_new_metric(ready):
-    async with AsyncClient(base_url=ready["restored_url"]) as client:
+async def write_new_metric(ready, tls):
+    async with AsyncClient(
+        base_url=ready["restored_url"], verify=tls, trust_env=False
+    ) as client:
         _, headers, device = await authenticated(
             client, USERNAME, INSTALLATION, original_device=ready["device_id"]
         )
@@ -49,9 +52,10 @@ async def write_new_metric(ready):
 
 def test_actual_stopped_backup_reopens_same_instance_with_new_epoch_and_owned_assets(
     tmp_path,
+    joint_tls_directory,
 ):
     directory = tmp_path / "recovery"
-    with recovery_servers(directory) as ready:
+    with recovery_servers(directory, joint_tls_directory) as ready:
         assert ready["installation_id"] == INSTALLATION
         assert ready["account_id"] == ACCOUNT
         assert ready["changed_id"] == CHANGED
@@ -64,7 +68,8 @@ def test_actual_stopped_backup_reopens_same_instance_with_new_epoch_and_owned_as
         assert ready["old_jwt_rejected"] and ready["wrong_owner_denied"]
         assert ready["same_signing_key"]
         assert not (directory / "complete.json").exists()
-        asyncio.run(write_new_metric(ready))
+        tls = ssl.create_default_context(cafile=joint_tls_directory / "ca.pem")
+        asyncio.run(write_new_metric(ready, tls))
     proof = json.loads((directory / "complete.json").read_text())
     assert proof["backup_stopped"]
     for name in ("source", "restored"):

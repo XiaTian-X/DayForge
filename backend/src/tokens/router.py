@@ -28,9 +28,7 @@ from src.tokens.schemas import (
 from src.v2.invariants import require_internal
 from src.v2.write_validation import require_unambiguous_json
 
-router = APIRouter(
-    route_class=AccountRoute, prefix="/auth/tokens", tags=["User Tokens"]
-)
+router = APIRouter(route_class=AccountRoute, tags=["User Tokens"])
 
 
 @router.post(
@@ -49,7 +47,7 @@ async def create_token(
 
 
 @router.post(
-    "/observations",
+    "/integrations/observations",
     dependencies=[
         Security(
             APIKeyHeader(
@@ -74,7 +72,7 @@ async def append(
     )
 
 
-@router.get("", response_model=list[TokenListResponse])
+@router.get("/grants", response_model=list[TokenListResponse])
 async def list_tokens(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),

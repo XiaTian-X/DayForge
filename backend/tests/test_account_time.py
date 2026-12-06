@@ -153,14 +153,14 @@ async def test_account_and_token_http_round_trip(
     async_session.add(admin)
     await async_session.commit()
     login = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": "utc-admin", "password": "test-password"},
     )
     assert login.status_code == 200
     admin_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
     before = utc_now()
     created = await test_client.post(
-        "/api/v1/admin/users",
+        "/api/v2/admin/users",
         headers=admin_headers,
         json={"username": "utc_member", "password": "test-password"},
     )
@@ -170,12 +170,12 @@ async def test_account_and_token_http_round_trip(
         assert user[field].endswith("Z")
         assert before <= datetime.fromisoformat(user[field]) <= utc_now()
     login = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": "utc_member", "password": "test-password"},
     )
     assert login.status_code == 200
     member_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    admin_path = f"/api/v1/admin/users/{user['id']}/tokens"
+    admin_path = f"/api/v2/admin/users/{user['public_id']}/grants"
     target = await create_target(
         test_client, admin_headers, member_headers, user["public_id"]
     )
@@ -184,7 +184,7 @@ async def test_account_and_token_http_round_trip(
     assert forbidden.status_code == 405
     before = utc_now()
     created = await test_client.post(
-        "/api/v1/auth/tokens/grants", headers=member_headers, json=grant
+        "/api/v2/grants", headers=member_headers, json=grant
     )
     assert created.status_code == 201
     token = created.json()
@@ -197,7 +197,7 @@ async def test_account_and_token_http_round_trip(
         <= utc_now() + timedelta(days=lifetime)
     )
     for path, headers in (
-        ("/api/v1/auth/tokens", member_headers),
+        ("/api/v2/grants", member_headers),
         (admin_path, admin_headers),
     ):
         listed = await test_client.get(path, headers=headers)
@@ -210,7 +210,7 @@ async def test_account_and_token_http_round_trip(
     credential = {"Authorization": f"Token {token['token']}"}
     used = await submit_reading(test_client, credential, "clock")
     assert used.status_code == 200
-    listed = await test_client.get("/api/v1/auth/tokens", headers=member_headers)
+    listed = await test_client.get("/api/v2/grants", headers=member_headers)
     assert listed.status_code == 200
     last_used = listed.json()[0]["last_used_at"]
     assert last_used.endswith("Z")
@@ -225,17 +225,17 @@ async def test_account_and_token_http_round_trip(
         assert expired.status_code == 401
 
     changed = await test_client.put(
-        f"/api/v1/admin/users/{user['id']}/status",
+        f"/api/v2/admin/users/{user['public_id']}/status",
         headers=admin_headers,
         json={"is_active": False},
     )
     assert changed.status_code == 200
     assert changed.json()["created_at"] == user["created_at"]
     assert changed.json()["updated_at"].endswith("Z")
-    listed = await test_client.get("/api/v1/admin/users", headers=admin_headers)
+    listed = await test_client.get("/api/v2/admin/users", headers=admin_headers)
     assert listed.status_code == 200
     assert (
-        next(item for item in listed.json() if item["id"] == user["id"])
+        next(item for item in listed.json() if item["public_id"] == user["public_id"])
         == changed.json()
     )
 
@@ -268,18 +268,18 @@ async def test_legacy_naive_rows_are_rendered_without_rewrite(
     )
     before = (await async_session.execute(raw_query, {"id": token.id})).one()
     login = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": "legacy-utc", "password": "test-password"},
     )
     assert login.status_code == 200
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    for path in ("/api/v1/auth/tokens", f"/api/v1/admin/users/{user.id}/tokens"):
+    for path in ("/api/v2/grants", f"/api/v2/admin/users/{user.public_id}/grants"):
         response = await test_client.get(path, headers=headers)
         assert response.status_code == 200
         assert response.json()[0]["created_at"] == "2020-01-01T23:59:59.123456Z"
         assert response.json()[0]["last_used_at"] == "2020-01-01T23:59:59.123456Z"
         assert response.json()[0]["expires_at"] is None
-    response = await test_client.get("/api/v1/admin/users", headers=headers)
+    response = await test_client.get("/api/v2/admin/users", headers=headers)
     assert response.status_code == 200
     assert response.json()[0]["created_at"] == "2020-01-01T23:59:59.123456Z"
     assert response.json()[0]["updated_at"] == "2020-01-01T23:59:59.123456Z"

@@ -1,10 +1,10 @@
 """FastAPI application entry point."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import ExitStack, asynccontextmanager
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlmodel import select
 from sqlalchemy import text
 
 from src.auth.router import router as auth_router
@@ -20,33 +20,47 @@ from src.v2.asset_lifecycle import AppearanceLifecycle
 from src.v2 import asset_models as asset_models  # Register the full database model.
 from src.v2 import object_appearance_models as object_appearance_models
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from src.database import dispose_engine, get_engine, get_session
-from src.auth.models import User
-from src.auth.service import get_password_hash
+from src.database import (
+    DATABASE_ADAPTER,
+    dispose_engine,
+    get_engine,
+    get_session,
+    set_runtime_release,
+)
+from src.storage.first_release import (
+    ReleaseIdentity,
+    runtime_database_path,
+    verify_startup,
+)
+from src.storage.release_marker import instance_lease
+from src.storage.database_lease import database_lease
+from src.storage.errors import StorageValidationError
 from src.config import get_settings
 from src.storage.database_adapter import DatabaseBusyError
 
 
-async def _create_admin_if_missing():
-    """Create an admin only when explicit bootstrap credentials are configured."""
+async def _verify_runtime_storage(ownership: ExitStack) -> ReleaseIdentity:
     settings = get_settings()
-    if not settings.ADMIN_USERNAME or not settings.ADMIN_PASSWORD:
-        return
-    engine = get_engine()
-    async with async_sessionmaker(
-        bind=engine, class_=AsyncSession, expire_on_commit=False
-    )() as session:
-        result = await session.execute(select(User).where(User.is_admin == True))
-        if result.scalars().first() is not None:
-            return
-
-        admin = User(
-            username=settings.ADMIN_USERNAME,
-            password_hash=get_password_hash(settings.ADMIN_PASSWORD),
-            is_admin=True,
+    if (
+        settings.ASSET_ROOT is None
+        or settings.DAYFORGE_EXPECTED_INSTANCE_ID is None
+        or settings.DAYFORGE_EXPECTED_SYNC_EPOCH is None
+    ):
+        raise StorageValidationError(
+            "first release requires an expected instance, epoch and material root"
         )
-        session.add(admin)
-        await session.commit()
+    target = runtime_database_path(DATABASE_ADAPTER.async_url)
+    ownership.enter_context(database_lease(target))
+    ownership.enter_context(instance_lease(settings.ASSET_ROOT))
+    identity = await asyncio.to_thread(
+        verify_startup,
+        target,
+        settings.ASSET_ROOT,
+        settings.DAYFORGE_EXPECTED_INSTANCE_ID,
+        settings.DAYFORGE_EXPECTED_SYNC_EPOCH,
+    )
+    set_runtime_release((target, identity.server_instance_id, identity.sync_epoch))
+    return identity
 
 
 @asynccontextmanager
@@ -54,8 +68,9 @@ async def lifespan(app: FastAPI):
     """Lifespan context manager for startup/shutdown events."""
     # The schema is migrated explicitly before the application starts.
     appearance = None
+    ownership = ExitStack()
     try:
-        await _create_admin_if_missing()
+        app.state.release_identity = await _verify_runtime_storage(ownership)
 
         def appearance_session() -> AsyncSession:
             # Preserve lazy engine creation and retryable disposal. Resource
@@ -73,14 +88,24 @@ async def lifespan(app: FastAPI):
             if appearance is not None:
                 await appearance.aclose()
         finally:
-            await dispose_engine()
+            app.state.release_identity = None
+            set_runtime_release(None)
+            try:
+                await dispose_engine()
+            finally:
+                ownership.close()
 
 
+settings = get_settings()
+public_docs = settings.ENVIRONMENT.strip().lower() == "development"
 app = FastAPI(
     title="DayForge API",
     description="Backend API for DayForge application",
     version="0.1.0",
     lifespan=lifespan,
+    docs_url="/docs" if public_docs else None,
+    redoc_url="/redoc" if public_docs else None,
+    openapi_url="/openapi.json" if public_docs else None,
 )
 
 
@@ -99,7 +124,6 @@ async def database_busy_handler(_request, _error: DatabaseBusyError):
 
 
 # CORS middleware
-settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -108,13 +132,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Account and grant routes use /api/v1. Business routers own their /api/v2
-# paths. Replica protocol selection is independent of these URL namespaces.
-app.include_router(auth_router, prefix="/api/v1")
-app.include_router(admin_router, prefix="/api/v1")
-app.include_router(targets_router, prefix="/api/v1")
-app.include_router(tokens_router, prefix="/api/v1")
-app.include_router(admin_tokens_router, prefix="/api/v1")
+app.include_router(auth_router, prefix="/api/v2")
+app.include_router(admin_router, prefix="/api/v2")
+app.include_router(targets_router, prefix="/api/v2")
+app.include_router(tokens_router, prefix="/api/v2")
+app.include_router(admin_tokens_router, prefix="/api/v2")
 app.include_router(v2_router)
 app.include_router(challenge_router)
 app.include_router(appearance_router)

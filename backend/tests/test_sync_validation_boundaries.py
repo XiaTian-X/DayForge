@@ -55,7 +55,13 @@ async def test_invalid_structural_payload_is_cached_and_does_not_abort_batch(
         goal_operation(title="Valid before"),
         goal_operation(title="Valid after"),
     )
-    response = await push(test_client, token, device, [before, invalid, after])
+    response = await push(
+        test_client,
+        token,
+        device,
+        [before, invalid, after],
+        captured_recurring=[original["entity_uuid"]] if index == 1 else (),
+    )
     assert response.status_code == 200, response.text
     results = response.json()["results"]
     assert [r["status"] for r in results] == ["applied", "rejected", "applied"]
@@ -75,7 +81,13 @@ async def test_invalid_structural_payload_is_cached_and_does_not_abort_batch(
         .all()
     )
     assert [row.revision for row in changes] == [1, 2]
-    replay = await push(test_client, token, device, [before, invalid, after])
+    replay = await push(
+        test_client,
+        token,
+        device,
+        [before, invalid, after],
+        captured_recurring=[original["entity_uuid"]] if index == 1 else (),
+    )
     assert replay.json()["results"] == [
         {**r, "status": "already_applied"} if r["status"] == "applied" else r
         for r in results
@@ -83,9 +95,15 @@ async def test_invalid_structural_payload_is_cached_and_does_not_abort_batch(
     corrected = edit(remote, revision=2)
     fixed = (await push(test_client, token, device, [corrected])).json()["results"][0]
     assert fixed["status"] == "applied" and fixed["revision"] == 3
-    assert (await push(test_client, token, device, [invalid])).json()["results"][
-        0
-    ] == results[1]
+    assert (
+        await push(
+            test_client,
+            token,
+            device,
+            [invalid],
+            captured_recurring=[original["entity_uuid"]] if index == 1 else (),
+        )
+    ).json()["results"][0] == results[1]
 
 
 @pytest.mark.parametrize(

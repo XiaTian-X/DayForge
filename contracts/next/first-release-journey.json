@@ -1,0 +1,510 @@
+{
+  "push": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "operations": [
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000001",
+        "entity_type": "plan_node",
+        "entity_uuid": "10000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "node_kind": "goal",
+          "title": "Health",
+          "goal": {
+            "evaluation_policy": {
+              "schema_version": 1,
+              "type": "manual"
+            }
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "goal.focus"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      },
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000002",
+        "entity_type": "plan_node",
+        "entity_uuid": "20000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "node_kind": "activity",
+          "title": "Drink water",
+          "parent_uuid": "10000000-0000-4000-8000-000000000001",
+          "activity": {
+            "tracking_mode": "check",
+            "recurrence_rule": {
+              "schema_version": 1,
+              "type": "daily",
+              "interval": 1
+            },
+            "completion_policy": "recurring",
+            "target_value": "1",
+            "failure_policy": {
+              "schema_version": 1,
+              "type": "strict"
+            },
+            "timezone": "America/New_York"
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "habit.water"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      },
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000003",
+        "entity_type": "plan_node",
+        "entity_uuid": "20000000-0000-4000-8000-000000000002",
+        "action": "upsert",
+        "payload": {
+          "node_kind": "activity",
+          "title": "Focus for one minute",
+          "parent_uuid": "10000000-0000-4000-8000-000000000001",
+          "activity": {
+            "tracking_mode": "duration",
+            "is_countdown": false,
+            "recurrence_rule": {
+              "schema_version": 1,
+              "type": "daily",
+              "interval": 1
+            },
+            "completion_policy": "recurring",
+            "target_value": "60",
+            "target_unit": "second",
+            "failure_policy": {
+              "schema_version": 1,
+              "type": "strict"
+            },
+            "timezone": "Asia/Shanghai"
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "habit.water"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      },
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000004",
+        "entity_type": "metric",
+        "entity_uuid": "30000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "name": "Weight",
+          "unit": "kg",
+          "decimal_places": 1,
+          "aggregation_type": "average",
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "metric.weight"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      },
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000005",
+        "entity_type": "activity_event",
+        "entity_uuid": "40000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000001",
+          "event_type": "check_in",
+          "occurred_at": "2026-11-01T05:30:00Z",
+          "local_date": "2026-11-01",
+          "timezone": "America/New_York",
+          "source_type": "app"
+        }
+      },
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000006",
+        "entity_type": "metric_observation",
+        "entity_uuid": "50000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "metric_uuid": "30000000-0000-4000-8000-000000000001",
+          "value": "60.5",
+          "unit": "kg",
+          "occurred_at": "2026-01-01T07:30:00Z",
+          "local_date": "2025-12-31",
+          "timezone": "America/Los_Angeles",
+          "source_type": "app"
+        }
+      },
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000007",
+        "entity_type": "activity_metric_link",
+        "entity_uuid": "60000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000001",
+          "metric_uuid": "30000000-0000-4000-8000-000000000001",
+          "coefficient": "1",
+          "show_in_activity_detail": true,
+          "prompt_on_complete": true,
+          "is_active": true
+        }
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000001",
+        "head": null
+      },
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000002",
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000001",
+          "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+          "generation": 0
+        }
+      },
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000003",
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        }
+      },
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000004",
+        "head": null
+      },
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000005",
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000001",
+          "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+          "generation": 0
+        }
+      },
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000006",
+        "head": null
+      },
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000007",
+        "head": null
+      }
+    ]
+  },
+  "timer": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "commands": [
+      {
+        "command_id": "81000000-0000-4000-8000-000000000001",
+        "session_id": "80000000-0000-4000-8000-000000000001",
+        "sequence": 1,
+        "command_type": "start",
+        "occurred_at": "2026-08-03T15:59:30Z",
+        "expected_control_generation": 0,
+        "activity_uuid": "20000000-0000-4000-8000-000000000002",
+        "timezone": "Asia/Shanghai",
+        "start_policy": {
+          "target_seconds": 60,
+          "is_countdown": false,
+          "max_duration_seconds": 180
+        }
+      },
+      {
+        "command_id": "81000000-0000-4000-8000-000000000002",
+        "session_id": "80000000-0000-4000-8000-000000000001",
+        "sequence": 2,
+        "command_type": "pause",
+        "occurred_at": "2026-08-03T16:00:00Z",
+        "expected_control_generation": 1,
+        "expected_revision": 1,
+        "active_elapsed_ms": 30000
+      },
+      {
+        "command_id": "81000000-0000-4000-8000-000000000003",
+        "session_id": "80000000-0000-4000-8000-000000000001",
+        "sequence": 3,
+        "command_type": "resume",
+        "occurred_at": "2026-08-03T16:01:00Z",
+        "expected_control_generation": 1,
+        "expected_revision": 2
+      },
+      {
+        "command_id": "81000000-0000-4000-8000-000000000004",
+        "session_id": "80000000-0000-4000-8000-000000000001",
+        "sequence": 4,
+        "command_type": "stop",
+        "occurred_at": "2026-08-03T16:01:30Z",
+        "expected_control_generation": 1,
+        "expected_revision": 3,
+        "active_elapsed_ms": 60000
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "81000000-0000-4000-8000-000000000001",
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        }
+      },
+      {
+        "source_uuid": "81000000-0000-4000-8000-000000000002",
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        }
+      },
+      {
+        "source_uuid": "81000000-0000-4000-8000-000000000003",
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        }
+      },
+      {
+        "source_uuid": "81000000-0000-4000-8000-000000000004",
+        "head": {
+          "activity_uuid": "20000000-0000-4000-8000-000000000002",
+          "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+          "generation": 0
+        }
+      }
+    ]
+  },
+  "account-a": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "operations": [
+      {
+        "operation_id": "72000000-0000-4000-8000-000000000001",
+        "entity_type": "plan_node",
+        "entity_uuid": "12000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "node_kind": "goal",
+          "title": "First account",
+          "goal": {
+            "evaluation_policy": {
+              "schema_version": 1,
+              "type": "manual"
+            }
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "goal.focus"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "72000000-0000-4000-8000-000000000001",
+        "head": null
+      }
+    ]
+  },
+  "account-b": {
+    "device_id": "00000000-0000-4000-8000-000000000002",
+    "operations": [
+      {
+        "operation_id": "72000000-0000-4000-8000-000000000002",
+        "entity_type": "plan_node",
+        "entity_uuid": "12000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "node_kind": "goal",
+          "title": "Second account",
+          "goal": {
+            "evaluation_policy": {
+              "schema_version": 1,
+              "type": "manual"
+            }
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "goal.focus"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "72000000-0000-4000-8000-000000000002",
+        "head": null
+      }
+    ]
+  },
+  "conflict-create": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "operations": [
+      {
+        "operation_id": "71000000-0000-4000-8000-000000000001",
+        "entity_type": "plan_node",
+        "entity_uuid": "11000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "payload": {
+          "node_kind": "goal",
+          "title": "Original title",
+          "description": "Original description",
+          "goal": {
+            "evaluation_policy": {
+              "schema_version": 1,
+              "type": "manual"
+            }
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "goal.focus"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "71000000-0000-4000-8000-000000000001",
+        "head": null
+      }
+    ]
+  },
+  "conflict-remote": {
+    "device_id": "00000000-0000-4000-8000-000000000002",
+    "operations": [
+      {
+        "operation_id": "71000000-0000-4000-8000-000000000002",
+        "entity_type": "plan_node",
+        "entity_uuid": "11000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "base_revision": 1,
+        "payload": {
+          "node_kind": "goal",
+          "title": "Remote title",
+          "description": "Original description",
+          "goal": {
+            "evaluation_policy": {
+              "schema_version": 1,
+              "type": "manual"
+            }
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "goal.focus"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "71000000-0000-4000-8000-000000000002",
+        "head": null
+      }
+    ]
+  },
+  "conflict-stale": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "operations": [
+      {
+        "operation_id": "71000000-0000-4000-8000-000000000003",
+        "entity_type": "plan_node",
+        "entity_uuid": "11000000-0000-4000-8000-000000000001",
+        "action": "upsert",
+        "base_revision": 1,
+        "payload": {
+          "node_kind": "goal",
+          "title": "Local title",
+          "description": "Original description",
+          "goal": {
+            "evaluation_policy": {
+              "schema_version": 1,
+              "type": "manual"
+            }
+          },
+          "appearance": {
+            "icon": {
+              "kind": "role",
+              "role": "goal.focus"
+            },
+            "accent_color": "#2196F3",
+            "icon_tint": "object"
+          }
+        }
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "71000000-0000-4000-8000-000000000003",
+        "head": null
+      }
+    ]
+  },
+  "delete-goal": {
+    "device_id": "00000000-0000-4000-8000-000000000001",
+    "operations": [
+      {
+        "operation_id": "70000000-0000-4000-8000-000000000008",
+        "entity_type": "plan_node",
+        "entity_uuid": "10000000-0000-4000-8000-000000000001",
+        "action": "delete",
+        "base_revision": 1,
+        "payload": {
+          "child_policy": "cascade_children"
+        }
+      }
+    ],
+    "challenge_contract": 1,
+    "contexts": [
+      {
+        "source_uuid": "70000000-0000-4000-8000-000000000008",
+        "head": null,
+        "affected_heads": [
+          {
+            "activity_uuid": "20000000-0000-4000-8000-000000000001",
+            "round_uuid": "b5c2215a-8d3c-5a65-8583-08f7a1fbd172",
+            "generation": 0
+          },
+          {
+            "activity_uuid": "20000000-0000-4000-8000-000000000002",
+            "round_uuid": "47f5d0d2-f480-52cc-aa9c-7a0c6950198b",
+            "generation": 0
+          }
+        ]
+      }
+    ]
+  }
+}

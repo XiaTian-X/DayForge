@@ -1,4 +1,4 @@
-"""Explicit challenge-aware v5 routes; never activate or loosen formal v4."""
+"""Authenticated first-release round synchronization and recovery."""
 
 from uuid import UUID
 
@@ -49,7 +49,7 @@ PROFILE_DOCS = {
         "challenge_contract": 1,
         "requires_actual_server_version": 5,
         "requires_registered_device_version": 5,
-        "activation": "guarded-not-default",
+        "activation": "first-release",
         "contract": "contracts/next/openapi.json",
     },
     "parameters": [
@@ -153,13 +153,7 @@ async def _admit(
         raise DomainError(
             "INVALID_CHALLENGE_CONTEXT", "A single challenge_contract=1 is required"
         )
-    replica = await _request_replica(http, user, db, str(device))
-    if replica is None:
-        raise DomainError(
-            "CLIENT_UPGRADE_REQUIRED",
-            "Challenge contract requires actual server and registered device protocol 5",
-        )
-    return replica
+    return await _request_replica(http, user, db, str(device))
 
 
 def _batch_size(request) -> None:

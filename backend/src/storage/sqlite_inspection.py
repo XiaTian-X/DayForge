@@ -9,6 +9,7 @@ from typing import Any
 
 from src.storage.asset_archive import ArchiveBlob
 from src.storage.asset_files import AssetFiles
+from src.storage.release_marker import APPLICATION_ID
 from src.storage.errors import StorageValidationError
 from src.v2.asset_recovery import AssetRecoveryError, ReadyBlob, read_asset_metadata
 from src.v2.object_appearance_recovery import (
@@ -220,7 +221,11 @@ def _inspect_database(
                 validate_challenge_receipts(
                     lambda statement, parameters: [
                         dict(row) for row in connection.execute(statement, parameters)
-                    ]
+                    ],
+                    require_complete=connection.execute(
+                        "PRAGMA application_id"
+                    ).fetchone()[0]
+                    == APPLICATION_ID,
                 )
             except DomainError as error:
                 domain_errors.append(f"invalid challenge receipt: {error.code}")

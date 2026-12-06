@@ -26,7 +26,6 @@ from src.database import get_session
 router = APIRouter(
     route_class=AccountRoute,
     dependencies=[Depends(check_account_input)],
-    prefix="/auth",
     tags=["Authentication"],
 )
 
@@ -45,7 +44,7 @@ async def _token_response(user: User, session: AsyncSession) -> Token:
     )
 
 
-@router.post("/login", response_model=Token)
+@router.post("/auth/login", response_model=Token)
 async def login(
     credentials: UserLogin,
     session: AsyncSession = Depends(get_session, scope="function"),
@@ -87,7 +86,7 @@ async def login(
     return await _token_response(user, session)
 
 
-@router.post("/refresh", response_model=Token)
+@router.post("/auth/refresh", response_model=Token)
 async def refresh_token(
     token_data: TokenRefresh,
     session: AsyncSession = Depends(get_session, scope="function"),
@@ -104,7 +103,7 @@ async def refresh_token(
     return await _token_response(user, session)
 
 
-@router.get("/users/me", response_model=UserResponse)
+@router.get("/me", response_model=UserResponse)
 async def get_current_user_info(current_user: User = Depends(get_current_user)):
     """Return the authenticated account."""
     return current_user

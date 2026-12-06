@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import secrets
 import signal
+import ssl
 import time
 
 import pytest
+from urllib.error import URLError
 from urllib.request import urlopen
 
 from scripts.sync_acceptance_fixture import AcceptanceClient
@@ -24,7 +26,7 @@ from tests.test_android_replica_recovery_server import write_new_metric
     "host", ["android_joint_server", "android_replica_recovery_server"]
 )
 def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
-    tmp_path, stop_signal, host
+    tmp_path, stop_signal, host, joint_tls_directory
 ):
     backend = Path(__file__).resolve().parents[1]
     names = {name.casefold() for name in Settings.model_fields}
@@ -54,6 +56,8 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                 f"runpy.run_module('tests.{host}', run_name='__main__'); "
                 # A late signal after serve() returns must still allow normal exit.
                 f"os.kill(os.getpid(), {int(stop_signal)})",
+                "--tls-directory",
+                str(joint_tls_directory),
                 "--directory",
                 str(directory),
             ],
@@ -70,17 +74,34 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
             ready = json.loads((directory / "ready.json").read_text())
             recovery = host == "android_replica_recovery_server"
             url = ready["restored_url" if recovery else "url"]
-            assert url.startswith("http://127.0.0.1:")
-            with urlopen(url + "/api/v2/system/identity", timeout=5) as response:
+            assert url.startswith("https://127.0.0.1:")
+            tls = ssl.create_default_context(cafile=joint_tls_directory / "ca.pem")
+            with pytest.raises(URLError) as untrusted:
+                urlopen(
+                    url + "/health",
+                    timeout=5,
+                    context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+                )
+            assert isinstance(untrusted.value.reason, ssl.SSLCertVerificationError)
+            with urlopen(
+                url + "/api/v2/system/identity", timeout=5, context=tls
+            ) as response:
                 assert response.status == 200
-                assert json.load(response)["protocol_version"] == 5
-            client = AcceptanceClient(url)
+                identity = json.load(response)
+                assert identity["protocol_version"] == 5
+                assert "dayforge_first_release_v1" in identity["capabilities"]
+                assert identity["server_instance_id"] == ready["server_instance_id"]
+                assert (
+                    identity["sync_epoch"]
+                    == ready["restored_epoch" if recovery else "sync_epoch"]
+                )
+            client = AcceptanceClient(url, ssl_context=tls)
             logged_in = client.login(
                 USERNAME if recovery else "joint-core", TEST_ACCOUNT_PASSWORD
             )
             me = client.request(
                 "GET",
-                "/api/v1/auth/users/me",
+                "/api/v2/me",
                 token=logged_in["access_token"],
             )
             assert me["public_id"] == logged_in["user_id"]
@@ -89,7 +110,7 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                 # The extra seeded identity never borrows joint-core's private data.
                 count_login = client.login("joint-count-command", TEST_ACCOUNT_PASSWORD)
                 count_me = client.request(
-                    "GET", "/api/v1/auth/users/me", token=count_login["access_token"]
+                    "GET", "/api/v2/me", token=count_login["access_token"]
                 )
                 assert count_me["public_id"] == count_login["user_id"]
                 assert count_me["public_id"] != me["public_id"]
@@ -98,7 +119,7 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                 )
                 coalesced_me = client.request(
                     "GET",
-                    "/api/v1/auth/users/me",
+                    "/api/v2/me",
                     token=coalesced_login["access_token"],
                 )
                 assert coalesced_me["public_id"] == coalesced_login["user_id"]
@@ -107,7 +128,7 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                     count_me["public_id"],
                 }
             if recovery:
-                asyncio.run(write_new_metric(ready))
+                asyncio.run(write_new_metric(ready, tls))
             assert int((tmp_path / "owner.pid").read_text()) == process.pid
             # Exercise both group delivery and a repeated direct signal.
             os.killpg(process.pid, stop_signal)
@@ -129,6 +150,8 @@ def test_owned_joint_host_stops_with_terminal_proof_even_with_repeated_signals(
                 assert proof["valid"] is True
                 assert proof["active_timer_count"] == 0
                 assert proof["protocol_version"] == 5
+                assert proof["server_instance_id"] == ready["server_instance_id"]
+                assert proof["sync_epoch"] == ready["sync_epoch"]
                 assert proof["row_counts"]["users"] == 11
         finally:
             if process.poll() is None:

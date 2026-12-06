@@ -19,6 +19,19 @@ from src.database import get_engine, set_engine
 from src.storage.database_adapter import build_database_adapter
 
 
+@pytest.fixture(scope="session")
+def joint_tls_directory(tmp_path_factory):
+    """Use the isolated APK's certificate generator in a pytest-owned directory."""
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    build = tmp_path_factory.mktemp("joint-tls")
+    generator = Path(__file__).resolve().parents[2] / "tools/first_release_test_tls.py"
+    subprocess.run([sys.executable, str(generator), str(build)], check=True)
+    return build / "first-release-test-tls/host"
+
+
 # Test configuration
 TEST_SECRET_KEY = "test-secret-key-for-development-only"
 TEST_ALGORITHM = "HS256"
@@ -119,7 +132,7 @@ async def auth_tokens(test_client, async_session):
     async_session.add(user)
     await async_session.commit()
     response = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": "testuser", "password": TEST_ACCOUNT_PASSWORD},
     )
     assert response.status_code == 200
@@ -179,16 +192,23 @@ def create_test_token(
     return jwt.encode(to_encode, TEST_SECRET_KEY, algorithm=TEST_ALGORITHM)
 
 
+@pytest.fixture
+def runtime_release(tmp_path):
+    """Out-of-volume identity returned by this test's first installation."""
+    from src.storage.first_release import initialize_instance
+
+    return initialize_instance(
+        tmp_path / "runtime.sqlite", tmp_path / "runtime-material"
+    )
+
+
 @pytest_asyncio.fixture
-async def runtime_engine(tmp_path):
+async def runtime_engine(tmp_path, runtime_release):
     """Production adapter and Alembic schema; restore application globals on failure."""
-    from alembic import command
-    from tests.test_alembic_migration import alembic_config
     from src.database import get_session
 
     assert get_session not in app.dependency_overrides
     database = tmp_path / "runtime.sqlite"
-    command.upgrade(alembic_config(str(database)), "head")
     engine = build_database_adapter("sqlite", None, str(database)).create_async_engine()
     previous = get_engine()
     set_engine(engine)

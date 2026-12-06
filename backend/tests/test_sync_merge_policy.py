@@ -7,7 +7,8 @@ import pytest
 from src.v2.encoding import canonical_json, jsonable_utc
 from src.v2.errors import DomainError
 from src.v2.merge import merge_structural_payload
-from src.v2.schemas import PlanNodePayload, SyncOperationRequest
+from src.v2.schemas import SyncOperationRequest
+from src.v2.next_sync_contract import NextPlanNodePayload
 from tests.test_sync_v2 import activity_operation
 
 
@@ -22,7 +23,7 @@ def base_activity():
     operation["base_revision"] = 1
     request = SyncOperationRequest.model_validate(operation)
     snapshot = jsonable_utc(
-        PlanNodePayload.model_validate(request.payload).model_dump()
+        NextPlanNodePayload.model_validate(request.payload).model_dump()
     )
     return request, snapshot
 
@@ -41,6 +42,7 @@ def test_rebase_does_not_mutate_inputs_or_alias_nested_server_values():
         current_revision=2,
         server_payload=server,
         base_snapshot_json=canonical_json(base),
+        next_protocol=True,
     )
     assert no_op is None
     assert prepared.base_revision == 2
@@ -67,6 +69,7 @@ def test_nested_recurrence_rule_is_one_conflict_field_not_a_recursive_dict_merge
             current_revision=2,
             server_payload=server,
             base_snapshot_json=canonical_json(base),
+            next_protocol=True,
         )
     error = caught.value
     assert error.code == "REVISION_CONFLICT"
@@ -98,6 +101,7 @@ def test_inherited_date_does_not_mutate_the_sparse_request_or_base_snapshot():
         current_revision=2,
         server_payload=server,
         base_snapshot_json=canonical_json(base),
+        next_protocol=True,
     )
     assert no_op is None
     assert prepared.payload["activity"]["recurrence_rule"]["start_date"] == "2026-09-01"

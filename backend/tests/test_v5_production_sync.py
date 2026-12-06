@@ -16,10 +16,10 @@ from src.auth.service import account_token_claims, create_access_token
 from tests.account_fixtures import account_password_hash
 from tests.runtime_auth_fixtures import relogin_runtime_headers
 from sqlalchemy.ext.asyncio import async_sessionmaker
-from src.v2.next_sync_contract import (
-    NextSyncBootstrapResponse,
-    NextSyncPullResponse,
-    NextSyncPushResponse,
+from src.v2.challenge_sync_contract import (
+    RoundSyncBootstrapResponse,
+    RoundSyncPullResponse,
+    RoundSyncPushResponse,
 )
 from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
@@ -27,34 +27,35 @@ from tests.test_next_structural_sync import goal, metric, node, operation
 from tests.test_one_time_mutations import operation as task_operation
 from tests.test_one_time_storage import ACTIVITY, EVENTS
 from tests.test_timer_sync import timer_command
+from tests.round_http_fixtures import initial_push, initial_timers
 
 
+UNKNOWN_ACTIVITY = "81000000-0000-4000-8000-000000000090"
 SESSION = "81000000-0000-4000-8000-000000000099"
 PATHS = (
     "/api/v2/devices/register",
-    "/api/v2/sync/push",
-    "/api/v2/sync/bootstrap",
-    "/api/v2/sync/changes",
-    "/api/v2/timers/commands",
-    "/api/v2/timers/active",
-    f"/api/v2/timers/{SESSION}",
+    "/api/v2/sync/rounds/push",
+    "/api/v2/sync/rounds/bootstrap",
+    "/api/v2/sync/rounds/changes",
+    "/api/v2/timers/rounds/commands",
+    "/api/v2/timers/rounds/active",
+    f"/api/v2/timers/rounds/session/{SESSION}",
     f"/api/v2/timers/{SESSION}/heartbeat",
 )
 
 
 def registration(version=5, installation="commit-primary-device"):
     return dict(
-        installation_id=installation, platform="android", protocol_version=version
+        installation_id=installation,
+        platform="android",
+        protocol_version=version,
+        challenge_contract=1,
     )
 
 
 @pytest.fixture
 async def production_v5(runtime_http):
     client, engine, bearer, _, device = runtime_http
-    # ONLY this isolated migrated fixture activates metadata. Device proof is
-    # obtained through actual production registration, never an UPDATE shortcut.
-    async with engine.begin() as connection:
-        await connection.execute(text("UPDATE server_instances SET protocol_version=5"))
     identity = await client.get("/api/v2/system/identity")
     assert identity.status_code == 200 and identity.json()["protocol_version"] == 5
     headers = dict(bearer)
@@ -76,6 +77,34 @@ async def production_v5(runtime_http):
     yield client, engine, headers, device
 
 
+@pytest.mark.parametrize("version", ["4", "5"])
+async def test_retired_plain_business_methods_cannot_reach_a_writer(
+    production_v5, version
+):
+    client, engine, headers, device = production_v5
+    original = {"Authorization": headers["Authorization"], PROTOCOL_HEADER: version}
+    before = await database_state(engine)
+    for method, path, kwargs in (
+        (
+            "POST",
+            "/api/v2/sync/push",
+            {"json": {"device_id": device, "operations": []}},
+        ),
+        ("GET", "/api/v2/sync/changes", {"params": {"device_id": device}}),
+        ("GET", "/api/v2/sync/bootstrap", {"params": {"device_id": device}}),
+        (
+            "POST",
+            "/api/v2/timers/commands",
+            {"json": {"device_id": device, "commands": []}},
+        ),
+        ("GET", "/api/v2/timers/active", {"params": {"device_id": device}}),
+        ("GET", f"/api/v2/timers/{SESSION}", {"params": {"device_id": device}}),
+    ):
+        result = await client.request(method, path, headers=original, **kwargs)
+        assert result.status_code == 404, (method, path, result.text)
+    assert await database_state(engine) == before
+
+
 async def call_path(client, path, headers, device):
     if path == PATHS[0]:
         return await client.post(path, headers=headers, json=registration())
@@ -83,27 +112,38 @@ async def call_path(client, path, headers, device):
         return await client.post(
             path,
             headers=headers,
-            json=dict(
-                device_id=device,
-                operations=[operation(metric(), identity=str(uuid4()), kind="metric")],
+            json=initial_push(
+                dict(
+                    device_id=device,
+                    operations=[
+                        operation(metric(), identity=str(uuid4()), kind="metric")
+                    ],
+                )
             ),
         )
     if path == PATHS[4]:
         return await client.post(
             path,
             headers=headers,
-            json=dict(
-                device_id=device,
-                commands=[
-                    timer_command("cancel", SESSION, 2, datetime.now(UTC), revision=1)
-                ],
+            json=initial_timers(
+                dict(
+                    device_id=device,
+                    commands=[
+                        timer_command(
+                            "cancel", SESSION, 2, datetime.now(UTC), revision=1
+                        )
+                    ],
+                ),
+                UNKNOWN_ACTIVITY,
             ),
         )
     if path == PATHS[-1]:
         return await client.post(
             path, headers=headers, json=dict(device_id=device, control_generation=1)
         )
-    return await client.get(path, headers=headers, params=dict(device_id=device))
+    return await client.get(
+        path, headers=headers, params=dict(challenge_contract=1, device_id=device)
+    )
 
 
 @pytest.mark.parametrize("path", PATHS)
@@ -220,12 +260,16 @@ async def test_identity_discovery_does_not_authorize_request_after_epoch_changes
     assert await database_state(engine) == before
 
 
-async def push(client, headers, device, operations):
+async def push(client, headers, device, operations, *, affected_heads=None):
     response = await client.post(
-        PATHS[1], headers=headers, json=dict(device_id=device, operations=operations)
+        PATHS[1],
+        headers=headers,
+        json=initial_push(
+            dict(device_id=device, operations=operations), affected_heads=affected_heads
+        ),
     )
     assert response.status_code == 200, response.text
-    NextSyncPushResponse.model_validate(response.json())
+    RoundSyncPushResponse.model_validate(response.json())
     return response.json()["results"]
 
 
@@ -271,11 +315,11 @@ async def test_task_complete_cross_day_undo_conflict_replay_and_paginated_recove
         assert accepted["status"] == "applied"
         assert accepted["entity"]["one_time_state_after"]["version"] == index + 1
     recovered = await client.get(
-        PATHS[2], headers=headers, params=dict(device_id=device)
+        PATHS[2], headers=headers, params=dict(challenge_contract=1, device_id=device)
     )
     assert recovered.status_code == 200, recovered.text
     snapshot = recovered.json()
-    NextSyncBootstrapResponse.model_validate(snapshot)
+    RoundSyncBootstrapResponse.model_validate(snapshot)
     assert snapshot["one_time_checkpoints"][0]["state"]["version"] == 3
     assert (
         snapshot["one_time_checkpoints"][0]["state"]["completion_event_uuid"]
@@ -293,11 +337,11 @@ async def test_task_complete_cross_day_undo_conflict_replay_and_paginated_recove
         page = await client.get(
             PATHS[3],
             headers=headers,
-            params=dict(device_id=device, cursor=cursor, limit=1),
+            params=dict(challenge_contract=1, device_id=device, cursor=cursor, limit=1),
         )
         assert page.status_code == 200, page.text
         body = page.json()
-        NextSyncPullResponse.model_validate(body)
+        RoundSyncPullResponse.model_validate(body)
         changes.extend(body["changes"])
         cursor = body["next_cursor"]
         if not body["has_more"]:
@@ -358,14 +402,20 @@ async def test_full_timer_commands_reads_heartbeat_and_exact_replay(
         max_duration_seconds=60 if countdown else 180,
     )
     first = await client.post(
-        PATHS[4], headers=headers, json=dict(device_id=device, commands=commands[:1])
+        PATHS[4],
+        headers=headers,
+        json=initial_timers(dict(device_id=device, commands=commands[:1]), activity),
     )
     assert (
         first.status_code == 200 and first.json()["results"][0]["status"] == "applied"
     )
-    active = await client.get(PATHS[5], headers=headers, params=dict(device_id=device))
+    active = await client.get(
+        PATHS[5], headers=headers, params=dict(challenge_contract=1, device_id=device)
+    )
     status = await client.get(
-        f"/api/v2/timers/{timer}", headers=headers, params=dict(device_id=device)
+        f"/api/v2/timers/rounds/session/{timer}",
+        headers=headers,
+        params=dict(challenge_contract=1, device_id=device),
     )
     assert active.status_code == status.status_code == 200
     assert (
@@ -380,7 +430,9 @@ async def test_full_timer_commands_reads_heartbeat_and_exact_replay(
     )
     assert heartbeat.status_code == 200 and heartbeat.json()["accepted"]
     rest = await client.post(
-        PATHS[4], headers=headers, json=dict(device_id=device, commands=commands[1:])
+        PATHS[4],
+        headers=headers,
+        json=initial_timers(dict(device_id=device, commands=commands[1:]), activity),
     )
     assert rest.status_code == 200, rest.text
     results = first.json()["results"] + rest.json()["results"]
@@ -388,7 +440,9 @@ async def test_full_timer_commands_reads_heartbeat_and_exact_replay(
     assert results[-1]["session"]["state"] == "completed"
     assert results[-1]["session"]["active_elapsed_ms"] == 60000
     replay = await client.post(
-        PATHS[4], headers=headers, json=dict(device_id=device, commands=commands)
+        PATHS[4],
+        headers=headers,
+        json=initial_timers(dict(device_id=device, commands=commands), activity),
     )
     assert replay.json()["results"] == [
         {**item, "status": "already_applied"} for item in results
@@ -423,9 +477,13 @@ async def test_real_final_commit_failure_never_acknowledges_and_original_request
         method, path, body, params, table, action = (
             "POST",
             PATHS[1],
-            dict(
-                device_id=device,
-                operations=[operation(metric(), identity=str(uuid4()), kind="metric")],
+            initial_push(
+                dict(
+                    device_id=device,
+                    operations=[
+                        operation(metric(), identity=str(uuid4()), kind="metric")
+                    ],
+                )
             ),
             {},
             "sync_operations",
@@ -450,10 +508,7 @@ async def test_real_final_commit_failure_never_acknowledges_and_original_request
         method, path, body, params, table, action = (
             "POST",
             PATHS[4],
-            dict(
-                device_id=device,
-                commands=[start_command],
-            ),
+            initial_timers(dict(device_id=device, commands=[start_command]), activity),
             {},
             "timer_commands",
             "INSERT",
@@ -463,7 +518,7 @@ async def test_real_final_commit_failure_never_acknowledges_and_original_request
             "GET",
             PATHS[2 if kind == "bootstrap" else 3],
             None,
-            dict(device_id=device),
+            dict(device_id=device, challenge_contract="1"),
             "sync_cursors",
             "INSERT",
         )
@@ -530,13 +585,17 @@ async def test_start_policy_rejection_is_durable_without_timer_or_fact(
     if policy is not None:
         command["start_policy"] = policy
     body = dict(device_id=device, commands=[command])
-    first = await client.post(PATHS[4], headers=headers, json=body)
+    first = await client.post(
+        PATHS[4], headers=headers, json=initial_timers(body, activity)
+    )
     assert first.status_code == 200, first.text
     result = first.json()["results"][0]
     assert result["status"] in {"rejected", "conflict"} and result["error_code"] == code
     assert result["session"] is None
     state = await database_state(engine)
-    replay = await client.post(PATHS[4], headers=headers, json=body)
+    replay = await client.post(
+        PATHS[4], headers=headers, json=initial_timers(body, activity)
+    )
     assert replay.status_code == 200 and replay.json()["results"][0] == result
     replayed_state = await database_state(engine)
     # Replay may update the device visit time. Token usage must remain unchanged.
@@ -587,7 +646,9 @@ async def test_config_edit_only_changes_next_timer_not_current_completion_or_rep
         max_duration_seconds=initial_target * (1 if countdown else 3),
     )
     original = dict(device_id=device, commands=[command])
-    started = await client.post(PATHS[4], headers=headers, json=original)
+    started = await client.post(
+        PATHS[4], headers=headers, json=initial_timers(original, activity)
+    )
     assert started.status_code == 200, started.text
     result = started.json()["results"][0]
     assert result["status"] == "applied"
@@ -598,23 +659,28 @@ async def test_config_edit_only_changes_next_timer_not_current_completion_or_rep
             client, headers, device, [operation(changed, identity=activity, revision=1)]
         )
     )[0]["status"] == "applied"
-    active = await client.get(PATHS[5], headers=headers, params=dict(device_id=device))
+    active = await client.get(
+        PATHS[5], headers=headers, params=dict(challenge_contract=1, device_id=device)
+    )
     assert active.status_code == 200 and active.json()["session"] == result["session"]
     stopped = await client.post(
         PATHS[4],
         headers=headers,
-        json=dict(
-            device_id=device,
-            commands=[
-                timer_command(
-                    "stop",
-                    timer,
-                    2,
-                    occurred + timedelta(seconds=initial_target),
-                    revision=1,
-                    active_elapsed_ms=initial_target * 1000,
-                )
-            ],
+        json=initial_timers(
+            dict(
+                device_id=device,
+                commands=[
+                    timer_command(
+                        "stop",
+                        timer,
+                        2,
+                        occurred + timedelta(seconds=initial_target),
+                        revision=1,
+                        active_elapsed_ms=initial_target * 1000,
+                    )
+                ],
+            ),
+            activity,
         ),
     )
     assert stopped.status_code == 200, stopped.text
@@ -624,7 +690,9 @@ async def test_config_edit_only_changes_next_timer_not_current_completion_or_rep
         and completed["session"]["state"] == "completed"
     )
     assert completed["session"]["active_elapsed_ms"] == initial_target * 1000
-    replay = await client.post(PATHS[4], headers=headers, json=original)
+    replay = await client.post(
+        PATHS[4], headers=headers, json=initial_timers(original, activity)
+    )
     assert replay.json()["results"][0] == {**result, "status": "already_applied"}
     next_command = timer_command(
         "start", str(uuid4()), 1, occurred + timedelta(minutes=3), activity_id=activity
@@ -635,7 +703,9 @@ async def test_config_edit_only_changes_next_timer_not_current_completion_or_rep
         max_duration_seconds=next_target * (3 if countdown else 1),
     )
     next_result = await client.post(
-        PATHS[4], headers=headers, json=dict(device_id=device, commands=[next_command])
+        PATHS[4],
+        headers=headers,
+        json=initial_timers(dict(device_id=device, commands=[next_command]), activity),
     )
     assert next_result.status_code == 200, next_result.text
     next_session = next_result.json()["results"][0]
@@ -678,7 +748,9 @@ async def test_malformed_start_policy_is_rejected_before_any_write(production_v5
         command["start_policy"] = policy
         before = await database_state(engine)
         response = await client.post(
-            PATHS[4], headers=headers, json=dict(device_id=device, commands=[command])
+            PATHS[4],
+            headers=headers,
+            json=initial_timers(dict(device_id=device, commands=[command]), activity),
         )
         assert response.status_code == 422, response.text
         assert await database_state(engine) == before
@@ -688,7 +760,9 @@ async def test_malformed_start_policy_is_rejected_before_any_write(production_v5
     )
     before = await database_state(engine)
     response = await client.post(
-        PATHS[4], headers=headers, json=dict(device_id=device, commands=[command])
+        PATHS[4],
+        headers=headers,
+        json=initial_timers(dict(device_id=device, commands=[command]), activity),
     )
     assert response.status_code == 422 and await database_state(engine) == before
 
@@ -696,7 +770,7 @@ async def test_malformed_start_policy_is_rejected_before_any_write(production_v5
 async def test_v5_response_validation_cannot_fallback_to_v4_or_commit_cursor(
     production_v5, monkeypatch
 ):
-    import src.v2.router as routing
+    import src.v2.challenge_router as routing
 
     client, engine, headers, device = production_v5
     original = routing.bootstrap
@@ -705,58 +779,51 @@ async def test_v5_response_validation_cannot_fallback_to_v4_or_commit_cursor(
         response = await original(*args, **kwargs)
         wire = response.model_dump(mode="json")
         del wire["one_time_checkpoints"]
-        return SimpleNamespace(model_dump=lambda **_unused: wire)
+        return SimpleNamespace(
+            changes=response.changes, model_dump=lambda **_unused: wire
+        )
 
     monkeypatch.setattr(routing, "bootstrap", broken)
     before = await database_state(engine)
     response = await client.get(
-        PATHS[2], headers=headers, params=dict(device_id=device)
+        PATHS[2], headers=headers, params=dict(challenge_contract=1, device_id=device)
     )
     assert response.status_code == 500
     assert await database_state(engine) == before
 
 
-async def test_v4_and_v5_page_limits_do_not_change_legacy_acceptance(production_v5):
+async def test_formal_page_limits_and_retired_plain_endpoint(production_v5):
     client, engine, headers, device = production_v5
     for limit, status in ((500, 200), (1000, 200), (1001, 422)):
         response = await client.get(
-            PATHS[3], headers=headers, params=dict(device_id=device, limit=limit)
+            PATHS[3],
+            headers=headers,
+            params=dict(challenge_contract=1, device_id=device, limit=limit),
         )
         assert response.status_code == status, response.text
-    async with engine.begin() as connection:
-        await connection.execute(text("UPDATE server_instances SET protocol_version=4"))
-    legacy = {
-        name: value
-        for name, value in headers.items()
-        if name not in {PROTOCOL_HEADER, INSTANCE_HEADER, EPOCH_HEADER}
-    }
-    for limit, status in ((500, 200), (501, 422), (1000, 422)):
-        before = await database_state(engine)
-        response = await client.get(
-            PATHS[3], headers=legacy, params=dict(device_id=device, limit=limit)
+    before = await database_state(engine)
+    for limit in (500, 501, 1000):
+        retired = await client.get(
+            "/api/v2/sync/changes",
+            headers=headers,
+            params=dict(device_id=device, limit=limit),
         )
-        assert response.status_code == status, response.text
-        if status == 422:
-            assert response.json()["detail"][0]["loc"] == ["query", "limit"]
-            assert await database_state(engine) == before
+        assert retired.status_code == 404
+    assert await database_state(engine) == before
 
 
-def test_current_openapi_honestly_marks_all_guarded_v5_alternatives():
+def test_current_openapi_exposes_only_formal_sync_and_rounds():
     paths = app.openapi()["paths"]
     for path in PATHS:
         canonical = path.replace(SESSION, "{session_id}")
         method = "post" if path in {PATHS[0], PATHS[1], PATHS[4], PATHS[-1]} else "get"
-        operation_schema = paths[canonical][method]
-        alternate = operation_schema["x-dayforge-protocol-5"]
-        assert alternate["requires_actual_server_version"] == 5
-        assert alternate["required_headers"] == [
-            PROTOCOL_HEADER,
-            INSTANCE_HEADER,
-            EPOCH_HEADER,
-        ]
+        schema = paths[canonical][method]
+        params = {param["name"] for param in schema["parameters"] if param["required"]}
+        assert {PROTOCOL_HEADER, INSTANCE_HEADER, EPOCH_HEADER} <= params
     assert paths[PATHS[1]]["post"]["requestBody"]["content"]["application/json"][
         "schema"
-    ] == {"$ref": "#/components/schemas/SyncPushRequest"}
+    ] == {"$ref": "#/components/schemas/RoundSyncPushRequest"}
+    assert "/api/v2/sync/push" not in paths and "/api/v2/timers/commands" not in paths
 
 
 async def test_actual_sync_covers_normal_habits_counts_metrics_links_and_tombstones(
@@ -833,10 +900,10 @@ async def test_actual_sync_covers_normal_habits_counts_metrics_links_and_tombsto
     replay = await push(client, headers, device, operations)
     assert replay == [{**item, "status": "already_applied"} for item in first]
     snapshot = await client.get(
-        PATHS[2], headers=headers, params=dict(device_id=device)
+        PATHS[2], headers=headers, params=dict(challenge_contract=1, device_id=device)
     )
     assert snapshot.status_code == 200, snapshot.text
-    NextSyncBootstrapResponse.model_validate(snapshot.json())
+    RoundSyncBootstrapResponse.model_validate(snapshot.json())
     changes = {item["entity_uuid"]: item for item in snapshot.json()["changes"]}
     assert changes[down]["payload"]["activity"]["is_countdown"] is True
     assert changes[up]["payload"]["activity"]["is_countdown"] is False
@@ -848,23 +915,37 @@ async def test_actual_sync_covers_normal_habits_counts_metrics_links_and_tombsto
         action="delete",
         revision=1,
     )
-    assert (await push(client, headers, device, [deletion]))[0]["status"] == "applied"
+    assert (
+        await push(
+            client,
+            headers,
+            device,
+            [deletion],
+            affected_heads={deletion["operation_id"]: [check, up, down]},
+        )
+    )[0]["status"] == "applied"
     pulled = await client.get(
         PATHS[3],
         headers=headers,
-        params=dict(device_id=device, cursor=snapshot.json()["next_cursor"]),
+        params=dict(
+            challenge_contract=1,
+            device_id=device,
+            cursor=snapshot.json()["next_cursor"],
+        ),
     )
     assert pulled.status_code == 200, pulled.text
-    NextSyncPullResponse.model_validate(pulled.json())
+    RoundSyncPullResponse.model_validate(pulled.json())
     tombstones = {
         item["entity_uuid"]
         for item in pulled.json()["changes"]
         if item["operation"] == "delete"
     }
     assert {goal_id, check, up, down} <= tombstones
-    after = await client.get(PATHS[2], headers=headers, params=dict(device_id=device))
+    after = await client.get(
+        PATHS[2], headers=headers, params=dict(challenge_contract=1, device_id=device)
+    )
     assert after.status_code == 200
-    NextSyncBootstrapResponse.model_validate(after.json())
+    RoundSyncBootstrapResponse.model_validate(after.json())
     assert all(
         item["entity_type"]
         not in {"plan_node", "activity_event", "activity_metric_link"}
@@ -905,7 +986,9 @@ async def test_secondary_device_cannot_write_structure_but_can_complete_retained
     )[0]
     assert completed["status"] == "applied"
     snapshot = await client.get(
-        PATHS[2], headers=headers, params=dict(device_id=secondary)
+        PATHS[2],
+        headers=headers,
+        params=dict(challenge_contract=1, device_id=secondary),
     )
     assert snapshot.status_code == 200
     assert (
@@ -958,10 +1041,12 @@ async def test_actual_accounts_can_share_public_ids_without_sharing_data_or_devi
         )
         assert [item["status"] for item in written] == ["applied"] * 3
         recovered = await client.get(
-            PATHS[2], headers=authorization, params=dict(device_id=target)
+            PATHS[2],
+            headers=authorization,
+            params=dict(challenge_contract=1, device_id=target),
         )
         assert recovered.status_code == 200
-        NextSyncBootstrapResponse.model_validate(recovered.json())
+        RoundSyncBootstrapResponse.model_validate(recovered.json())
         assert len(recovered.json()["changes"]) == 3
         assert label in recovered.text
         assert (
@@ -993,13 +1078,17 @@ async def test_actual_epoch_transition_does_not_relabel_or_reexecute_receipt(
         )
     before = await database_state(engine)
     old = await client.post(
-        PATHS[1], headers=headers, json=dict(device_id=device, operations=[queued])
+        PATHS[1],
+        headers=headers,
+        json=initial_push(dict(device_id=device, operations=[queued])),
     )
     assert old.status_code == 401
     assert await database_state(engine) == before
     headers = await relogin_runtime_headers(client, headers)
     old = await client.post(
-        PATHS[1], headers=headers, json=dict(device_id=device, operations=[queued])
+        PATHS[1],
+        headers=headers,
+        json=initial_push(dict(device_id=device, operations=[queued])),
     )
     assert (
         old.status_code == 409 and old.json()["detail"]["code"] == "SYNC_EPOCH_MISMATCH"
@@ -1055,7 +1144,7 @@ async def test_pull_cannot_publish_partial_v4_snapshot_as_v5_or_commit_cursor(
         )
     before = await database_state(engine)
     response = await client.get(
-        PATHS[3], headers=headers, params=dict(device_id=device)
+        PATHS[3], headers=headers, params=dict(challenge_contract=1, device_id=device)
     )
     assert response.status_code == 500
     assert await database_state(engine) == before

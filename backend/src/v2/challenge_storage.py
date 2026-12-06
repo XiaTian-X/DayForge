@@ -188,19 +188,14 @@ async def bind_created_event(
             ActivityChallengeEventBinding, event.reverts_event_id
         )
         if binding is None:
-            # An explicitly identified old fact is at most the baseline.
-            baseline_uuid = initial_round_head(node.public_id).round_uuid
-            source = await _resolve_birth(
-                session, event.owner_user_id, event.activity_node_id, baseline_uuid
+            raise DomainError(
+                "CHALLENGE_HISTORY_INVALID", "Undo target has no original birth"
             )
-        else:
-            await _validate_history(
-                session, event.owner_user_id, event.activity_node_id
-            )
-            source = require_internal(
-                await session.get(ActivityChallengeRound, binding.round_id),
-                "ChallengeRound",
-            )
+        await _validate_history(session, event.owner_user_id, event.activity_node_id)
+        source = require_internal(
+            await session.get(ActivityChallengeRound, binding.round_id),
+            "ChallengeRound",
+        )
         if round_uuid is not None and round_uuid != source.public_id:
             raise DomainError(
                 "CHALLENGE_BINDING_MISMATCH", "Undo must retain the original birth"

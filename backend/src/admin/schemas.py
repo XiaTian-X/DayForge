@@ -34,7 +34,6 @@ class AdminPasswordReset(AdminInput):
 class AdminUserResponse(BaseModel):
     """Admin user response schema with all fields."""
 
-    id: int
     public_id: UUID
     username: str
     email: Optional[str] = None
@@ -59,7 +58,7 @@ class AdminHouseholdUpdate(AdminInput):
 
 
 class AdminHouseholdMemberUpsert(AdminInput):
-    user_id: UUID
+    user_uuid: UUID
     role: Literal["owner", "admin", "member"] = "member"
 
 

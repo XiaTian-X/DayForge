@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import stat
 
+from src.storage.release_marker import MATERIAL_MARKER, read_root_identity
 from src.storage.asset_files import (
     AssetFileError,
     AssetFiles,
@@ -115,6 +116,9 @@ def scan_installations(
                 if visited > limits.max_entries:
                     raise AssetFileError("ASSET_STORAGE_SCAN_LIMIT")
                 name = entry.name
+                if level == 0 and name == MATERIAL_MARKER:
+                    read_root_identity(directory)
+                    continue
                 if level == 0 and name == LOCK_NAME:
                     info = entry.stat(follow_symlinks=False)
                     if (

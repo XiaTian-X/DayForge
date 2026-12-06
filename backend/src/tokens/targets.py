@@ -12,9 +12,7 @@ from src.database import get_session
 from src.v2.models import ClientDevice, ServerInstance, TrackedMetric
 from src.v2.invariants import require_internal
 
-router = APIRouter(
-    route_class=AccountRoute, prefix="/auth/tokens", tags=["User Tokens"]
-)
+router = APIRouter(route_class=AccountRoute, prefix="/grants", tags=["User Tokens"])
 
 
 class SourceChoice(BaseModel):

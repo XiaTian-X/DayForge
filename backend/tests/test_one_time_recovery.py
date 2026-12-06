@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.auth.models import User
+from src.storage.first_release import create_restore_asset_root
 from src.storage.database_adapter import build_database_adapter
 from src.storage.logical_archive import export_archive, import_archive
 from src.storage.sqlite_maintenance import (
@@ -32,8 +33,8 @@ from tests.test_logical_archive_identity import (
     replace_records,
     write_bundle,
 )
-from tests.test_one_time_mutations import operation, setup_database
-from tests.test_one_time_push import request, submit
+from tests.test_one_time_mutations import operation
+from tests.test_one_time_push import request, submit, setup_database
 from tests.test_one_time_storage import ACTIVITY, EVENTS
 
 
@@ -117,7 +118,7 @@ async def test_existing_reader_retains_checkpoint_and_history_after_other_commit
 
 
 async def test_tombstone_excluded_from_bootstrap_but_history_checked_in_backup(
-    runtime_engine, tmp_path
+    runtime_engine, tmp_path, runtime_release
 ):
     factory = await setup_database(runtime_engine)
     await submit(factory, [operation()])
@@ -136,22 +137,30 @@ async def test_tombstone_excluded_from_bootstrap_but_history_checked_in_backup(
     inspection = inspect_database(source)
     assert not inspection.valid
     assert inspection.domain_errors == [
-        "invalid one-time history: TASK_HISTORY_INCOMPLETE"
+        "invalid one-time history: TASK_HISTORY_INCOMPLETE",
+        "invalid challenge receipt: CHALLENGE_RECEIPT_INVALID",
     ]
     with pytest.raises(StorageValidationError, match="TASK_HISTORY_INCOMPLETE"):
-        create_backup(source, tmp_path / "backups", apply_retention=False)
+        create_backup(
+            source,
+            tmp_path / "backups",
+            apply_retention=False,
+            asset_root=tmp_path / "runtime-material",
+        )
     assert list((tmp_path / "backups").iterdir()) == []
 
 
 @pytest.mark.parametrize("case", ["tail", "all", "cross-owner", "fractional"])
 async def test_checked_hash_does_not_make_incomplete_logical_archive_valid(
-    runtime_engine, tmp_path, case
+    runtime_engine, tmp_path, runtime_release, case
 ):
     factory = await setup_database(runtime_engine)
     await submit(factory, [operation(index) for index in range(3)])
     await submit(factory, [operation()], owner=2)
     source_url = str(runtime_engine.url.set(drivername="sqlite"))
-    archive = export_archive(source_url, tmp_path / "valid.zip")
+    archive = export_archive(
+        source_url, tmp_path / "valid.zip", asset_root=tmp_path / "runtime-material"
+    )
     bundle = read_bundle(archive)
     users = [json.loads(line) for line in bundle["collections"]["users"].splitlines()]
     owner = next(row["key"] for row in users if row["data"]["username"] == "one-time-1")
@@ -186,21 +195,36 @@ async def test_checked_hash_does_not_make_incomplete_logical_archive_valid(
     invalid = write_bundle(tmp_path / "invalid.zip", bundle)
     target = tmp_path / "target.sqlite"
     target_url = migrate(target)
+    restore_root = tmp_path / "restore-assets"
+    create_restore_asset_root(restore_root, runtime_release.server_instance_id)
     before = database_dump(target)
     with pytest.raises(StorageValidationError, match="invalid one-time history"):
-        import_archive(target_url, invalid)
+        import_archive(
+            target_url,
+            invalid,
+            asset_root=restore_root,
+            expected_instance_id=runtime_release.server_instance_id,
+        )
     assert database_dump(target) == before  # Includes identity, epoch and sequences.
-    import_archive(target_url, archive)
+    import_archive(
+        target_url,
+        archive,
+        asset_root=restore_root,
+        expected_instance_id=runtime_release.server_instance_id,
+    )
     assert inspect_database(target).valid
 
 
 async def test_tampered_physical_backup_rejected_before_target_is_changed(
-    runtime_engine, tmp_path
+    runtime_engine, tmp_path, runtime_release
 ):
     factory = await setup_database(runtime_engine)
     await submit(factory, [operation()])
     backup, manifest_file = create_backup(
-        Path(runtime_engine.url.database), tmp_path / "backups", apply_retention=False
+        Path(runtime_engine.url.database),
+        tmp_path / "backups",
+        apply_retention=False,
+        asset_root=tmp_path / "runtime-material",
     )
     with closing(sqlite3.connect(backup)) as connection:
         connection.execute("DELETE FROM activity_events WHERE owner_user_id=1")
@@ -211,13 +235,20 @@ async def test_tampered_physical_backup_rejected_before_target_is_changed(
     target = tmp_path / "untouched.sqlite"
     migrate(target)
     before = database_dump(target)
+    restore_root = tmp_path / "restore-assets"
+    create_restore_asset_root(restore_root, runtime_release.server_instance_id)
     with pytest.raises(StorageValidationError, match="domain checks"):
-        restore_backup(backup, target)
+        restore_backup(
+            backup,
+            target,
+            expected_instance_id=runtime_release.server_instance_id,
+            asset_root=restore_root,
+        )
     assert database_dump(target) == before
 
 
 async def test_physical_restore_reopens_history_preserves_receipts_and_refuses_retargeted_v5_work(
-    runtime_engine, tmp_path
+    runtime_engine, tmp_path, runtime_release
 ):
     factory = await setup_database(runtime_engine)
     operations = [operation(index) for index in range(3)]
@@ -230,15 +261,32 @@ async def test_physical_restore_reopens_history_preserves_receipts_and_refuses_r
     source = Path(runtime_engine.url.database)
     original = inspect_database(source)
     assert original.server_instance_id is not None and original.sync_epoch is not None
-    captured = ReplicaIdentity(original.server_instance_id, original.sync_epoch)
+    captured = ReplicaIdentity(
+        runtime_release.server_instance_id, runtime_release.sync_epoch
+    )
+    assert (original.server_instance_id, original.sync_epoch) == (
+        captured.server_instance_id,
+        captured.sync_epoch,
+    )
     async with factory() as session:
         original_receipts = (
             await session.execute(text("SELECT * FROM sync_operations ORDER BY id"))
         ).all()
-    backup, _ = create_backup(source, tmp_path / "backups", apply_retention=False)
+    backup, _ = create_backup(
+        source,
+        tmp_path / "backups",
+        apply_retention=False,
+        asset_root=tmp_path / "runtime-material",
+    )
     restored = tmp_path / "restored.sqlite"
+    restore_root = tmp_path / "restore-assets"
+    create_restore_asset_root(restore_root, runtime_release.server_instance_id)
     _, epoch = restore_backup(
-        backup, restored, expected_alembic_head=original.alembic_head
+        backup,
+        restored,
+        expected_alembic_head=original.alembic_head,
+        expected_instance_id=runtime_release.server_instance_id,
+        asset_root=restore_root,
     )
     inspection = inspect_database(restored)
     assert (
@@ -250,7 +298,15 @@ async def test_physical_restore_reopens_history_preserves_receipts_and_refuses_r
     assert not list(tmp_path.glob(".restored.sqlite.restore-*"))
     engine = build_database_adapter("sqlite", None, str(restored)).create_async_engine()
     try:
-        restored_factory = async_sessionmaker(engine, expire_on_commit=False)
+        restored_factory = async_sessionmaker(
+            engine,
+            expire_on_commit=False,
+            info={
+                "source_replica": ReplicaIdentity(
+                    runtime_release.server_instance_id, epoch
+                )
+            },
+        )
         async with restored_factory() as session:
             assert (await read_one_time_checkpoints(session, 1))[0].state.version == 3
             assert (await read_one_time_checkpoints(session, 2))[0].state.version == 1
@@ -304,7 +360,7 @@ async def test_physical_restore_reopens_history_preserves_receipts_and_refuses_r
 
 
 async def test_logical_export_keeps_one_snapshot_across_concurrent_commit(
-    runtime_engine, tmp_path
+    runtime_engine, tmp_path, runtime_release
 ):
     factory = await setup_database(runtime_engine)
     await submit(factory, [operation()])
@@ -333,7 +389,11 @@ async def test_logical_export_keeps_one_snapshot_across_concurrent_commit(
 
     event.listen(Engine, "after_cursor_execute", concurrent_write)
     try:
-        archive = export_archive(source_url, tmp_path / "snapshot.zip")
+        archive = export_archive(
+            source_url,
+            tmp_path / "snapshot.zip",
+            asset_root=tmp_path / "runtime-material",
+        )
     finally:
         event.remove(Engine, "after_cursor_execute", concurrent_write)
     assert changed
@@ -345,5 +405,12 @@ async def test_logical_export_keeps_one_snapshot_across_concurrent_commit(
     assert sorted(row["one_time_version"] for row in details) == [0, 1]
     assert bundle["manifest"]["collections"]["activity_events"]["rows"] == 1
     target = tmp_path / "snapshot-target.sqlite"
-    import_archive(migrate(target), archive)
+    restore_root = tmp_path / "restore-assets"
+    create_restore_asset_root(restore_root, runtime_release.server_instance_id)
+    import_archive(
+        migrate(target),
+        archive,
+        asset_root=restore_root,
+        expected_instance_id=runtime_release.server_instance_id,
+    )
     assert inspect_database(target).valid

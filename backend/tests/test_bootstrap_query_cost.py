@@ -14,21 +14,22 @@ from src.v2.read_service import _bootstrap_day_allocations
 from src.v2.entity_snapshots import current_entity_snapshot
 from src.v2.schemas import SyncOperationRequest
 
+from tests.round_http_fixtures import initial_timers, journey_batch
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.test_sync_persistence import snapshot_setup as snapshot_setup
-from tests.test_sync_contract_matrix import fixture, with_device
 from tests.test_sync_v2 import register_account, register_device, push
 
 
 async def complete_timer(test_client, token, device):
-    commands = with_device(fixture("client/timer-commands.json"), device)
+    commands = journey_batch("timer", device)
     identity = str(uuid4())
     for command in commands["commands"]:
         command["command_id"] = str(uuid4())
         command["session_id"] = identity
     response = await test_client.post(
-        "/api/v2/timers/commands",
-        headers={"Authorization": f"Bearer {token}"},
-        json=commands,
+        "/api/v2/timers/rounds/commands",
+        headers=scoped_headers(token),
+        json=initial_timers(commands, commands["commands"][0]["activity_uuid"]),
     )
     assert response.status_code == 200, response.text
     assert [row["status"] for row in response.json()["results"]] == ["applied"] * 4
@@ -53,9 +54,9 @@ async def test_bootstrap_timer_allocations_keep_payload_and_bounded_queries(
     started = perf_counter()
     try:
         response = await test_client.get(
-            "/api/v2/sync/bootstrap",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"device_id": device},
+            "/api/v2/sync/rounds/bootstrap",
+            headers=scoped_headers(token),
+            params={"device_id": device, "challenge_contract": 1},
         )
     finally:
         elapsed_ms = (perf_counter() - started) * 1000
@@ -99,6 +100,7 @@ async def test_bootstrap_timer_allocations_keep_payload_and_bounded_queries(
                 action="upsert",
                 entity_uuid=identity,
             ),
+            next_protocol=True,
         )
         assert revision == 1
         assert payload == independent
@@ -114,7 +116,7 @@ async def test_batched_allocations_exclude_other_accounts_and_deleted_dependenci
     other_device = await register_device(
         test_client, other["access_token"], "allocation-other-device"
     )
-    batch = with_device(fixture("client/push-all-entities.json"), other_device)
+    batch = journey_batch("push", other_device)
     setup = await push(
         test_client, other["access_token"], other_device, batch["operations"]
     )
