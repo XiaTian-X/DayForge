@@ -9,10 +9,15 @@ import okhttp3.Response
 internal class MaterialCallCancellation(private val owner: Job? = null) {
     private val calls = mutableSetOf<Call>()
     private var cancelled = false
+    private fun open() = !cancelled && owner?.isActive != false
     private fun admit(call: Call): Boolean = synchronized(this) {
-        if (cancelled || owner?.isActive == false) return false
+        if (!open()) return false
         calls.add(call)
         true
+    }
+    /** OkHttp may reuse one Call for a second HTTP exchange after a concurrent token refresh. */
+    @Synchronized fun requireExchange(call: Call) {
+        if (!open() || call !in calls) throw CancellationException("HTTP_CALL_CANCELLED")
     }
     /** A cancelled owner cannot start a queued password or business request. Once admitted,
      * the remote outcome may be unknown even if its caller cancels before delivery. */

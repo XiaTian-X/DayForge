@@ -116,6 +116,7 @@ internal class NextSyncHttp private constructor(
                 if (!route.matches(chain.request().url)) throw IOException("SYNC_ROUTE_CHANGED")
                 runBlocking { authorize(tokens, context, recoveryReadOnly = noRefresh) }
                 destinationRead?.let { runBlocking { it.authorizeRequest(tokens, chain.request()) } }
+                requireNotNull(chain.request().tag(MaterialCallCancellation::class.java)).requireExchange(chain.call())
                 chain.proceed(chain.request())
             }.build()
         val session = Session(client, tokens, context, route, requireNotNull(currentCoroutineContext()[Job]), noRefresh, destinationRead, requireConnection)

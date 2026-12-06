@@ -820,6 +820,50 @@ class NextSyncHttpTest {
         assertEquals(listOf(probe, active, probe, active, "/api/v2/auth/refresh", active), paths())
     }
 
+    @Test fun late401CannotResendOriginalCallWithConcurrentlyRotatedCredentialsAfterRevocation() = runBlocking<Unit> {
+        val originalClient = client
+        for (revoke in listOf(true, false)) {
+            login()
+            val access = capture()
+            val rotated = AtomicInteger()
+            client = originalClient.newBuilder().addNetworkInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (response.code == 401) {
+                    val group = requireNotNull(chain.request().tag(MaterialCallCancellation::class.java))
+                    if (revoke) {
+                        assertSame(chain.call(), group.revoke().single())
+                        assertFalse(chain.call().isCanceled())
+                    }
+                    // Same authorized session; another request finished refreshing before the
+                    // production authenticator sees this real 401. No refresh Call is needed.
+                    runBlocking {
+                        val previous = requireNotNull(tokens.syncAuthenticationSnapshot(access))
+                        assertTrue(tokens.saveRefreshedSyncTokens(previous, access, "rotated-access", "rotated-refresh",
+                            "member", id(1), false))
+                    }
+                    assertEquals(1, rotated.incrementAndGet())
+                }
+                response
+            }.build()
+            val (channel, server) = http { input, _ -> when {
+                input.path.endsWith("/identity") -> json(identity())
+                input.headers["authorization"] == "Bearer rotated-access" -> { headers(input, "rotated-access"); json(status()) }
+                else -> { headers(input); json("{}", 401) }
+            } }
+            val result = runCatching { channel.session(access) { it.roundActive() } }
+            if (revoke) {
+                val error = result.exceptionOrNull()
+                assertTrue(error is CancellationException && error.message == "HTTP_CALL_CANCELLED")
+            } else assertNotNull(result.getOrThrow()?.session)
+            val active = "/api/v2/timers/rounds/active"
+            val expected = listOf(MaterialHttpRoute.IDENTITY_PATH, active) + if (revoke) emptyList() else listOf(active)
+            assertEquals(expected, server.requests.map { it.path.substringBefore('?') })
+            assertEquals(1, rotated.get())
+            assertEquals(access, capture())
+            assertEquals("rotated-access", tokens.authenticationSnapshot()!!.accessToken)
+        }
+    }
+
     @Test fun cancelledOwnerCannotStartAnUnclaimedPasswordCall() = runBlocking<Unit> {
         val (_, server) = http { _, _ -> error("No password request may be sent") }
         val owner = Job()
