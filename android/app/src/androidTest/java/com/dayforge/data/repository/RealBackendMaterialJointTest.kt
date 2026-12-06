@@ -204,7 +204,8 @@ class RealBackendMaterialJointTest {
     private suspend fun materialWorker() = AccountIconWorker(app, mockk<WorkerParameters>(relaxed = true)).doWork()
     private suspend fun businessWorker() = AutoSyncWorker(app, mockk<WorkerParameters>(relaxed = true)).doWork()
     /** Observe the exception that this single Worker classifies; delegate the actual sync and all I/O to Hilt. */
-    private suspend fun requireReplacementWorkerSuccess(context: AccountIconContext, plan: List<ConfigNetworkStep>) {
+    private suspend fun requireReplacementWorkerSuccess(context: AccountIconContext, plan: List<ConfigNetworkStep>,
+        witnessWholeUpload: Boolean = false) {
         val observed = mockk<BusinessSyncRepository>()
         val calls = AtomicInteger()
         val stage = AtomicReference("enter")
@@ -264,6 +265,8 @@ class RealBackendMaterialJointTest {
         assertEquals("Worker must issue exactly one production business sync", 1, calls.get())
         val remaining = if (outcome == Result.success()) "" else replacementDiagnostic(context, plan)
         assertEquals("${progressSummary()}; $remaining", Result.success(), outcome)
+        if (witnessWholeUpload) assertEquals("The observed Worker did not upload the complete original group",
+            "${plan.size}/${plan.size}", upload.get())
     }
 
     /** A read after the one attempt ended, constrained to the same user/device and the ten frozen IDs.
@@ -488,9 +491,51 @@ class RealBackendMaterialJointTest {
             step("replacement material acknowledgements", 60_000) { materialDone(context) }
         }
 
-        internal suspend fun acceptAndVerify() {
+        /** Read an already committed Room cursor; never issue HTTP or change the ongoing import. */
+        private suspend fun workerCursor(): ConfigWorkerCursor = current { sessions.exclusive {
+            val access = requireNotNull(tokens.localSyncAccess())
+            val installation = requireNotNull(tokens.registeredInstallationId())
+            check(access.session == context.access.session && access.deviceId == context.access.deviceId)
+            val proof = db.withTransaction {
+                val state = NextChallengeStore(db).activeInTransaction(access).first
+                check(state.accountId == access.session.authentication.userId && state.serverInstanceId == access.session.serverInstanceId &&
+                    state.syncEpoch == access.session.syncEpoch && state.deviceId == access.deviceId && state.challengeContract == 1)
+                val accepted = db.openHelper.readableDatabase.query(
+                    "SELECT requestId FROM next_acceptances WHERE kind=? ORDER BY requestId", arrayOf(NEXT_OPERATION)
+                ).use { rows -> buildSet {
+                    while (rows.moveToNext()) {
+                        check(rows.getType(0) == android.database.Cursor.FIELD_TYPE_STRING)
+                        val id = rows.getString(0)
+                        check(isContractUuid(id) && add(id))
+                    }
+                } }
+                ConfigWorkerCursor(db, access, installation, state.generation, state.cursor, accepted)
+            }
+            check(tokens.isCurrentSyncAuthority(access) && tokens.registeredInstallationId() == installation)
+            proof
+        } }
+
+        internal suspend fun acceptAndVerify(witnessWorkerCursor: Boolean = false) {
+            val before = if (witnessWorkerCursor) workerCursor() else null
             // Multiple original requests plus profile validation, not one potentially stuck HTTP call.
-            requireReplacementWorkerSuccess(context, replacementPlan)
+            requireReplacementWorkerSuccess(context, replacementPlan, witnessWholeUpload = before != null)
+            if (before != null) {
+                // This is before the terminal bootstrap, replay and second sync. Those cannot satisfy this witness.
+                val after = workerCursor()
+                assertSame(before.room, after.room)
+                assertEquals(before.access, after.access)
+                assertEquals(before.installation, after.installation)
+                val assigned = replacementPlan.map { it.operationId }.toSet()
+                check(receipt.importId == importId && assigned.size == 10 && before.accepted.size == 8 &&
+                    before.accepted.intersect(assigned).isEmpty() && after.accepted == before.accepted + assigned)
+                check(after.generation > before.generation && after.cursor > before.cursor)
+                val auth = after.access.session
+                val fields = listOf("dayforge-config-worker-cursor-v1", auth.authentication.userId,
+                    requireNotNull(auth.serverInstanceId), requireNotNull(auth.syncEpoch), requireNotNull(after.access.deviceId),
+                    after.installation, before.cursor.toString(), after.cursor.toString()) + before.accepted.sorted() + assigned.sorted()
+                val digest = hash(fields.joinToString("\n").toByteArray(Charsets.UTF_8))
+                android.util.Log.i("ConfigCursorProof", "v1 ${before.cursor} ${after.cursor} $digest")
+            }
             val accepted = step("replacement progress") { imports.progress(importId)!! }
             assertEquals(ConfigImportPhase.OPERATIONS_ACCEPTED, accepted.phase)
             assertEquals(accepted.total, accepted.accepted)
@@ -568,6 +613,9 @@ class RealBackendMaterialJointTest {
         }
     }
 }
+
+private data class ConfigWorkerCursor(val room: HabitDatabase, val access: LocalSyncAccess, val installation: String,
+    val generation: Long, val cursor: Long, val accepted: Set<String>)
 
 internal data class ConfigStageEvidence(val room: HabitDatabase, val authority: LocalSyncAccess,
     val installation: String, val rows: Map<String, Map<String, String>>)

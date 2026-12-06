@@ -20,7 +20,7 @@ from tools.android_joint_backend import (
     JOINT_RECOVERY_CLASS,
     ORDINARY_JOINT_CLASSES,
     phase_members_shard,
-    validate_config_receipts,
+    verify_config_worker_cursor,
 )
 from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_profile_ledger import decode_json, valid_hash, xml_outcomes
@@ -372,7 +372,12 @@ def backend_proof(root, i, methods):
         )
         if key == "joint_backend":
             if JOINT_CONFIG_PHASE_CLASS in classes:
-                validate_config_receipts(terminal["config_phase_receipts"])
+                results = root / f"shard-{i}-results"
+                recorded = directory / folder / "config-worker-cursor.json"
+                expected = verify_config_worker_cursor(root, directory / folder, terminal, result_directory=results)
+                require(read_json(root, recorded.relative_to(root).as_posix()) == expected,
+                        "Archived configuration Worker cursor proof changed")
+                pins.extend([pin(root, recorded), pin(root, results / expected["utp_leaf"])])
             require(
                 terminal["valid"] is True
                 and terminal["active_timer_count"] == 0

@@ -115,7 +115,7 @@ class RealBackendConfigPhasesTest {
                                 archiveHash = digest(bytes)
                             }
                             3 -> steps.confirmAndCommitMaterials()
-                            4 -> steps.acceptAndVerify()
+                            4 -> steps.acceptAndVerify(witnessWorkerCursor = true)
                             else -> error("Unknown configuration phase")
                         }
                         val actual = steps.checkWireEvidence(stage, archiveHash)

@@ -1,8 +1,11 @@
 """Owned host/USB lifecycle boundaries; not Android/FastAPI behavior evidence."""
 
+from contextlib import closing
+import hashlib
 import io
 import json
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -22,6 +25,7 @@ from tools.android_joint_backend import (
     backend_for_cases,
     fixture_environment,
     validate_config_receipts,
+    verify_config_worker_cursor,
 )
 
 
@@ -198,6 +202,77 @@ class AndroidJointBackendTest(OwnedHostTestCase):
             with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
                 validate_config_receipts(bad)
 
+    def config_cursor_fixture(self, directory):
+        rows = self.proof["config_phase_receipts"]
+        account, device, installation = (str(uuid4()) for _ in range(3))
+        with closing(sqlite3.connect(directory / "joint.sqlite")) as db:
+            db.executescript("""
+                CREATE TABLE users(id,username,public_id);
+                CREATE TABLE client_devices(id,public_id,installation_id,user_id);
+                CREATE TABLE sync_changes(sequence,recipient_user_id,origin_operation_id,origin_user_id,origin_device_id);
+                CREATE TABLE sync_operations(operation_id,user_id,device_id);
+            """)
+            db.execute("INSERT INTO users VALUES(1,?,?)", ("joint-config-phases", account))
+            db.execute("INSERT INTO client_devices VALUES(2,?,?,1)", (device, installation))
+            for number, row in enumerate(rows, 1):
+                # Gaps in the global sequence belong to other accounts.
+                db.execute("INSERT INTO sync_changes VALUES(?,1,?,1,2)", (number * 3, row["operation_id"]))
+                db.execute("INSERT INTO sync_operations VALUES(?,1,2)", (row["operation_id"],))
+            db.commit()
+        fields = ["dayforge-config-worker-cursor-v1", account, self.replica["server_instance_id"], self.replica["sync_epoch"],
+                  device, installation, "24", "54", *sorted(r["operation_id"] for r in rows[:8]),
+                  *sorted(r["operation_id"] for r in rows[8:])]
+        digest = hashlib.sha256("\n".join(fields).encode()).hexdigest()
+        report = self.root / "targeted-results/device/logcat-com.dayforge.data.repository.RealBackendConfigPhasesTest-phase4AcceptAndVerifyReplacement.txt"
+        report.parent.mkdir(parents=True)
+        report.write_text(f"12-06 19:30:00.000  4000  4050 I ConfigCursorProof: v1 24 54 {digest}\n")
+        return report
+
+    def test_companion_shard_uses_only_its_sibling_result_and_rechecks_the_original_offline(self):
+        from tools.companion_full_results import backend_proof
+        self.proof["config_phase_receipts"] = self.config_receipts()
+        session = self.root
+        fixture = session / "shard-1-backend"
+        directory = fixture / "joint-backend"
+        directory.mkdir(parents=True)
+        results = session / "shard-1-results"
+        original = self.config_cursor_fixture(directory)
+        output = results / "device" / original.name
+        output.parent.mkdir(parents=True)
+        output.write_text(original.read_text())
+        # A decoy at the top-level targeted path cannot satisfy this particular shard.
+        original.write_text("wrong partition")
+        cursor = verify_config_worker_cursor(fixture, directory, self.proof, result_directory=results)
+        (directory / "config-worker-cursor.json").write_text(json.dumps(cursor))
+        (directory / "complete.json").write_text(json.dumps(self.proof))
+        (fixture / "backend-capture.json").write_text(json.dumps({"completed": True, "proof": {"joint_backend": self.proof}}))
+        self.assertTrue(backend_proof(session, 1, CONFIG_PHASE_CASES))
+        output.write_text(output.read_text().replace("24 54", "24 24"))
+        with self.assertRaises(ValueError):
+            backend_proof(session, 1, CONFIG_PHASE_CASES)
+
+    def test_config_worker_cursor_rejects_missing_stale_and_wrong_source(self):
+        directory = self.root / "joint-backend"
+        directory.mkdir()
+        self.proof["config_phase_receipts"] = self.config_receipts()
+        log = self.config_cursor_fixture(directory)
+        original = log.read_text()
+        for bad in ("", original * 2, original.replace("24 54", "24 24"),
+                    original.replace(" I ConfigCursorProof:", " E TestRunner: quoted I ConfigCursorProof:"),
+                    original + original.replace("v1 ", "partial ")):
+            log.write_text(bad)
+            with self.subTest(bad=bad[:30]), self.assertRaises(ValueError):
+                verify_config_worker_cursor(self.root, directory, self.proof)
+        log.write_text(original)
+        for changed in ({"sync_epoch": str(uuid4())}, {"server_instance_id": str(uuid4())}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify_config_worker_cursor(self.root, directory, self.proof | changed)
+        with closing(sqlite3.connect(directory / "joint.sqlite")) as db:
+            db.execute("UPDATE sync_changes SET origin_user_id=9 WHERE sequence=54")
+            db.commit()
+        with self.assertRaises(ValueError):
+            verify_config_worker_cursor(self.root, directory, self.proof)
+
     def test_complete_config_phases_alone_own_peer_and_freeze_limits(self):
         self.proof["config_phase_receipts"] = self.config_receipts()
         with backend_for_cases(self.gate, CONFIG_PHASE_CASES) as args:
@@ -208,7 +283,10 @@ class AndroidJointBackendTest(OwnedHostTestCase):
             self.assertEqual(150, budget["phase_seconds"])
             self.assertEqual(90, budget["replacement_worker_seconds"])
             self.assertEqual(630, budget["class_seconds_including_setup_handoffs_and_cleanup"])
+            self.config_cursor_fixture(self.root / "joint-backend")
         self.assertEqual(self.proof, self.gate.evidence["joint_backend"])
+        witnessed = json.loads((self.root / "joint-backend/config-worker-cursor.json").read_text())
+        self.assertEqual((24, 54), (witnessed["before"], witnessed["after"]))
 
     def test_incomplete_config_class_cannot_start_a_peer_even_alongside_other_tests(self):
         partial = set(CONFIG_PHASE_CASES)

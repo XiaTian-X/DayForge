@@ -3,11 +3,14 @@
 import ast
 from collections import Counter
 import contextlib
+import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import ssl
+import sqlite3
 import subprocess
 import time
 from urllib.request import urlopen
@@ -100,6 +103,51 @@ def validate_config_receipts(rows):
             or deleted != old_ids or len(created) != 5 or old_ids & created
             or Counter(kind for kind, _ in created) != definitions):
         raise ValueError("Replacement must delete the original five definitions and accept five new identities")
+
+
+def verify_config_worker_cursor(run, directory, proof, *, result_directory=None):
+    """Compare the pre-bootstrap Room observation with this account's independently committed change log."""
+    filename = f"logcat-{JOINT_CONFIG_PHASE_CLASS}-{CONFIG_PHASE_METHODS[-1]}.txt"
+    # Successful original UTP per-method output, only from the current gate's fresh scoped/shard result.
+    result_dirs = ([result_directory] if result_directory is not None else
+                   [run / "targeted-results", *(run / f"shard-{i}-results" for i in range(3))])
+    logs = [file for path in result_dirs for file in path.glob(f"*/{filename}")]
+    if len(logs) != 1 or any(p.is_symlink() for p in (logs[0], logs[0].parent, logs[0].parent.parent)):
+        raise ValueError("Expected exactly one original configuration Worker UTP log")
+    data = logs[0].read_bytes()
+    # UTP uses Android threadtime. A quoted marker inside someone else's log or an exception has no authority.
+    entries = re.findall(r"(?m)^(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}[ \t]+[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+[ \t]+[0-9]+"
+                         r"[ \t]+[0-9]+[ \t]+I[ \t]+ConfigCursorProof[ \t]*:[ \t]*([^\r\n]*)$",
+                         data.decode("utf-8", errors="replace"))
+    match = re.fullmatch(r"v1 ([0-9]+) ([0-9]+) ([0-9a-f]{64})", entries[0]) if len(entries) == 1 else None
+    if match is None:
+        raise ValueError("Missing, duplicate or malformed configuration Worker Room witness")
+    observed_before, observed_after, observed_digest = match.groups()
+    receipts = proof["config_phase_receipts"]
+    validate_config_receipts(receipts)
+    with contextlib.closing(sqlite3.connect((directory / "joint.sqlite").resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        changes = db.execute("""
+            SELECT c.sequence, c.origin_operation_id, u.public_id, d.public_id, d.installation_id,
+                   c.origin_user_id=u.id AND d.user_id=u.id AND o.device_id=d.id
+            FROM sync_changes c JOIN users u ON u.id=c.recipient_user_id
+            LEFT JOIN client_devices d ON d.id=c.origin_device_id
+            LEFT JOIN sync_operations o ON o.operation_id=c.origin_operation_id AND o.user_id=u.id
+            WHERE u.username=? ORDER BY c.sequence
+        """, ("joint-config-phases",)).fetchall()
+    original = sorted(row["operation_id"] for row in receipts[:8])
+    replacement = sorted(row["operation_id"] for row in receipts[8:])
+    if (len(changes) != 18 or len({row[2:5] for row in changes}) != 1 or any(row[5] != 1 for row in changes)
+            or sorted(row[1] for row in changes[:8]) != original or sorted(row[1] for row in changes[8:]) != replacement):
+        raise ValueError("Configuration change log diverged from the original device or operation group")
+    before, after = changes[7][0], changes[-1][0]
+    account, device, installation = changes[-1][2:5]
+    fields = ["dayforge-config-worker-cursor-v1", account, proof["server_instance_id"], proof["sync_epoch"], device,
+              installation, str(before), str(after), *original, *replacement]
+    expected = hashlib.sha256("\n".join(fields).encode("utf-8")).hexdigest()
+    if match.groups() != (str(before), str(after), expected):
+        raise ValueError("Committed phone cursor or its source binding differs from the actual server changes")
+    return {"before": int(observed_before), "after": int(observed_after), "witness_sha256": observed_digest,
+            "utp_leaf": "/".join(logs[0].parts[-2:]), "utp_log_sha256": hashlib.sha256(data).hexdigest()}
 
 
 def fixture_environment(repo):
@@ -270,7 +318,9 @@ def _ordinary_backend_for_cases(gate, expected):
             ):
                 raise ValueError("Joint backend terminal database proof is missing")
             if phase_cases:
-                validate_config_receipts(proof["config_phase_receipts"])
+                cursor = verify_config_worker_cursor(gate.run, directory, proof,
+                                                     result_directory=getattr(gate, "config_phase_results", None))
+                (directory / "config-worker-cursor.json").write_text(json.dumps(cursor, indent=2) + "\n")
             gate.evidence["joint_backend"] = proof
 
 

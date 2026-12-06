@@ -347,6 +347,7 @@ def run_shards(gate, plan, ordinary):
             continue
         fixture = copy.copy(gate)
         fixture.run = gate.run / f"shard-{index}-backend"
+        fixture.config_phase_results = gate.run / f"shard-{index}-results"
         if fixture.run.exists():
             # An interrupted attempt remains auditable. An unfinished native
             # instrumentation must be settled before moving the shared device.
