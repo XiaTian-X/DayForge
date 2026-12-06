@@ -120,14 +120,57 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
             else bytes(page(30))
         }
         val store = merger(http)
-        store.bootstrap(access(), null, NextSyncBootstrapResponse(snapshot().changes, 20, time, emptyList()))
+        val plainCursor = store.bootstrap(access(), null, NextSyncBootstrapResponse(snapshot().changes, 20, time, emptyList()))
+        val plainSession = local()
         assertNull(store.state(access(), challengeProfile = true))
-        assertEquals(30L, runtime(http).refreshChallengeCache().cursor)
+        val firstRelease = rejected { db.withTransaction { NextProtocolAdmission.requireRoundsOrEmpty(db, access()) } }
+        assertTrue(firstRelease.toString(), firstRelease is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", firstRelease.message)
+        assertTrue(requests.isEmpty())
+
+        // Exercise the retained low-level bootstrap comparison against its original historical cursor.
+        val active = runtime(http).refreshChallengeCache()
+        assertEquals(30L, active.cursor)
         assertTrue(requests.contains("/api/v2/sync/rounds/bootstrap"))
-        rejected { store.state(access()) }
-        val before = count("sync_outbox")
-        rejected { editMetric("Cannot use plain producer") }
-        assertEquals(before, count("sync_outbox")); assertEquals(metric.name, db.metricDao().getMetricByUuid(metric.uuid)!!.name)
+
+        val originalMetric = requireNotNull(db.metricDao().getMetricByUuid(metric.uuid))
+        val before = db.syncOutboxDao().getAll()
+        val sourcesBefore = count("next_request_origins")
+        val plainRead = rejected { store.state(access()) }
+        assertTrue(plainRead.toString(), plainRead is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", plainRead.message)
+        val staleBootstrap = rejected { store.bootstrap(access(), plainCursor, snapshot(31, metadata(true))) }
+        assertTrue(staleBootstrap.toString(), staleBootstrap is IllegalArgumentException)
+        assertEquals("SYNC_CURSOR_CHANGED", staleBootstrap.message)
+
+        var entered = false
+        val plainWrite = rejected {
+            producer().write(plainSession) {
+                entered = true
+                metrics().updateMetric(originalMetric.copy(name = "Cannot use plain producer"))
+            }
+        }
+        assertTrue(plainWrite.toString(), plainWrite is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", plainWrite.message)
+        assertFalse(entered)
+        assertEquals(originalMetric, db.metricDao().getMetricByUuid(metric.uuid))
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertEquals(sourcesBefore, count("next_request_origins"))
+        assertEquals(active, store.state(access(), challengeProfile = true))
+
+        val newName = "Edited in the active profile"
+        val queued = editMetric(newName)
+        assertEquals(newName, db.metricDao().getMetricByUuid(metric.uuid)?.name)
+        assertEquals(before + queued, db.syncOutboxDao().getAll())
+        assertEquals(sourcesBefore + 1, count("next_request_origins"))
+        val origin = originalIntent(queued)
+        assertEquals(queued.id, origin.queueId); assertEquals(active.accountId, origin.accountId)
+        assertEquals(active.serverInstanceId, origin.serverInstanceId); assertEquals(active.syncEpoch, origin.syncEpoch)
+        val source = requireNotNull(roundOperationIntent(origin.intentJson))
+        assertEquals(1, source.challengeContract); assertEquals(active.deviceId, source.capturedDeviceId)
+        assertEquals(queued.operationId, source.context.sourceUuid); assertEquals(queued.operationId, source.operation.operationId)
+        assertEquals("metric", source.operation.entityType); assertEquals(metric.uuid, source.operation.entityUuid)
+        assertEquals(JsonPrimitive(newName), source.operation.payload["name"])
     }
 
     /** Represents the exact original ordinary-v5 bytes already on disk before first release. */
