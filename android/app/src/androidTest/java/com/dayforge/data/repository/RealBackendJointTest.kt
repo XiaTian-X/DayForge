@@ -285,43 +285,54 @@ class RealBackendJointTest {
     @Test fun realCountdownTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(true) } }
 
     private suspend fun timed(countdown: Boolean) {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        fun stage(name: String) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+            android.util.Log.i("TimerJoint", "countdown=$countdown stage=$name elapsed_ms=$elapsed")
+        }
         val timer = habit("joint timer", HabitType.TIMER, countdown)
         sync()
+        stage("definition-synced")
 
-        // Actual stopwatch time and foreground service; no fabricated timestamps/results.
+        // Observe real Room invalidations while the foreground service owns the clock and writes.
+        val active = db.timeLogDao().getActiveTimeLogFlow()
         timerManager.startTimer(timer, 1, timerWriter.capture(timer))
-        awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer) != null }
-        sync() // Running sessions are synchronizable, not finished facts.
+        val started = withTimeout(15_000) { requireNotNull(active.first { it?.habitId == timer }) }
+        sync()
         val log = requireNotNull(db.timeLogDao().getActiveTimeLogForHabit(timer))
-        val running = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundActive() })
-        val runningSession = requireNotNull(running.session)
-        assertEquals(log.uuid, runningSession.sessionId)
-        assertEquals("running", runningSession.state)
-        assertNull(runningSession.completedEventId)
+        assertEquals(started.uuid, log.uuid)
         assertHeartbeatFromForegroundService(log.uuid, "running")
+        stage("running-heartbeat")
         assertTrue(db.timeLogDao().getDayAllocations(log.uuid).isEmpty())
         timerManager.pauseTimer(timer, 1, timerWriter.capture(timer))
-        awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer)?.isPaused == true }
+        withTimeout(15_000) { active.first { it != null && it.uuid == log.uuid && it.isPaused } }
         sync()
-        val paused = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundActive() })
-        assertEquals("paused", requireNotNull(paused.session).state)
         assertHeartbeatFromForegroundService(log.uuid, "paused")
+        stage("paused-heartbeat")
         delay(1000)
         timerManager.resumeTimer(timer, 1, timerWriter.capture(timer))
-        awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer)?.isPaused == false }
+        withTimeout(15_000) { active.first { it != null && it.uuid == log.uuid && !it.isPaused } }
         sync()
+        stage("resume-synced")
         if (countdown) {
-            withTimeout(75_000) {
-                while (db.timeLogDao().getActiveTimeLogForHabit(timer) != null) delay(100)
-            }
+            withTimeout(75_000) { active.first { it == null } }
         } else {
             withTimeout(75_000) {
-                while (timerManager.calculateElapsedSeconds(requireNotNull(db.timeLogDao().getActiveTimeLogForHabit(timer))) < 61) delay(100)
+                while (true) {
+                    val running = requireNotNull(db.timeLogDao().getActiveTimeLogForHabit(timer))
+                    assertEquals(log.uuid, running.uuid)
+                    assertFalse(running.isPaused)
+                    val remaining = 61 - timerManager.calculateElapsedSeconds(running)
+                    if (remaining <= 0) break
+                    delay(minOf(remaining, 5) * 1_000L)
+                }
             }
             assertEquals(timer, requireNotNull(timerManager.stopTimer(timer, 1, timerWriter.capture(timer))))
-            awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer) == null }
+            withTimeout(15_000) { active.first { it == null } }
         }
+        stage("completed-locally")
         sync()
+        stage("completion-synced")
         val complete = requireNotNull(db.timeLogDao().getTimeLogByUuid(log.uuid))
         assertNotNull(complete.endTime)
         assertTrue(complete.timerActiveElapsedMillis >= 60_000)
@@ -341,6 +352,7 @@ class RealBackendJointTest {
         assertEquals(complete, db.timeLogDao().getTimeLogByUuid(log.uuid))
         assertEquals(allocations, db.timeLogDao().getDayAllocations(log.uuid))
         assertEquals(account, tokens.authenticationSnapshot()!!.session.userId)
+        stage("replay-and-totals-verified")
     }
     /** Only GETs after the real command ACK. The foreground TimerService must advance the lease. */
     private suspend fun assertHeartbeatFromForegroundService(uuid: String, state: String) {
@@ -357,6 +369,9 @@ class RealBackendJointTest {
         withTimeout(25_000) {
             while (true) {
                 val remote = requireNotNull(http.session(access) { it.roundActive() }?.session)
+                assertEquals(uuid, remote.sessionId)
+                assertEquals(state, remote.state)
+                assertNull(remote.completedEventId)
                 // Server-side heartbeat changes only the lease timestamp. No command can satisfy this assertion.
                 assertEquals(acknowledged, remote.copy(lastHeartbeatAt = acknowledged.lastHeartbeatAt))
                 if (requireNotNull(remote.lastHeartbeatAt).let(Instant::parse) > before) break
