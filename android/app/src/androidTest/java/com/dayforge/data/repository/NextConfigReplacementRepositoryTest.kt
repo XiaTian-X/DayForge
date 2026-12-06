@@ -433,6 +433,53 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         assertEquals(before, db.habitDao().getAllHabitsOnce()); assertNull(service().pendingImportId())
     }
 
+    @Test fun schedulingReusesTheAuditedStructuralRowOnlyInItsOwnReadTransaction() = runBlocking<Unit> {
+        val (source, _) = graph()
+        val id = confirm(source)
+        service().resume(id, source)
+        val plan = network(id).plan
+        val chosen = plan.steps.first { it.entityType == "metric" && it.action == "upsert" }.operationId
+        val expected = plan.steps.associate { it.operationId to it.phase }
+        val hashes = java.util.concurrent.atomic.AtomicInteger()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        storage.queryCallback = object : androidx.room.RoomDatabase.QueryCallback {
+            override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
+                if (bindArgs != listOf(NEXT_OPERATION, chosen)) return
+                if (sqlQuery.startsWith("SELECT (") && sqlQuery.contains(" FROM next_request_origins WHERE kind=? AND requestId=?"))
+                    hashes.incrementAndGet()
+                if (sqlQuery == "SELECT * FROM next_request_origins WHERE kind=? AND requestId=?") reads.incrementAndGet()
+            }
+        }
+        storage.reopen()
+        val called = access()
+        val shared = NextConfigImportStore(db)
+        suspend fun phases() = sessions.exclusive { db.withTransaction {
+            shared.schedulingPhases(db.syncOutboxDao().getAll().map { NEXT_OPERATION to it.operationId }, called)
+        } }
+        val original = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, chosen))
+        hashes.set(0); reads.set(0)
+        assertEquals(expected, db.withTransaction { shared.network(id).plan.steps.associate { it.operationId to it.phase } })
+        val nativeReads = hashes.get() to reads.get()
+        assertEquals(1 to 2, nativeReads) // raw storage bounds + exact row hash and typed DAO projection
+        hashes.set(0); reads.set(0)
+        assertEquals(expected, phases())
+        assertEquals(nativeReads, hashes.get() to reads.get())
+        // A matching request ID after a commit cannot reuse the previously verified bytes.
+        val changed = (if (original.sourceHash.first() == '0') "1" else "0") + original.sourceHash.drop(1)
+        fun setHash(hash: String) = db.openHelper.writableDatabase.execSQL(
+            "UPDATE next_request_origins SET sourceHash=? WHERE kind=? AND requestId=?", arrayOf<Any>(hash, NEXT_OPERATION, chosen))
+        setHash(changed)
+        assertEquals(changed, db.nextRequestDao().origin(NEXT_OPERATION, chosen)!!.sourceHash)
+        val originalFailure = rejected { db.withTransaction { shared.network(id) } }
+        val scheduleFailure = rejected { phases() }
+        assertTrue(originalFailure is IllegalArgumentException)
+        assertEquals(originalFailure.javaClass, scheduleFailure.javaClass)
+        assertEquals(originalFailure.message, scheduleFailure.message)
+        assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, chosen))
+        setHash(original.sourceHash)
+        assertEquals(expected, phases())
+    }
+
     @Test fun tamperedNetworkChunksOrChangedSourceCannotBeAdoptedDuringPreparedColdRecovery() = runBlocking<Unit> {
         val (source, _) = graph(); val id = confirm(source); val before = db.habitDao().getAllHabitsOnce()
         val changed = ConfigBundleOutput.create(source.manifest.copy(nodes = source.manifest.nodes.mapIndexed { i, row ->

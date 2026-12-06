@@ -333,18 +333,7 @@ internal class NextSyncRuntime internal constructor(
             val originals = (ordered + database.syncOutboxDao().getDeadLetters()).map { NEXT_OPERATION to it.operationId } +
                 (commands + database.timeLogDao().getRejectedTimerCommands()).map { NEXT_TIMER to it.commandId } +
                 database.nextSyncStateDao().rejections().filter { NextRecoveryKey(it.kind, it.requestId) !in retired }.map { it.kind to it.requestId }
-            for ((kind, id) in originals.distinct()) {
-                requireNotNull(NextRequestSql.rowHash(sql, "next_request_origins", "kind=? AND requestId=?", arrayOf(kind, id)))
-                val origin = requireNotNull(database.nextRequestDao().origin(kind, id))
-                require(origin.protocol == 5 && origin.accountId == access.session.authentication.userId &&
-                    origin.serverInstanceId == access.session.serverInstanceId && origin.syncEpoch == access.session.syncEpoch)
-                val device = if (kind == NEXT_OPERATION) restartProposal(origin.intentJson)?.let {
-                    NextRestartStore(database).original(access, id); it.deviceId
-                } ?: roundOperationIntent(origin.intentJson)?.capturedDeviceId
-                    else roundTimerIntent(origin.intentJson)?.capturedDeviceId
-                require(device == access.deviceId) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
-            }
-            Queues(ordered, commands, rejected, NextConfigImportBarrier(database).schedulingPhases(access))
+            Queues(ordered, commands, rejected, NextConfigImportStore(database).schedulingPhases(originals, access))
         }
     }
 

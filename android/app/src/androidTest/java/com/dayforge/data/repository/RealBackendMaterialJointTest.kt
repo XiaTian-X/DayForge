@@ -33,10 +33,17 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.cancelAndJoin
@@ -197,32 +204,33 @@ class RealBackendMaterialJointTest {
     private suspend fun materialWorker() = AccountIconWorker(app, mockk<WorkerParameters>(relaxed = true)).doWork()
     private suspend fun businessWorker() = AutoSyncWorker(app, mockk<WorkerParameters>(relaxed = true)).doWork()
     /** Observe the exception that this single Worker classifies; delegate the actual sync and all I/O to Hilt. */
-    private suspend fun requireReplacementWorkerSuccess(importId: String) {
+    private suspend fun requireReplacementWorkerSuccess(context: AccountIconContext, plan: List<ConfigNetworkStep>) {
         val observed = mockk<BusinessSyncRepository>()
-        var calls = 0
-        var stage = "enter"
-        var upload = ""
-        var diagnostic = "none"
+        val calls = AtomicInteger()
+        val stage = AtomicReference("enter")
+        val upload = AtomicReference("none")
+        val diagnostic = AtomicReference("none")
         coEvery { observed.sync(any(), null) } coAnswers {
-            calls++
+            calls.incrementAndGet()
             val progress = firstArg<(SyncProgress) -> Unit>()
             try {
                 business.sync(progress = { current ->
-                    stage = current.javaClass.simpleName
-                    if (current is SyncProgress.UploadingChanges) upload = "${current.current}/${current.total}"
+                    stage.set(current.javaClass.simpleName)
+                    if (current is SyncProgress.UploadingChanges) upload.set("${current.current}/${current.total}")
                     progress(current)
                 })
             } catch (error: kotlinx.coroutines.CancellationException) {
                 throw error
             } catch (error: Exception) {
                 // Only exception types, bounded protocol status and numeric progress. Messages may contain personal data.
-                diagnostic = generateSequence<Throwable>(error) { it.cause }.take(5)
+                var category = generateSequence<Throwable>(error) { it.cause }.take(5)
                     .joinToString("/") { it.javaClass.simpleName }
                 if (error is NextSyncHttpFailure) {
                     val code = error.code?.takeIf { it in setOf("MISSING_PREDECESSOR", "OPERATION_IN_PROGRESS",
                         "SERVER_IDENTITY_MISMATCH", "SYNC_EPOCH_MISMATCH") } ?: "other"
-                    diagnostic += "/HTTP-${error.status}-$code"
+                    category += "/HTTP-${error.status}-$code"
                 }
+                diagnostic.set(category)
                 throw error
             }
         }
@@ -230,30 +238,73 @@ class RealBackendMaterialJointTest {
             override fun tokenManager() = tokens
             override fun businessSyncRepository() = observed
         }
-        val outcome = step("replacement business acknowledgements", 90_000) {
-            AutoSyncWorker(app, mockk<WorkerParameters>(relaxed = true)) { dependencies }.doWork()
-        }
-        assertEquals("Worker must issue exactly one production business sync", 1, calls)
-        val remaining = if (outcome == Result.success()) "" else {
-            try {
-                current { sessions.exclusive { db.withTransaction {
-                    val outbox = db.syncOutboxDao().getAll().map { it.operationId }.toSet()
-                    val entry = NextConfigImportStore(db).network(importId)
-                    val requests = db.nextRequestDao()
-                    entry.plan.steps.mapIndexed { index, item ->
-                        val id = db.nextStructuralCausalDao().supersession(item.operationId)?.replacementId ?: item.operationId
-                        val sent = requests.transmission(NEXT_OPERATION, id) != null
-                        val accepted = requests.acceptance(NEXT_OPERATION, id) != null
-                        "${index + 1}:${item.phase}:${item.entityType}/${item.action} queued=${id in outbox} sent=$sent accepted=$accepted"
-                    }.joinToString("; ")
-                } } }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                "queue inspection failed (${error.javaClass.simpleName})"
+        fun progressSummary() = "Worker calls=${calls.get()} stage=${stage.get()} upload=${upload.get()} failure=${diagnostic.get()}"
+        val outcome = try {
+            step("replacement business acknowledgements", 90_000) {
+                AutoSyncWorker(app, mockk<WorkerParameters>(relaxed = true)) { dependencies }.doWork()
             }
+        } catch (failure: AssertionError) {
+            if (failure.cause is TimeoutCancellationException) {
+                // Capture progress even if the surrounding phase also expires and no Room read is possible.
+                val state = progressSummary()
+                android.util.Log.w("MaterialJoint", state)
+                failure.addSuppressed(AssertionError(state))
+                if (currentCoroutineContext().isActive) {
+                    try {
+                        val local = replacementDiagnostic(context, plan)
+                        android.util.Log.w("MaterialJoint", local)
+                        failure.addSuppressed(AssertionError(local))
+                    } catch (cancelled: CancellationException) {
+                        failure.addSuppressed(cancelled)
+                    }
+                }
+            }
+            throw failure
         }
-        assertEquals("Worker stage=$stage upload=$upload failure=$diagnostic; $remaining", Result.success(), outcome)
+        assertEquals("Worker must issue exactly one production business sync", 1, calls.get())
+        val remaining = if (outcome == Result.success()) "" else replacementDiagnostic(context, plan)
+        assertEquals("${progressSummary()}; $remaining", Result.success(), outcome)
+    }
+
+    /** A read after the one attempt ended, constrained to the same user/device and the ten frozen IDs.
+     * Existence flags describe local persistence at observation time; they grant no application authority. */
+    private suspend fun replacementDiagnostic(context: AccountIconContext, plan: List<ConfigNetworkStep>): String {
+        return try {
+            withTimeoutOrNull(3_000) { current { sessions.exclusive {
+                val access = requireNotNull(tokens.localSyncAccess())
+                val installation = requireNotNull(tokens.registeredInstallationId())
+                check(access.session == context.access.session && access.deviceId == context.access.deviceId && plan.size == 10)
+                val snapshot = db.withTransaction {
+                    val sql = db.openHelper.writableDatabase
+                    val cursor = db.nextSyncStateDao().rows().single()
+                    check(cursor.accountId == access.session.authentication.userId &&
+                        cursor.serverInstanceId == access.session.serverInstanceId && cursor.syncEpoch == access.session.syncEpoch &&
+                        cursor.deviceId == access.deviceId && cursor.challengeContract == 1)
+                    val outputs = plan.mapIndexed { index, item ->
+                        currentCoroutineContext().ensureActive()
+                        val flags = sql.query("""
+                            WITH selected(id) AS (SELECT COALESCE(
+                                (SELECT replacementId FROM next_structural_supersessions WHERE originalId=?), ?))
+                            SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE operationId=selected.id),
+                              EXISTS(SELECT 1 FROM next_transmissions WHERE kind=? AND requestId=selected.id),
+                              EXISTS(SELECT 1 FROM next_acceptances WHERE kind=? AND requestId=selected.id)
+                            FROM selected
+                        """.trimIndent(), arrayOf<Any>(item.operationId, item.operationId, NEXT_OPERATION, NEXT_OPERATION)).use { row ->
+                            check(row.moveToFirst())
+                            "${row.getInt(0)}/${row.getInt(1)}/${row.getInt(2)}"
+                        }
+                        "${index + 1}:${item.phase}:${item.entityType}/${item.action}=$flags"
+                    }
+                    "Local post-attempt cursor=${cursor.cursor}; queued/sent/accepted: ${outputs.joinToString("; ")}"
+                }
+                check(tokens.isCurrentSyncAuthority(access) && tokens.registeredInstallationId() == installation)
+                snapshot
+            } } } ?: "Local post-attempt read exceeded 3000ms"
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            "Local post-attempt read unavailable (${error.javaClass.simpleName})"
+        }
     }
 
     private val materialComplete get() = Result.success(workDataOf(AccountIconWorker.STATUS to "COMPLETE"))
@@ -365,6 +416,7 @@ class RealBackendMaterialJointTest {
         private lateinit var importId: String
         private lateinit var mappedTheme: ValidatedTheme
         private lateinit var receipt: NextConfigImportReceipt
+        private lateinit var replacementPlan: List<ConfigNetworkStep>
 
         internal suspend fun publishStructures() {
             context = step("source pack installation") { install() }
@@ -422,7 +474,8 @@ class RealBackendMaterialJointTest {
             assertEquals(3, receipt.nodes); assertEquals(1, receipt.metrics); assertEquals(1, receipt.links)
             assertEquals(ConfigImportPhase.LOCAL_COMMITTED, current { imports.progress(importId)!!.phase })
             step("replacement delete waits for content") {
-                val first = sessions.exclusive { db.withTransaction { NextConfigImportStore(db).network(importId).plan.steps.first() } }
+                replacementPlan = sessions.exclusive { db.withTransaction { NextConfigImportStore(db).network(importId).plan.steps.toList() } }
+                val first = replacementPlan.first()
                 val sender = NextCoreRequestStore(db, tokens, sessions, http, AccountMaterialDependencyGate(icons))
                 try {
                     sender.sendOperation(requireNotNull(tokens.localSyncAccess()), first.operationId)
@@ -437,7 +490,7 @@ class RealBackendMaterialJointTest {
 
         internal suspend fun acceptAndVerify() {
             // Multiple original requests plus profile validation, not one potentially stuck HTTP call.
-            requireReplacementWorkerSuccess(importId)
+            requireReplacementWorkerSuccess(context, replacementPlan)
             val accepted = step("replacement progress") { imports.progress(importId)!! }
             assertEquals(ConfigImportPhase.OPERATIONS_ACCEPTED, accepted.phase)
             assertEquals(accepted.total, accepted.accepted)
