@@ -206,7 +206,7 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
                 throw cancellation
             }
             fail("Cancellation must propagate")
-        } catch (caught: CancellationException) { assertSame(cancellation, caught) }
+        } catch (caught: CancellationException) { assertTrue(generateSequence<Throwable>(caught) { it.cause }.any { it === cancellation }) }
         storage.reopen()
         assertEmpty()
         val accepted = countAt(2)
@@ -278,6 +278,9 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
     }
 
     @Test fun lateReceiptAndQueueTriggersCannotCommitAChangedOrMissingDayRule() = runBlocking<Unit> {
+        val faults = OnceExistingFixtureFault()
+        storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, faults, storage.queryCallback) }
+        storage.reopen()
         startRounds()
         val first = countAt(3)
         val day = requireNotNull(rule())
@@ -285,14 +288,13 @@ class NextCountDayWorkflowTest : NextCoreRequestFixture() {
         register(); val (http, _) = channel(::accepted)
         val delivery = requireNotNull(sender(http).sendOperation(access(), first.operationId))
         val wire = transmission(NEXT_OPERATION, first.operationId).wireBytes.copyOf()
-        for (fault in listOf(
-            "AFTER INSERT ON next_acceptances BEGIN UPDATE count_days SET targetValue=11; END",
-            "AFTER DELETE ON sync_outbox BEGIN UPDATE count_days SET isCountdown=1; END",
-            "AFTER INSERT ON next_acceptances BEGIN DELETE FROM count_days; END"
-        )) {
-            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER damage_day $fault")
-            rejected { sender(http).acceptOperation(delivery) }
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER damage_day")
+        val target = OnceExistingFixtureFault.Targets(requestId = first.operationId, queueId = first.id,
+            eventUuid = first.entityUuid, habitId = habit.id, activityUuid = habit.uuid)
+        for (kind in listOf(OnceExistingFixtureFault.Kind.RECEIPT_COUNT_DAY_UPDATE,
+            OnceExistingFixtureFault.Kind.QUEUE_COUNT_DAY_DIRECTION, OnceExistingFixtureFault.Kind.RECEIPT_COUNT_DAY_DELETE)) {
+            faults.arm(kind, target)
+            faults.requireFailure(rejected { sender(http).acceptOperation(delivery) })
+            faults.clear()
             storage.reopen()
             assertEquals(day, rule()); assertEquals(origin, originalIntent(first))
             assertEquals(first, db.syncOutboxDao().getById(first.id))

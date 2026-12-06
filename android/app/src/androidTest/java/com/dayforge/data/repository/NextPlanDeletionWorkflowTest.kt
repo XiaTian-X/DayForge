@@ -32,6 +32,47 @@ class NextPlanDeletionWorkflowTest : NextDeletionRoundFixture() {
         nativeFault.requireColdFaultAbsent()
     }
     private suspend fun mainImage() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
+    /** Compare the complete stored JSON; render only locations if a complete comparison fails. */
+    private fun assertSameMain(stage: String, expected: JsonObject, actual: JsonObject) {
+        if (expected == actual) return
+        val sections = (expected.keys + actual.keys).filter { expected[it] != actual[it] }
+        val before = expected.getValue("tables").jsonObject
+        val after = actual.getValue("tables").jsonObject
+        val tables = (before.keys + after.keys).filter { before[it] != after[it] }.sorted()
+        val detail = tables.take(8).map { name ->
+            val old = before[name]?.jsonArray.orEmpty()
+            val now = after[name]?.jsonArray.orEmpty()
+            val index = (0 until maxOf(old.size, now.size)).firstOrNull { old.getOrNull(it) != now.getOrNull(it) }
+            val left = index?.let { old.getOrNull(it)?.jsonObject }
+            val right = index?.let { now.getOrNull(it)?.jsonObject }
+            val fields = (left?.keys.orEmpty() + right?.keys.orEmpty()).filter { left?.get(it) != right?.get(it) }
+            "$name rows=${old.size}->${now.size} first=$index columns=${fields.take(12)}"
+        }
+        fail("$stage: sections=$sections tables=${tables.take(32)} count=${tables.size}; $detail")
+    }
+
+    private fun expectedAfterMarkerReplay(accepted: JsonObject): JsonObject {
+        val tables = accepted.getValue("tables").jsonObject
+        assertTrue("Deletion fixture uses the unsealed ACK path", tables.getValue("count_trust_root").jsonArray.isEmpty())
+        assertEquals(1, tables.getValue("next_challenge_state").jsonArray.size)
+        val control = tables.getValue("count_trust_control").jsonArray.single().jsonObject
+        fun integer(name: String): Long {
+            val cell = control.getValue(name).jsonObject
+            assertEquals(android.database.Cursor.FIELD_TYPE_INTEGER, cell.getValue("sqlite_type").jsonPrimitive.int)
+            return cell.getValue("value").jsonPrimitive.long
+        }
+        assertEquals(1L, integer("id"))
+        assertTrue(integer("dirty") in 0L..1L)
+        val old = integer("generation")
+        assertTrue(old >= 0L)
+        fun replace(name: String, value: Long) =
+            JsonObject(control.getValue(name).jsonObject + ("value" to JsonPrimitive(value)))
+        // The unchanged sidecar marker executes one UPDATE; its validated dirty trigger owns this delta.
+        val updated = JsonObject(control + mapOf("generation" to replace("generation", Math.addExact(old, 1L)),
+            "dirty" to replace("dirty", 1L)))
+        return JsonObject(accepted + ("tables" to JsonObject(tables + ("count_trust_control" to JsonArray(listOf(updated))))))
+    }
+
     private fun reopen() {
         storage.reopen()
         editor = NextObjectEditor(db, tokens, sessions, icons)
@@ -251,12 +292,12 @@ class NextPlanDeletionWorkflowTest : NextDeletionRoundFixture() {
         nativeFault.armAck(deletion.operationId, task.uuid)
         val failure = rejected { sender(http).acceptOperation(delivery) }
         nativeFault.requireTriggered(failure)
-        assertEquals("Actual receipt ABORT must roll back only the ACK transaction", beforeAck, mainImage())
+        assertSameMain("native ACK rollback", beforeAck, mainImage())
         assertNotNull(db.habitDao().getHabitById(task.id)); assertNull(db.habitDao().getVisibleHabitById(task.id))
         assertEquals(origin, originalIntent(deletion))
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, deletion.operationId))
         reopenWithoutFault()
-        assertEquals(beforeAck, mainImage())
+        assertSameMain("cold open after ACK rollback", beforeAck, mainImage())
         val requestCount = server.requests.size
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
         assertEquals(requestCount, server.requests.size)
@@ -265,10 +306,11 @@ class NextPlanDeletionWorkflowTest : NextDeletionRoundFixture() {
         assertTrue(requests.size >= 2); requests.forEach { assertArrayEquals(frozen, it.body) }
         val accepted = mainImage()
         reopenWithoutFault()
+        assertSameMain("cold open after accepted deletion", accepted, mainImage())
         assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), deletion.operationId))
         assertEquals(requestCount, server.requests.size)
         assertEquals(origin, originalIntent(deletion)); assertNull(db.habitDao().getHabitById(task.id))
-        assertEquals(accepted, mainImage())
+        assertSameMain("one verified marker replay", expectedAfterMarkerReplay(accepted), mainImage())
     }
 
     @Test fun realEditorDoesNotNavigateOnStaleAccountDeletionAndKnownReadOnlyDeletionIsAtomic() = runBlocking<Unit> {

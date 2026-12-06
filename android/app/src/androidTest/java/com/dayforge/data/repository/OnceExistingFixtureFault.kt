@@ -42,6 +42,7 @@ internal class OnceExistingFixtureFault(
         JOURNAL_IGNORE, ORIGIN_IGNORE, SUBMISSION_IGNORE, RECEIPT_PARENT, RECEIPT_PARENT_QUEUE_MARKER,
         ROUND_IGNORE, ROUND_FACT, RECEIPT_METADATA, RECEIPT_CURSORS, DEFERRED_END,
         ORIGIN_CURSORS, JOURNAL_CURSORS, WIDGET_ORIGIN_ABORT, COUNT_ORIGIN_DAY_UPDATE,
+        RECEIPT_COUNT_DAY_UPDATE, RECEIPT_COUNT_DAY_DELETE, QUEUE_COUNT_DAY_DIRECTION,
         CURSOR_ABORT, CURSOR_IGNORE, CURSOR_METRIC, CURSOR_DAY_UPDATE, CURSOR_DAY_DELETE
     }
     data class Targets(val requestId: String? = null, val activityUuid: String? = null,
@@ -78,7 +79,7 @@ internal class OnceExistingFixtureFault(
 
     private fun actor(kind: Kind): Actor = when (kind) {
         Kind.LOCAL_OUTBOX_ABORT, Kind.LAST_OBSERVATION_ABORT -> Actor.OUTBOX_INSERT
-        Kind.ACK_QUEUE_ABORT, Kind.QUEUE_IGNORE -> Actor.QUEUE_DELETE
+        Kind.ACK_QUEUE_ABORT, Kind.QUEUE_IGNORE, Kind.QUEUE_COUNT_DAY_DIRECTION -> Actor.QUEUE_DELETE
         Kind.PREPARE_ABORT -> Actor.QUEUE_PREPARE
         Kind.REJECTION_ABORT -> Actor.QUEUE_REJECT
         Kind.SECOND_HISTORY_ABORT, Kind.FIRST_HISTORY_IGNORE -> Actor.FACT_INSERT
@@ -221,6 +222,9 @@ internal class OnceExistingFixtureFault(
                 Kind.RECEIPT_CURSORS, Kind.ORIGIN_CURSORS, Kind.JOURNAL_CURSORS -> "UPDATE next_sync_state SET cursor=cursor+1,generation=generation+1; UPDATE next_challenge_state SET cursor=cursor+1,generation=generation+1;"
                 Kind.DEFERRED_END -> "INSERT INTO once_existing_child VALUES(1,99);"
                 Kind.CURSOR_METRIC -> "UPDATE metrics SET name='late corruption' WHERE uuid='${requireNotNull(t.metricUuid)}';"
+                Kind.RECEIPT_COUNT_DAY_UPDATE -> "UPDATE count_days SET targetValue=11 WHERE habitId=${requireNotNull(t.habitId)};"
+                Kind.RECEIPT_COUNT_DAY_DELETE -> "DELETE FROM count_days WHERE habitId=${requireNotNull(t.habitId)};"
+                Kind.QUEUE_COUNT_DAY_DIRECTION -> "UPDATE count_days SET isCountdown=1 WHERE habitId=${requireNotNull(t.habitId)};"
                 Kind.COUNT_ORIGIN_DAY_UPDATE -> "UPDATE count_days SET targetValue=9 WHERE habitId=(SELECT id FROM habits WHERE uuid='${requireNotNull(t.activityUuid)}');"
                 Kind.CURSOR_DAY_UPDATE -> "UPDATE count_days SET targetValue=11;"
                 Kind.CURSOR_DAY_DELETE -> "DELETE FROM count_days;"
@@ -299,6 +303,15 @@ internal class OnceExistingFixtureFault(
                 check(scalar(raw, "SELECT count(*) FROM main.one_time_transmissions WHERE operationId=?", arrayOf(t.requestId)) == 1L)
             }
             Kind.REJECTION_ABORT -> check(scalar(raw, "SELECT count(*) FROM main.one_time_transmissions WHERE operationId=? AND rejectionJson IS NOT NULL", arrayOf(t.requestId)) == 1L)
+            Kind.RECEIPT_COUNT_DAY_UPDATE, Kind.RECEIPT_COUNT_DAY_DELETE, Kind.QUEUE_COUNT_DAY_DIRECTION -> {
+                check(table(raw, "count_days") == before.tables.getValue("count_days"))
+                check(scalar(raw, "SELECT count(*) FROM main.count_days") == 1L)
+                check(scalar(raw, "SELECT count(*) FROM main.count_days d JOIN main.habits h ON h.id=d.habitId " +
+                    "WHERE d.habitId=? AND h.uuid=? AND d.targetValue=10 AND d.isCountdown=0",
+                    arrayOf(t.habitId, t.activityUuid)) == 1L)
+                check(scalar(raw, "SELECT count(*) FROM main.sync_outbox WHERE id=? AND operationId=? AND entityUuid=?",
+                    arrayOf(t.queueId, t.requestId, t.eventUuid)) == 1L)
+            }
             Kind.COUNT_ORIGIN_DAY_UPDATE -> {
                 check(before.tables.getValue("count_days").values.isEmpty())
                 check(scalar(raw, "SELECT count(*) FROM main.count_days") == 1L)
@@ -323,7 +336,8 @@ internal class OnceExistingFixtureFault(
         Kind.RECEIPT_METADATA -> listOf("next_challenge_state")
         Kind.RECEIPT_CURSORS, Kind.ORIGIN_CURSORS, Kind.JOURNAL_CURSORS -> listOf("next_sync_state", "next_challenge_state")
         Kind.CURSOR_METRIC -> listOf("metrics")
-        Kind.CURSOR_DAY_UPDATE, Kind.CURSOR_DAY_DELETE, Kind.COUNT_ORIGIN_DAY_UPDATE -> listOf("count_days")
+        Kind.CURSOR_DAY_UPDATE, Kind.CURSOR_DAY_DELETE, Kind.COUNT_ORIGIN_DAY_UPDATE, Kind.RECEIPT_COUNT_DAY_UPDATE,
+        Kind.RECEIPT_COUNT_DAY_DELETE, Kind.QUEUE_COUNT_DAY_DIRECTION -> listOf("count_days")
         else -> emptyList()
     }
     private fun afterActor(a: Attempt, values: Map<String, Any?>, effectBefore: Map<String, Rows>) {
@@ -362,8 +376,9 @@ internal class OnceExistingFixtureFault(
                         arrayOf(NEXT_OPERATION, values["requestId"])) == 1L)
                     changed(old, "targetValue") { Cell(Cursor.FIELD_TYPE_INTEGER, 9L) }
                 }
-                Kind.CURSOR_DAY_UPDATE -> changed(old, "targetValue") { Cell(Cursor.FIELD_TYPE_INTEGER, 11L) }
-                Kind.CURSOR_DAY_DELETE -> old.copy(values = emptyList())
+                Kind.CURSOR_DAY_UPDATE, Kind.RECEIPT_COUNT_DAY_UPDATE -> changed(old, "targetValue") { Cell(Cursor.FIELD_TYPE_INTEGER, 11L) }
+                Kind.CURSOR_DAY_DELETE, Kind.RECEIPT_COUNT_DAY_DELETE -> old.copy(values = emptyList())
+                Kind.QUEUE_COUNT_DAY_DIRECTION -> changed(old, "isCountdown") { Cell(Cursor.FIELD_TYPE_INTEGER, 1L) }
                 Kind.RECEIPT_PARENT, Kind.RECEIPT_PARENT_QUEUE_MARKER, Kind.CURSOR_METRIC -> {
                     val (key, field, value) = when (a.kind) {
                         Kind.RECEIPT_PARENT -> Triple("requestId", "intentJson", "{}")

@@ -303,7 +303,9 @@ def _joint_arguments(arguments):
             "Unexpected joint runner argument",
         )
         seen.add(key)
-        if key.endswith("Port"):
+        if key == "dayforgeConfigStageContract":
+            _require(value == "1", "Invalid configuration phase contract")
+        elif key.endswith("Port"):
             _require(
                 re.fullmatch(r"[1-9][0-9]{3,4}", value) and 1024 <= int(value) <= 65535,
                 "Invalid joint port",
