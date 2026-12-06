@@ -213,7 +213,7 @@ def verification_lock():
 
 
 def command(
-    argv: list[str], cwd: Path, log: Path, timeout: int, echo: bool = True
+    argv: list[str], cwd: Path, log: Path, timeout: int, echo: bool = True, *, capture_owner: bool = False
 ) -> None:
     """Bound the owned process; cancellation waits for termination before returning."""
     with (
@@ -228,6 +228,9 @@ def command(
             start_new_session=True,
         )
         try:
+            if capture_owner:
+                from tools.companion_full_recovery import record_owner
+                record_owner(log, process)
             deadline = time.monotonic() + timeout
             while True:
                 try:
@@ -262,7 +265,8 @@ def command(
 
 
 class Gate:
-    def __init__(self, repo: Path, *, build_timeout: int | None = None):
+    def __init__(self, repo: Path, *, build_timeout: int | None = None,
+                 existing_run_id: str | None = None):
         self.build_timeout_seconds = build_timeout_seconds(
             os.environ.get("DAYFORGE_BUILD_TIMEOUT_SECONDS")
             if build_timeout is None else str(build_timeout)
@@ -273,13 +277,18 @@ class Gate:
         self.repo = repo
         self.android = repo / "android"
         self.build = self.android / "app/build"
-        self.run = self.build / "reports/dayforge-device" / uuid.uuid4().hex
+        if existing_run_id is not None and not re.fullmatch(r"[0-9a-f]{32}", existing_run_id):
+            raise ValueError("Invalid physical report identity")
+        self.run = self.build / "reports/dayforge-device" / (existing_run_id or uuid.uuid4().hex)
         for parent in (self.run.parent, *self.run.parents):
             if parent.is_symlink():
                 raise ValueError("Linked verification output root")
             if parent == repo:
                 break
-        self.run.mkdir(parents=True, exist_ok=False)
+        if existing_run_id is None:
+            self.run.mkdir(parents=True, exist_ok=False)
+        elif self.run.is_symlink() or not self.run.is_dir():
+            raise ValueError("Existing physical report directory required")
         self.logs = []
         self.serial = os.environ.get("ANDROID_SERIAL", "")
         sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
@@ -290,7 +299,10 @@ class Gate:
     def execute(self, name: str, argv: list[str], timeout: int = 120) -> Path:
         log = self.run / (name + ".log")
         self.logs.append(log)
-        command(argv, self.android, log, timeout, echo=name != "discovery")
+        if getattr(self, "capture_companion_owners", False) and re.fullmatch(r"shard-[012]", name):
+            command(argv, self.android, log, timeout, echo=True, capture_owner=True)
+        else:
+            command(argv, self.android, log, timeout, echo=name != "discovery")
         return log
 
     def adb_command(self, name: str, *args: str, timeout: int = 120) -> Path:

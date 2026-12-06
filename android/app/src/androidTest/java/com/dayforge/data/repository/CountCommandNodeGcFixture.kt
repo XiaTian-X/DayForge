@@ -66,8 +66,31 @@ abstract class CountCommandNodeGcFixture : NextObjectEditorFixture() {
         } } }
     }
     internal suspend fun live(): Set<String> = db.withTransaction { owner.maintenance(db) {
-        val rows = owner.schemaSnapshot(); val storage = sql.query("SELECT storageId FROM count_trust_control WHERE id=1").use { c -> check(c.moveToFirst()); c.getString(0) }
-        val root = CountCommandSeal().authenticate(CountCommandNativeRows(sql) {}.root(), storage, CountCommandPrimarySchema.hash(rows)) { CountCommandRootAnchor.read(sql).hash }.header
+        val storage = sql.query("SELECT storageId FROM count_trust_control WHERE id=1").use { c ->
+            check(c.moveToFirst() && c.getType(0) == Cursor.FIELD_TYPE_STRING)
+            c.getString(0).also { check(!c.moveToNext()) }
+        }
+        // The existing primary signs the v20 command schema. Verify the exact physical
+        // v21 additions before removing them from the independent reachability check.
+        CountCommandPrimarySchema.requireStatisticsPreflight(sql)
+        val physical = owner.schemaSnapshot()
+        val rows = TimerMetricStopV21Schema.commandSchema(sql.version, physical)
+        if (sql.version == 21) {
+            val (stopObjects, retained) = physical.partition { it[2] == "timer_metric_stops" }
+            assertEquals(6, stopObjects.size)
+            assertEquals(setOf(
+                "table" to "timer_metric_stops",
+                "index" to "sqlite_autoindex_timer_metric_stops_1",
+                "index" to "index_timer_metric_stops_habitUuid",
+                "trigger" to "replica_fence_timer_metric_stops_insert",
+                "trigger" to "replica_fence_timer_metric_stops_update",
+                "trigger" to "replica_fence_timer_metric_stops_delete"
+            ), stopObjects.map { it[0] to it[1] }.toSet())
+            assertEquals(retained, rows) // Every other native row, including its original DDL and order.
+        } else assertEquals(physical, rows)
+        CountCommandV20Schema.previousSchema(rows)
+        val root = CountCommandSeal().authenticate(CountCommandNativeRows(sql) {}.root(), storage,
+            CountCommandPrimarySchema.hash(rows)) { CountCommandRootAnchor.read(sql).hash }.header
         val pending = ArrayDeque<HistoryBlockCodec.Ref>().apply { root.catalog?.let(::addLast) }
         val result = linkedSetOf<String>()
         while (pending.isNotEmpty()) {

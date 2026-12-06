@@ -19,7 +19,7 @@ class CountCommandUtf16MigrationTest : CountCommandMigrationFixture() {
         val current = openCurrent(); val sql = current.openHelper.writableDatabase
         sql.query("PRAGMA encoding").use { assertTrue(it.moveToFirst()); assertEquals("UTF-16le", it.getString(0)); assertFalse(it.moveToNext()) }
         val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(after)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(after)).contents)
         CountCommandStore(current, tokens, sessions).bindEmptyNamespace()
         val transferred = requireNotNull(CountTrustSeal.read(sql)); val old = requireNotNull(original)
         assertEquals(old.root, transferred.root); assertEquals(old.binding, transferred.binding)
@@ -32,7 +32,7 @@ class CountCommandUtf16MigrationTest : CountCommandMigrationFixture() {
     @Test(timeout = 150_000) fun utf16LegacyOutcomeFingerprintAndRawOldViewRemainExactAcrossReopen() = runBlocking<Unit> {
         val before = source(utf16 = true) { it.execSQL("INSERT INTO count_command_results VALUES('legacy','输入','事实',NULL,'家庭/Ω/😀','committed')") }
         val current = openCurrent(); val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(after)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(after)).contents)
         assertEquals("LEGACY_UNENROLLED", CountCommandNativeRows(current.openHelper.writableDatabase) {}.root().mode)
         val reopened = openCurrent()
         CountCommandStorageInitialization.verifyMandatory(reopened.openHelper.writableDatabase)

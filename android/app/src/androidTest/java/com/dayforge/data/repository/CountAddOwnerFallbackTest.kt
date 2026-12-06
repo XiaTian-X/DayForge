@@ -14,7 +14,6 @@ import java.time.Instant
 import java.time.ZoneId
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.JsonPrimitive
-import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,10 +51,24 @@ class CountAddOwnerFallbackTest : CountTrustFormalProfileFixture() {
         }
     }
 
-    @After fun releaseOwnedTestState() {
-        planningRelease?.countDown()
-        holds.forEach(CountTrustRecoveryPreview::close)
-        if (planMocked) unmockkObject(CountAddNativePlan.Companion)
+    // Unregister on the timed test thread that installed the mock, after the real A/B/C job exits.
+    private fun ownerTest(body: suspend CoroutineScope.() -> Unit) {
+        try {
+            runBlocking {
+                try { body() } finally { planningRelease?.countDown() }
+            }
+        } finally {
+            planningRelease?.countDown()
+            try { holds.forEach(CountTrustRecoveryPreview::close) }
+            finally { if (planMocked) unmockkObject(CountAddNativePlan.Companion) }
+        }
+    }
+
+    private fun installPlanningMock() {
+        if (!planMocked) {
+            mockkObject(CountAddNativePlan.Companion)
+            planMocked = true
+        }
     }
 
     private data class Prepared(val habit: HabitEntity, val authority: ObjectEditAuthority,
@@ -78,7 +91,7 @@ class CountAddOwnerFallbackTest : CountTrustFormalProfileFixture() {
     }
 
     private fun neverPlan() {
-        mockkObject(CountAddNativePlan.Companion); planMocked = true
+        installPlanningMock()
         every { CountAddNativePlan.prepare(any(), any(), any(), any(), any(), any(), any(),
             any(), any(), any(), any(), any(), any()) } answers {
             bCalls.incrementAndGet()
@@ -159,7 +172,7 @@ class CountAddOwnerFallbackTest : CountTrustFormalProfileFixture() {
         assertNoCleanRoot()
     }
 
-    @Test fun retainedRealPreviewSoftRetiresInsideAAndPublicCountUsesTheOriginalProducer() = runBlocking<Unit> {
+    @Test fun retainedRealPreviewSoftRetiresInsideAAndPublicCountUsesTheOriginalProducer() = ownerTest {
         val prepared = prepared()
         storage.reopen()
         val fresh = originalFallbackEntry()
@@ -177,7 +190,7 @@ class CountAddOwnerFallbackTest : CountTrustFormalProfileFixture() {
         originalTerminal(prepared.habit, 1)
     }
 
-    @Test fun unknownSameFilePathSoftRetiresInsideAWithoutBreakingOriginalCount() = runBlocking<Unit> {
+    @Test fun unknownSameFilePathSoftRetiresInsideAWithoutBreakingOriginalCount() = ownerTest {
         val prepared = prepared()
         // The same real named file and builder retain the native observer and public callback;
         // only its path getter returns the original unknown identity shape.
@@ -209,7 +222,7 @@ class CountAddOwnerFallbackTest : CountTrustFormalProfileFixture() {
         val entered = CompletableDeferred<Unit>(); val release = CountDownLatch(1); planningRelease = release
         var cBefore: ConsumerNativeImage? = null
         var aControlCount = -1
-        mockkObject(CountAddNativePlan.Companion); planMocked = true
+        installPlanningMock()
         every { CountAddNativePlan.prepare(any(), any(), any(), any(), any(), any(), any(),
             any(), any(), any(), any(), any(), any()) } answers {
             bCalls.incrementAndGet(); assertFalse(db.inTransaction())
@@ -293,17 +306,17 @@ class CountAddOwnerFallbackTest : CountTrustFormalProfileFixture() {
         assertEquals(1, bCalls.get())
     }
 
-    @Test fun previewRegisteredDuringBAffectsOnlyEmptyCSelectionBeforeOneOriginalCommit() = runBlocking<Unit> {
+    @Test fun previewRegisteredDuringBAffectsOnlyEmptyCSelectionBeforeOneOriginalCommit() = ownerTest {
         previewDuringB(CFinish.ORIGINAL)
     }
-    @Test fun cancelledEmptyCSelectionCannotFallThroughToTheOriginalWriter() = runBlocking<Unit> {
+    @Test fun cancelledEmptyCSelectionCannotFallThroughToTheOriginalWriter() = ownerTest {
         previewDuringB(CFinish.CANCEL)
     }
-    @Test fun unknownActualEndOfEmptyCSelectionCannotFallThroughToTheOriginalWriter() = runBlocking<Unit> {
+    @Test fun unknownActualEndOfEmptyCSelectionCannotFallThroughToTheOriginalWriter() = ownerTest {
         previewDuringB(CFinish.UNKNOWN_END)
     }
 
-    @Test fun cancellationAtTheRealAControlReadCannotContinueBOrTheOriginalWriter() = runBlocking<Unit> {
+    @Test fun cancellationAtTheRealAControlReadCannotContinueBOrTheOriginalWriter() = ownerTest {
         val prepared = prepared()
         storage.reopen()
         originalFallbackEntry()
@@ -325,7 +338,7 @@ class CountAddOwnerFallbackTest : CountTrustFormalProfileFixture() {
         originalTerminal(prepared.habit, 0)
     }
 
-    @Test fun actualAEndOutcomeLostCannotTurnSuppressionIntoOriginalWritePermission() = runBlocking<Unit> {
+    @Test fun actualAEndOutcomeLostCannotTurnSuppressionIntoOriginalWritePermission() = ownerTest {
         val prepared = prepared()
         storage.reopen()
         val failedOwner = originalFallbackEntry()

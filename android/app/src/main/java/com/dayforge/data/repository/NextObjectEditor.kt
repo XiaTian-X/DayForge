@@ -32,6 +32,8 @@ class ObjectEditAuthority internal constructor(
 
 data class ObjectEditSnapshot<T>(val value: T?, val authority: ObjectEditAuthority?)
 
+internal class MetricDefinitionChanged : IllegalStateException("OBJECT_WRITE_CHANGED_RELOAD_REQUIRED")
+
 /**
  * Formal typed editors use the existing v5 producer. Legacy editors remain on their original
  * transaction path until the coordinated switch. There is no protocol inference from an icon.
@@ -522,8 +524,8 @@ class NextObjectEditor @Inject constructor(
             val currentRows = expected.associate { row ->
                 if (!deleting) NextMetricDeletionStore(database).requireWritable(row.uuid)
                 val current = requireNotNull(CountTrustKernel.loadMetricForT1(database, row.id)) { "OBJECT_WRITE_NOT_FOUND" }
-                check(current.uuid == row.uuid && CountTrustKernel.metricDefinitionForT1(database, current) == NextStructureMapper.writeMetric(row)) {
-                    "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED"
+                if (current.uuid != row.uuid || CountTrustKernel.metricDefinitionForT1(database, current) != NextStructureMapper.writeMetric(row)) {
+                    throw MetricDefinitionChanged()
                 }
                 row.id to current
             }

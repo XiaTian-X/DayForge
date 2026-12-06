@@ -26,11 +26,12 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
         val actual = sql.query("SELECT name FROM main.sqlite_master WHERE type='table'").use { cursor ->
             buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
-        val optionalStatistics = if (sql.version == CountCommandV20Schema.VERSION) {
+        val optionalStatistics = if (sql.version in 20..21) {
             CountCommandPrimarySchema.requireStatisticsSchema(sql)
             ApprovedBusinessSchema.optionalStatistics
         } else emptySet()
-        check(actual - optionalStatistics == COLUMNS.keys + CountCommandV20Schema.localTables(sql.version) +
+        val localStop = if (sql.version == 21) setOf(TimerMetricStopMigration.TABLE) else emptySet()
+        check(actual - optionalStatistics == COLUMNS.keys + CountCommandV20Schema.localTables(sql.version) + localStop +
             setOf("android_metadata", "room_master_table", "sqlite_sequence")) { "COUNT_TRUST_JOURNAL_COVERAGE" }
         COLUMNS.forEach { (table, fields) ->
             val found = sql.query("PRAGMA main.table_info(`$table`)").use { cursor ->

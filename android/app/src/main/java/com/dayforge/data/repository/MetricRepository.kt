@@ -82,6 +82,20 @@ class MetricRepository @Inject constructor(
     ): List<MetricLogEntity> =
         metricLogDao.getLogsInRange(metricId, startInclusive, endExclusive)
 
+    internal suspend fun recentLinkedMetricHistory(claim: HabitPreferenceClaim): List<String> = database.withTransaction {
+        val habit = habitDao.getVisibleHabitById(claim.habitId)
+        check(habit != null && habit.uuid == claim.habitUuid && habit.habitType == com.dayforge.data.model.HabitType.TIMER) {
+            "TIMER_LEGACY_REMINDER_CHANGED"
+        }
+        linkDao.getVisibleLinksForHabit(habit.id).filter { it.isActive && it.habitUuid == habit.uuid }.flatMap { link ->
+            val metric = metricDao.getVisibleMetricById(link.metricId)?.takeIf { it.uuid == link.metricUuid } ?: return@flatMap emptyList()
+            metricLogDao.recentForReview(link.metricId).map { log ->
+                val time = java.time.Instant.ofEpochMilli(log.date).atZone(java.time.ZoneId.of(log.recordedTimezone)).toLocalDateTime()
+                "${metric.name}  $time  ${log.value} ${log.unit}  ${log.note}"
+            }
+        }
+    }
+
     fun observeLinkedMetricSnapshots(): Flow<List<LinkedMetricSnapshot>> =
         linkDao.observeLinkedMetricSnapshots()
 
@@ -272,7 +286,8 @@ class MetricRepository @Inject constructor(
     internal suspend fun recordLegacyPromptValues(
         values: List<MetricValueDraft>, recordedAt: Long,
         claim: HabitPreferenceClaim, preferences: HabitPreferenceRepository,
-        habit: com.dayforge.data.local.entity.HabitEntity, metrics: List<MetricEntity>
+        habit: com.dayforge.data.local.entity.HabitEntity, metrics: List<MetricEntity>,
+        timerStop: TimerMetricStop? = null, neverAskAgain: Boolean = false
     ): List<Long> {
         require(habit.appearance == null && metrics.isNotEmpty() && metrics.all { it.appearance == null }) {
             "METRIC_PROMPT_MIXED_PROTOCOL"
@@ -291,7 +306,7 @@ class MetricRepository @Inject constructor(
                     check(link.isActive && link.promptOnComplete && link.habitUuid == habit.uuid &&
                         link.metricUuid == original.uuid) { "METRIC_PROMPT_LINK_CHANGED" }
                 }
-                recordValues(values, recordedAt).also {
+                recordValuesWithReceipt(values, recordedAt, timerStop = timerStop, timerNeverAsk = neverAskAgain).value.also {
                     // A rejected refresh can invalidate credentials without the account mutex.
                     // Keep the actual rows and their outbox entries inside this final fence.
                     preferences.requireWidgetWriteInTransaction(claim)
@@ -344,7 +359,8 @@ class MetricRepository @Inject constructor(
         promptTimer: com.dayforge.domain.model.TimerActionAuthority? = null,
         promptCompletionSource: Boolean = false,
         parentCommand: CountCommandReceipt? = null,
-        preparedCommand: NextObjectEditor.CountAttempt? = null
+        preparedCommand: NextObjectEditor.CountAttempt? = null,
+        timerStop: TimerMetricStop? = null, timerNeverAsk: Boolean = false
     ): CountMutationResult<List<Long>> {
         var acquiredCommand = preparedCommand
         try {
@@ -387,6 +403,12 @@ class MetricRepository @Inject constructor(
         val ids = mutate(targets, authority, structural = false, readCurrentMetrics = true,
             prepareMetricSourceRead = promptCompletionSource && promptHabit?.habitType == com.dayforge.data.model.HabitType.COUNTING,
             command = command) { currentMetrics ->
+            val stop = (timerStop?.let { requireNotNull(timerWriter).requireStopInTransaction(it, append = true) }
+                ?: promptTimer?.let { requireNotNull(timerWriter).stopForSourceInTransaction(it) })?.also { current ->
+                check(!timerNeverAsk || current.supportsNeverAsk) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
+                check(!current.goalPending && current.metricStage in setOf("pending", "inactive")) { "TIMER_METRICS_ALREADY_HANDLED" }
+                check(current.source == promptTimer && (promptHabit == null || current.habitUuid == promptHabit.uuid))
+            }
             val timerAccess = promptTimer?.let { source ->
                 check(authority?.session == source.session()) { "TIMER_PROMPT_STALE_ACCOUNT" }
                 requireNotNull(timerWriter).completionInTransaction(requireNotNull(promptHabit).id, source)
@@ -447,6 +469,16 @@ class MetricRepository @Inject constructor(
                 logs, currentMetrics, requireNotNull(promptHabit), requireNotNull(promptFact)) else null
             val commandAllocation = NextCoreLocalIntentStore.prepareCommandMetrics(database, logs, currentMetrics)
             val saved = if (logs.isEmpty()) emptyList() else metricLogDao.insertAll(logs)
+            if (stop != null) {
+                val receipt = StopMetricSubmission(logs.map { log ->
+                    val metric = currentMetrics.getValue(log.metricId)
+                    StopMetricSubmission.Entry(metric.uuid, log.uuid, metric.name, log.value, log.unit, log.note)
+                }, timerNeverAsk)
+                val encoded = kotlinx.serialization.json.Json.encodeToString(StopMetricSubmission.serializer(), receipt)
+                check(database.timerMetricStopDao().save(stop.sessionUuid, encoded) == 1) { "TIMER_METRICS_ALREADY_HANDLED" }
+                val current = requireNotNull(timerWriter).requireStopInTransaction(stop, append = true)
+                check(current.metricStage == "saved" && current.row.submission == encoded)
+            }
             legacyAllocation?.inserted(saved)
             NextCoreLocalIntentStore.bindCommandIds(database, commandAllocation, saved)
             CountTrustKernel.bindMetricBatch(database, metricTicket, saved)

@@ -73,12 +73,15 @@ fun ProfileScreen(
         ) {
             // Today's Progress Section
             item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    com.dayforge.ui.companion.QuietCompanion()
                 Text(
                     text = stringResource(R.string.profile_today_progress),
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(vertical = 8.dp)
                 )
+                }
             }
 
             item {

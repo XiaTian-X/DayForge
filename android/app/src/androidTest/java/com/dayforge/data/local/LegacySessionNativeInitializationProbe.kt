@@ -65,7 +65,8 @@ internal class LegacySessionNativeInitializationProbe : SupportSQLiteOpenHelper.
     private fun installModeFault(raw: SupportSQLiteDatabase) {
         // New-file onCreate and root initialization have finished. No original onOpen or
         // Factory transaction has run: an installed journal must never be given a new cookie.
-        check(raw.version == 20 && !raw.inTransaction())
+        check(!raw.inTransaction()) { "LEGACY_TEST_MODE_FAULT_REQUIRES_ENDED_CREATE" }
+        assertCurrentHabitSchema(raw)
         requireNoJournals(raw)
         val before = schema(raw)
         val guard = before.single { it[1] == "replica_fence_control_insert" }

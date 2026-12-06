@@ -17,7 +17,11 @@ import org.junit.Test
 /** One real reopen -> open -> sync journey without an artificial no-op save. */
 class G0RecoveredPendingScreenTest : G0InteractionFixture() {
     @get:Rule val activity=ActivityScenarioRule(ComponentActivity::class.java)
-    override fun installScreen() { activity.scenario.onActivity { it.setContent { G0InteractionScreen(interaction,observation) } } }
+    override fun installScreen() {
+        activity.scenario.onActivity { owner ->
+            owner.setContent { G0InteractionScreen(interaction, observation, originWindow = owner.window) }
+        }
+    }
     @Test fun pendingSavedContentCanSyncDirectlyAfterColdReopen()=runBlocking<Unit> {
         register();val original=editMetric("Saved before connection close")
         val expectedOrigin = originalIntent(original)

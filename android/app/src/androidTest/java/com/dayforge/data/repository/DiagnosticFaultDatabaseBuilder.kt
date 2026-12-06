@@ -16,7 +16,7 @@ internal fun buildDiagnosticFaultDatabase(
 ): HabitDatabase {
     val factory = CountTrustOpenHelperFactory(context.applicationContext, fixedFault)
     return Room.databaseBuilder(context, HabitDatabase::class.java, "habit_database")
-        .addMigrations(FactTimeMigration, OneTimePreparationMigration, CompletionFollowUpMigration, OneTimeTransmissionMigration, ObjectAppearanceMigration, PlanMetadataMigration, NextRecoveryMigration, NextRequestMigration, NextAcceptanceMigration, NextStructuralCausalMigration, NextSyncStateMigration, CountDayMigration, NextChallengeMigration, NextRestartMigration, NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration)
+        .addMigrations(FactTimeMigration, OneTimePreparationMigration, CompletionFollowUpMigration, OneTimeTransmissionMigration, ObjectAppearanceMigration, PlanMetadataMigration, NextRecoveryMigration, NextRequestMigration, NextAcceptanceMigration, NextStructuralCausalMigration, NextSyncStateMigration, CountDayMigration, NextChallengeMigration, NextRestartMigration, NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, TimerMetricStopMigration)
         .openHelperFactory(factory)
         .addCallback(SyncSchemaCallback)
         .apply { if (queryCallback != null) setQueryCallback(object : RoomDatabase.QueryCallback {

@@ -48,6 +48,41 @@ class CountDisplayHandoffTest : NextCoreRequestFixture() {
         assertions().assertUnchanged(image)
     }
 
+    @Test fun firstSummaryAfterSignedV20TransferAuthenticatesInTheReadPhaseAndSecondReadKeepsEveryRow() = runBlocking<Unit> {
+        ready()
+        CountCommandStore(db, tokens, sessions).bindEmptyNamespace()
+        val day = DateTimeUtils.today()
+        val reader = CountHistoryReader(db, tokens, sessions)
+        val expected = reader.readSummary(habit, day)
+        val sql = db.openHelper.writableDatabase
+        val owner = requireNotNull(CountTrustRuntime.forDatabase(db))
+        // Keep the actual account, native tree, validator, generation, pending commands and
+        // current physical schema. Only replace the DERIVED envelope with its real v20 MAC.
+        val old = sessions.exclusive { db.withTransaction { owner.maintenance(db) {
+            val current = requireNotNull(CountTrustSeal.read(sql))
+            val rows = owner.schemaSnapshot()
+            assertTrue(CountTrustSeal().matches(current, current.binding, CountCommandPrimarySchema.fullHash(rows)))
+            val former = CountCommandPrimarySchema.fullHash(TimerMetricStopV21Schema.previousSchema(rows))
+            assertNotEquals(current.schemaHash, former)
+            val signed = CountTrustSeal().prepareWithExistingKey(current.binding, former, current.root,
+                current.revision, current.generation, current.validator)
+            sql.execSQL("UPDATE count_trust_root SET schemaHash=?,mac=? WHERE id=1", arrayOf(former, signed.mac()))
+            assertEquals(signed, CountTrustSeal.read(sql))
+            assertTrue(CountCommandSchemaBridge.pending(db, requireNotNull(tokens.localCoreWriteAccess())))
+            signed
+        } } }
+        val before = assertions().capture()
+        assertEquals(expected, reader.readSummary(habit, day))
+        val after = assertions().capture()
+        assertEquals(before - "count_trust_root", after - "count_trust_root")
+        val fresh = requireNotNull(CountTrustSeal.read(sql))
+        assertEquals(old.root, fresh.root); assertEquals(old.binding, fresh.binding)
+        assertEquals(old.generation, fresh.generation); assertEquals(old.revision + 1L, fresh.revision)
+        assertTrue(CountTrustSeal().matches(fresh, fresh.binding, CountCommandPrimarySchema.fullHash(schema())))
+        assertEquals(expected, reader.readSummary(habit, day))
+        assertions().assertUnchanged(after)
+    }
+
     @Test fun actualNoopAtHandoffCannotBecomeReadBaseline() = runBlocking<Unit> {
         ready(); val image = assertions().capture()
         spy.armHandoff(CountDisplayNativeSpy.HandoffFault.NOOP)

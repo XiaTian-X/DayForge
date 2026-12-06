@@ -1,7 +1,7 @@
 package com.dayforge.data.repository
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.dayforge.data.local.CountCommandV20Schema
+import com.dayforge.data.local.assertCurrentHabitSchema
 import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.CompletionMetricPromptEntity
@@ -36,17 +36,7 @@ class ProtocolNextActivationBarrierTest : SyncPersistenceFixture() {
 
     private suspend fun orphanedCausalMetadata(statement: String, table: String, requestPresent: Boolean = true) {
         // This is a fresh current database. Open and verify the actual file before raw orphan injection.
-        val sql = database.openHelper.writableDatabase
-        assertEquals(CountCommandV20Schema.VERSION, sql.version)
-        val schema = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().context.assets
-            .open("com.dayforge.data.local.HabitDatabase/${sql.version}.json").bufferedReader().use {
-                org.json.JSONObject(it.readText()).getJSONObject("database").getString("identityHash")
-            }
-        sql.query("SELECT identity_hash FROM room_master_table WHERE id=42").use {
-            assertTrue(it.moveToFirst())
-            assertEquals(schema, it.getString(0))
-            assertFalse(it.moveToNext())
-        }
+        assertCurrentHabitSchema(database.openHelper.writableDatabase)
         database.close()
         val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         check(context.packageName == "com.dayforge.testbed")

@@ -142,6 +142,7 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
 
     /** Shape-only budget inputs, never old-source identity or recovery permission. */
     private fun accounting19(contents: JsonObject): JsonObject = when (contents.getValue("user_version")) {
+        JsonPrimitive(21) -> accounting19(NextReplicaV20StorageView.forAccounting(contents))
         JsonPrimitive(20) -> requireNotNull(NextReplicaV19StorageView.accountingContents(ReplicaStorageProof(contents, "")))
         JsonPrimitive(19) -> contents
         else -> error("Unexpected budget fixture version")
@@ -172,8 +173,8 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
 
     @Test(timeout = 600_000) fun fixedMetadataAllowanceKeepsExactOldDataLimitAndCannotExemptCommandRows() = runBlocking<Unit> {
         register(); val current = raw().contents
-        assertEquals(JsonPrimitive(20), current.getValue("user_version"))
-        for (base in listOf(accounting19(current), current)) {
+        assertEquals(JsonPrimitive(21), current.getValue("user_version"))
+        for (base in listOf(accounting19(current), NextReplicaV20StorageView.forAccounting(current), current)) {
             val version = base.getValue("user_version").jsonPrimitive.int
             val atLimit = image(base, ReplicaStorageBudget.BUSINESS_LIMIT)
             assertEquals(base.getValue("user_version"), atLimit.getValue("user_version"))
@@ -186,7 +187,12 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
             assertEquals("SYNC_RECOVERY_PREVIEW_TOO_LARGE",
                 runCatching { ReplicaStorageBudget.requireWithin(plusOne) }.exceptionOrNull()?.message)
             val tables = atLimit.getValue("tables").jsonObject
-            val dataTables = if (version == 20) commandTables - "count_command_recovery_roots" else setOf("count_command_results")
+            val dataTables = when (version) {
+                19 -> setOf("count_command_results")
+                20 -> commandTables - "count_command_recovery_roots"
+                21 -> commandTables - "count_command_recovery_roots" + "timer_metric_stops"
+                else -> error("Unexpected version")
+            }
             for (table in dataTables) {
                 val command = JsonObject(atLimit + ("tables" to JsonObject(tables +
                     (table to JsonArray(listOf(buildJsonObject { put("retained_command", "must_count") }))))))
@@ -198,14 +204,18 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
                 entry.jsonObject["name"]?.jsonObject?.get("value") == JsonPrimitive("count_trust_dirty_completions_insert")
             })))
             assertNotNull(runCatching { ReplicaStorageBudget.requireWithin(incomplete) }.exceptionOrNull())
-            val hiddenData = JsonObject(atLimit + ("schema" to JsonArray(schema.map { entry ->
-                val row = entry.jsonObject
-                if (row["name"]?.jsonObject?.get("value") == JsonPrimitive("count_trust_dirty_completions_insert"))
-                    JsonObject(row + ("hidden_payload" to JsonPrimitive("must-not-be-exempt"))) else row
-            })))
-            assertTrue(hiddenData.toString().toByteArray(Charsets.UTF_8).size <= ReplicaStorageBudget.RAW_LIMIT)
-            assertEquals(if (version == 19) "SYNC_REPLICA_V18_VIEW_INVALID" else "SYNC_REPLICA_V19_VIEW_INVALID",
-                runCatching { ReplicaStorageBudget.requireWithin(hiddenData) }.exceptionOrNull()?.message)
+            val rowsToTamper = if (version == 21) listOf("count_trust_dirty_completions_insert", "timer_metric_stops")
+                else listOf("count_trust_dirty_completions_insert")
+            for (name in rowsToTamper) {
+                val hiddenData = JsonObject(atLimit + ("schema" to JsonArray(schema.map { entry ->
+                    val row = entry.jsonObject
+                    if (row["name"]?.jsonObject?.get("value") == JsonPrimitive(name))
+                        JsonObject(row + ("hidden_payload" to JsonPrimitive("must-not-be-exempt"))) else row
+                })))
+                assertTrue(hiddenData.toString().toByteArray(Charsets.UTF_8).size <= ReplicaStorageBudget.RAW_LIMIT)
+                assertEquals("v$version / $name", if (version == 19) "SYNC_REPLICA_V18_VIEW_INVALID" else "SYNC_REPLICA_V19_VIEW_INVALID",
+                    runCatching { ReplicaStorageBudget.requireWithin(hiddenData) }.exceptionOrNull()?.message)
+            }
         }
     }
 
@@ -233,7 +243,7 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
         register(); val expected = access(); val files = ReplicaPrivateArchiveStore(directory); val current = raw().contents
         val old = archive(buildJsonObject { put("old_frame", true) })
         files.verify(old) { check(tokens.isCurrentSyncAuthority(expected)) }
-        for (base in listOf(accounting19(current), current)) {
+        for (base in listOf(accounting19(current), NextReplicaV20StorageView.forAccounting(current), current)) {
             val valid = archive(image(base, ReplicaStorageBudget.BUSINESS_LIMIT))
             ReplicaStageArchive(valid.archiveId, valid.inputHash, valid.byteLength, valid.contentHash,
                 valid.entries.map { ReplicaStageArchiveEntry(it.name, it.byteLength, it.contentHash) })

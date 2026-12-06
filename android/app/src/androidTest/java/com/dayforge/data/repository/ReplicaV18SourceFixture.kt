@@ -9,6 +9,7 @@ import com.dayforge.data.local.CountCommandMigrationFixture
 import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.PhysicalDatabaseRule
 import com.dayforge.data.local.SyncSchemaCallback
+import com.dayforge.data.local.TimerMetricStopMigration
 import java.util.UUID
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -16,7 +17,7 @@ import org.junit.Assert.*
 /** A newly constructed historical test input, never a downgrade/repair of a production DB.
  * Real KSP18 creates all old tables and indices. Copy only this small fixture's complete old
  * native rows/rowids, then install its original callbacks. Capture the actual18 image before
- * the normal production builder performs18->19->20. No current Root is re-signed or reused.
+ * the normal production builder performs18->19->20->21. No current Root is re-signed or reused.
  */
 internal object ReplicaV18SourceFixture {
     suspend fun <T> withDatabase(context: Context, storage: PhysicalDatabaseRule,
@@ -32,8 +33,9 @@ internal object ReplicaV18SourceFixture {
         }
         val oldRows = before.contents.getValue("tables").jsonObject
         // This helper must not erase a real current command while constructing a historical case.
-        for (table in listOf("count_command_intents", "count_command_status", "count_command_nodes", "count_command_results"))
-            assertTrue("Historical input requires no retained command contents: $table", oldRows.getValue(table).jsonArray.isEmpty())
+        for (table in listOf("count_command_intents", "count_command_status", "count_command_nodes", "count_command_results",
+            TimerMetricStopMigration.TABLE))
+            assertTrue("Historical input requires no retained rows in $table", oldRows.getValue(table).jsonArray.isEmpty())
         storage.snapshotClosedDatabase() // Original real checkpoint/close; no live WAL copy.
         storage.database.close(); HabitDatabaseProvider.clearInstanceForTesting()
         val source = context.getDatabasePath("habit_database")

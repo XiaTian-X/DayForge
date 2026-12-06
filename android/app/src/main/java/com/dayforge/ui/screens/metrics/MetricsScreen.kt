@@ -59,6 +59,8 @@ fun MetricsScreen(
 
     Scaffold(
         floatingActionButton = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+            com.dayforge.ui.companion.QuietCompanion()
             FloatingActionButton(
                 onClick = onCreateMetricClick,
                 containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -68,6 +70,7 @@ fun MetricsScreen(
                     imageVector = Icons.AutoMirrored.Filled.TrendingUp,
                     contentDescription = stringResource(R.string.metrics_fab_content_description)
                 )
+            }
             }
         }
     ) { padding ->

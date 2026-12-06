@@ -23,6 +23,7 @@ import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -98,9 +99,9 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
 
         setContent {
-            ReplicaRecoveryRoot(replicaPresentation, recoveryModel) {
+            ReplicaRecoveryRoot(replicaPresentation, recoveryModel) { presentation ->
                 SessionPreparationRoot(this@MainActivity, preparationModel, recoveryModel::show) {
-                    ReplicaPresentationGate(replicaPresentation) { permit ->
+                    ReplicaPresentationGate(presentation, replicaPresentation::retry) { permit ->
                         val themeState by themeController.state.collectAsState()
 
                         // Calculate WindowSizeClass - auto-updates on resize/rotation
@@ -201,34 +202,7 @@ internal fun MainScreen(
             else MaterialTheme.colorScheme.background,
         bottomBar = {
             // Hide bottom bar on detail screens
-            if (isOnMainTab) {
-                DayForgeNavigationBar {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = stringResource(R.string.dashboard_tab_habits)) },
-                        label = { Text(stringResource(R.string.dashboard_tab_habits)) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Default.AccountTree, contentDescription = stringResource(R.string.tab_nested)) },
-                        label = { Text(stringResource(R.string.tab_nested)) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = stringResource(R.string.dashboard_tab_metrics)) },
-                        label = { Text(stringResource(R.string.dashboard_tab_metrics)) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = { selectedTab = 3 },
-                        icon = { Icon(Icons.Default.Person, contentDescription = stringResource(R.string.tab_profile)) },
-                        label = { Text(stringResource(R.string.tab_profile)) }
-                    )
-                }
-            }
+            if (isOnMainTab) MainNavigationBar(selectedTab) { selectedTab = it }
         }
     ) { contentModifier ->
         androidx.compose.foundation.layout.Column(contentModifier) {
@@ -239,6 +213,19 @@ internal fun MainScreen(
             val owner = com.dayforge.ui.navigation.businessGraphOwner(navController, requireNotNull(navBackStackEntry))
             com.dayforge.ui.recovery.CountCommandRecoveryPanel(androidx.hilt.navigation.compose.hiltViewModel(owner))
         }
+        val page = when (currentRoute) {
+            in mainTabRoutes -> listOf("habits", "goals", "metrics", "profile")[selectedTab]
+            Screen.HabitDetail.route -> "habit_detail"
+            Screen.MetricDetail.route -> "metric_detail"
+            Screen.Settings.route -> "settings"
+            Screen.IconLibrary.route -> "icons"
+            Screen.CreateHabit.route, Screen.CreateTempTask.route, Screen.CreateMetric.route,
+            Screen.CreateGoal.route, Screen.CreateGoalChild.route -> "create"
+            Screen.EditHabit.route, Screen.EditGoal.route, Screen.EditMetric.route -> "edit"
+            else -> null
+        }
+        val entry = navBackStackEntry
+        val navContent: @Composable (androidx.compose.ui.Modifier) -> Unit = { navModifier ->
         HabitNavGraph(
             activity = activity,
             loginStore = loginStore,
@@ -248,10 +235,50 @@ internal fun MainScreen(
             selectedTab = selectedTab,
             onTabSelected = { selectedTab = it },
             windowSizeClass = windowSizeClass,
-            modifier = androidx.compose.ui.Modifier.weight(1f),
+            modifier = navModifier,
             reminderRequest = reminderRequest,
             onReminderConsumed = onReminderConsumed
         )
         }
+        val area = androidx.compose.ui.Modifier.weight(1f)
+        val model: com.dayforge.ui.companion.CompanionDisplayModel? = if (page != null && entry != null) {
+            val owner = com.dayforge.ui.navigation.businessGraphOwner(navController, entry)
+            androidx.hilt.navigation.compose.hiltViewModel(owner)
+        } else null
+        val tab = selectedTab
+        val onPage = { navController.currentBackStackEntry === entry && selectedTab == tab }
+        com.dayforge.ui.companion.CompanionHost(model, page.orEmpty(), entry ?: navController, onPage,
+            area, permit::canRender) { navContent(androidx.compose.ui.Modifier.fillMaxSize()) }
+        }
+    }
+}
+
+@Composable
+internal fun MainNavigationBar(selectedTab: Int, onTabSelected: (Int) -> Unit) {
+    DayForgeNavigationBar {
+        NavigationBarItem(
+            selected = selectedTab == 0,
+            onClick = { onTabSelected(0) },
+            icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = stringResource(R.string.dashboard_tab_habits)) },
+            label = { Text(stringResource(R.string.dashboard_tab_habits)) }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 1,
+            onClick = { onTabSelected(1) },
+            icon = { Icon(Icons.Default.AccountTree, contentDescription = stringResource(R.string.tab_nested)) },
+            label = { Text(stringResource(R.string.tab_nested)) }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 2,
+            onClick = { onTabSelected(2) },
+            icon = { Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = stringResource(R.string.dashboard_tab_metrics)) },
+            label = { Text(stringResource(R.string.dashboard_tab_metrics)) }
+        )
+        NavigationBarItem(
+            selected = selectedTab == 3,
+            onClick = { onTabSelected(3) },
+            icon = { Icon(Icons.Default.Person, contentDescription = stringResource(R.string.tab_profile)) },
+            label = { Text(stringResource(R.string.tab_profile)) }
+        )
     }
 }

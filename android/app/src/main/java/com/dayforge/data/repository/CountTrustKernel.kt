@@ -515,7 +515,7 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
     private suspend fun qualify(access: LocalCoreWriteAccess, prepareTimers: Boolean, prepareOnce: Boolean = false, prepareMetrics: Boolean = false): Context? {
         val owner = runtime ?: return null
         if (owner.isRetired) { CountCommandSchemaBridge.pending(database, access); return null }
-        if (sql.version == com.dayforge.data.local.CountCommandV20Schema.VERSION) {
+        val envelopeWritten = if (sql.version in 20..21) {
             if (!ReplicaPresentationRepository(database, tokens, sessions).isOpenWhileAccountLocked()) {
                 CountCommandSchemaBridge.pending(database, access) // Validate only; frozen bytes are not rewritten.
                 return null
@@ -523,9 +523,16 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
             // One-time exact migration envelope conversion, inside the original fresh-auth,
             // write-capable qualification transaction. No legacy traversal on subsequent opens.
             CountCommandSchemaBridge.advance(database, access)
-        }
+        } else false
         val metricOnly = prepareMetrics && !prepareTimers && !prepareOnce
-        open(access)?.let { if ((metricOnly || !it.metricOnly) && (!prepareTimers || it.timers) && (!prepareOnce || it.once)) return it }
+        open(access)?.let {
+            if ((metricOnly || !it.metricOnly) && (!prepareTimers || it.timers) && (!prepareOnce || it.once)) {
+                // Like cold issuance below, a real envelope transfer changed SQLite in this
+                // preparation. Authenticate again inside the SELECT-only phase. Only a
+                // write-free preparation may lend this context through the warm handoff.
+                return it.takeUnless { envelopeWritten }
+            }
+        }
         if (owner.isRetired) return null // An active preview may retire this new physical owner.
         val environment = CountTrustValidationEnvironment.current() ?: run {
             lastQualificationFailure = "ENVIRONMENT_UNAVAILABLE:" + CountTrustValidationEnvironment.failure
@@ -1967,7 +1974,8 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
             val years = linkedMapOf<Int, CountDisplayRollup.YearBlock?>()
             fun year(number: Int): CountDisplayRollup.YearBlock? = if (number in years) years[number]
                 else CheckDisplayBlocks.year(global, number, ownedHabit, context.index::get).also { years[number] = it }
-            val expectedMonth = year(today.year)?.months?.get(today.monthValue)
+            val thisYear = year(today.year)
+            val expectedMonth = thisYear?.months?.get(today.monthValue)
             val body = context.index.get(summaryKey(ownedHabit.uuid, YearMonth.from(today), head))?.jsonObject
             check((body == null) == (expectedMonth == null)) { "CHECK_DISPLAY_MONTH_CHANGED" }
             val values = body?.let {
@@ -1992,10 +2000,18 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
                 val activity = (100 - missed * ActivityRateCalculator.getDeductionPerMiss(ownedHabit.schedule)).coerceAtLeast(0)
                 CheckDisplayProjection.Card(current, global.fold.bestStreak, activity)
             }
+            // The authenticated current year and the previous year's verified trailing run
+            // already belong to this read. January needs no historical index or SQL lookup.
+            val sixPrior = com.dayforge.domain.model.hasSixPriorDays(today) { date ->
+                if (date.year == today.year) thisYear?.qualified(date) == true
+                else global.fold.years.lastOrNull { it.year == date.year }?.let {
+                    date.dayOfYear > it.length - it.suffix
+                } == true
+            }
             CheckDisplayProjection(today, zone.id, values?.quantities?.get(today) ?: 0L,
                 values?.latestIds?.get(today), global.fold.qualifiedCount, global.fold.hasFailed(ownedHabit, today, zone), head,
                 CheckActionIdentity(context.access.session, ownedHabit.id, ownedHabit.uuid, context.access.capturedDeviceId,
-                    NextStructureMapper.writePlan(ownedHabit), head), card)
+                    NextStructureMapper.writePlan(ownedHabit), head), card, sixPrior)
         }
     }
 

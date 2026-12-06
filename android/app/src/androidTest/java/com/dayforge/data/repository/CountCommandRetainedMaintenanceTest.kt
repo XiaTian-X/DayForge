@@ -4,6 +4,7 @@ import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.history.HistoryBlockCodec
 import com.dayforge.data.local.CountTrustRuntime
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
@@ -33,6 +34,13 @@ class CountCommandRetainedMaintenanceTest : CountCommandRetainedFixture() {
             when (report.status) {
                 CountTrustNodeCollector.Status.FINISHED -> { finished = true; break }
                 CountTrustNodeCollector.Status.PROGRESS, CountTrustNodeCollector.Status.RESTARTED, CountTrustNodeCollector.Status.BUSY -> yield()
+                CountTrustNodeCollector.Status.DEFERRED -> {
+                    // A reader can temporarily own the connection after a cold open.
+                    // This admission must have performed zero work before another real slice.
+                    assertEquals(CountTrustNodeCollector.Report(CountTrustNodeCollector.Status.DEFERRED,
+                        "ADMISSION", reason = "READER_OR_OWNER_PRESENT"), report)
+                    delay(1_000)
+                }
                 else -> fail("Retained command collection did not finish: $report")
             }
         }

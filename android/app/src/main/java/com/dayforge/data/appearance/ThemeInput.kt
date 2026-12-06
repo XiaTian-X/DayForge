@@ -1,5 +1,6 @@
 package com.dayforge.data.appearance
 
+import com.dayforge.domain.appearance.ResolvedTheme
 import com.dayforge.domain.model.ThemeDefinition
 import com.dayforge.domain.model.ThemePalette
 import java.io.ByteArrayOutputStream
@@ -19,6 +20,10 @@ internal class ThemeInputException(val code: String) : IllegalArgumentException(
 
 /** One validated, immutable preview; import confirmation never reopens the provider URI. */
 internal class ValidatedTheme private constructor(val definition: ThemeDefinition, private val source: ByteArray) {
+    internal val digest by lazy { definition.canonicalDigest() }
+    internal val lightPalette by lazy { ResolvedTheme.from(definition, false) }
+    internal val darkPalette by lazy { ResolvedTheme.from(definition, true) }
+
     fun exportBytes(): ByteArray = source.copyOf()
     /** Exact bytes only, not file identity/hash/mtime; never exposes the frozen backing array. */
     internal fun matchesSource(bytes: ByteArray): Boolean = source.contentEquals(bytes)

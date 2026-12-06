@@ -17,10 +17,11 @@ import com.dayforge.R
 
 /** Does not expose database/credential exception text or claim that personal data are empty. */
 @Composable
-fun DataReadFailure(onRetry: () -> Unit, modifier: Modifier = Modifier) {
+fun DataReadFailure(onRetry: () -> Unit, modifier: Modifier = Modifier, hint: String? = null) {
     Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(stringResource(R.string.data_read_failed), color = MaterialTheme.colorScheme.error)
+        if (hint != null) Text(hint)
         TextButton(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
     }
 }

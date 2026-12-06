@@ -11,15 +11,16 @@ import kotlinx.coroutines.CancellationException
  * normal cold open, warm reads, COUNT verification or command T0/T1/T2.
  */
 internal object CountCommandMigrationRows {
-    fun fingerprint(sql: SupportSQLiteDatabase, beforeSchema: List<List<String?>>, v20Control: Boolean = false): String {
+    fun fingerprint(sql: SupportSQLiteDatabase, beforeSchema: List<List<String?>>, v20Control: Boolean = false, sourceVersion: Int = 19): String {
         check(sql.inTransaction())
         val tables = beforeSchema.filter { it[0] == "table" }.map { requireNotNull(it[1]) }.sorted()
-        val known = CountTrustSchema.BUSINESS_TABLES + CountTrustSchema.LOCAL_TABLES + setOf(
+        require(sourceVersion in 19..20)
+        val known = (if (sourceVersion == 20) CountCommandV20Schema.tables else emptySet()) + CountTrustSchema.BUSINESS_TABLES + CountTrustSchema.LOCAL_TABLES + setOf(
             "room_master_table", "android_metadata", "sqlite_sequence", "sqlite_stat1", "sqlite_stat4")
         require(tables.all { it in known }) { "COMMAND_MIGRATION_UNKNOWN_OLD_TABLE" }
         val hash = MessageDigest.getInstance("SHA-256")
         fun bytes(value: ByteArray) { hash.update(ByteBuffer.allocate(8).putLong(value.size.toLong()).array()); hash.update(value) }
-        bytes("DayForge/19-20/native-preservation/v1".toByteArray(Charsets.UTF_8))
+        bytes("DayForge/$sourceVersion-${sourceVersion + 1}/native-preservation/v1".toByteArray(Charsets.UTF_8))
         for (table in tables) {
             poll(); bytes(table.toByteArray(Charsets.UTF_8))
             val actualColumns = sql.query("PRAGMA main.table_info(${quoted(table)})").use { c -> buildList {

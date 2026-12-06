@@ -373,7 +373,7 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
         })
         db.close()
         SQLiteDatabase.openDatabase(app.getDatabasePath("habit_database").path, null, SQLiteDatabase.OPEN_READONLY).use { raw ->
-            assertEquals(20, raw.version)
+            assertEquals(21, raw.version)
             assertEquals(damaged, schemaFailureImage { raw.rawQuery(it, null) })
             raw.rawQuery("SELECT dirty FROM main.count_trust_control WHERE id=1", null).use {
                 assertTrue(it.moveToFirst()); assertEquals(1L, it.getLong(0)); assertFalse(it.moveToNext())

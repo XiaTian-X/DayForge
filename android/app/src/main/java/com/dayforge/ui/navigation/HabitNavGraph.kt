@@ -96,6 +96,7 @@ sealed class Screen(val route: String) {
     }
     object Settings : Screen("settings")
     object IconLibrary : Screen("icon-library")
+    object CompanionSettings : Screen("companion-settings")
     object Token : Screen("token")
     object Permission : Screen("permission")
     object Admin : Screen("admin")
@@ -439,10 +440,15 @@ internal fun HabitNavGraph(
                     onNavigateToToken = {
                         navigation.navigate(Screen.Token.route)
                     },
-                    onNavigateToIcons = {
-                        navigation.navigate(Screen.IconLibrary.route)
-                    }
+                    onNavigateToIcons = { navigation.navigate(Screen.IconLibrary.route) },
+                    onNavigateToCompanion = { navigation.navigate(Screen.CompanionSettings.route) }
                 )
+            }
+
+            composable(Screen.CompanionSettings.route) { entry ->
+                val navigation = remember(entry) { EntryNavigation(navController, entry) }
+                com.dayforge.ui.screens.settings.companion.CompanionSettingsScreen(
+                    navController, entry, permit, onBack = navigation::back)
             }
 
             composable(Screen.IconLibrary.route) { entry ->

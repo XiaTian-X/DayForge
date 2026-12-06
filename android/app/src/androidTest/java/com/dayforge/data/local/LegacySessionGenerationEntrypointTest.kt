@@ -15,6 +15,7 @@ import androidx.work.ListenableWorker.Result
 import androidx.work.WorkerParameters
 import com.dayforge.MainActivity
 import com.dayforge.R
+import com.dayforge.data.appearance.AccountIconHttp
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitSchedule
@@ -22,10 +23,12 @@ import com.dayforge.data.model.HabitType
 import com.dayforge.di.DatabaseModule
 import com.dayforge.di.WidgetEntryPoint
 import com.dayforge.domain.appearance.DeviceThemeMode
+import com.dayforge.domain.service.AccountIconController
 import com.dayforge.domain.service.AccountIconTransferService
 import com.dayforge.domain.service.DeviceCalendar
 import com.dayforge.domain.service.DeviceThemeController
 import com.dayforge.domain.service.IconMaterialOutcome
+import com.dayforge.domain.service.ReplicaPresentationState
 import com.dayforge.reminder.HabitReminderController
 import com.dayforge.reminder.ReminderDetailRequest
 import com.dayforge.reminder.reminderScope
@@ -50,6 +53,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -286,20 +292,44 @@ class LegacySessionGenerationEntrypointTest {
     }
 
     @Test fun foregroundWidgetMaterialAndReminderConcurrentFirstEntriesShareOnePersistentGeneration() = preparedTest {
-        val material = mockk<AccountIconTransferService>()
-        coEvery { material.synchronize() } returns IconMaterialOutcome.INACTIVE
+        // Only the terminal material collaborator is signed out. The four entries still
+        // compete for the original on-disk legacy account and its first preparation.
+        val materialTokens = TokenManager(object : DataStore<Preferences> {
+            override val data = flowOf(emptyPreferences())
+            override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
+                throw AssertionError("Inactive material credentials must not change")
+        })
+        val material = AccountIconTransferService(
+            AccountIconController({ throw AssertionError("Inactive material opened its storage") }, materialTokens),
+            AccountIconHttp(OkHttpClient.Builder().addInterceptor {
+                throw AssertionError("Inactive material attempted HTTP")
+            }.build(), materialTokens, "http://127.0.0.1/".toHttpUrl())
+        )
+        val materialEntries = AtomicInteger()
         val captures = java.util.concurrent.CopyOnWriteArrayList<String>()
         coroutineScope {
             listOf(
                 async(Dispatchers.IO) { epochs.host.withGraph { captures += requireNotNull(generation()) } },
                 async(Dispatchers.IO) { WidgetEntryPoint.withGraph(app) { captures += requireNotNull(generation()) } },
-                async(Dispatchers.IO) { AccountIconWorkerAccess(epochs.host).synchronize { material }; captures += requireNotNull(generation()) },
+                async(Dispatchers.IO) {
+                    val result = AccountIconWorkerAccess(epochs.host).synchronize {
+                        materialEntries.incrementAndGet()
+                        material
+                    }
+                    assertEquals(IconMaterialOutcome.INACTIVE, result)
+                    captures += requireNotNull(generation())
+                },
                 async(Dispatchers.IO) { reminders.rescheduleAll(); captures += requireNotNull(generation()) }
             ).awaitAll()
         }
         assertEquals(4, captures.size); assertEquals(1, captures.toSet().size)
         assertEquals(1, preferences.store.committedChanges.get()); assertEquals(1, epochs.realRoomCreates)
         assertEquals(captures.singleOrNull() ?: captures.first(), generation())
+        assertEquals(1, materialEntries.get())
+        epochs.current { graph ->
+            assertEquals(0, graph.database.completionDao().countAll())
+            assertTrue(graph.database.syncOutboxDao().getAll().isEmpty())
+        }
     }
 
     @Test fun oldRealReminderScopeCannotNavigateAfterMigrationAndNewCaptureUsesCurrentScope() = preparedTest {
@@ -347,6 +377,45 @@ class LegacySessionGenerationEntrypointTest {
         verify(exactly = 1) { pending.finish() }
     }
 
+    private fun waitForRecoveryPanel(recoveryLabel: String) {
+        var recoveryMatches = 0
+        try {
+            compose.waitUntil(45_000) {
+                recoveryMatches = compose.onAllNodesWithText(recoveryLabel).fetchSemanticsNodes().size
+                recoveryMatches == 1
+            }
+        } catch (timeout: ComposeTimeoutException) {
+            // Preserve the original deadline and exception. Report only screen states/counts.
+            timeout.addSuppressed(AssertionError("Recovery label matches on last poll: $recoveryMatches"))
+            try {
+                val labels = mutableMapOf<String, String>()
+                requireNotNull(activity).onActivity { screen ->
+                    val replica = screen.replicaPresentation.state.value
+                    val permit = (replica as? ReplicaPresentationState.Open)?.permit
+                    val problem = (replica as? ReplicaPresentationState.Pending)?.check?.problem
+                    val session = epochs.host.sessionPreparation.value
+                    val sameLabel = screen.getString(R.string.count_recovery_open) == recoveryLabel
+                    timeout.addSuppressed(AssertionError(
+                        "session=${session.javaClass.simpleName}, replica=${replica.javaClass.simpleName}, " +
+                            "problem=$problem, canRender=${permit?.canRender()}, theme=${themes.state.value.javaClass.simpleName}, " +
+                            "activityLabelMatches=$sameLabel"
+                    ))
+                    labels["login"] = screen.getString(R.string.login_username)
+                    labels["mainTab"] = screen.getString(R.string.dashboard_tab_habits)
+                    labels["replicaGate"] = screen.getString(R.string.replica_display_title)
+                    labels["recovery"] = screen.getString(R.string.count_recovery_open)
+                }
+                val matches = labels.mapValues { (_, text) ->
+                    compose.onAllNodesWithText(text).fetchSemanticsNodes().size
+                }
+                timeout.addSuppressed(AssertionError("Screen label counts: $matches"))
+            } catch (diagnostic: Exception) {
+                timeout.addSuppressed(diagnostic)
+            }
+            throw timeout
+        }
+    }
+
     @Test fun actualActivityShowsPreparationFailureAndExplicitRetryWithoutSubmittingBusiness() = preparedTest {
         val preferencesBefore = preferences.store.data.first()
         val lastSeenDateKey = longPreferencesKey("last_seen_date")
@@ -379,9 +448,7 @@ class LegacySessionGenerationEntrypointTest {
         // Reaching Satisfied can precede NavHost's first business entry. Wait for the
         // real panel/default Hilt model, not merely disappearance of the preparation page.
         val recoveryLabel = app.getString(R.string.count_recovery_open)
-        compose.waitUntil(45_000) {
-            compose.onAllNodesWithText(recoveryLabel).fetchSemanticsNodes().size == 1
-        }
+        waitForRecoveryPanel(recoveryLabel)
         compose.onNodeWithText(recoveryLabel).assertIsDisplayed().performClick()
         compose.onNodeWithText(app.getString(R.string.count_recovery_explanation)).assertIsDisplayed()
         compose.onNodeWithText(app.getString(R.string.count_recovery_close)).performClick()

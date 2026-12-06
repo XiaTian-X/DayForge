@@ -169,6 +169,46 @@ class HabitRepository @Inject constructor(
         requireNotNull(widgetFactReader) { "FACT_READER_REQUIRED" }
             .publishCompletion(snapshot, requireDay, requireUnchangedProgress, block)
 
+    internal suspend fun legacyGoalFact(habit: HabitEntity, factId: Long?, factUuid: String?): CompletionEntity =
+        database.withTransaction {
+            check(habit.appearance == null && habit.habitType in setOf(HabitType.CHECK_IN, HabitType.COUNTING))
+            val fact = requireNotNull(if (factUuid != null) completionDao.getCompletionByUuid(factUuid)
+                else factId?.let { completionDao.getCompletionById(it) }) { "COMPLETION_GOAL_CHANGED" }
+            requireLegacyGoal(habit, fact)
+            fact
+        }
+
+    private suspend fun requireLegacyGoal(expected: HabitEntity, fact: CompletionEntity) {
+        val current = requireNotNull(habitDao.getHabitById(expected.id))
+        check(current.appearance == null && current.uuid == expected.uuid && current.isActive &&
+            SyncV2Mapper.planNode(current) == SyncV2Mapper.planNode(expected.copy(isActive = true)) &&
+            fact.habitId == current.id && fact.habitUuid == current.uuid &&
+            completionDao.getCompletionById(fact.id) == fact) { "COMPLETION_GOAL_CHANGED" }
+        val progress = if (current.habitType == HabitType.COUNTING)
+            completionDao.getTargetMetDayCount(current.id, current.targetValue)
+            else completionDao.getDistinctDayCount(current.id)
+        check(progress >= requireNotNull(current.targetCycles)) { "COMPLETION_GOAL_CHANGED" }
+    }
+
+    internal suspend fun applyLegacyGoal(context: Context, habit: HabitEntity, fact: CompletionEntity, complete: Boolean) {
+        mutate<Unit>(habit) { row ->
+            requireLegacyGoal(habit, fact)
+            if (complete) habitDao.updateIsActive(row.id, false)
+            else if (row.failMode == FailMode.STRICT) habitDao.updateFailMode(row.id, FailMode.LOOSE)
+        }
+        if (complete && habit.bestTime != null) HabitReminderScheduler.cancelReminder(context, habit.id)
+        notifyWidgetUpdate(context)
+    }
+
+    internal suspend fun applyReviewedLegacyTimerGoal(context: Context, stop: TimerMetricStop, complete: Boolean) {
+        requireNotNull(structuralEditGuard).requireAllowed()
+        val habit = requireNotNull(timerWriter).applyReviewedLegacyStopGoal(stop, complete)
+        com.dayforge.domain.service.afterCommittedAction {
+            if (complete && habit.bestTime != null) HabitReminderScheduler.cancelReminder(context, habit.id)
+            notifyWidgetUpdate(context)
+        }
+    }
+
     /** Goal edits retain their source fact/round and derive only the accepted plan successor. */
     suspend fun applyCompletionGoal(context: Context, snapshot: WidgetFactSnapshot, complete: Boolean): WidgetFactSnapshot {
         val reader = requireNotNull(widgetFactReader) { "FACT_READER_REQUIRED" }
@@ -304,14 +344,19 @@ class HabitRepository @Inject constructor(
     }
 
     /** A completed timer's goal edits the displayed plan, never the current numeric ID's new plan. */
-    suspend fun applyTimerGoal(context: Context, claim: TimerCompletionFollowUpClaim, complete: Boolean) {
+    suspend fun applyTimerGoal(context: Context, claim: TimerCompletionFollowUpClaim, complete: Boolean,
+        stopSessionUuid: String? = null) {
         val writer = requireNotNull(timerWriter)
         val captured = writer.authorizeGoal(claim)
         val expected = requireNotNull(captured.value)
         mutate(expected, requireNotNull(captured.authority)) { habit ->
-            val view = writer.completionInTransaction(habit.id, claim.source, claim.displayedPlan)
-            check(view.goalReached) { "TIMER_GOAL_CHANGED" }
             val access = writer.requireCompletionAccessInTransaction(claim.source, "structure.write")
+            if (stopSessionUuid == null) {
+                check(writer.completionInTransaction(habit.id, claim.source, claim.displayedPlan).goalReached) { "TIMER_GOAL_CHANGED" }
+            } else {
+                check(stopSessionUuid == claim.source.sessionUuid) { "TIMER_GOAL_CHANGED" }
+                writer.resolveStopGoalInTransaction(stopSessionUuid, habit.uuid, claim)
+            }
             if (complete) habitDao.updateIsActive(habit.id, false)
             else if (habit.failMode == FailMode.STRICT) habitDao.updateFailMode(habit.id, FailMode.LOOSE)
             check(writer.requireCompletionAccessInTransaction(claim.source, "structure.write") == access)
@@ -1000,6 +1045,21 @@ class HabitRepository @Inject constructor(
     }
 
 
+    internal suspend fun applyCheckChange(context: Context, habit: HabitEntity, authority: ObjectEditAuthority?,
+        identity: com.dayforge.domain.model.CheckActionIdentity?, removeId: Long?): com.dayforge.data.model.CheckFactChange {
+        CountCommandEntryBoundary.requireTopLevel(database)
+        require(habit.habitType == HabitType.CHECK_IN && habit.completionPolicy != "one_and_done")
+        if (removeId == null) {
+            val id = logCompletion(context, habit.id, 1, authority, habit.uuid, checkIdentity = identity)
+            return com.dayforge.data.model.CheckFactChange(com.dayforge.data.model.CheckFactChange.Kind.ADDED, id)
+        }
+        var removed: Long? = null
+        undoCompletionCore(context, removeId, authority = authority, checkIdentity = identity,
+            preparedCommand = null, durableCommand = false, expectedCheckHabit = habit, onDeleted = { removed = it })
+        return if (removed == null) com.dayforge.data.model.CheckFactChange(com.dayforge.data.model.CheckFactChange.Kind.NO_CHANGE, null)
+        else com.dayforge.data.model.CheckFactChange(com.dayforge.data.model.CheckFactChange.Kind.REMOVED, removed)
+    }
+
     internal suspend fun undoCompletionWithReceipt(context: Context, completionId: Long,
         oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
         authority: ObjectEditAuthority? = null, widgetClaim: WidgetFactClaim? = null,
@@ -1019,7 +1079,8 @@ class HabitRepository @Inject constructor(
         countIdentity: com.dayforge.domain.model.CountActionIdentity? = null,
         checkIdentity: com.dayforge.domain.model.CheckActionIdentity? = null,
         preparedCommand: NextObjectEditor.CountAttempt?, durableCommand: Boolean,
-        preparedLegacy: CountCommandLegacyExecutor.Attempt? = null, commandId: String? = null): CountMutationResult<Unit> {
+        preparedLegacy: CountCommandLegacyExecutor.Attempt? = null, commandId: String? = null,
+        expectedCheckHabit: HabitEntity? = null, onDeleted: ((Long) -> Unit)? = null): CountMutationResult<Unit> {
         var acquiredCommand = preparedCommand
         var acquiredLegacy = preparedLegacy
         try {
@@ -1043,6 +1104,10 @@ class HabitRepository @Inject constructor(
                     target.habitId == CountCommandRecords.integer(it, "habit_id") && widgetClaim == null) { "COMMAND_ORIGINAL_UNDO_TARGET_CHANGED" }
             }
         } ?: completionDao.getCompletionById(completionId)
+        if (initial != null && expectedCheckHabit != null) {
+            check(initial.habitId == expectedCheckHabit.id && initial.oneTimeAction == null &&
+                (initial.habitUuid == null || initial.habitUuid == expectedCheckHabit.uuid)) { "CHECK_ACTION_EXPIRED" }
+        }
         if (oneTimeAuthority != null) check(initial?.oneTimeAction == "complete") { "ONE_TIME_ACTION_EXPIRED" }
         if (initial?.oneTimeAction != null) {
             check(checkIdentity == null) { "CHECK_ACTION_EXPIRED" }
@@ -1062,6 +1127,8 @@ class HabitRepository @Inject constructor(
             return CountMutationResult(Unit, receipt)
         }
         val expected = requireNotNull(habitDao.getHabitById(initial.habitId))
+        if (expectedCheckHabit != null) check(expectedCheckHabit.id == expected.id && expectedCheckHabit.uuid == expected.uuid &&
+            expected.habitType == HabitType.CHECK_IN && expected.completionPolicy != "one_and_done") { "CHECK_ACTION_EXPIRED" }
         val checkAuthority = checkIdentity?.let { identity ->
             check(expected.habitType == HabitType.CHECK_IN && expected.appearance != null &&
                 expected.completionPolicy == "recurring" && identity.habitId == expected.id &&
@@ -1105,6 +1172,7 @@ class HabitRepository @Inject constructor(
             // A fact cannot be mutated remotely; the outbox converts this delete to a
             // new immutable revert event when the original event was already synced.
             completionDao.delete(initial)
+            onDeleted?.invoke(initial.id)
             updateActivityRate(initial.habitId)
         }
 

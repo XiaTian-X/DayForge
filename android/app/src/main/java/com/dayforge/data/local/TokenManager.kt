@@ -488,6 +488,16 @@ class TokenManager @Inject constructor(
     internal val factAccessChanges: Flow<LocalFactAccess?> = dataStore.data.map(::factAccess)
         .distinctUntilChanged().flowOn(Dispatchers.IO)
 
+    /** A current ordinary display session conveys no business write permission. */
+    private fun ordinaryDisplaySession(values: Preferences): LocalDataSession? =
+        if (ReplicaSwitchGuard.blocked(values)) null else factAccess(values)?.session
+
+    internal val ordinaryDisplaySessions: Flow<LocalDataSession?> = dataStore.data.map(::ordinaryDisplaySession)
+        .distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    internal suspend fun currentOrdinaryDisplaySession(): LocalDataSession? =
+        withContext(Dispatchers.IO) { ordinaryDisplaySession(dataStore.data.first()) }
+
     private fun factAccess(preferences: Preferences): LocalFactAccess? {
         val authentication = verifiedLocalSession(preferences) ?: return null
         if (preferences[SYNC_ACCOUNT_ID_KEY] != authentication.userId) return null
@@ -520,6 +530,18 @@ class TokenManager @Inject constructor(
             values[DEVICE_CAPABILITIES_KEY]?.let { java.util.Collections.unmodifiableSet(it.toSet()) },
             values[DEVICE_CAPABILITY_REVISION_KEY], values[DEVICE_CAPABILITIES_DEVICE_KEY], values[DEVICE_PRIMARY_EDITOR_KEY])
     }
+
+    /** Fresh positive grant scoped to this registered device, including an authenticated v4
+     * identity. Reading a timer receipt by itself never grants permission to edit its habit. */
+    internal suspend fun hasRegisteredTimerReviewCapability(session: LocalDataSession, device: String?, capability: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val values = dataStore.data.first()
+            device != null && !ReplicaSwitchGuard.blocked(values) && factAccess(values)?.session == session &&
+                values[SYNC_DEVICE_ID_KEY] == device && values[DEVICE_CAPABILITIES_DEVICE_KEY] == device &&
+                values[DEVICE_CAPABILITIES_KNOWN_KEY] == true &&
+                values[DEVICE_CAPABILITY_REVISION_KEY]?.toIntOrNull()?.let { it > 0 } == true &&
+                capability in values[DEVICE_CAPABILITIES_KEY].orEmpty()
+        }
 
     /** Called inside the owning preferences actor after its caller proved the Room habit UUID.
      * No account-lock re-entry or second DataStore snapshot; this is not a business-write grant.

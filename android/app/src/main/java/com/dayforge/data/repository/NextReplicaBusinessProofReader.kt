@@ -201,7 +201,7 @@ internal class NextReplicaBusinessProofReader(private val database: HabitDatabas
         // claiming trust. Only this business-proof boundary authenticates the live root;
         // a retained root additionally proves the complete new/old native partition.
         val sql = database.openHelper.writableDatabase
-        if (sql.version == CountCommandV20Schema.VERSION) {
+        if (sql.version in CountCommandV20Schema.VERSION..21) {
             val caller = currentCoroutineContext()
             val envelope = CountCommandStorageInitialization.verifyRootAnchor(sql)
             if (envelope.header.mode == CountCommandRootCodec.Mode.ACCOUNT_BOUND_RETAINED)

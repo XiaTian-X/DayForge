@@ -534,12 +534,12 @@ internal class CountTrustOpenHelperFactory(
         check(owner.get() === database && tx.native === db && tx.incarnation === nativeIncarnation &&
             tx.epoch == generation && tx.write && !tx.ended && db.inTransaction() && database.inTransaction() &&
             !primaryRetired && tx.command == null && !tx.primaryResetPending && !tx.nodeCollection &&
-            tx.successes.none { it } && tx.allocatorFailure == null && db.version == CountCommandV20Schema.VERSION) { "COUNT_TRUST_ALLOCATOR_WRITE_CONTEXT" }
+            tx.successes.none { it } && tx.allocatorFailure == null && db.version in 20..21) { "COUNT_TRUST_ALLOCATOR_WRITE_CONTEXT" }
         checkSourceUse(read = true)
         // A no-op is not validation. Original source/type/duplicate guards still run at
         // their original entry points; even a malformed nonempty sequence stays untouched.
         if (db.query("SELECT 1 FROM main.sqlite_sequence LIMIT 1").use { it.moveToFirst() }) return
-        CountTrustSchema.validate(db, CountCommandV20Schema.VERSION)
+        CountTrustSchema.validate(db, db.version)
         CountCommandStorageInitialization.verifyMandatory(db)
         val beforeSchema = readSchema(db)
         val beforeTempSchema = allocatorTempSchema(db)
@@ -1068,10 +1068,11 @@ internal class CountTrustOpenHelperFactory(
         return try { block() } finally { bootstrap.set(bootDepth() - 1) }
     }
     private inner class BootstrapInitialization(private val context: CommandBootstrap) : CountCommandInitializationPermit {
+        override val targetVersion: Int get() = context.targetVersion
         private fun active(sql: SupportSQLiteDatabase) {
             check(commandBootstrap.get() === context && context.active && bootDepth() > 0 &&
                 context.native === sql && nativeDatabase === sql && sql.inTransaction() && transaction.get() == null &&
-                current.get() == null && readLease == null && context.targetVersion == CountCommandV20Schema.VERSION) {
+                current.get() == null && readLease == null && context.targetVersion in 20..21) {
                 "COMMAND_INITIALIZATION_CONTEXT_EXPIRED"
             }
         }
@@ -1107,8 +1108,10 @@ internal class CountTrustOpenHelperFactory(
                 val result = callback()
                 if (source == CountCommandInitializationPermit.Source.NEW_DATABASE) context.enlisted = true
                 check(context.enlisted) { "COMMAND_REQUIRED_MIGRATION_NOT_ENLISTED" }
+                if (targetVersion == TimerMetricStopV21Schema.VERSION) TimerMetricStopV21Schema.requireInitialState(db)
                 CountCommandStorageInitialization.initialize(db, BootstrapInitialization(context))
                 check(context.finished)
+                if (targetVersion == TimerMetricStopV21Schema.VERSION) TimerMetricStopV21Schema.requireInitialState(db)
                 if (source == CountCommandInitializationPermit.Source.MIGRATION_19_20) expectedMigrationReopen = readSchema(db)
                 result
             }
@@ -1118,7 +1121,7 @@ internal class CountTrustOpenHelperFactory(
         requireNotObserving()
         val context = checkNotNull(commandBootstrap.get()) { "COMMAND_MIGRATION_CONTEXT_REQUIRED" }
         check(context.active && context.native === nativeDatabase && safe === wrapped && bootDepth() > 0 &&
-            context.oldVersion in 1..19 && context.targetVersion == 20 && !context.enlisted &&
+            context.oldVersion in 1..19 && context.targetVersion in 20..21 && !context.enlisted &&
             context.source == CountCommandInitializationPermit.Source.MIGRATION_19_20 && native().inTransaction())
         CountTrustSchema.validate(native(), 19) // Frozen v19 definitions; earlier migration edges already ran.
         // Earlier edges intentionally defer ordinary sync trigger restoration to onOpen.
@@ -1142,6 +1145,7 @@ internal class CountTrustOpenHelperFactory(
     private inner class PrimaryReset(private val database: HabitDatabase, private val db: SupportSQLiteDatabase,
         private val tx: Tx, private val epoch: Long, private val caller: Job?, private val oldStorage: String, private val oldDataset: String,
         private val finalSchema: List<List<String?>>) : CountCommandInitializationPermit {
+        override val targetVersion: Int get() = db.version
         val issuer: CountTrustOpenHelperFactory = this@CountTrustOpenHelperFactory
         private var began = false
         private var finished = false
@@ -1190,7 +1194,7 @@ internal class CountTrustOpenHelperFactory(
         val lease = activeLease()
         check(owner.get() === database) { "COMMAND_FOREIGN_DATABASE" }
         if (native().version < 20) return null
-        check(!primaryRetired && owner.get() === database && !lease.tx.primaryResetPending && native().version == 20)
+        check(!primaryRetired && owner.get() === database && !lease.tx.primaryResetPending && native().version in 20..21)
         CountCommandStorageInitialization.verifyMandatory(native())
         check(lease.tx.command == null) { "COMMAND_RESET_INSIDE_COMMAND_DENIED" }
         val oldDataset = com.dayforge.data.repository.CountCommandNativeRows(native()) { check(!primaryRetired) }.root().datasetId
@@ -1238,7 +1242,7 @@ internal class CountTrustOpenHelperFactory(
         val initializationOnly = expected != null && previous != null && !previous.isOpen &&
             !path.isNullOrBlank() && path == previousPath && !isRetired && !primaryRetired &&
             transaction.get() == null && current.get() == null && readLease == null &&
-            db.version == 20 && readSchema(db) == expected
+            db.version in 20..21 && readSchema(db) == expected
         if (initializationOnly) try { CountCommandStorageInitialization.verifyMandatory(db) }
             catch (failure: Throwable) { retire(CountTrustRetirementReason.CORRUPTION); throw failure }
         return synchronized(this) {
@@ -1263,20 +1267,43 @@ internal class CountTrustOpenHelperFactory(
             override fun onConfigure(db: SupportSQLiteDatabase) {
                 val safe = wrap(db)
                 // Before Room validation/callbacks can install missing objects in an existing v19 file.
-                check(db.version <= CountCommandV20Schema.VERSION) { "COMMAND_UNKNOWN_DATABASE_VERSION" }
+                check(db.version <= TimerMetricStopV21Schema.VERSION) { "COMMAND_UNKNOWN_DATABASE_VERSION" }
                 CountTrustSchema.preOpen(db)
-                if (db.version == CountCommandV20Schema.VERSION) CountCommandStorageInitialization.verifyMandatory(db)
+                if (db.version in 20..21) {
+                    TimerMetricStopV21Schema.requireIdentity(db, db.version)
+                    CountCommandStorageInitialization.verifyMandatory(db)
+                }
                 openingSchema = if (db.version >= CountTrustSchema.VERSION) readSchema(db) else null
                 boot { callback.onConfigure(safe); db.execSQL("PRAGMA recursive_triggers=ON") }
             }
             override fun onCreate(db: SupportSQLiteDatabase) {
-                if (callback.version == 20) commandBoot(db, 0, 20, CountCommandInitializationPermit.Source.NEW_DATABASE) { callback.onCreate(wrap(db)) }
+                if (callback.version in 20..21) commandBoot(db, 0, callback.version, CountCommandInitializationPermit.Source.NEW_DATABASE) { callback.onCreate(wrap(db)) }
                 else boot { callback.onCreate(wrap(db)) }
             }
             override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
-                if (newVersion == 20) commandBoot(db, oldVersion, newVersion, CountCommandInitializationPermit.Source.MIGRATION_19_20) {
-                    callback.onUpgrade(wrap(db), oldVersion, newVersion)
-                } else boot { callback.onUpgrade(wrap(db), oldVersion, newVersion) }
+                when {
+                    oldVersion == 20 && newVersion == 21 -> boot {
+                        // This edge owns no initialization permit. Preserve the existing MAC,
+                        // root, command history and all original rows through Room's actual transaction.
+                        check(db.inTransaction())
+                        TimerMetricStopV21Schema.requireIdentity(db, 20)
+                        CountCommandStorageInitialization.verifyMandatory(db)
+                        val before = readSchema(db)
+                        val contents = CountCommandMigrationRows.fingerprint(db, before, sourceVersion = 20)
+                        callback.onUpgrade(wrap(db), oldVersion, newVersion)
+                        val after = readSchema(db)
+                        check(TimerMetricStopV21Schema.previousSchema(after) == before) { "TIMER_STOP_MIGRATION_SCHEMA_CHANGED" }
+                        TimerMetricStopV21Schema.requireInitialState(db)
+                        check(CountCommandMigrationRows.fingerprint(db, before, sourceVersion = 20) == contents) {
+                            "TIMER_STOP_MIGRATION_CONTENT_CHANGED"
+                        }
+                        CountCommandStorageInitialization.verifyMandatory(db, 21)
+                        expectedMigrationReopen = after
+                    }
+                    oldVersion in 1..19 && newVersion in 20..21 -> commandBoot(db, oldVersion, newVersion,
+                        CountCommandInitializationPermit.Source.MIGRATION_19_20) { callback.onUpgrade(wrap(db), oldVersion, newVersion) }
+                    else -> boot { callback.onUpgrade(wrap(db), oldVersion, newVersion) }
+                }
             }
             override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) =
                 boot { callback.onDowngrade(wrap(db), oldVersion, newVersion) }
@@ -1284,7 +1311,7 @@ internal class CountTrustOpenHelperFactory(
                 CountTrustSchema.preOpen(db)
                 boot { callback.onOpen(wrap(db)) }
                 CountTrustSchema.validate(db)
-                if (db.version == 20) CountCommandStorageInitialization.verifyMandatory(db)
+                if (db.version in 20..21) CountCommandStorageInitialization.verifyMandatory(db)
                 // Record before callbacks can repair legacy sync/fence objects. A repair does
                 // not make an old root reusable: invalidate before returning the opened DB.
                 if (openingSchema?.let { it != readSchema(db) } == true) dirtyBeforeUnownedSchemaChange()
@@ -1360,7 +1387,7 @@ internal class CountTrustOpenHelperFactory(
         // changes main control. No lexical target-name assumption and no per-SQL metadata scan.
         if (!sourceRead) invalidateSourceObservation()
         val exact = tokens(sql, exactKey = true)
-        if (exact in frameworkSql) return
+        if (exact in frameworkSql20 || exact in extraFrameworkSql21 && native().version == 21) return
         transaction.get()?.command?.let { operation ->
             val reading = first == "select" || first == "with" && tokens.none { it in explainedWriteTokens }
             if (operation.phase == PrimaryPhase.SEALED) {
@@ -1389,7 +1416,7 @@ internal class CountTrustOpenHelperFactory(
         val isDdl = first in setOf("create", "drop", "alter", "reindex", "analyze", "vacuum")
         if (isDdl) {
             check(!query) { "COUNT_TRUST_QUERY_WRITE_DENIED" }
-            if (current.get() != null && exact in replicaMaintenanceSql.getValue(if (native().version == CountCommandV20Schema.VERSION) 20 else 19)) {
+            if (current.get() != null && exact in replicaMaintenanceSql.getValue(if (native().version < 20) 19 else native().version)) {
                 activeLease(); dirtyBeforeUnownedSchemaChange(retireHandles = false); return
             }
             check(tokens.none(::protected) && tokens.none { it.startsWith("room_") || it.startsWith("sqlite_") || it == "android_metadata" } &&
@@ -1467,7 +1494,8 @@ internal class CountTrustOpenHelperFactory(
             for (key in values.keySet()) (values[key] as? ByteArray)?.let { copy.put(key, it.copyOf()) }
         }
         private fun direct(table: String, values: ContentValues? = null) {
-            check(table in CountTrustSchema.BUSINESS_TABLES || table in CountCommandV20Schema.localTables(db.version)) { "COUNT_TRUST_DIRECT_TABLE_DENIED" }
+            check(table in CountTrustSchema.BUSINESS_TABLES || table in CountCommandV20Schema.localTables(db.version) ||
+                db.version == 21 && table == TimerMetricStopMigration.TABLE) { "COUNT_TRUST_DIRECT_TABLE_DENIED" }
             check(values == null || values.keySet().all { it.matches(Regex("[A-Za-z_][A-Za-z_0-9]*")) }) { "COUNT_TRUST_DIRECT_COLUMN_DENIED" }
         }
         override fun insert(table: String, conflictAlgorithm: Int, values: ContentValues): Long {
@@ -1795,12 +1823,16 @@ internal class CountTrustOpenHelperFactory(
         private val scalarPragmas = setOf("query_only", "foreign_keys", "defer_foreign_keys", "recursive_triggers", "user_version", "schema_version", "data_version", "journal_mode", "synchronous", "page_count", "page_size", "freelist_count", "encoding", "database_list", "compile_options")
         private val readPragmas = scalarPragmas + setOf("table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check", "wal_checkpoint")
         private val snapshotReadPragmas = readPragmas - "wal_checkpoint"
-        private val frameworkSql: Set<List<String>> by lazy {
+        private val frameworkSql20 by lazy { frameworkStatements(CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables) }
+        private val extraFrameworkSql21 by lazy {
+            frameworkStatements(CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables + TimerMetricStopMigration.TABLE) - frameworkSql20
+        }
+        private fun frameworkStatements(tables: Set<String>): Set<List<String>> =
             buildSet {
                 add("SELECT * FROM room_table_modification_log WHERE invalidated = 1")
                 add("UPDATE room_table_modification_log SET invalidated = 0 WHERE invalidated = 1")
                 // Frozen Room entity order, not a caller-controlled SQL registry.
-                (CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables).forEachIndexed { index, table ->
+                tables.forEachIndexed { index, table ->
                     add("INSERT OR IGNORE INTO room_table_modification_log VALUES($index, 0)")
                     for (operation in listOf("INSERT", "UPDATE", "DELETE")) {
                         val name = "room_table_modification_trigger_${table}_$operation"
@@ -1809,9 +1841,9 @@ internal class CountTrustOpenHelperFactory(
                     }
                 }
             }.map { tokens(it, exactKey = true) }.toSet()
-        }
+
         private val replicaMaintenanceSql: Map<Int, Set<List<String>>> by lazy {
-            listOf(19, 20).associateWith { version -> NextReplicaFenceSql.businessAndLocalDefinitions(version).flatMap { (name, definition) ->
+            listOf(19, 20, 21).associateWith { version -> NextReplicaFenceSql.businessAndLocalDefinitions(version).flatMap { (name, definition) ->
                 val declared = tokens(definition, exactKey = true)
                 check(declared.take(5) == tokens("CREATE TRIGGER IF NOT EXISTS", exactKey = true))
                 // SQLite removes IF NOT EXISTS from main.sqlite_master.sql. Replacement

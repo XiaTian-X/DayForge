@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -39,7 +41,9 @@ fun GoalCompletionDialog(
     target: Int,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
-    busy: Boolean = false
+    busy: Boolean = false,
+    otherGoals: List<com.dayforge.domain.service.PendingHabitGoal> = emptyList(),
+    onSelectGoal: (com.dayforge.domain.service.PendingHabitGoal) -> Unit = {}
 ) {
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -66,6 +70,20 @@ fun GoalCompletionDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (otherGoals.isNotEmpty()) {
+                    var expanded by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+                    androidx.compose.foundation.layout.Box {
+                        TextButton(onClick = { expanded = true }, enabled = !busy) {
+                            Text(stringResource(R.string.followup_other_goals, otherGoals.size))
+                        }
+                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            otherGoals.forEach { goal ->
+                                DropdownMenuItem(text = { Text(goal.habitName) },
+                                    onClick = { expanded = false; onSelectGoal(goal) })
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {

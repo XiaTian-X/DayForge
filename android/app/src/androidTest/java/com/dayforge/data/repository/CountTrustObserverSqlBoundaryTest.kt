@@ -47,7 +47,7 @@ class CountTrustObserverSqlBoundaryTest : NextCoreRequestFixture() {
                 sql.query(SimpleSQLiteQuery("SELECT ?", arrayOf(7L))).use {
                     assertTrue(it.moveToFirst()); assertEquals(7L, it.getLong(0))
                 }
-                sql.query("PRAGMA main.user_version").use { assertTrue(it.moveToFirst()); assertEquals(20L, it.getLong(0)) }
+                sql.query("PRAGMA main.user_version").use { assertTrue(it.moveToFirst()); assertEquals(21L, it.getLong(0)) }
                 sql.query("PRAGMA table_info(metrics)").use { assertTrue(it.moveToFirst()) }
                 sql.query("EXPLAIN SELECT 1").use { assertTrue(it.moveToFirst()) }
                 assertEquals(7L, cachedRead.simpleQueryForLong())

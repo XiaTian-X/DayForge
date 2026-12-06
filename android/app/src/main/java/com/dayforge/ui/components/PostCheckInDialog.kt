@@ -17,6 +17,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.dayforge.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
@@ -93,8 +95,11 @@ fun PostCheckInDialog(
     submissionProgress: StateFlow<MetricSubmissionPhase?>? = null,
     savedSubmission: (() -> com.dayforge.ui.metrics.SavedMetricSubmission?)? = null,
     onContinue: (suspend () -> Unit)? = null,
-    countInputDraft: com.dayforge.ui.metrics.CountMetricInputDraft? = null
+    countInputDraft: com.dayforge.ui.metrics.CountMetricInputDraft? = null,
+    allowNeverAsk: Boolean = true,
+    sourcePublication: com.dayforge.data.local.DatabaseEpochPublication? = null
 ) {
+    val visit = com.dayforge.ui.companion.currentCompanionVisit()
     val showContent = presentation?.showContent != false
     val submissionPhase = submissionProgress?.let { progress ->
         key(progress) { progress.collectAsState().value }
@@ -108,7 +113,7 @@ fun PostCheckInDialog(
     val retainedDraft = remember(editorIdentity, linkedMetrics, showContent) {
         if (showContent) countInputDraft?.snapshot(linkedMetrics) else null
     }
-    var neverAskAgain by remember(editorIdentity, showContent) { mutableStateOf(retainedDraft?.neverAskAgain == true) }
+    var neverAskAgain by remember(editorIdentity, showContent, allowNeverAsk) { mutableStateOf(allowNeverAsk && retainedDraft?.neverAskAgain == true) }
     var busy by remember(editorIdentity, showContent) { mutableStateOf(false) }
     fun busyNow() = busy || submissionProgress?.value in setOf(MetricSubmissionPhase.SAVING, MetricSubmissionPhase.SAVED_DELIVERING)
     val processing = busy || submissionPhase in setOf(MetricSubmissionPhase.SAVING, MetricSubmissionPhase.SAVED_DELIVERING)
@@ -123,10 +128,12 @@ fun PostCheckInDialog(
         scope.launch {
             try {
                 draftJob?.cancel(); draftJob?.join()
-                block()
+                // Keep editor cancellation and click ordering. Enter source-bound callbacks
+                // on Main so frame deferral cannot resume them without their thread context.
+                withContext(Dispatchers.Main.immediate) { block() }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                withContext(Dispatchers.Main.immediate) {
                     android.widget.Toast.makeText(context, com.dayforge.ui.actionFailureMessage(context, error),
                         android.widget.Toast.LENGTH_LONG).show()
                 }
@@ -174,6 +181,20 @@ fun PostCheckInDialog(
             )
         },
         text = {
+            val session = visit?.editorSession
+            if (showContent && !savedPhase && linkedMetrics.isNotEmpty() && sourcePublication != null && session != null) {
+                // Read the dialog's window; its underlying Activity window loses focus while the editor is open.
+                val view = androidx.compose.ui.platform.LocalView.current
+                val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+                DisposableEffect(visit, sourcePublication, view, owner) {
+                    val editor = com.dayforge.domain.service.ForegroundMetricEditors.register(session) {
+                        view.isAttachedToWindow && view.hasWindowFocus() &&
+                            owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
+                            sourcePublication.isCurrentInMemory() && visit.ownsEditor()
+                    }
+                    onDispose { editor.close() }
+                }
+            }
             if (!showContent) {
                 Text(requireNotNull(presentation).waitingText)
             } else Column(
@@ -218,7 +239,7 @@ fun PostCheckInDialog(
                                 previous?.join()
                                 if (submissionProgress?.value != null) return@launch
                                 try {
-                                    onDraftChange(draft)
+                                    withContext(Dispatchers.Main.immediate) { onDraftChange(draft) }
                                 } catch (error: Exception) {
                                     if (error is CancellationException) throw error
                                     android.widget.Toast.makeText(context, context.getString(R.string.metric_error_record_failed,
@@ -258,8 +279,8 @@ fun PostCheckInDialog(
                         modifier = Modifier.fillMaxWidth())
                 }
 
-                // Never ask again checkbox (D-18)
-                Row(
+                // A session-only timer choice cannot persist a stable habit preference.
+                if (allowNeverAsk) Row(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(

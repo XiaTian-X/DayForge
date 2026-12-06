@@ -91,6 +91,13 @@ class ReplicaPresentationGateTest : NextCoreRequestFixture() {
         compose.onNodeWithText("Business and repair").assertDoesNotExist()
         compose.runOnIdle {
             assertEquals(0, composed)
+            state.value = ReplicaPresentationState.Open(ReplicaDisplayPermit(1L) { false })
+        }
+        compose.onNodeWithText(app.getString(R.string.replica_display_title)).assertIsDisplayed()
+        compose.onNodeWithText(app.getString(R.string.replica_display_retry)).assertDoesNotExist()
+        compose.onNodeWithText("Business and repair").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(0, composed)
             state.value = ReplicaPresentationState.Pending(ReplicaPresentationCheck(ReplicaPresentationProblem.DAMAGED_STATE))
         }
         compose.onNodeWithText(app.getString(R.string.replica_display_retry)).performClick()
