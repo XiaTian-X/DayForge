@@ -41,10 +41,42 @@ Android 登录前直接访问已选服务的 `GET /health`。本批登录、刷�
 
 ## 外部集成迁移
 
-1. 先核对服务器身份和实际协议。v4 仍可由交互账户同步、查看和撤销历史令牌。新的自动录入只支持已正式启用 v5 的实例。不得为恢复自动化私改协议列、跳过升级或提供全权令牌。
-2. 管理员用 `POST /api/v2/admin/users/{user_uuid}/devices` 为目标账户预置硬件或自动化来源。设备配置路由使用账户公开 UUID。本人以交互会话向 `/api/v2/devices/register` 提交同一 installation_id、platform、device_class、协议 5 和当前三项副本头。注册不会把来源变成主设备。硬件对应 smart_device，自动化对应 automation。普通手机不能代替它们。当前预置及登记需要管理/注册 API。
-3. 本人通过 Android 令牌页或 `GET /api/v2/grants/targets` 选择已注册、未撤销的来源和活跃指标。使用 `POST /api/v2/grants`，必须指定 name、device_id、metric_uuid、source_type 和 expires_in_days（1 至 90）。仅在签发响应中返回一次原始秘密。响应丢失时先核对列表，撤销无法确认的授权再重发。
-4. 集成只持该短期凭据，以 `Authorization: Token <secret>` 调用 `POST /api/v2/integrations/observations`。示例仅演示业务字段。
+1. 在部署者提供的可信 HTTPS 来源请求 `GET /api/v2/system/identity`，核对独立取得的预期实例 UUID、数值协议 5 及能力 `dayforge_first_release_v1`，再使用响应中的 `server_instance_id` 和 `sync_epoch`。管理员与指标所属账户分别通过 `POST /api/v2/auth/login` 取得自己的交互 `access_token`。所属账户用自己的 Bearer 凭据请求 `GET /api/v2/me`，取 `public_id` 交给管理员预置。以下示例使用 JSON 请求体，尖括号内的值取自对应响应。
+2. 管理员预置后，由所属账户登记同一来源。为这份安装选择一个稳定的 `installation_id`，两次请求保持相同。下例为家用秤；自动化来源在两处都使用 `platform=service`、`device_class=automation`。登记体须显式包含两个 JSON 整数 `protocol_version=5` 和 `challenge_contract=1`。
+
+   ```http
+   POST /api/v2/admin/users/<owner_public_id>/devices
+   Authorization: Bearer <admin_access_token>
+   Content-Type: application/json
+
+   {"installation_id":"household-scale-01","platform":"hardware","device_class":"hardware"}
+   ```
+
+   ```http
+   POST /api/v2/devices/register
+   Authorization: Bearer <owner_access_token>
+   X-DayForge-Protocol: 5
+   X-DayForge-Server-Instance: <server_instance_id>
+   X-DayForge-Sync-Epoch: <sync_epoch>
+   Content-Type: application/json
+
+   {"installation_id":"household-scale-01","platform":"hardware","device_class":"hardware","protocol_version":5,"challenge_contract":1}
+   ```
+
+   预置返回 201，首次登记返回 200，两次响应的 `device_id` 应相同。硬件与自动化登记保留其来源类别。
+
+3. 本人通过 Android 令牌页或用自己的 Bearer 凭据请求 `GET /api/v2/grants/targets`，选择刚登记的来源和自己的活跃指标。将登记的 `device_id` 与所选指标的 `metric_uuid` 填入以下请求。硬件来源使用 `smart_device`，自动化使用 `automation`，有效期为 1 至 90 天。
+
+   ```http
+   POST /api/v2/grants
+   Authorization: Bearer <owner_access_token>
+   Content-Type: application/json
+
+   {"name":"household-scale","device_id":"<device_id>","metric_uuid":"<metric_uuid>","source_type":"smart_device","expires_in_days":1}
+   ```
+
+   签发返回 201，核对 `scope=metric_observation.append`、来源和指标。只有该响应包含一次性展示的 `token`，仅把该值交给集成。签发响应丢失时先核对授权列表，撤销无法确认的授权再重发。
+4. 集成以 `Authorization: Token <token>` 调用 `POST /api/v2/integrations/observations`，下例使用单位为 kg 的指标。首次追加返回 200 和 `applied`，原样重试返回 200 和 `already_applied`，操作与记录标识相同。
 
 ```json
 {
@@ -59,7 +91,7 @@ Android 登录前直接访问已选服务的 `GET /health`。本批登录、刷�
 
 来源在该设备的整个生命周期内为每件事生成稳定且唯一的外部 ID，包括不同指标。重试原样发送。值使用普通十进制字符串，时间必须带偏移，精度至多微秒，新记录单位须与当前定义一致。仅成功接纳或确认同一历史操作才返回相应状态及标识。连接中断不能推断失败，禁止改 ID 盲重试。恢复后即使重新签发，旧请求的指纹也可能因 epoch 变化而冲突。先由本人核对旧事件和回执，禁止为绕过冲突分配新 ID。保留引发冲突的原始业务输入供本人核对。专用接口不返回历史内容。通用同步还要检查逐操作结果，HTTP 200 不代表全部接纳。
 
-5. 本人通过 `GET /api/v2/grants` 核对状态。撤销使用 `DELETE /api/v2/grants/{token_id}`，携带 `X-DayForge-Grant-ID`，值取最近确认的那条记录的 revocation_id。管理员列表及对应撤销路径使用 `/api/v2/admin/users/{user_uuid}/grants` 前缀，账户 UUID 取已确认的目标账户 public_id。撤销后刷新列表确认，禁止遇到编号复用时自动改用新行的身份。旧签发和撤销路径均停用，以阻止新客户端在旧服务上误发全权令牌或误删。
+5. 本人通过 `GET /api/v2/grants` 核对状态。撤销使用 `DELETE /api/v2/grants/{token_id}`，携带 `X-DayForge-Grant-ID`，值取最近确认的那条记录的 revocation_id。管理员列表及对应撤销路径使用 `/api/v2/admin/users/{user_uuid}/grants` 前缀，账户 UUID 取已确认的目标账户 public_id。撤销成功返回 204。刷新列表确认原授权已移除；此后以原令牌再次提交相同事件返回 401。遇到编号复用时须重新核对，禁止自动改用新行的身份。旧签发和撤销路径均停用，以阻止新客户端在旧服务上误发全权令牌或误删。
 
 授权保存在既有令牌表中，版本化验证信息绑定随机秘密摘要、权限、账户及授权版本、服务器实例、恢复代次、来源设备及能力代次、指标和截止时间，由服务端密钥分域认证。旧裸摘要永远不能通过新入口。禁止记录原始秘密，备份、授权行、诊断和设备标识均需保护。列表中的 active 仅表达当前资格。指标暂停时拒绝，若后续重新满足条件且授权仍有效可再使用，永久停止需撤销令牌。改密、停用后再启用、受控恢复均须重新签发。用户可创建多个明确授权；外部身份无法创建其他令牌。
 
