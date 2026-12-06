@@ -2,6 +2,7 @@ package com.dayforge.data.api
 
 import android.content.Context
 import android.net.Network
+import android.os.Looper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -19,6 +20,8 @@ import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -29,6 +32,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.*
@@ -65,14 +69,64 @@ class EndpointResolverTest {
         assertTrue(file.delete() || !file.exists())
     }
 
-    private fun peer(account: String = USER, username: String = "member", identityAt: (Int) -> String = { identity() }) = MaterialSocketServer(tls = true) { request, _ ->
+    private fun peer(
+        account: String = USER,
+        username: String = "member",
+        firstIdentityClosed: CountDownLatch? = null,
+        identityAt: (Int) -> String = { identity() }
+    ) = MaterialSocketServer(tls = true) { request, socket ->
         val body = when (request.path) {
             MaterialHttpRoute.IDENTITY_PATH -> identityAt(probes.incrementAndGet())
             "/health" -> """{"status":"ok"}"""
             LOGIN_PATH -> """{"access_token":"access","refresh_token":"refresh","token_type":"bearer","user_id":"$account","username":"$username","is_admin":false}"""
             else -> error("Unexpected path ${request.path}")
         }
-        MaterialSocketServer.Reply(body.toByteArray())
+        val bytes = body.toByteArray()
+        if (firstIdentityClosed != null && request.path == MaterialHttpRoute.IDENTITY_PATH && probes.get() == 1) {
+            // The real service keeps HTTP/1.1 connections open. This first client owns
+            // only the identity probe and must close it before returning from discovery.
+            socket.soTimeout = 15_000
+            val output = socket.getOutputStream()
+            output.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                "Content-Length: ${bytes.size}\r\nConnection: keep-alive\r\n\r\n").toByteArray(Charsets.US_ASCII))
+            output.write(bytes)
+            output.flush()
+            check(socket.getInputStream().read() == -1) { "Identity probe connection was reused" }
+            firstIdentityClosed.countDown()
+            null
+        } else {
+            MaterialSocketServer.Reply(bytes)
+        }
+    }
+
+    @Test
+    fun firstLoginFromMainClosesPooledTlsProbeAndVerifiesThePasswordExchange() = runBlocking {
+        val closed = CountDownLatch(1)
+        peer(firstIdentityClosed = closed).use { server ->
+            val settings = TrustedServer.from(server.origin.toString(), null, SERVER)
+            val login = try {
+                withContext(Dispatchers.Main.immediate) {
+                    assertSame(Looper.getMainLooper(), Looper.myLooper())
+                    resolver.loginAtVerifiedOrigin(settings, "member", "fixture-password")
+                }
+            } catch (error: Exception) {
+                throw AssertionError("Main-thread login stopped after ${server.requests.map { it.path }}", error)
+            }
+            assertTrue("Identity probe TLS connection stayed open", closed.await(15, TimeUnit.SECONDS))
+            assertEquals(server.origin, login.endpoint.route.origin)
+            assertEquals(SERVER, login.endpoint.identity.serverInstanceId)
+            assertEquals(EPOCH, login.endpoint.identity.syncEpoch)
+            assertEquals(USER, login.response.userId)
+            val identity = MaterialHttpRoute.IDENTITY_PATH
+            assertEquals(listOf("GET" to identity, "GET" to "/health", "GET" to identity,
+                "POST" to LOGIN_PATH, "GET" to identity), server.requests.map { it.method to it.path })
+            assertTrue(server.requests.all { "authorization" !in it.headers })
+            assertTrue(server.requests.filter { it.method == "GET" }.all { it.body.isEmpty() })
+            val password = server.requests.single { it.method == "POST" }
+            assertEquals(LoginRequest("member", "fixture-password"), Json.decodeFromString<LoginRequest>(password.body.decodeToString()))
+            assertNull(preferences.trustedServer.first())
+            assertNull(preferences.activeServerUrl.first())
+        }
     }
 
     @Test
