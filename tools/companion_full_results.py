@@ -14,11 +14,12 @@ from pathlib import Path
 from tools import companion_full_warnings
 from tools.android_joint_backend import (
     DIRECT_SENDER_PHASE_CLASS,
+    CONFIG_PHASE_GROUPS,
     JOINT_ARGUMENT_NAMES,
     JOINT_CONFIG_PHASE_CLASS,
     JOINT_RECOVERY_CLASS,
     ORDINARY_JOINT_CLASSES,
-    config_phase_shard,
+    phase_members_shard,
     validate_config_receipts,
 )
 from tools.check_android_coverage import validate as validate_coverage
@@ -748,7 +749,7 @@ CONFIG_PHASE_SOURCE = "app/src/androidTest/java/com/dayforge/data/repository/Rea
 DIRECT_SENDER_PHASE_SOURCE = "app/src/androidTest/java/com/dayforge/data/repository/NextConfigDirectSenderPhasesTest.kt"
 
 
-def frozen_config_phases(repo, plan, source=CONFIG_PHASE_SOURCE):
+def frozen_config_phase_members(repo, plan, source, cls):
     # Consult the original Git tree even if every phase is missing from the supplied logs.
     commit, tree = plan["source_commit"], plan["android_tree"]
     require(all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (commit, tree)), "Invalid configuration source freeze")
@@ -757,10 +758,26 @@ def frozen_config_phases(repo, plan, source=CONFIG_PHASE_SOURCE):
     entry = subprocess.check_output(["git", "-C", repo, "ls-tree", tree, "--", source],
                                     text=True, timeout=15)
     if not entry:
-        return False
+        return None
     require(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(source) + r"\n", entry),
             "Invalid configuration phase class in the frozen Android tree")
-    return True
+    current, label, _ = CONFIG_PHASE_GROUPS[cls]
+    if cls != DIRECT_SENDER_PHASE_CLASS:
+        return current, label
+    blob = entry.split()[2]
+    text = subprocess.check_output(["git", "-C", repo, "cat-file", "blob", blob], text=True, timeout=15)
+    stages = re.findall(r"^[ \t]*@Test\(\s*timeout\s*=\s*150_?000\s*\)\s+fun (phase\d+\w+)\(\)\s*=\s*selected\(\)\.execute\((\d+)\)\s*$",
+                        text, re.MULTILINE)
+    names = [name for name, _ in stages]
+    require(len(stages) == len(re.findall(r"^[ \t]*@Test\b", text, re.MULTILINE)) and len(set(names)) == len(names)
+            and [int(index) for _, index in stages] == list(range(1, len(stages) + 1)),
+            "Unknown direct sender phase declarations in frozen source")
+    legacy = ("phase1CreateOriginalGroup", "phase2AcceptDeletionPrerequisites", "phase3VerifyGoalCreates",
+              "phase4VerifyActivityCreates", "phase5VerifyLinkCreates", "phase6ReplayOriginalAckAgainstLaterGroup")
+    if tuple(names) == legacy:
+        return frozenset((cls, name) for name in names), "All six original direct sender phases"
+    require(names == sorted(name for _, name in current), "Unknown direct sender phase contract in frozen source")
+    return current, label
 
 
 def finalize(
@@ -859,9 +876,13 @@ def finalize(
             (JOINT_CONFIG_PHASE_CLASS, CONFIG_PHASE_SOURCE, "config_phases_owner_shard"),
             (DIRECT_SENDER_PHASE_CLASS, DIRECT_SENDER_PHASE_SOURCE, "direct_sender_phases_owner_shard"),
         ):
-            source_has_phases = frozen_config_phases(gate.repo, plan, source)
-            owner = config_phase_shard(raw_partitions, required=source_has_phases, phase_class=cls)
-            require(source_has_phases == (owner is not None), f"Configuration discovery differs from frozen source: {cls}")
+            frozen = frozen_config_phase_members(gate.repo, plan, source, cls)
+            if frozen is None:
+                require(not any(case[0] == cls for cases in raw_partitions.values() for case in cases),
+                        f"Configuration discovery differs from frozen source: {cls}")
+                continue
+            expected, label = frozen
+            owner = phase_members_shard(raw_partitions, cls, expected, label, required=True)
             if owner is not None:
                 report[result] = owner
         require(

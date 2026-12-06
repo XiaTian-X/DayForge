@@ -308,13 +308,19 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         assertEquals(selected, iconMetadata.selection(icons.capture())); assertEquals(receipt, service().resume(id, source))
     }
 
-    private suspend fun exercisePhase(http: NextSyncHttp, steps: List<ConfigNetworkStep>, phase: Int) = timed("phase $phase") {
+    private suspend fun exercisePhase(http: NextSyncHttp, steps: List<ConfigNetworkStep>, phase: Int,
+        activityStart: Int? = null) = timed(if (activityStart == null) "phase $phase" else "phase $phase activities from $activityStart") {
         timed("phase $phase future-phase refusal checks") {
             steps.filter { it.phase > phase }.forEach { blocked(http, it) }
         }
         val currentSteps = steps.filter { it.phase == phase }
-        if (currentSteps.isNotEmpty()) transferMaterials()
-        for ((index, step) in currentSteps.withIndex()) {
+        val indices = if (activityStart == null) currentSteps.indices else {
+            check(phase == 4 && currentSteps.size == 6 && activityStart in setOf(0, 3))
+            activityStart until activityStart + 3
+        }
+        if (!indices.isEmpty() && (activityStart == null || activityStart == 0)) transferMaterials()
+        for (index in indices) {
+            val step = currentSteps[index]
             val delivery = timed("phase $phase step $index actual send") {
                 // Each cold reopen owns a new Room connection; obtain its actual business store.
                 requireNotNull(materialCore(http).sendOperation(access(), step.operationId))
@@ -382,6 +388,8 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         }
 
         internal suspend fun verifyCreationPhase(phase: Int) = exercisePhase(http, steps, phase)
+        internal suspend fun verifyActivityBatch(start: Int) = exercisePhase(http, steps, phase = 4, activityStart = start)
+
 
         internal suspend fun replayAgainstLaterGroup() {
             val accepted = network(id); assertEquals("operations_accepted", state(id))
@@ -425,20 +433,25 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
                 first.requireTarget(access)
                 requireArchive(id)
                 assertEquals(steps, first.plan.steps)
-                val expected = steps.filter { boundary >= 2 && it.phase <= minOf(boundary, 5) }.map { it.operationId }.toSet()
+                val activityIds = first.plan.steps.filter { it.phase == 4 }.map { it.operationId }
+                check(activityIds.size == 6 && activityIds.toSet().size == 6)
+                val groups = listOf(emptyList(), steps.filter { it.phase < 3 }.map { it.operationId },
+                    steps.filter { it.phase == 3 }.map { it.operationId }, activityIds.take(3), activityIds.drop(3),
+                    steps.filter { it.phase == 5 }.map { it.operationId }, emptyList())
+                check(boundary in 1..groups.size && groups.flatten() == steps.map { it.operationId })
+                val expected = groups.take(boundary).flatten().toSet()
+                for (table in listOf("completions", "timelogs", "metric_logs", "count_days")) {
+                    assertEquals("Configuration stages added a business fact in $table", 0, count(table))
+                }
                 val accepted = steps.filter { db.nextRequestDao().acceptance(NEXT_OPERATION, it.operationId) != null }
                     .map { it.operationId }.toSet()
                 assertEquals(expected, accepted)
-                if (boundary >= 5) {
+                if (boundary >= 6) {
                     assertEquals("operations_accepted", state(id))
                     assertEquals(expected, requireNotNull(first.accepted).keys)
                 } else assertEquals("local_committed", state(id))
-                val stageOperations = when (boundary) {
-                    2 -> steps.filter { it.phase < 3 }
-                    3, 4, 5 -> steps.filter { it.phase == boundary }
-                    else -> emptyList()
-                }.map { it.operationId }.toSet()
-                val newGroupOperations = if (boundary == 6) {
+                val stageOperations = groups[boundary - 1].toSet()
+                val newGroupOperations = if (boundary == 7) {
                     val next = requireNotNull(laterId)
                     assertNotEquals(id, next)
                     val later = NextConfigImportStore(db).network(next)
@@ -449,6 +462,12 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
                         assertTrue(ids.isNotEmpty()); assertTrue(ids.intersect(expected).isEmpty())
                     }
                 } else emptySet()
+                val queued = db.syncOutboxDao().getAll().map { it.operationId }
+                val pending = (steps.map { it.operationId }.toSet() - expected) + newGroupOperations
+                assertEquals(pending.size, queued.size)
+                assertEquals(pending, queued.toSet())
+                assertTrue(db.syncOutboxDao().getDeadLetters().isEmpty())
+                assertTrue(db.nextSyncStateDao().rejections().isEmpty())
                 val rows = listOf("next_request_origins", "next_transmissions", "next_acceptances").associateWith { table ->
                     sql.query("SELECT kind,requestId FROM $table ORDER BY kind,requestId").use { cursor ->
                         buildMap {

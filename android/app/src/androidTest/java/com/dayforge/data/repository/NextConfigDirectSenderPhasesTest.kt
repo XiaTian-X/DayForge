@@ -28,13 +28,15 @@ class NextConfigDirectSenderPhasesTest {
     @Test(timeout = 150_000) fun phase1CreateOriginalGroup() = selected().execute(1)
     @Test(timeout = 150_000) fun phase2AcceptDeletionPrerequisites() = selected().execute(2)
     @Test(timeout = 150_000) fun phase3VerifyGoalCreates() = selected().execute(3)
-    @Test(timeout = 150_000) fun phase4VerifyActivityCreates() = selected().execute(4)
-    @Test(timeout = 150_000) fun phase5VerifyLinkCreates() = selected().execute(5)
-    @Test(timeout = 150_000) fun phase6ReplayOriginalAckAgainstLaterGroup() = selected().execute(6)
+    @Test(timeout = 150_000) fun phase4VerifyFirstThreeActivityCreates() = selected().execute(4)
+    @Test(timeout = 150_000) fun phase5VerifyLastThreeActivityCreates() = selected().execute(5)
+    @Test(timeout = 150_000) fun phase6VerifyLinkCreates() = selected().execute(6)
+    @Test(timeout = 150_000) fun phase7ReplayOriginalAckAgainstLaterGroup() = selected().execute(7)
 
     companion object {
         private val names = listOf("phase1CreateOriginalGroup", "phase2AcceptDeletionPrerequisites", "phase3VerifyGoalCreates",
-            "phase4VerifyActivityCreates", "phase5VerifyLinkCreates", "phase6ReplayOriginalAckAgainstLaterGroup")
+            "phase4VerifyFirstThreeActivityCreates", "phase5VerifyLastThreeActivityCreates", "phase6VerifyLinkCreates",
+            "phase7ReplayOriginalAckAgainstLaterGroup")
         @Volatile private var active: Run? = null
         private fun selected() = requireNotNull(active)
         @ClassRule @JvmField val allStages: TestRule = completeConfigPhaseRule(names, 930, requireJointService = false) { base, start, closed ->
@@ -61,7 +63,7 @@ class NextConfigDirectSenderPhasesTest {
                     active = this@Run
                     try {
                         base.evaluate()
-                        if (!failed) check(passed == 6) { "Not all direct-sender phases ran" }
+                        if (!failed) check(passed == names.size) { "Not all direct-sender phases ran" }
                     } catch (error: Throwable) {
                         businessFailure = error
                     } finally {
@@ -102,15 +104,19 @@ class NextConfigDirectSenderPhasesTest {
                     when (stage) {
                         1 -> scenario.createOriginalGroup()
                         2 -> scenario.acceptDeletionPrerequisites()
-                        3, 4, 5 -> scenario.verifyCreationPhase(stage)
-                        6 -> scenario.replayAgainstLaterGroup()
+                        3 -> scenario.verifyCreationPhase(3)
+                        4 -> scenario.verifyActivityBatch(0)
+                        5 -> scenario.verifyActivityBatch(3)
+                        6 -> scenario.verifyCreationPhase(5)
+                        7 -> scenario.replayAgainstLaterGroup()
+                        else -> error("Unexpected direct sender stage")
                     }
                     val next = scenario.evidence(stage)
                     previous?.let { old ->
                         assertEquals(old.file, next.file); assertEquals(old.access, next.access)
                         assertEquals(old.installation, next.installation); assertEquals(old.group, next.group)
                         assertEquals(old.archiveHash, next.archiveHash); assertEquals(old.sourceProof, next.sourceProof)
-                        if (stage in 3..5) {
+                        if (stage in 3..6) {
                             assertNotSame(old.room, next.room)
                             assertFalse(old.room.isOpen)
                         } else assertSame(old.room, next.room)

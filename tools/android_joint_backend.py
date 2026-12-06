@@ -40,11 +40,12 @@ CONFIG_PHASE_CASES = frozenset((JOINT_CONFIG_PHASE_CLASS, name) for name in CONF
 DIRECT_SENDER_PHASE_CLASS = "com.dayforge.data.repository.NextConfigDirectSenderPhasesTest"
 DIRECT_SENDER_PHASE_CASES = frozenset((DIRECT_SENDER_PHASE_CLASS, name) for name in (
     "phase1CreateOriginalGroup", "phase2AcceptDeletionPrerequisites", "phase3VerifyGoalCreates",
-    "phase4VerifyActivityCreates", "phase5VerifyLinkCreates", "phase6ReplayOriginalAckAgainstLaterGroup",
+    "phase4VerifyFirstThreeActivityCreates", "phase5VerifyLastThreeActivityCreates", "phase6VerifyLinkCreates",
+    "phase7ReplayOriginalAckAgainstLaterGroup",
 ))
 CONFIG_PHASE_GROUPS = {
     JOINT_CONFIG_PHASE_CLASS: (CONFIG_PHASE_CASES, "All four configuration phases", "config-phases-discovery.json"),
-    DIRECT_SENDER_PHASE_CLASS: (DIRECT_SENDER_PHASE_CASES, "All six direct sender phases", "direct-sender-phases-discovery.json"),
+    DIRECT_SENDER_PHASE_CLASS: (DIRECT_SENDER_PHASE_CASES, "All seven direct sender phases", "direct-sender-phases-discovery.json"),
 }
 CONFIG_PHASE_ARGUMENT = "-Pandroid.testInstrumentationRunnerArguments.dayforgeConfigStageContract=1"
 JOINT_MATERIAL_CLASS = "com.dayforge.data.repository.RealBackendMaterialJointTest"
@@ -64,6 +65,10 @@ ORDINARY_JOINT_CLASSES = frozenset({
 
 def config_phase_shard(partitions, *, required, phase_class=JOINT_CONFIG_PHASE_CLASS):
     expected, label, _ = CONFIG_PHASE_GROUPS[phase_class]
+    return phase_members_shard(partitions, phase_class, expected, label, required=required)
+
+
+def phase_members_shard(partitions, phase_class, expected, label, *, required):
     members = {
         index: {case for case in cases if case[0] == phase_class}
         for index, cases in partitions.items()

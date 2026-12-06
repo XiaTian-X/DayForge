@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tools import companion_full_results as audit
 from tools import companion_full_warnings as warnings
-from tools.android_joint_backend import CONFIG_PHASE_CASES, JOINT_CLASS
+from tools.android_joint_backend import CONFIG_PHASE_CASES, DIRECT_SENDER_PHASE_CASES, JOINT_CLASS, config_phase_shard
 from tools.check_android_coverage import CANARIES
 from tools.run_android_tests import (
     COVERAGE_INPUT,
@@ -404,22 +404,48 @@ class CompanionFullResultsTest(unittest.TestCase):
         self.assert_omitted_frozen_phase_class(audit.CONFIG_PHASE_SOURCE, "All four configuration phases")
 
     def test_frozen_source_catches_entire_direct_sender_class_missing_from_all_discoveries(self):
-        self.assert_omitted_frozen_phase_class(audit.DIRECT_SENDER_PHASE_SOURCE, "All six direct sender phases")
+        self.assert_omitted_frozen_phase_class(audit.DIRECT_SENDER_PHASE_SOURCE, "All seven direct sender phases",
+                                              sorted(name for _, name in DIRECT_SENDER_PHASE_CASES))
 
-    def assert_omitted_frozen_phase_class(self, source, label):
+    def freeze_phase_class(self, source, names):
         repo = self.gate.repo
         relative = "android/" + source
-        write(repo / relative, "class " + Path(source).stem)
+        methods = [f"    @Test(timeout = 150_000) fun {name}() = selected().execute({i})" for i, name in enumerate(names, 1)]
+        write(repo / relative, "\n".join([f"class {Path(source).stem} {{", *methods, "}"]))
         subprocess.run(["git", "-C", repo, "add", "--", relative], check=True)
         subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                         "-c", "commit.gpgsign=false", "commit", "-qm", "add configuration phases"], check=True)
-        self.plan["source_commit"] = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+        commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
         tree = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD:android"], text=True).strip()
-        self.plan["android_tree"] = self.plan["source_trees"]["android"] = tree
+        return {"source_commit": commit, "android_tree": tree}
+
+    def assert_omitted_frozen_phase_class(self, source, label, names=()):
+        self.plan.update(self.freeze_phase_class(source, names))
+        self.plan["source_trees"]["android"] = self.plan["android_tree"]
         write(self.root / "special-plan.json", self.plan)
         report = self.run_audit()
         self.assertFalse(report["passed"])
         self.assertTrue(any(f"Discovery reconciliation: {label}" in issue for issue in report["issues"]))
+
+    def test_frozen_direct_sender_six_and_seven_cannot_be_substituted_or_spliced(self):
+        cls, source = audit.DIRECT_SENDER_PHASE_CLASS, audit.DIRECT_SENDER_PHASE_SOURCE
+        old_names = ["phase1CreateOriginalGroup", "phase2AcceptDeletionPrerequisites", "phase3VerifyGoalCreates",
+                     "phase4VerifyActivityCreates", "phase5VerifyLinkCreates", "phase6ReplayOriginalAckAgainstLaterGroup"]
+        old_plan = self.freeze_phase_class(source, old_names)
+        new_plan = self.freeze_phase_class(source, sorted(name for _, name in DIRECT_SENDER_PHASE_CASES))
+        old = {(cls, name) for name in old_names}
+        new = set(DIRECT_SENDER_PHASE_CASES)
+        # The checkout now contains seven. Audit the old commit and the new commit independently.
+        for plan, own, other in ((old_plan, old, new), (new_plan, new, old)):
+            expected, label = audit.frozen_config_phase_members(self.gate.repo, plan, source, cls)
+            self.assertEqual(expected, own)
+            self.assertEqual(1, audit.phase_members_shard({0: set(), 1: own, 2: set()}, cls, expected, label, required=True))
+            one = {sorted(own)[-1]}
+            for invalid in ({1: other}, {0: own - one, 1: one}, {1: own - one}, {1: own | other}):
+                with self.assertRaisesRegex(ValueError, "one physical shard"):
+                    audit.phase_members_shard(invalid, cls, expected, label, required=True)
+        with self.assertRaisesRegex(ValueError, "All seven"):
+            config_phase_shard({1: old}, required=True, phase_class=cls)
 
     def test_offline_discovery_rejects_partial_or_split_configuration_phases(self):
         phases = sorted(CONFIG_PHASE_CASES)
@@ -427,8 +453,8 @@ class CompanionFullResultsTest(unittest.TestCase):
             with self.subTest(subsets=subsets):
                 parts = {i: set(subset) for i, subset in enumerate(subsets)}
                 with self.assertRaisesRegex(ValueError, "four configuration phases"):
-                    audit.config_phase_shard(parts, required=True)
-        self.assertEqual(2, audit.config_phase_shard({0: set(), 1: set(), 2: set(phases)}, required=True))
+                    config_phase_shard(parts, required=True)
+        self.assertEqual(2, config_phase_shard({0: set(), 1: set(), 2: set(phases)}, required=True))
 
     def test_joint_green_requires_real_partitions_and_only_special_certificate(self):
         report = self.run_audit()
