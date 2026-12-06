@@ -286,6 +286,32 @@ class EndpointResolverTest {
         }
     }
 
+    @Test fun registeredDeviceMayPublishACorrectedOriginAfterFreshLoginToItsOwnInstanceAndEpoch() = runBlocking {
+        peer().use { previous -> peer().use { corrected ->
+            val original = TrustedServer.from(previous.origin.toString(), null, SERVER)
+            preferences.bindTrustedServer(original, previous.origin)
+            tokens.saveLoginSession("old-access", "old-refresh", "member", USER, false)
+            tokens.getOrCreateInstallationId()
+            tokens.saveServerIdentity(SERVER, EPOCH)
+            tokens.saveDeviceRegistration("00000000-0000-4000-8000-000000000004", setOf("sync.read"), false, 1)
+            val authority = requireNotNull(tokens.localSyncAccess())
+            val target = TrustedServer.from(corrected.origin.toString(), null, SERVER)
+            val login = resolver.loginAtVerifiedOrigin(target, "member", "fixture-password")
+            assertEquals(original, preferences.trustedServer.first())
+            assertEquals(previous.origin, preferences.trustedActiveOrigin(SERVER))
+            assertTrue(previous.requests.isEmpty())
+            assertEquals(listOf(MaterialHttpRoute.IDENTITY_PATH, "/health", MaterialHttpRoute.IDENTITY_PATH, LOGIN_PATH,
+                MaterialHttpRoute.IDENTITY_PATH), corrected.requests.map { it.path })
+            assertEquals(LoginRequest("member", "fixture-password"),
+                Json.decodeFromString<LoginRequest>(corrected.requests.single { it.method == "POST" }.body.toString(Charsets.UTF_8)))
+            resolver.publishLoginOrigin(login)
+            assertEquals(target, preferences.trustedServer.first())
+            assertEquals(corrected.origin, preferences.trustedActiveOrigin(SERVER))
+            assertEquals(authority, tokens.localSyncAccess())
+            assertTrue(previous.requests.isEmpty())
+        } }
+    }
+
     @Test
     fun changedEpochCannotReceiveAnOrdinaryReloginPassword() = runBlocking {
         peer { identity(epoch = USER) }.use { server ->

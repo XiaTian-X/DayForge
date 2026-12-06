@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.core.app.ApplicationProvider
+import com.dayforge.R
 import com.dayforge.data.api.TrustedServer
 import com.dayforge.data.api.VerifiedLogin
 import com.dayforge.data.api.MaterialHttpRoute
@@ -320,9 +321,18 @@ class LoginViewModelTest {
                 ServerIdentityResponse(settings.serverId, epoch, 5, listOf(FIRST_RELEASE_CAPABILITY), "2026-12-06T00:00:00Z")), response)
         viewModel.onServerHostPortChange("corrected.example")
         viewModel.onPasswordChange("second-password")
+        // The previous activation cleared both fields. A blank username must leave the pinned route untouched.
+        assertEquals("", viewModel.username.value)
+        viewModel.onLoginClick()
+        assertEquals(context.getString(R.string.login_error_enter_username), viewModel.errorMessage.value)
+        assertEquals(settings, preferences.trustedServer.first())
+        coVerify(exactly = 0) { endpointResolver.loginAtVerifiedOrigin(corrected, any(), any()) }
+        viewModel.onUsernameChange("member")
         viewModel.onLoginClick()
         awaitNotLoading()
+        coVerify(exactly = 1) { endpointResolver.loginAtVerifiedOrigin(corrected, "member", "second-password") }
         assertEquals(corrected, preferences.trustedServer.first())
+        assertFalse(viewModel.canDeliverLoginSuccess())
         assertEquals(LoginViewModel.SyncPrompt.REQUIRED_FIRST_SYNC, viewModel.syncPrompt.first())
         coEvery { syncManager.syncForAuthentication(any()) } returns Result.success(Unit)
         coEvery { syncManager.firstReleaseReplicaReady(any()) } returns true

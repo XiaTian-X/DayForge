@@ -64,6 +64,14 @@ class ReplicaRecoveryConnectionTest {
         "/api/v2/auth/login" -> reply(login())
         else -> error("Unexpected ordinary request ${input.path}")
     } }
+    private suspend fun pinRecoveryLan(recovery: MaterialSocketServer, ordinary: MaterialSocketServer) {
+        // Recovery discovers the reachable LAN peer while ordinary requests still use the other TLS listener.
+        val lan = mockk<android.net.Network>()
+        every { lan.socketFactory } returns javax.net.SocketFactory.getDefault()
+        every { lan.getAllByName(recovery.origin.host) } returns java.net.InetAddress.getAllByName(recovery.origin.host)
+        coEvery { networks.localNetworks() } returns listOf(lan)
+        preferences.pinTestServer(recovery.origin, id(2), remote = ordinary.origin, active = ordinary.origin)
+    }
     private fun connection() = ReplicaRecoveryConnection(EndpointResolver(networks, preferences, tokens, json, selected),
         tokens, sessions, client, NextSyncHttp(client, tokens, peers.first().origin), AccountIconHttp(client, tokens, peers.first().origin))
     private suspend fun failure(block: suspend () -> Unit): Throwable {
@@ -100,7 +108,7 @@ class ReplicaRecoveryConnectionTest {
 
     @Test fun explicitSameOwnerLoginPreservesAllReplicaBytesAndNeverUsesOldBearerOrGlobalRoute() = runBlocking<Unit> {
         val wrong = peer { _, _ -> error("Captured route must not use ordinary selected URL") }
-        val server = ordinaryPeer(); preferences.pinTestServer(server.origin, id(2), remote = wrong.origin, active = wrong.origin)
+        val server = ordinaryPeer(); pinRecoveryLan(server, wrong)
         val old = data.data.first(); val oldSession = tokens.authenticationSnapshot()!!.session
         val authenticated = connection().reauthenticate("member", "synthetic-password")
         assertEquals(id(1), authenticated.userId); assertNotEquals(oldSession.generation, authenticated.generation)
@@ -261,7 +269,7 @@ class ReplicaRecoveryConnectionTest {
             RoundSyncBootstrapResponse(emptyList(), 20, "2026-10-13T00:00:00Z", emptyList(), 1, emptyList(), emptyList()), null)
         val server = peer { input, _ -> if (input.path == MaterialHttpRoute.IDENTITY_PATH) reply(identity())
             else reply(json.encodeToString(response)) }
-        preferences.pinTestServer(server.origin, id(2), remote = wrong.origin, active = wrong.origin)
+        pinRecoveryLan(server, wrong)
         val original = tokens.localSyncAccess()!!; val before = data.data.first()
         lateinit var escaped: NextSyncHttp
         connection().use { connected ->
