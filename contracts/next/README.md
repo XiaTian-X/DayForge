@@ -28,6 +28,7 @@ independently at installation.
 - `one-time-sync.json`: request/event binding, immutable state-after proofs, monotonic
   projection merge, complete-history recovery and pending causal-chain views. A lost
   reply requires original-ID replay, not an inferred rejection or a rewritten intent.
+- `first-release-cross-day-pages.json` contains three complete one-change HTTP responses from an isolated `/api/v2/sync/rounds/changes` run of the shared journey (cursors 3, 5 and 9, limit 1). They exercise the accepted metric definition, its cross-day observation and the deleted goal, including the server's original source fields and round checkpoints.
 - `first-release-journey.json` contains the frozen seven sync operations and
   four timer commands used by the container restore rehearsal, plus account, conflict
   and cascade cases for the API matrix. The fixture's
