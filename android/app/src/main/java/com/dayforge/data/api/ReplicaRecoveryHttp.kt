@@ -22,7 +22,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** Public identity and explicit login only. No bearer, cookies, refresh, redirects or cache.
  * Every request joins actual socket shutdown on cancellation; response/error bytes are bounded.
  */
-internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: MaterialHttpRoute) : AutoCloseable {
+internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: MaterialHttpRoute) {
     private val builder = shared.newBuilder().also {
         it.interceptors().clear(); it.networkInterceptors().clear()
     }
@@ -88,15 +88,13 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
                 output.toByteArray()
             }
         } }
-        val bytes = try { worker.await() } finally {
-            call.cancel()
-            withContext(NonCancellable) { worker.join() }
-        }
+        val bytes = worker.awaitHttpResult(call::cancel)
         check(!closed) { "SYNC_RECOVERY_CONNECTION_CLOSED" }
         val caller = currentCoroutineContext()
         decodeSyncReply(bytes, REPLY_LIMIT, serializer, { caller.ensureActive() })
     }
 
-    override fun close() { closed = true; client.connectionPool.evictAll() }
+    suspend fun <T> use(block: suspend (ReplicaRecoveryHttp) -> T): T =
+        withPrivateHttpPool(client.connectionPool, invalidate = { closed = true }) { block(this) }
     private companion object { const val REPLY_LIMIT = 65_536 }
 }

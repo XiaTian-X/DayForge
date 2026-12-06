@@ -119,12 +119,7 @@ internal class NextSyncHttp private constructor(
                 chain.proceed(chain.request())
             }.build()
         val session = Session(client, tokens, context, route, requireNotNull(currentCoroutineContext()[Job]), noRefresh, destinationRead, requireConnection)
-        try {
-            return block(session, context)
-        } finally {
-            session.close()
-            client.connectionPool.evictAll()
-        }
+        return withPrivateHttpPool(client.connectionPool, session::close) { block(session, context) }
     }
 
     /** Only the actual SQL/archive/destination factory supplies this lease. In particular,
@@ -403,10 +398,7 @@ internal class NextSyncHttp private constructor(
                         }
                     }
                 }
-                val result = try { worker.await() } finally {
-                    cancellation.cancel()
-                    withContext(NonCancellable) { worker.join() }
-                }
+                val result = worker.awaitHttpResult(cancellation::cancel)
                 requireConnection()
                 authorize(tokens, context, recoveryReadOnly)
                 result
