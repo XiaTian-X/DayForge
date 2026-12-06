@@ -151,12 +151,7 @@ class DualPhysicalScenario {
                             themes.current()
                             if (firstOnDevice) login() else checkAuthority()
                             native.arm(); nativeBefore = native.ends.size
-                            if (timerPhase) current {
-                                val timer = DualTimerProtocol(graph, requireNotNull(tokens.localSyncAccess()), http,
-                                    timerManager, shared().mapValues { it.value.jsonPrimitive.content })
-                                timerWitness = timer.run(phase)
-                                share(*timer.added.toList().toTypedArray())
-                            } else when (phase) {
+                            if (timerPhase) runTimerPhase() else when (phase) {
                                 "A1" -> preparePrimary()
                                 "B1" -> joinSecondary()
                                 "B2" -> offlineCount()
@@ -216,6 +211,25 @@ class DualPhysicalScenario {
             // An unknown close deliberately retains isolation/state. No raw preference reset,
             // key deletion, database removal, fake cancellation, or next phase is attempted.
         }
+    }
+
+    private suspend fun timerProtocol() = DualTimerProtocol(graph, requireNotNull(tokens.localSyncAccess()), http,
+        timerManager, shared().mapValues { it.value.jsonPrimitive.content })
+
+    private suspend fun runTimerPhase() {
+        val warm = current {
+            val timer = timerProtocol()
+            val result = timer.run(phase)
+            share(*timer.added.toList().toTypedArray())
+            result
+        }
+        timerWitness = if (phase == "A-reconcile") withReopenedGraph {
+            checkAuthority()
+            val timer = timerProtocol()
+            val cold = sessions.exclusive { timer.coldHistory(warm) }
+            checkAuthority()
+            JsonObject(warm + ("cold_history" to cold))
+        } else warm
     }
 
     private suspend fun openFiles() {
@@ -426,11 +440,7 @@ class DualPhysicalScenario {
             assertTrue(db.syncOutboxDao().getAll().isEmpty())
             phases(0, 0, 0, 0, setOf(uuid("count_operation"), uuid("metric_operation")))
         }
-        val old = current { db }; shutdownTestHost(selectedHost)
-        assertTrue(host.lifecycleEnded); assertFalse(old.isOpen); assertTrue(requireNotNull(CountTrustRuntime.forDatabase(old)).isGraphCloseConfirmed(old))
-        selectedHost = DatabaseRuntimeHost(factory, tokens).also { auxiliary = it }
-        current {
-            assertNotSame(old, db)
+        withReopenedGraph {
             val parent = (habits.resumeCountCommandAfterCompleteProof(app, reference("parent")) as CountCommandRecovery.HistoricalCommitted).receipt
             val child = (metrics.resumeLinkedMetricCommand(reference("child")) as CountCommandRecovery.HistoricalCommitted).receipt
             val (habit, _) = ids()
@@ -444,6 +454,21 @@ class DualPhysicalScenario {
             }
             assertFacts()
             phases(0, 0, 0, 0, setOf(uuid("count_operation"), uuid("metric_operation")))
+        }
+    }
+    private suspend fun <T> withReopenedGraph(read: suspend () -> T): T {
+        val oldHost = selectedHost
+        val (old, file) = current { db to File(requireNotNull(db.openHelper.readableDatabase.path)).canonicalFile }
+        assertTrue(file.isFile)
+        shutdownTestHost(oldHost)
+        assertTrue(oldHost.lifecycleEnded)
+        assertFalse(old.isOpen)
+        assertTrue(requireNotNull(CountTrustRuntime.forDatabase(old)).isGraphCloseConfirmed(old))
+        selectedHost = DatabaseRuntimeHost(factory, tokens).also { auxiliary = it }
+        return current {
+            assertNotSame(old, db)
+            assertEquals(file, File(requireNotNull(db.openHelper.readableDatabase.path)).canonicalFile)
+            read()
         }
     }
     private suspend fun assertFacts() {

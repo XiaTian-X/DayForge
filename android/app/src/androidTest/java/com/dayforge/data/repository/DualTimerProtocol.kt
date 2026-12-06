@@ -360,11 +360,59 @@ internal class DualTimerProtocol(
         return buildJsonObject {
             put("before_cursor", before.cursor); put("after_cursor", after.cursor); put("replay_cursor", replay.cursor.cursor)
             put("before_generation", before.generation); put("after_generation", after.generation)
+            put("replay_generation", replay.cursor.generation)
+            put("start_proof_sha256", nextRequestHash(original.proof.toByteArray(Charsets.UTF_8)))
+            put("started_at_ms", committed.timer.startTime); put("ended_at_ms", requireNotNull(committed.timer.endTime))
             put("session", session); put("observation", observation); put("metric", metric.uuid); put("metric_value", committed.fact.value)
             put("start_command", original.command.commandId); put("duration_ms", committed.timer.timerActiveElapsedMillis)
             put("allocations", JsonArray(committed.days.sortedBy { it.localDate }.map { day -> buildJsonObject {
                 put("date", day.localDate); put("zone", day.timezone); put("milliseconds", day.durationMillis)
             } }))
+        }
+    }
+
+    /** Called under the fresh graph's account lock. The production history audit and its peer facts
+     * share this Room snapshot; no network or repair is allowed to prepare it. */
+    suspend fun coldHistory(warm: JsonObject): JsonObject = db.withTransaction {
+        val habit = requireNotNull(db.habitDao().getHabitByUuid(shared.getValue("habit")))
+        val history = graph.timerHistoryReader.readInTransaction(habit, com.dayforge.util.DateTimeUtils.today())
+        val finished = history.logs.single()
+        check(finished.uuid == session && finished.habitId == habit.id && finished.startTime == warm.getValue("started_at_ms").jsonPrimitive.long &&
+            finished.endTime == warm.getValue("ended_at_ms").jsonPrimitive.long &&
+            history.activeLog == null && history.activeSegments.isEmpty())
+        val openSegments = db.timeLogDao().getTimerSegments(session).count { it.endedAt == null }
+        val round = requireNotNull(history.roundHead)
+        check(openSegments == 0 && round.activityUuid == habit.uuid && round.roundUuid == shared.getValue("round"))
+        val zone = requireNotNull(finished.timerTimezone)
+        val days = JsonArray(history.completedMillis.toSortedMap().map { (day, millis) ->
+            buildJsonObject { put("date", day.toString()); put("zone", zone); put("milliseconds", millis) }
+        })
+        check(days == warm.getValue("allocations") && finished.timerActiveElapsedMillis == warm.getValue("duration_ms").jsonPrimitive.long)
+        val metric = requireNotNull(db.metricDao().getMetricByUuid(shared.getValue("metric")))
+        val fact = db.metricLogDao().getAllLogsForMetric(metric.id).single()
+        check(fact.uuid == shared.getValue("observation") && fact.value == 12.125 && fact.unit == "kg" && fact.note == "dual independent")
+        val shadow = requireNotNull(db.syncOutboxDao().getState("metric_observation", fact.uuid))
+        val payload = requireNotNull(shadow.payloadJson)
+        check(!shadow.deleted && shadow.revision == 1L && shadow.payloadHash == syncPayloadHash(payload) &&
+            Json.parseToJsonElement(payload).jsonObject.getValue("source_device_id").jsonPrimitive.content == shared.getValue("device_b"))
+        val cursor = db.nextSyncStateDao().rows().single()
+        check(cursor.accountId == access.session.authentication.userId && cursor.serverInstanceId == access.session.serverInstanceId &&
+            cursor.syncEpoch == access.session.syncEpoch && cursor.deviceId == device && cursor.challengeContract == 1 &&
+            cursor.cursor == warm.getValue("replay_cursor").jsonPrimitive.long && cursor.generation == warm.getValue("replay_generation").jsonPrimitive.long)
+        val ack = NextAcceptedTimerProofStore(db).read(access, shared.getValue("start_command"))
+        val ackHash = nextRequestHash(ack.proof.toByteArray(Charsets.UTF_8))
+        check(ackHash == warm.getValue("start_proof_sha256").jsonPrimitive.content &&
+            ack.command.commandType == "start" && ack.command.sessionId == session && ack.result.session?.controllerDeviceId == device &&
+            requireNotNull(ack.challengeMetadata).requireBirth("timer_session", session, habit.uuid).head == round)
+        val sent = requireNotNull(db.nextRequestDao().transmission(NEXT_TIMER, ack.command.commandId))
+        buildJsonObject {
+            put("session", finished.uuid); put("round", round.roundUuid); put("open_segments", openSegments)
+            put("started_at_ms", finished.startTime); put("ended_at_ms", requireNotNull(finished.endTime))
+            put("duration_ms", finished.timerActiveElapsedMillis); put("allocations", days)
+            put("metric", metric.uuid); put("observation", fact.uuid); put("metric_value", fact.value)
+            put("cursor", cursor.cursor); put("generation", cursor.generation)
+            put("start_command", ack.command.commandId); put("start_proof_sha256", ackHash)
+            put("start_wire_sha256", nextRequestHash(sent.wireBytes))
         }
     }
 }

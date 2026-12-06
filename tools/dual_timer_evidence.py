@@ -43,12 +43,30 @@ def validate_phase(report):
             require(witness[key] == refs[key], "Reconciliation targets another timer, metric or original request")
         require(witness["metric_value"] == 12.125 and type(witness["metric_value"]) is float,
                 "Wrong local observation")
-        for key in ("before_cursor", "after_cursor", "replay_cursor", "before_generation", "after_generation", "duration_ms"):
+        for key in ("before_cursor", "after_cursor", "replay_cursor", "before_generation", "after_generation", "replay_generation", "duration_ms"):
             require(type(witness[key]) is int and witness[key] >= 0, "Invalid committed Room witness")
         require(witness["before_cursor"] < witness["after_cursor"] == witness["replay_cursor"]
                 and witness["after_generation"] == witness["before_generation"] + 1
+                and witness["replay_generation"] >= witness["after_generation"]
                 and 60_000 <= witness["duration_ms"] <= 180_000, "Missing single committed mixed page or exact replay")
-        reported_days(witness)
+        warm_days = reported_days(witness)
+        require(type(witness.get("started_at_ms")) is int and type(witness.get("ended_at_ms")) is int
+                and witness["ended_at_ms"] >= witness["started_at_ms"], "Invalid local timer endpoints")
+        cold = witness.get("cold_history")
+        require(isinstance(cold, dict) and all(cold.get(k) == refs[k] for k in
+                ("session", "round", "metric", "observation", "start_command")),
+                "Missing cold history or wrong original identities")
+        for key, expected in (("open_segments", 0), ("cursor", witness["replay_cursor"]),
+                              ("generation", witness["replay_generation"]), ("duration_ms", witness["duration_ms"]),
+                              ("started_at_ms", witness["started_at_ms"]), ("ended_at_ms", witness["ended_at_ms"])):
+            require(type(cold.get(key)) is int and cold[key] == expected, "Cold history or Room cursor differs")
+        require(type(cold.get("metric_value")) is float and cold["metric_value"] == witness["metric_value"]
+                and reported_days(cold) == warm_days, "Cold metric or displayed day allocation differs")
+        for key in ("start_proof_sha256", "start_wire_sha256"):
+            value = cold.get(key)
+            require(isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value),
+                    "Missing cold original start proof")
+        require(cold["start_proof_sha256"] == witness.get("start_proof_sha256"), "Cold start receipt changed")
         return
     if phase == "A-fenced":
         require(witness == {"http_status": 409, "code": "CONTROL_LOST", "generation": 1}, "Former controller was not fenced")
@@ -194,6 +212,8 @@ def _database_proof(path, refs, reports, *, require_reconciliation):
                 [("metric_observation", refs["observation"], "upsert", b, refs["metric_operation"]),
                  ("activity_event", session, "upsert", b, refs["stop_command"])], "Unexpected mixed page or changed root")
         if local is not None:
+            require(local["cold_history"]["start_wire_sha256"] == start["timer"]["wire_sha256"],
+                    "Cold Room start bytes differ from A's original start phase")
             require(changes[1][0] <= local["before_cursor"] < changes[2][0]
                     and local["after_cursor"] == changes[-1][0] and local["duration_ms"] == elapsed
                     and rows("SELECT last_pulled_sequence FROM sync_cursors WHERE user_id=? AND device_id=?", owner, a)
@@ -233,6 +253,11 @@ def _database_proof(path, refs, reports, *, require_reconciliation):
             else:
                 require(instant(stop["timer"]["heartbeat_at"]) < instant(result["session"]["last_heartbeat_at"]),
                         "New heartbeat was not observed before terminal command")
+                if local is not None:
+                    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+                    for field in ("started_at", "ended_at"):
+                        require(local[field + "_ms"] == (instant(result["session"][field]) - epoch) // timedelta(milliseconds=1),
+                                "Room timer endpoints differ from the server terminal receipt")
 
         [(timer_id, event_id, habit_id, public_habit, controller, generation, revision, sequence, state, duration, timer_uuid)] = rows(
             "SELECT t.id,t.completed_event_id,n.id,n.public_id,t.controller_device_id,t.control_generation,t.revision,"
