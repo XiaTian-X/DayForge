@@ -154,19 +154,23 @@ class NextSyncRuntimeTest : NextCoreRequestFixture() {
     }
 
     @Test fun lateCursorTriggerCannotChangeOrDeleteOriginalCountDayWhileCommittingAnotherEntity() = runBlocking {
-        register(); val (http, _) = channel { successReply(it) }
-        val state = initial(http)
+        register()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
+        val state = requireNotNull(merger(http).state(access(), true))
         val first = completion()
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), first.operationId))
         val day = requireNotNull(db.countDayDao().get(habit.id, "2026-10-06"))
         val origin = originalIntent(first)
-        val page = NextSyncPullResponse(listOf(renamed(21, 2, "Together with count rule")), 21, false, time)
+        val metadata = requireNotNull(fixtureRoundMetadata)
+        val page = RoundSyncPullResponse(listOf(renamed(21, 2, "Together with count rule")), 21, false, time,
+            1, metadata.checkpoints, metadata.births)
         for (kind in listOf(OnceExistingFixtureFault.Kind.CURSOR_DAY_UPDATE, OnceExistingFixtureFault.Kind.CURSOR_DAY_DELETE)) {
             faults.arm(kind, OnceExistingFixtureFault.Targets(activityUuid = habit.uuid))
             faults.requireFailure(rejected { merger(http).page(access(), state, page) })
             storage.reopen(); assertTrue(db.openHelper.writableDatabase.isOpen)
             faults.requireColdRollback(); faults.clear()
-            assertEquals(state, merger(http).state(access()))
+            assertEquals(state, merger(http).state(access(), true))
             assertEquals(day, db.countDayDao().get(habit.id, day.localDate))
             assertEquals(origin, originalIntent(first))
             assertEquals(3, db.completionDao().getCompletionByUuid(first.entityUuid)!!.value)
