@@ -29,6 +29,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -780,6 +782,57 @@ class NextSyncHttpTest {
             finally { withContext(NonCancellable) { one.cancelAndJoin(); two.cancelAndJoin() } }
         }
         assertEquals(1, refreshing.get()); assertEquals(7, server.requests.size); assertEquals(context, capture())
+    }
+
+    @Test fun revocationBeforeRefreshRegistrationPreventsCredentialTransmissionAndReplay() = runBlocking<Unit> {
+        val oldest = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>()
+        val revoke = java.util.concurrent.atomic.AtomicBoolean(true)
+        client = client.newBuilder().addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.code == 401 && revoke.get()) {
+                val group = requireNotNull(chain.request().tag(MaterialCallCancellation::class.java))
+                // Logical revocation is complete while this real 401 is still deliverable to the
+                // production authenticator. Deliberately leave the original socket uncancelled.
+                val original = group.revoke().single()
+                check(original === chain.call() && !original.isCanceled() && oldest.compareAndSet(null, original))
+            }
+            response
+        }.build()
+        val access = capture()
+        val (channel, server) = http { input, _ -> when {
+            input.path.endsWith("/identity") -> json(identity())
+            input.path == "/api/v2/auth/refresh" -> json(refreshReply())
+            input.headers["authorization"] == "Bearer fresh-access" -> { headers(input, "fresh-access"); json(status()) }
+            else -> { headers(input); json("{}", 401) }
+        } }
+        val before = data.data.first()
+        val rejected = runCatching { channel.session(access) { it.roundActive() } }.exceptionOrNull()
+        assertTrue(rejected is NextSyncHttpFailure && rejected.status == 401)
+        assertFalse(requireNotNull(oldest.get()).isCanceled())
+        fun paths() = server.requests.map { it.path.substringBefore('?') }
+        val probe = MaterialHttpRoute.IDENTITY_PATH
+        val active = "/api/v2/timers/rounds/active"
+        assertEquals(listOf(probe, active), paths())
+        assertEquals(before, data.data.first())
+        // The same credentials, peer and real authenticator when eligible do refresh and replay.
+        revoke.set(false)
+        assertNotNull(channel.session(access) { it.roundActive() }?.session)
+        assertEquals(listOf(probe, active, probe, active, "/api/v2/auth/refresh", active), paths())
+    }
+
+    @Test fun cancelledOwnerCannotStartAnUnclaimedPasswordCall() = runBlocking<Unit> {
+        val (_, server) = http { _, _ -> error("No password request may be sent") }
+        val owner = Job()
+        val pending = MaterialCallCancellation(owner)
+        val request = Request.Builder().url(requireNotNull(server.origin.resolve(LOGIN_PATH)))
+            .post("synthetic input".toRequestBody()).build()
+        val call = OkHttpClient().newCall(request)
+        owner.cancel() // The caller's dispatcher has not run its cleanup yet.
+        val error = withContext(Dispatchers.IO) { runCatching { pending.execute(call).use {} }.exceptionOrNull() }
+        assertTrue(error is CancellationException)
+        assertFalse(call.isExecuted())
+        assertTrue(pending.revoke().isEmpty())
+        assertTrue(server.requests.isEmpty())
     }
 
     @Test fun cancellingMainAndRefreshCallsClosesActualSocketsAndJoinsIo() = runBlocking<Unit> {

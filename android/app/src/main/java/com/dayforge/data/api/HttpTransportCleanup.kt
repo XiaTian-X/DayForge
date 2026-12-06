@@ -6,6 +6,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 
+// Blocked execute() calls consume ordinary IO permits. Cancellation must have an
+// independent IO view so those calls cannot occupy every permit needed to close them.
+private val socketCleanup = Dispatchers.IO.limitedParallelism(4)
+
 /** End the caller's session immediately. Closing pooled TLS sockets may perform network I/O. */
 internal suspend fun <T> withPrivateHttpPool(
     pool: ConnectionPool,
@@ -14,16 +18,27 @@ internal suspend fun <T> withPrivateHttpPool(
 ): T = withHttpCleanup(
     cleanup = {
         invalidate()
-        withContext(NonCancellable + Dispatchers.IO) { pool.evictAll() }
+        withContext(NonCancellable + socketCleanup) { pool.evictAll() }
     },
     block = block
 )
 
 /** Cancel in-flight sockets and join the actual blocking worker even if its caller was cancelled. */
-internal suspend fun <T> Deferred<T>.awaitHttpResult(cancelCalls: () -> Unit): T =
+internal suspend fun <T> Deferred<T>.awaitHttpResult(cancellation: MaterialCallCancellation): T =
     withHttpCleanup(cleanup = {
-        withContext(NonCancellable + Dispatchers.IO) {
-            try { cancelCalls() } finally { join() }
+        val calls = cancellation.revoke()
+        withContext(NonCancellable + socketCleanup) {
+            try {
+                var primary: Throwable? = null
+                for (call in calls) {
+                    try { call.cancel() } catch (failure: Throwable) {
+                        val previous = primary
+                        if (previous == null) primary = failure
+                        else if (previous !== failure) previous.addSuppressed(failure)
+                    }
+                }
+                primary?.let { throw it }
+            } finally { join() }
         }
     }) { await() }
 

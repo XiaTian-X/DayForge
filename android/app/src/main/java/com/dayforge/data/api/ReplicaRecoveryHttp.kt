@@ -66,9 +66,10 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
     private suspend fun <T> value(request: Request, serializer: KSerializer<T>): T = supervisorScope {
         check(!closed && route.matches(request.url)) { "SYNC_RECOVERY_CONNECTION_CLOSED" }
         currentCoroutineContext().ensureActive()
+        val cancellation = MaterialCallCancellation(requireNotNull(currentCoroutineContext()[Job]))
         val call = client.newCall(request.newBuilder().header("Accept-Encoding", "identity").build())
         val worker = async(Dispatchers.IO) { withContext(NonCancellable) {
-            call.execute().use { response ->
+            cancellation.execute(call).use { response ->
                 if (response.code != 200) throw NextSyncHttpFailure(response.code, null)
                 if (response.header("Content-Encoding")?.let { it != "identity" } == true) throw NextSyncReplyInvalid()
                 requireSyncJsonType(response)
@@ -88,7 +89,7 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
                 output.toByteArray()
             }
         } }
-        val bytes = worker.awaitHttpResult(call::cancel)
+        val bytes = worker.awaitHttpResult(cancellation)
         check(!closed) { "SYNC_RECOVERY_CONNECTION_CLOSED" }
         val caller = currentCoroutineContext()
         decodeSyncReply(bytes, REPLY_LIMIT, serializer, { caller.ensureActive() })

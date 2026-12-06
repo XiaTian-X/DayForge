@@ -285,6 +285,8 @@ K60 Ultra（HyperOS，Android 16）通过 ADB 授权。应用、测试 APK 的 S
 
 在 K60 的干净安装上从应用登录页填写受信地址、预期实例和隔离家庭账户。固定候选 `13235849` 的手机确认提交后只观察到公开身份接口的 200 响应，页面显示通用错误，登记确认未出现，服务端没有登记该手机。该次观测记录 HTTP 响应开始；未记录响应的请求是否已抵达服务无法据此判定。原真实 UI 反例的脱敏处置摘要为 `d93c0e03a357a63b9d465c74d4ebb472ff52a60384a1386fa9e3e856b919eb2b`。五项联合测试从工作协程调用验证器，两个入口各自验收。
 
+在保留原生产实现的 `dd853c12` 上，Mi 6 完整运行 `EndpointResolverTest`，14/15 通过，原有十四项均通过。新增方法从 Android 主线程连接真实 HTTPS 对端，对端在第一次身份响应后保持连接。手机只取得身份响应；原始异常栈为 `NetworkOnMainThreadException → ConscryptEngineSocket.close → RealConnectionPool.evictAll → ReplicaRecoveryHttp.close → EndpointResolver.find`。原运行 `a1c8cdfa9a654747b8223a9c9caa0928` 的 XML SHA-256 为 `f266ca94e6c98af2d5fc7a6d0291d5790e89252dcaa462d30c3a588c63e6bb30`。这给出了可重复的主线程连接关闭反例。K60 真实页面上的通用错误没有异常栈，修复效果仍需用该页面验证。
+
 ## 托管容器验证
 
 草稿 PR #411 的 `e1f70223` 在 GitHub 的 amd64 和 arm64 原生 runner 上分别构建并通过容器验证。每份镜像均执行 PNG、首发启动、同步、失败升级和备份恢复检查。此轮使用 CI 的受控数据卷，真实 NAS、外网入口和发布签名另行验收。[容器作业](https://github.com/XiaTian-X/DayForge/actions/runs/47608513282)

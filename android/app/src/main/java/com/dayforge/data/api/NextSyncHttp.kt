@@ -384,12 +384,11 @@ internal class NextSyncHttp private constructor(
             check(!recoveryReadOnly || request.method == "GET") { "SYNC_RECOVERY_READ_ONLY" }
             return supervisorScope {
                 authorize(tokens, context, recoveryReadOnly)
-                val cancellation = MaterialCallCancellation()
+                val cancellation = MaterialCallCancellation(requireNotNull(currentCoroutineContext()[Job]))
                 val call = client.newCall(request.newBuilder().tag(MaterialCallCancellation::class.java, cancellation).build())
-                cancellation.register(call)
                 val worker = async(Dispatchers.IO) {
                     withContext(NonCancellable) {
-                        call.execute().use { response ->
+                        cancellation.execute(call).use { response ->
                             if (response.code != 200) throw NextSyncHttpFailure(response.code, errorCode(response, call),
                                 response.header("Retry-After")?.toIntOrNull()?.takeIf { it in 0..86_400 })
                             if (response.header("Content-Encoding")?.let { it != "identity" } == true) throw NextSyncReplyInvalid()
@@ -398,7 +397,7 @@ internal class NextSyncHttp private constructor(
                         }
                     }
                 }
-                val result = worker.awaitHttpResult(cancellation::cancel)
+                val result = worker.awaitHttpResult(cancellation)
                 requireConnection()
                 authorize(tokens, context, recoveryReadOnly)
                 result
