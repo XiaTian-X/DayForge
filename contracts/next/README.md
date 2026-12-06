@@ -34,10 +34,11 @@ independently at installation.
   and cascade cases for the API matrix. The fixture's
   device ID is bound to its registered installation before its first send;
   every retry preserves the original command, operation and birth context.
-- `api.json`: protocol 5 sync envelopes, explicit item policy/appearance, complete bootstrap
-  checkpoints, separate rejection context and authenticated asset transport values.
-  Wrong server/device/epoch/content acknowledgements are rejected by binding helpers;
-  helpers are not authorization or durable storage.
+- `api.json` retains the retired plain protocol 5 push and bootstrap shapes for offline decoding tests.
+  It also covers item policies, appearance, rejection context and asset transfer values. Binding tests
+  reject acknowledgements with an incorrect server, device, epoch or content. For live round requests,
+  use [challenge examples](challenge-sync.json) or the [first-release journey](first-release-journey.json).
+  The [mounted API contract](openapi.json) defines the required request fields.
 - `svg.json`: actual UTF-8 XML strings and independent path/structure expectations for
   the bounded static SVG profile. Both `test_svg_inspection.py` and physical-device
   `SvgInspectorTest` validate bytes and complete syntax; neither claims pixel rendering
