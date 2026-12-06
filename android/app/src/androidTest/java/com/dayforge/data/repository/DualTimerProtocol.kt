@@ -13,6 +13,12 @@ import com.dayforge.data.api.dto.*
 import com.dayforge.data.api.encodeSyncRequest
 import com.dayforge.data.local.DatabaseEpochGraph
 import com.dayforge.data.local.LocalSyncAccess
+import com.dayforge.data.local.entity.MetricEntity
+import com.dayforge.data.local.entity.MetricLogEntity
+import com.dayforge.data.local.entity.NextSyncStateEntity
+import com.dayforge.data.local.entity.SyncEntityStateEntity
+import com.dayforge.data.local.entity.TimeLogDayAllocationEntity
+import com.dayforge.data.local.entity.TimeLogEntity
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.IconReference
@@ -38,9 +44,10 @@ internal class DualTimerProtocol(
     private val shared: Map<String, String>
 ) {
     companion object {
-        val phases = listOf("A-start", "B-takeover", "A-fenced", "B-stop")
+        val phases = listOf("A-start", "B-takeover", "A-fenced", "B-stop", "A-reconcile")
         val sharedKeys = setOf("account", "server", "epoch", "installation_a", "device_a", "installation_b",
-            "device_b", "habit", "session", "round", "start_command", "takeover_command", "stop_command")
+            "device_b", "habit", "session", "round", "start_command", "takeover_command", "stop_command",
+            "metric", "observation", "metric_operation")
     }
 
     val added = mutableMapOf<String, String>()
@@ -51,13 +58,14 @@ internal class DualTimerProtocol(
         requireNotNull(http.session(access, requireFirstRelease = true, block = block))
 
     suspend fun run(phase: String): JsonObject {
-        check("timer.control" in access.capabilities && "sync.read" in access.capabilities)
+        check("timer.control" in access.capabilities && "sync.read" in access.capabilities && "facts.append" in access.capabilities)
         check(("structure.write" in access.capabilities) == (phase.first() == 'A'))
         return when (phase) {
             "A-start" -> start()
             "B-takeover" -> takeControl()
             "A-fenced" -> fenced()
             "B-stop" -> stop()
+            "A-reconcile" -> reconcile()
             else -> error("Unknown timer phase")
         }
     }
@@ -72,6 +80,11 @@ internal class DualTimerProtocol(
             targetValue = 1, targetCycles = 3, completionPolicy = "recurring",
             appearance = ObjectAppearance(IconReference.Role("habit.exercise"), "#123456", "theme"),
             creationAuthority = graph.nextObjectCreator.capture())
+        val metricId = graph.metricRepository.createMetric(MetricEntity(name = "dual timer independent metric",
+            unit = "kg", decimalPlaces = 3, iconResId = 0, colorHex = "#123456",
+            appearance = ObjectAppearance(IconReference.Role("metric.weight"), "#123456", "theme")),
+            creationAuthority = graph.nextObjectCreator.capture())
+        added["metric"] = requireNotNull(db.metricDao().getMetricById(metricId)).uuid
         graph.businessSyncRepository.sync()
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext
@@ -215,6 +228,22 @@ internal class DualTimerProtocol(
         check(lease.accepted && lease.session.copy(lastHeartbeatAt = timer.lastHeartbeatAt) == timer &&
             heartbeat > Instant.parse(requireNotNull(timer.lastHeartbeatAt)))
         requireBusinessUnchanged(business)
+        // B has append permission but no structural authority. This observation and the subsequent
+        // stop both occur after A-fenced, leaving exactly two changes for A's next ordinary pull.
+        val metric = requireNotNull(db.metricDao().getMetricByUuid(shared.getValue("metric")))
+        val ticket = graph.metricRepository.getMetricForEditing(metric.id)
+        check(ticket.value?.uuid == metric.uuid)
+        val valueId = graph.metricRepository.recordValue(metric.id, 12.125, "dual independent", authority = requireNotNull(ticket.authority),
+            expectedMetricUuid = metric.uuid)
+        val observation = requireNotNull(db.metricLogDao().getById(valueId))
+        check(observation.metricId == metric.id && observation.value == 12.125 && observation.unit == "kg")
+        val source = db.syncOutboxDao().getAll().single()
+        check(source.recordType == "metric_log" && source.entityUuid == observation.uuid)
+        graph.businessSyncRepository.sync()
+        check(db.syncOutboxDao().getAll().isEmpty() && db.nextSyncStateDao().rejections().isEmpty())
+        checkNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, source.operationId))
+        added["observation"] = observation.uuid
+        added["metric_operation"] = source.operationId
         val start = Instant.parse(timer.startedAt)
         val changed = Instant.parse(timer.stateChangedAt)
         check(timer.targetSeconds == 60 && timer.maxDurationSeconds == 180 && !timer.isCountdown)
@@ -226,21 +255,116 @@ internal class DualTimerProtocol(
         val ack = command(before, "stop", at)
         check(ack.timer.state == "completed" && ack.timer.completedEventId == session && ack.timer.controlGeneration == 2 &&
             ack.timer.activeElapsedMs == expected && expected in 60_000L..180_000L)
-        wire {
+        val allocations = wire {
             check(it.roundActive().session == null && it.roundStatus(session).session == ack.timer)
             val snapshot = it.roundBootstrap()
             val event = snapshot.changes.single { row -> row.entityType == "activity_event" }
             check(event.entityUuid == session && event.payload.getValue("duration_milliseconds").jsonPrimitive.long == expected)
-            val allocation = event.payload.getValue("day_allocations").jsonArray.single().jsonObject
-            check(allocation.getValue("duration_milliseconds").jsonPrimitive.long == expected &&
-                allocation.getValue("local_date").jsonPrimitive.content == start.atZone(ZoneId.of(timer.timezone)).toLocalDate().toString() &&
-                allocation.getValue("timezone").jsonPrimitive.content == timer.timezone)
+            check(snapshot.changes.single { row -> row.entityType == "metric_observation" }.entityUuid == observation.uuid)
+            val days = event.payload.getValue("day_allocations").jsonArray.map { item -> item.jsonObject }
+            val zone = ZoneId.of(timer.timezone)
+            val first = start.atZone(zone).toLocalDate()
+            val last = at.atZone(zone).toLocalDate()
+            val dates = days.map { row -> java.time.LocalDate.parse(row.getValue("local_date").jsonPrimitive.content) }
+            check(days.isNotEmpty() && dates.distinct().size == dates.size && dates.all { date -> date >= first && date <= last })
+            check(days.all { row -> row.getValue("timezone").jsonPrimitive.content == timer.timezone &&
+                row.getValue("duration_milliseconds").jsonPrimitive.long > 0 })
+            check(days.sumOf { row -> row.getValue("duration_milliseconds").jsonPrimitive.long } == expected)
+            allocationEvidence(days)
         }
         added["stop_command"] = ack.command.commandId
         return buildJsonObject {
-            put("generation", lease.session.controlGeneration); put("heartbeat_at", heartbeat.toString())
+            put("allocations", allocations); put("generation", lease.session.controlGeneration); put("heartbeat_at", heartbeat.toString())
             put("before_heartbeat_at", timer.lastHeartbeatAt); put("duration_ms", expected); put("wire_sha256", nextRequestHash(ack.bytes)); put("wire_base64", Base64.encodeToString(ack.bytes, Base64.NO_WRAP))
             put("replay", "already_applied")
+        }
+    }
+
+    private fun allocationEvidence(days: List<JsonObject>) = JsonArray(days.sortedBy { it.getValue("local_date").jsonPrimitive.content }
+        .map { row -> buildJsonObject {
+            put("date", row.getValue("local_date")); put("zone", row.getValue("timezone"))
+            put("milliseconds", row.getValue("duration_milliseconds"))
+        } })
+
+    private data class LocalPage(val cursor: NextSyncStateEntity, val timer: TimeLogEntity, val fact: MetricLogEntity,
+        val days: List<TimeLogDayAllocationEntity>, val shadows: List<SyncEntityStateEntity>)
+
+    private suspend fun reconcile(): JsonObject {
+        val metric = requireNotNull(db.metricDao().getMetricByUuid(shared.getValue("metric")))
+        val timerHabit = requireNotNull(db.habitDao().getHabitByUuid(shared.getValue("habit")))
+        val observation = shared.getValue("observation")
+        val startCommand = shared.getValue("start_command")
+        suspend fun startProof() = NextAcceptedTimerProofStore(db).read(access, startCommand).let { receipt ->
+            val metadata = requireNotNull(receipt.challengeMetadata)
+            check(metadata.requireBirth("timer_session", session, timerHabit.uuid).head.roundUuid == shared.getValue("round"))
+            // The checkpoint legitimately gains the final event birth. Compare the durable receipt separately.
+            receipt.copy(challengeMetadata = null)
+        }
+        val (before, local, original) = db.withTransaction {
+            val original = startProof()
+            check(original.command.sessionId == session && original.command.commandType == "start")
+            val local = requireNotNull(db.timeLogDao().getActiveTimeLogForHabit(timerHabit.id))
+            check(local.uuid == session && local.endTime == null && !db.timeLogDao().hasQueuedCommandsForSession(session))
+            check(db.metricLogDao().getLogByUuid(observation) == null && db.timeLogDao().getDayAllocations(session).isEmpty())
+            val before = db.nextSyncStateDao().rows().single()
+            check(before.challengeContract == 1 && before.deviceId == device && before.accountId == access.session.authentication.userId)
+            Triple(before, local, original)
+        }
+        // This is the original phone's actual business sync, including its guarded Room commit.
+        // A rejection, including collision with its retained active timer, must propagate to the driver.
+        graph.businessSyncRepository.sync()
+        suspend fun projection(): LocalPage = db.withTransaction {
+            val cursor = db.nextSyncStateDao().rows().single()
+            check(cursor.deviceId == device && cursor.accountId == before.accountId &&
+                cursor.serverInstanceId == before.serverInstanceId && cursor.syncEpoch == before.syncEpoch && cursor.challengeContract == 1)
+            val complete = requireNotNull(db.timeLogDao().getTimeLogByUuid(session))
+            check(complete.id == local.id && complete.habitId == timerHabit.id && complete.endTime != null &&
+                db.timeLogDao().getActiveTimeLogForHabit(timerHabit.id) == null && complete.timerActiveElapsedMillis in 60_000L..180_000L)
+            val fact = requireNotNull(db.metricLogDao().getLogByUuid(observation))
+            check(fact.metricId == metric.id && fact.value == 12.125 && fact.unit == "kg" && fact.note == "dual independent")
+            check(db.metricLogDao().getAllLogsForMetric(metric.id).single() == fact)
+            val days = db.timeLogDao().getDayAllocations(session)
+            check(days.isNotEmpty() && days.map { it.localDate }.distinct().size == days.size &&
+                days.all { it.habitId == timerHabit.id && it.sessionUuid == session && it.timezone == local.timerTimezone && it.durationMillis > 0 } &&
+                days.sumOf { it.durationMillis } == complete.timerActiveElapsedMillis)
+            val dayProof = JsonArray(days.sortedBy { it.localDate }.map { day -> buildJsonObject {
+                put("date", day.localDate); put("zone", day.timezone); put("milliseconds", day.durationMillis)
+            } })
+            val outbox = db.syncOutboxDao()
+            val shadows = listOf("activity_event" to session, "metric_observation" to observation).map { (kind, id) ->
+                val row = requireNotNull(outbox.getState(kind, id))
+                val json = requireNotNull(row.payloadJson)
+                val value = Json.parseToJsonElement(json).jsonObject
+                check(!row.deleted && row.revision == 1L && row.payloadHash == syncPayloadHash(json))
+                check(value.getValue("public_id").jsonPrimitive.content == id &&
+                    value.getValue("source_device_id").jsonPrimitive.content == shared.getValue("device_b"))
+                if (kind == "activity_event") {
+                    check(value.getValue("duration_milliseconds").jsonPrimitive.long == complete.timerActiveElapsedMillis)
+                    check(allocationEvidence(value.getValue("day_allocations").jsonArray.map { it.jsonObject }) == dayProof)
+                } else check(value.getValue("metric_uuid").jsonPrimitive.content == metric.uuid && value.getValue("value").jsonPrimitive.double == fact.value)
+                row
+            }
+            check(outbox.getAll().isEmpty() && outbox.getDeadLetters().isEmpty() &&
+                db.nextSyncStateDao().rejections().isEmpty() && !db.timeLogDao().hasQueuedCommandsForSession(session))
+            check(startProof() == original)
+            val born = NextChallengeStore(db).activeInTransaction(access).second.requireBirth("activity_event", session, timerHabit.uuid)
+            check(born.head.roundUuid == shared.getValue("round"))
+            LocalPage(cursor, complete, fact, days, shadows)
+        }
+        val committed = projection()
+        val after = committed.cursor
+        check(after.cursor > before.cursor && after.generation == Math.addExact(before.generation, 1L))
+        graph.businessSyncRepository.sync()
+        val replay = projection()
+        check(replay.cursor.cursor == after.cursor && replay.copy(cursor = after) == committed)
+        return buildJsonObject {
+            put("before_cursor", before.cursor); put("after_cursor", after.cursor); put("replay_cursor", replay.cursor.cursor)
+            put("before_generation", before.generation); put("after_generation", after.generation)
+            put("session", session); put("observation", observation); put("metric", metric.uuid); put("metric_value", committed.fact.value)
+            put("start_command", original.command.commandId); put("duration_ms", committed.timer.timerActiveElapsedMillis)
+            put("allocations", JsonArray(committed.days.sortedBy { it.localDate }.map { day -> buildJsonObject {
+                put("date", day.localDate); put("zone", day.timezone); put("milliseconds", day.durationMillis)
+            } }))
         }
     }
 }

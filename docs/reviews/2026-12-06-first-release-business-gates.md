@@ -151,6 +151,8 @@ Mi 6 使用独立正式 HTTPS 夹具 `b421bde6`。正计时和倒计时均完成
 
 Mi 6 对 `e1f70223` 连续执行六个完整的存储与提交类，运行 `ac69431e5f4c41a0b9b609c1cf76005e`，66 项中 60 项通过，6 项失败。修订保留故障目标和完整前后状态：在受控 testbed SQLite 连接上证明引入的故障真正命中；计数的迟到页游标验证使用已接纳的正式轮次来源；冷重开逐表不变与已确认删除回执的单次原生资格标记写入分别验收。这批原失败仍单列，修订后的六个完整类须重新运行。
 
+新版双机验收另设第五步，让启动计时的手机在同一页中实际接收另一台设备的计时完成和独立指标，并通过 Room 提交、游标和再次同步核对。主机在临时正式 HTTPS 服务上使用同账户两组独立登记凭据复核了前四步的服务端检查点。三个原始计时命令只产生一份 65,002 毫秒的事实，服务端按顺序记录指标值和计时完成。缺第五步的记录在整链验收中被拒。该次主机执行使用合成命令时间，手机端的接管及旧控制端的实际收敛仍待真机；仓库工具完整测试 255/255 通过。[设备用例](../../android/app/src/androidTest/java/com/dayforge/data/repository/DualTimerProtocol.kt) · [服务端检查点与整链断言](../../tools/dual_timer_evidence.py)
+
 ## 托管容器验证
 
 草稿 PR #411 的 `e1f70223` 在 GitHub 的 amd64 和 arm64 原生 runner 上分别构建并通过容器验证。每份镜像均执行 PNG、首发启动、同步、失败升级和备份恢复检查。此轮使用 CI 的受控数据卷，真实 NAS、外网入口和发布签名另行验收。[容器作业](https://github.com/XiaTian-X/DayForge/actions/runs/47608513282)
@@ -162,7 +164,7 @@ Mi 6 对 `e1f70223` 连续执行六个完整的存储与提交类，运行 `ac69
 | 原验收行为 | 首发保留或替换的位置 | 验收要点 |
 | --- | --- | --- |
 | 协议 4 自动登记、重试激活旧死信、无条件切换清洁副本、普通 5 收发 | 旧成功场景退役。实际正式拒绝走 `BusinessSyncRepositoryTest`、`NextDeviceControlTest`、`SyncDurabilityTest` 和 `TimerSyncDurabilityTest` | 对未发送、未知提交和永久拒绝分别冷开且手动重试。只允许公共发现，原队列、冻结内容、凭据、事实、游标与回执不变 |
-| 旧计时行按行号重签，或用无轮次会话代替当前会话 | 旧原始行在设置页只读。真实轮次拒绝从 `SyncProblems.Next` 进入原有证据预览与确认 | 缺来源、同一行号被替换、账户或数据库实例过期、控制代次变化分别拒绝。使用 `SettingsSyncProblemHostPhysicalTest`、`SettingsSyncProblemScreenPhysicalTest` 和 `NextRoundTimerStoreTest` |
+| 旧计时行按行号重签，或用无轮次会话代替当前会话 | 旧原始行在设置页只读。正式计时命令遭永久拒绝时，从 `SyncProblems.Next` 可按原命令查看原因和阻碍。D-020 只允许符合条件的普通结构请求经整组复核后显式确认 | 缺来源、同一行号被替换、账户或数据库实例过期、控制代次变化分别拒绝。使用 `SettingsSyncProblemHostPhysicalTest`、`SettingsSyncProblemScreenPhysicalTest` 和 `NextRoundTimerStoreTest` |
 | 上传响应丢失、暂态前驱缺失、坏 ACK、分页回滚、一次性事项重复完成或撤销 | `NextSyncHttpTest`、`NextRoundSyncRuntimeTest`、`NextCoreRequestStoreTest`、`NextOneTimeRequestStoreTest`、`NextTimerRequestStoreTest` 与 `NextSyncRuntimeTest` | 核对真实轮次请求的逐字节重试、提交后回执与唯一事实、最后已提交游标。保留原生 SQL 故障、COMMIT 失败与关库重开 |
 | 结构前驱及替换、账户与设备变更、日计划及拒绝后恢复 | `NextStructuralCausalStoreTest`、`NextCountDayWorkflowTest`、`NextConfigReplacementRepositoryTest` 和 `AutoSyncWorkerTest` | 从已提交轮次建证，原事实决定展示；失败不能制造新的队列身份、跳过前驱或换绑目标。原工作线程错误分类和素材等待继续验收 |
 | 历史数据解读 | `ProtocolNextActivationBarrierTest`、`CountCommandLegacyLifecycleTest`、`SyncConflictDurabilityTest`、`NextChallengeRestoreTest` | 核对孤行、被改写的来源、既有冷恢复证据以及历史死信；证明原命令结果的历史内容不授予向正式服务发送的权限 |

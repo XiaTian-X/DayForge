@@ -54,6 +54,38 @@ class DualTimerEvidenceTest(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(dual.P.Failed):
                 timer.validate_phase(report | {"timer": changed})
 
+    def test_reconciliation_requires_one_commit_both_peer_ids_and_a_stable_replay_cursor(self):
+        shared = {"metric": "metric", "observation": "reading", "session": "timer", "start_command": "start"}
+        report = {"phase": "A-reconcile", "device": "a", "shared": shared,
+                  "checks": {"fresh_authority": True, "same_installation": True, "known_close": True}}
+        good = shared | {"metric_value": 12.125, "before_cursor": 2, "after_cursor": 4, "replay_cursor": 4,
+                         "before_generation": 7, "after_generation": 8, "duration_ms": 61000,
+                         "allocations": [{"date": "2026-12-06", "zone": "Asia/Shanghai", "milliseconds": 61000}]}
+        timer.validate_phase(report | {"timer": good})
+        for change in ({"observation": "another"}, {"session": "other"}, {"metric": "other"},
+                       {"metric_value": 12}, {"before_cursor": 4}, {"replay_cursor": 5},
+                       {"after_generation": 9}, {"after_generation": True}, {"duration_ms": 60999}):
+            with self.subTest(change=change), self.assertRaises(dual.P.Failed):
+                timer.validate_phase(report | {"timer": good | change})
+        with self.assertRaisesRegex(dual.P.Failed, "Incomplete dual timer phases"):
+            timer.terminal_database(Path("never-opened.sqlite"), shared,
+                                    [{"phase": phase} for phase in timer.PHASES[:4]])
+
+    def test_per_day_allocation_uses_original_zone_and_both_active_segments_across_midnight(self):
+        start = timer.instant("2026-12-06T15:59:44.125Z")
+        take = timer.instant("2026-12-06T15:59:59.458Z")
+        stop = timer.instant("2026-12-06T16:00:45.810Z")
+        expected = [("2026-12-06", "Asia/Shanghai", 15875), ("2026-12-07", "Asia/Shanghai", 45810)]
+        segments = [(1, start, take, 15333), (2, take, stop, 46352)]
+        self.assertEqual(timer.day_allocations(segments, "Asia/Shanghai"), expected)
+        self.assertEqual(timer.day_allocations(segments, "UTC"), [("2026-12-06", "UTC", 61685)])
+        records = [{"date": d, "zone": z, "milliseconds": ms} for d, z, ms in expected]
+        self.assertEqual(timer.reported_days({"duration_ms": 61685, "allocations": records}), expected)
+        for rows in ([records[0], records[0]], list(reversed(records)), [records[1]],
+                     [records[0] | {"zone": "UTC"}, records[1]], [records[0] | {"milliseconds": 0}, records[1]]):
+            with self.subTest(rows=rows), self.assertRaises(dual.P.Failed):
+                timer.reported_days({"duration_ms": 61685, "allocations": rows})
+
     def test_segment_times_reject_loss_of_the_first_controller_even_with_the_same_sum(self):
         def at(value):
             return "2026-12-06T" + value + "Z"

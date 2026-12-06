@@ -190,7 +190,7 @@ class DualPhysicalScenario {
                 put("previous", previous); put("pid", Process.myPid()); put("status", "PASS"); put("owners_closed", true)
                 put("shared", shared()); put("request_witnesses", JsonArray(requestWitnesses.toList()))
                 put("generation", get("generation")); put("installation", get("installation")); put("device", get("device"))
-                put("date", get("date")); put("zone", get("zone")); put("widget_scope", "isolated")
+                put("date", if (timerPhase) LocalDate.now().toString() else get("date")); put("zone", get("zone")); put("widget_scope", "isolated")
                 timerWitness?.let { put("timer", it) }
                 offlineTransport?.let { put("offline_transport", it) }
                 put("native", buildJsonArray { native.ends.drop(nativeBefore).forEach { end -> add(buildJsonObject {
@@ -234,7 +234,7 @@ class DualPhysicalScenario {
             val prior = phaseOrder.filter { it.startsWith(role) }.let { it[it.indexOf(phase) - 1] }
             check(get("last_phase") == prior && get("last_digest") == previous)
             check(CountTrustIndex.hash(File(directory, "$prior.json").readBytes()) == previous)
-            check(get("endpoint") == endpoint && get("date") == LocalDate.now().toString() && get("zone") == ZoneId.systemDefault().id)
+            check(get("endpoint") == endpoint && (timerPhase || get("date") == LocalDate.now().toString()) && get("zone") == ZoneId.systemDefault().id)
             val old = shared(); check(old.all { (key, value) -> peer[key] == value })
             save("shared" to peer)
         }
@@ -267,7 +267,7 @@ class DualPhysicalScenario {
         check(access.session.authentication.generation == get("generation") && access.deviceId == get("device"))
         check(tokens.registeredInstallationId() == get("installation") && tokens.isCurrentSyncAuthority(access))
         check(settings.serverUrl.first() == endpoint && settings.remoteServerUrl.first() == null && settings.activeServerUrl.first() == endpoint)
-        check(get("date") == LocalDate.now().toString() && get("zone") == ZoneId.systemDefault().id)
+        check((timerPhase || get("date") == LocalDate.now().toString()) && get("zone") == ZoneId.systemDefault().id)
     }
     private suspend fun newMetric(name: String): Long = metrics.createMetric(MetricEntity(name = name, unit = "kg", decimalPlaces = 3,
         iconResId = 0, colorHex = "#123456", appearance = appearance("metric.weight")), creationAuthority = creator.capture())

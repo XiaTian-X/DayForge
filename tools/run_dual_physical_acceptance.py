@@ -696,7 +696,7 @@ def run(args):
             require(device.text("shell", "getprop", "ro.build.version.sdk") == str(admission["apis"][role]), "Admitted API changed")
             day = device.text("shell", "date", "+%F")
             clock = device.text("shell", "date", "+%H:%M:%S")
-            h, m, s = map(int, clock.split(":")); require(86400 - (h * 3600 + m * 60 + s) > TOTAL_SECONDS, "Insufficient business-day margin")
+            h, m, s = map(int, clock.split(":")); require(timed or 86400 - (h * 3600 + m * 60 + s) > TOTAL_SECONDS, "Insufficient business-day margin")
             save(device.output / "device.json", {"serial": device.serial, "api": admission["apis"][role], "date": day,
                  "zone": device.text("shell", "getprop", "persist.sys.timezone"), "clock": clock})
             device.owned = True
@@ -706,7 +706,7 @@ def run(args):
             for package in (TARGET, TEST): device.call("install", str(P.admitted_file(root, admission["artifacts"][package][0]["path"])))
             device.image(admission["artifacts"])
         states = [json.loads((d.output / "device.json").read_text()) for d in devices.values()]
-        require(states[0]["date"] == states[1]["date"] and states[0]["zone"] == states[1]["zone"] and states[0]["zone"], "Same-day/timezone fixture requires matching actual device settings")
+        require((timed or states[0]["date"] == states[1]["date"]) and states[0]["zone"] == states[1]["zone"] and states[0]["zone"], "Same-day/timezone fixture requires matching actual device settings")
         with backend_for_cases(owner, {(JOINT_CLASS, "dualPhysicalOwnedBackend")}) as arguments:
             require(len(arguments) == 3 and arguments[0].startswith("-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort="), "Expected public joint TLS port and replica identity")
             port = int(arguments[0].split("=", 1)[1]); require(1024 <= port <= 65535, "Bad owned endpoint")
@@ -728,8 +728,12 @@ def run(args):
                 device = devices[phase[0]]
                 report, digest, shared = device.phase(phase, run_id, nonce, previous[phase[0]], shared, joint, admission["artifacts"])
                 if reports:
-                    require(report["date"] == reports[0]["date"] and report["zone"] == reports[0]["zone"], "Business day changed")
+                    require((timed or report["date"] == reports[0]["date"]) and report["zone"] == reports[0]["zone"], "Business day changed")
                 previous[phase[0]] = digest; reports.append(report)
+                if timed and phase == "B-stop":
+                    prefix = timer.four_phase_checkpoint(output / "joint-backend/joint.sqlite",
+                                                         output / "timer-first-four.sqlite", shared, reports)
+                    save(output / "timer-first-four-proof.json", prefix)
                 save(output / "progress.json", {"completed": [r["phase"] for r in reports], "report_hashes": previous})
                 print(f"Dual physical phase {phase} completed with known close", flush=True)
         require(owner.evidence.get("joint_backend", {}).get("valid") is True, "Owned backend terminal inspection missing")
@@ -773,7 +777,7 @@ def run(args):
                 success = False; errors.append("cleanup " + role + ": " + type(failure).__name__); cleanup[role] = "FAILED"
         save(output / "result.json", {"format": "dual-timer-result/v1" if timed else "dual-physical-result/v1", "success": success, "run": run_id, "serials": serials, "apis": admission["apis"],
              "completed_phases": [r["phase"] for r in reports], "errors": errors, "cleanup": cleanup,
-             "scope": "two physical installations, TLS, timer protocol takeover and lease fencing" if timed else "two physical testbed installations, owned USB-loopback FastAPI; not NAS/WiFi, P1/P2, full JUnit or frame/performance acceptance"})
+             "scope": "two physical installations, TLS, timer takeover, lease fencing and original-phone mixed page commit" if timed else "two physical testbed installations, owned USB-loopback FastAPI; not NAS/WiFi, P1/P2, full JUnit or frame/performance acceptance"})
         leaves = {str(p.relative_to(output)): sha(p) for p in sorted(output.rglob("*")) if p.is_file() and p.name != "files.json"}
         save(output / "files.json", leaves)
         if not success and primary_error is None:
@@ -782,7 +786,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--timer", action="store_true", help="Run the four-stage timer protocol instead of the nine count/metric phases")
+    parser.add_argument("--timer", action="store_true", help="Run the five-stage timer protocol and local reconciliation instead of the nine count/metric phases")
     parser.add_argument("--source-root", required=True, type=Path)
     parser.add_argument("--admission", required=True, type=Path)
     parser.add_argument("--admission-sha256", required=True)
