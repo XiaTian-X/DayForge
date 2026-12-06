@@ -42,7 +42,8 @@ internal class RemoteTimerTerminalVerifier(private val database: HabitDatabase) 
         RemoteTimerTerminalRules.verify(access, change, metadata, prefix, status)
 
     /** Re-read every original and receipt under current read authority; no archived body can authorize a new transition. */
-    suspend fun auditStored(access: LocalSyncAccess, row: RemoteTimerTerminalEntity): RemoteTimerPrefix {
+    suspend fun auditStored(access: LocalSyncAccess, row: RemoteTimerTerminalEntity,
+        currentPage: ChallengeMetadata? = null): RemoteTimerPrefix {
         check(database.inTransaction())
         require(row.accountId == access.session.authentication.userId && row.deviceId == access.deviceId &&
             row.serverInstanceId == access.session.serverInstanceId && row.syncEpoch == access.session.syncEpoch)
@@ -55,7 +56,7 @@ internal class RemoteTimerTerminalVerifier(private val database: HabitDatabase) 
         val change = json.decodeFromString<SyncV2Change>(row.eventJson)
         val status = json.decodeFromString<RoundActiveTimerResponse>(row.statusJson)
         require(json.encodeToString(change) == row.eventJson && json.encodeToString(status) == row.statusJson)
-        verify(access, change, NextChallengeStore(database).activeInTransaction(access).second, prefix, status)
+        verify(access, change, currentPage ?: NextChallengeStore(database).activeInTransaction(access).second, prefix, status)
         return prefix
     }
 }

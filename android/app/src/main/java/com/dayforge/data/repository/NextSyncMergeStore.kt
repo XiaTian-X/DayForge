@@ -152,7 +152,13 @@ internal class NextSyncMergeStore(
                 val local = sessions.exclusive {
                     authorize(access)
                     database.withTransaction {
-                        check(readState(access) == expected && expected.challengeContract == 1) { "SYNC_CURSOR_CHANGED" }
+                        check(expected.challengeContract == 1)
+                        val current = readState(access)
+                        if (current != expected) {
+                            check(current == expected.copy(generation = nextGeneration(expected), cursor = page.nextCursor,
+                                batchHash = hash, challengeContract = 1)) { "SYNC_CURSOR_CHANGED" }
+                            return@withTransaction null
+                        }
                         val active = activeCandidates(foreign)
                         if (active.isEmpty()) return@withTransaction null
                         val rounds = NextChallengeStore(database)
@@ -238,9 +244,15 @@ internal class NextSyncMergeStore(
                 if (cacheOnly) rounds.requireQuiescentInTransaction(access)
                 val retainedMetadata = if (metadata == null) { rounds.requirePlainInTransaction(); null }
                     else requireNotNull(rounds.readInTransaction(access, current))
-                if (current == next) return@withOnceCapture current
-                require(current == expected) { "SYNC_CURSOR_CHANGED" }
                 val terminalStore = RemoteTimerTerminalStore(database, tokens)
+                if (current == next) {
+                    if (retainedMetadata != null) {
+                        terminalStore.auditExactReplay(access, frozen.changes, remoteDurations(access, frozen.changes), retainedMetadata)
+                    }
+                    authorize(access)
+                    return@withOnceCapture current
+                }
+                require(current == expected) { "SYNC_CURSOR_CHANGED" }
                 if (observed.isNotEmpty()) {
                     val actual = captureTerminals(access, activeCandidates(remoteDurations(access, frozen.changes)), requireNotNull(metadata))
                     check(actual.keys == observed.keys)
@@ -250,9 +262,9 @@ internal class NextSyncMergeStore(
                             tokens.registeredInstallationId() == evidence.installationId) { "TIMER_TERMINAL_PREFIX_CHANGED" }
                     }
                 }
-                val sealed = mutableSetOf<String>()
+                val sealed = mutableMapOf<String, RemoteTimerStatusEvidence>()
                 val removals = mutableMapOf<String, SyncV2Change>()
-                auditShadows()
+                val priorRemovals = terminalStore.removalFacts(access, frozen.changes, auditAll = true)
                 // The original plain empty same-cursor page is MAIN read-only; keep its
                 // complete audits below without manufacturing a metadata write.
                 if (!(metadata == null && frozen.changes.isEmpty() && frozen.nextCursor == expected.cursor))
@@ -270,7 +282,8 @@ internal class NextSyncMergeStore(
                     // updated_at belongs to the frozen entity revision (possibly offline).
                     // Sequence orders transport; never rewrite or equate these instants.
                     change.payload.getValue("updated_at").let { require(it is JsonPrimitive && it.isString); Instant.parse(it.content) }
-                    val removalTargets = terminalStore.projectedRemovalTargets(access, change, retainedMetadata, removals.keys)
+                    val removalTargets = terminalStore.projectedRemovalTargets(access, change, retainedMetadata, removals.keys,
+                        metadata, sealed, priorRemovals)
                     if (change.operation == "delete") NextRemoteDeletionStore(database).applyInTransaction(change)
                     else {
                         require(change.operation == "upsert")
@@ -281,7 +294,7 @@ internal class NextSyncMergeStore(
                                 once.applyInTransaction(context(access), listOf(change), contiguous = true, trust = update)
                             else {
                                 val terminal = observed[change.entityUuid]?.let { evidence ->
-                                    check(sealed.add(change.entityUuid))
+                                    check(sealed.put(change.entityUuid, evidence) == null)
                                     SealedRemoteTimer.issue(database, tokens, access, change, requireNotNull(metadata), evidence)
                                 }
                                 restoreFacts(access, change, terminal)
@@ -296,7 +309,7 @@ internal class NextSyncMergeStore(
                         }
                     }
                 }
-                check(sealed == observed.keys) { "TIMER_TERMINAL_PAGE_CHANGED" }
+                check(sealed.keys == observed.keys) { "TIMER_TERMINAL_PAGE_CHANGED" }
                 check(pendingSources() == sources)
                 if (metadata != null) {
                     prepareOncePageMarker(update, current, next, requireNotNull(retainedMetadata), metadata)

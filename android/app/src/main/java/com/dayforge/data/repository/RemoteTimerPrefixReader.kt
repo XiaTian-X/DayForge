@@ -20,13 +20,13 @@ internal class RemoteTimerPrefixReader(private val db: HabitDatabase) {
         check(db.inTransaction())
         val nullable = setOf("endTime", "pausedAt", "timerLastCommandAt", "timerElapsedRealtimeAnchor", "timerBootCount", "endedAt")
         val ints = setOf("durationSeconds", "timerNextCommandSequence", "timerControlGeneration", "timerBootCount", "sequence")
-        for ((table, key) in listOf("timelogs" to "uuid", "timer_segments" to "sessionUuid")) {
+        for ((table, key) in listOf("timelogs" to "uuid", "timer_segments" to "sessionUuid", "timelog_day_allocations" to "sessionUuid")) {
             sql.query("SELECT * FROM main.`$table` WHERE `$key`=?", arrayOf(session)).use { row ->
                 while (row.moveToNext()) for (i in 0 until row.columnCount) {
                     val name = row.getColumnName(i)
                     if (name in nullable && row.isNull(i)) continue
-                    val type = if (name in setOf("uuid", "timerTimezone", "sessionUuid")) Cursor.FIELD_TYPE_STRING else Cursor.FIELD_TYPE_INTEGER
-                    require(row.getType(i) == type)
+                    val type = if (name in setOf("uuid", "timerTimezone", "sessionUuid", "localDate", "timezone")) Cursor.FIELD_TYPE_STRING else Cursor.FIELD_TYPE_INTEGER
+                    require(row.getType(i) == type) { "TIMER_TERMINAL_STORAGE_TYPE_CHANGED" }
                     if (name in ints) require(row.getLong(i) in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong())
                     if (name == "isPaused") require(row.getLong(i) in 0..1)
                 }
@@ -79,6 +79,11 @@ internal class RemoteTimerPrefixReader(private val db: HabitDatabase) {
         }
         return result
     }
+
+    suspend fun hasOriginalStart(session: String): Boolean =
+        members("next_request_origins", "intentJson", session).any { request ->
+            decodeNextTimerIntent(requireNotNull(requests.origin(NEXT_TIMER, request)).intentJson).command.commandType == "start"
+        }
 
     suspend fun read(access: LocalSyncAccess, active: TimeLogEntity, segments: List<TimerSegmentEntity>): RemoteTimerPrefix {
         check(db.inTransaction())

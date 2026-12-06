@@ -10,11 +10,15 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 
-/** One fixed deferred FK fault below the real controlled factory. The ordinary builder,
+/** Fixed page-END faults below the real controlled factory. The ordinary builder,
  * onOpen, Root checks and transaction listeners all run unchanged. TEMP setup is opt-in for
  * one reopen only; other methods in the complete runtime class install no extra objects.
  * No raw handle or arbitrary SQL callback escapes this helper. */
-internal class NextSyncDeferredCommitFault : SupportSQLiteOpenHelper.Factory {
+internal class NextSyncDeferredCommitFault(private val target: Target = Target.PLAIN_PAGE) : SupportSQLiteOpenHelper.Factory {
+    enum class Target(val cursor: Long) {
+        PLAIN_PAGE(21L), REMOTE_TIMER_DEFERRED(22L), REMOTE_TIMER_RESULT_LOST(22L)
+    }
+    private val lostResult = AtomicReference<IllegalStateException?>()
     private val installNextOpen = AtomicBoolean()
     private val armed = AtomicBoolean()
     private val installations = AtomicInteger()
@@ -43,6 +47,17 @@ internal class NextSyncDeferredCommitFault : SupportSQLiteOpenHelper.Factory {
         assertFalse(armed.get())
     }
 
+    fun requireCommittedResultLost(failure: Throwable) {
+        assertEquals(Target.REMOTE_TIMER_RESULT_LOST, target)
+        assertEquals(1, updates.get())
+        assertTrue(successes.get() > 0)
+        assertEquals(0, endConstraints.get())
+        assertNull(originalFailure.get())
+        val lost = requireNotNull(lostResult.get())
+        assertTrue(generateSequence(failure) { it.cause }.any { it === lost })
+        assertFalse(armed.get())
+    }
+
     fun requireNotReinstalled() = assertEquals(1, installations.get())
 
     private fun scalar(raw: SupportSQLiteDatabase, sql: String): Long = raw.query(sql).use { cursor ->
@@ -57,6 +72,7 @@ internal class NextSyncDeferredCommitFault : SupportSQLiteOpenHelper.Factory {
         raw.execSQL("INSERT INTO temp.cursor_commit_gate VALUES(1,0)")
         raw.execSQL("CREATE TEMP TABLE cursor_commit_parent(id INTEGER PRIMARY KEY)")
         raw.execSQL("CREATE TEMP TABLE cursor_commit_child(id INTEGER PRIMARY KEY,parent INTEGER REFERENCES cursor_commit_parent(id) DEFERRABLE INITIALLY DEFERRED)")
+        if (target == Target.REMOTE_TIMER_RESULT_LOST) raw.execSQL("INSERT INTO temp.cursor_commit_parent VALUES(99)")
         raw.execSQL("CREATE TEMP TRIGGER fail_cursor_commit AFTER UPDATE ON main.next_sync_state " +
             "WHEN (SELECT enabled FROM cursor_commit_gate WHERE id=1)=1 " +
             "BEGIN INSERT INTO cursor_commit_child VALUES(1,99); END")
@@ -68,18 +84,32 @@ internal class NextSyncDeferredCommitFault : SupportSQLiteOpenHelper.Factory {
         check(raw.inTransaction() && attempt.get() == null)
         check(scalar(raw, "PRAGMA foreign_keys") == 1L)
         check(scalar(raw, "SELECT count(*) FROM temp.cursor_commit_child") == 0L)
-        check(scalar(raw, "SELECT count(*) FROM temp.cursor_commit_parent") == 0L)
+        val shouldCommit = target == Target.REMOTE_TIMER_RESULT_LOST
+        check(scalar(raw, "SELECT count(*) FROM temp.cursor_commit_parent") == (if (shouldCommit) 1L else 0L))
         check(scalar(raw, "SELECT cursor FROM main.next_sync_state WHERE id=1") == 20L)
         raw.execSQL("UPDATE temp.cursor_commit_gate SET enabled=1 WHERE id=1")
         check(scalar(raw, "SELECT changes()") == 1L)
         val result = action()
         check(raw.inTransaction())
         check(scalar(raw, "SELECT changes()") == 1L)
-        check(scalar(raw, "SELECT cursor FROM main.next_sync_state WHERE id=1") == 21L)
+        check(scalar(raw, "SELECT cursor FROM main.next_sync_state WHERE id=1") == target.cursor)
         check(scalar(raw, "SELECT count(*) FROM temp.cursor_commit_child WHERE id=1 AND parent=99") == 1L)
         raw.query("PRAGMA temp.foreign_key_check(cursor_commit_child)").use { cursor ->
-            check(cursor.moveToFirst() && cursor.getString(0) == "cursor_commit_child" &&
+            if (shouldCommit) check(!cursor.moveToFirst())
+            else check(cursor.moveToFirst() && cursor.getString(0) == "cursor_commit_child" &&
                 cursor.getLong(1) == 1L && cursor.getString(2) == "cursor_commit_parent" && !cursor.moveToNext())
+        }
+        if (target != Target.PLAIN_PAGE) {
+            // These reads use precisely the writer that updated the page cursor, before SQLite END.
+            check(scalar(raw, "SELECT count(*) FROM main.remote_timer_terminals WHERE sessionUuid='$SESSION' AND part=0") == 1L)
+            check(scalar(raw, "SELECT count(*) FROM main.timelogs WHERE uuid='$SESSION' AND endTime IS NOT NULL") == 1L)
+            check(scalar(raw, "SELECT count(*) FROM main.timer_segments WHERE sessionUuid='$SESSION'") == 0L)
+            check(scalar(raw, "SELECT sum(durationMillis) FROM main.timelog_day_allocations WHERE sessionUuid='$SESSION'") == 60_000L)
+            check(scalar(raw, "SELECT count(*) FROM main.metric_logs WHERE uuid='$OBSERVATION'") == 1L)
+            check(scalar(raw, "SELECT count(*) FROM main.sync_entity_state WHERE " +
+                "(entityType='activity_event' AND entityUuid='$SESSION') OR " +
+                "(entityType='metric_observation' AND entityUuid='$OBSERVATION')") == 2L)
+            check(scalar(raw, "SELECT cursor FROM main.next_challenge_state WHERE id=1") == target.cursor)
         }
         attempt.set(raw)
         check(updates.incrementAndGet() == 1)
@@ -120,6 +150,12 @@ internal class NextSyncDeferredCommitFault : SupportSQLiteOpenHelper.Factory {
                         check(raw.inTransaction())
                         try {
                             raw.endTransaction()
+                            if (target == Target.REMOTE_TIMER_RESULT_LOST && !raw.inTransaction()) {
+                                check(successes.get() > 0)
+                                val lost = IllegalStateException("REMOTE_TIMER_COMMIT_RESULT_LOST")
+                                check(lostResult.compareAndSet(null, lost))
+                                throw lost
+                            }
                         } catch (failure: SQLiteConstraintException) {
                             // This is the engine's original COMMIT error, never a synthetic throw.
                             check(failure.message?.contains("FOREIGN KEY constraint failed") == true)
@@ -157,6 +193,8 @@ internal class NextSyncDeferredCommitFault : SupportSQLiteOpenHelper.Factory {
     }
 
     private companion object {
+        const val SESSION = "aa310000-0000-4000-8000-000000000014"
+        const val OBSERVATION = "aa310000-0000-4000-8000-000000000057"
         const val UPDATE_CURSOR = "UPDATE OR ABORT `next_sync_state` SET `accountId` = ?,`serverInstanceId` = ?,`syncEpoch` = ?,`deviceId` = ?,`generation` = ?,`cursor` = ?,`bootstrapHash` = ?,`batchHash` = ?,`id` = ?,`challengeContract` = ? WHERE `id` = ?"
     }
 }

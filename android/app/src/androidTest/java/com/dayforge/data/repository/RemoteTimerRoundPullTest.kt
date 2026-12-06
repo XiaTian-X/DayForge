@@ -5,8 +5,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.MaterialSocketServer
+import com.dayforge.data.local.CountTrustRetirementReason
+import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.RemoteTimerTerminalStorage
+import com.dayforge.data.local.entity.TimerSegmentEntity
 import com.dayforge.data.local.entity.TimerCommandEntity
+import com.dayforge.data.local.entity.NextSyncStateEntity
 import com.dayforge.domain.model.ChallengeRestartIntent
 import com.dayforge.domain.model.ChallengeRoundRecord
 import com.dayforge.domain.model.advanceChallenge
@@ -25,8 +29,9 @@ import org.junit.runner.RunWith
 /** Drives the real rounds transport and guarded Room page commit with an independently responding HTTPS peer. */
 @RunWith(AndroidJUnit4::class)
 class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
-    private val cursorFault = NextRoundCursorIgnoreFault()
-    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, cursorFault) } }
+    private val cursorFault = NextRoundCursorIgnoreFault(expectedAcceptances = 1L)
+    private var endFault: NextSyncDeferredCommitFault? = null
+    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, endFault ?: cursorFault) } }
 
     private val codec = Json { encodeDefaults = true }
     private val session get() = id(20)
@@ -38,6 +43,7 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
     private lateinit var startCommand: TimerCommandEntity
     @Volatile private var publishCompletion = false
     @Volatile private var removal: SyncV2Change? = null
+    @Volatile private var deliveredPage: RoundSyncPullResponse? = null
     private val statusEntered = CountDownLatch(1)
     private val releaseStatus = CountDownLatch(1)
     @Volatile private var holdStatus = false
@@ -128,6 +134,7 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
             val metadata = source.copy(births = source.births.filter { it.entityUuid in deliveredEvents })
             val response = RoundSyncPullResponse(changes, changes.lastOrNull()?.sequence ?: cursor, false, end,
                 1, metadata.checkpoints, metadata.births)
+            deliveredPage = response
             MaterialSocketServer.Reply(codec.encodeToString(response).toByteArray())
         }
         "/api/v2/timers/rounds/session/$session" -> {
@@ -155,6 +162,14 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
 
     private fun runtime() = NextSyncRuntime(db, tokens, sessions, http, preferences)
     private fun statusRequests() = socket.requests.count { it.path == "/api/v2/timers/rounds/session/$session" }
+
+    private suspend fun exactReplay(expected: NextSyncStateEntity, page: RoundSyncPullResponse): NextSyncStateEntity {
+        val once = OneTimeLocalIntentStore(db, tokens, sessions, preferences)
+        val timers = NextTimerRequestStore(db, tokens, sessions, sender(http))
+        val merge = NextSyncMergeStore(db, tokens, sessions, OneTimeAcceptedEventStore(db, tokens, sessions, once), timers)
+        val before = socket.requests.size
+        return try { merge.page(access(), expected, page) } finally { assertEquals(before, socket.requests.size) }
+    }
 
     private suspend fun original() = db.withTransaction {
         val sql = db.openHelper.writableDatabase
@@ -224,9 +239,18 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
 
         // The same durable terminal can later be reverted in a wholly independent authenticated page.
         val undo = revert()
+        val beforeUndo = db.nextSyncStateDao().rows().single()
         removal = undo
         val days = db.timeLogDao().getDayAllocations(session)
-        db.withTransaction { db.timeLogDao().deleteDayAllocations(session); assertEquals(1, db.timeLogDao().delete(log)) }
+        db.timeLogDao().deleteDayAllocations(session)
+        val damagedDays = rejected { runtime().syncRounds() }
+        assertTrue(damagedDays.toString(), damagedDays is IllegalStateException)
+        assertEquals("TIMER_REMOTE_TERMINAL_DAYS_CHANGED", damagedDays.message)
+        assertEquals(log, db.timeLogDao().getTimeLogByUuid(session))
+        assertNull(db.syncOutboxDao().getState("activity_event", undo.entityUuid))
+        assertEquals(22L, db.nextSyncStateDao().rows().single().cursor)
+        assertEquals(stored, db.withTransaction { RemoteTimerTerminalStorage(db).read(session) })
+        db.withTransaction { assertEquals(1, db.timeLogDao().delete(log)) }
         val lostBeforeUndo = rejected { runtime().syncRounds() }
         assertTrue(lostBeforeUndo.toString(), lostBeforeUndo is IllegalStateException)
         assertEquals("TIMER_REMOTE_TERMINAL_PROJECTION_MISSING", lostBeforeUndo.message)
@@ -238,6 +262,13 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         db.withTransaction { assertEquals(log.id, db.timeLogDao().insertForSync(log)); db.timeLogDao().upsertDayAllocations(days) }
         runtime().syncRounds()
         assertRemoved(undo, proof)
+        val undoPage = requireNotNull(deliveredPage)
+        assertEquals(db.nextSyncStateDao().rows().single(), exactReplay(beforeUndo, undoPage))
+        db.withTransaction { assertEquals(log.id, db.timeLogDao().insertForSync(log)); db.timeLogDao().upsertDayAllocations(days) }
+        val resurrected = rejected { exactReplay(beforeUndo, undoPage) }
+        assertTrue(resurrected.toString(), resurrected is IllegalStateException)
+        assertEquals("TIMER_REMOTE_TERMINAL_REMOVAL_CHANGED", resurrected.message)
+        db.withTransaction { db.timeLogDao().deleteDayAllocations(session); assertEquals(1, db.timeLogDao().delete(log)) }
         assertEquals(stored, db.withTransaction { RemoteTimerTerminalStorage(db).read(session) })
         assertEquals(1, statusRequests())
     }
@@ -265,6 +296,7 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         initialize()
         val originals = original()
         val undo = revert()
+        val before = db.nextSyncStateDao().rows().single()
         publishCompletion = true
         removal = undo.copy(originDeviceId = id(90))
         val failure = rejected { runtime().syncRounds() }
@@ -277,6 +309,17 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         removal = undo
         runtime().syncRounds()
         storage.reopen(); assertRemoved(undo, originals)
+        val samePage = requireNotNull(deliveredPage)
+        assertEquals(db.nextSyncStateDao().rows().single(), exactReplay(before, samePage))
+        val receivedUndo = requireNotNull(db.syncOutboxDao().getState("activity_event", undo.entityUuid))
+        db.withTransaction {
+            db.openHelper.writableDatabase.execSQL("DELETE FROM sync_entity_state WHERE entityType=? AND entityUuid=?",
+                arrayOf("activity_event", undo.entityUuid))
+        }
+        val missingUndo = rejected { exactReplay(before, samePage) }
+        assertTrue(missingUndo.toString(), missingUndo is IllegalStateException)
+        assertEquals("TIMER_REMOTE_TERMINAL_REMOVAL_SHADOW_MISSING", missingUndo.message)
+        db.syncOutboxDao().upsertState(receivedUndo)
         val history = TimerHistoryReader(db, tokens, sessions).read(requireNotNull(db.habitDao().getHabitByUuid(timerHabit.uuid)))
         assertTrue(history.completedMillis.isEmpty())
         assertNull(history.activeLog)
@@ -288,10 +331,18 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         initialize()
         val originals = original()
         val deleted = parentTombstone()
-        removal = deleted
+        val before = db.nextSyncStateDao().rows().single()
+        removal = deleted.copy(originDeviceId = null)
         publishCompletion = true
+        val missingSource = rejected { runtime().syncRounds() }
+        assertTrue(missingSource.toString(), missingSource is IllegalStateException)
+        assertEquals("TIMER_REMOTE_TERMINAL_PARENT_SOURCE", missingSource.message)
+        assertUncommitted()
+        assertEquals(originals, original())
+        removal = deleted
         runtime().syncRounds()
         storage.reopen(); assertRemoved(deleted, originals)
+        assertEquals(db.nextSyncStateDao().rows().single(), exactReplay(before, requireNotNull(deliveredPage)))
         assertNull(db.habitDao().getHabitByUuid(timerHabit.uuid))
         val calls = socket.requests.size
         val hash = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().hash }
@@ -301,6 +352,43 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         assertFalse(audit.activationAuthorized)
         assertEquals(calls, socket.requests.size)
         runtime().syncRounds(); assertRemoved(deleted, originals)
+        assertEquals(2, statusRequests())
+    }
+
+    @Test fun exactReplayAuditsCommittedTerminalLocallyBeforeReturningItsOriginalMarker() = runBlocking<Unit> {
+        initialize()
+        val before = db.nextSyncStateDao().rows().single()
+        publishCompletion = true
+        runtime().syncRounds()
+        val page = requireNotNull(deliveredPage)
+        val committed = db.nextSyncStateDao().rows().single()
+        assertEquals(22L, committed.cursor)
+        val evidence = original()
+        val days = db.timeLogDao().getDayAllocations(session)
+        val row = requireNotNull(db.withTransaction { RemoteTimerTerminalStorage(db).read(session) })
+        storage.reopen()
+        assertEquals(committed, exactReplay(before, page))
+        assertEquals(row, db.withTransaction { RemoteTimerTerminalStorage(db).read(session) })
+
+        db.withTransaction {
+            val sql = db.openHelper.writableDatabase
+            sql.execSQL("UPDATE timelog_day_allocations SET durationMillis=? WHERE sessionUuid=?", arrayOf<Any>(60000.5, session))
+            sql.query("SELECT typeof(durationMillis) FROM timelog_day_allocations WHERE sessionUuid=?", arrayOf(session)).use {
+                assertTrue(it.moveToFirst()); assertEquals("real", it.getString(0))
+            }
+        }
+        val coerced = rejected { exactReplay(before, page) }
+        assertTrue(coerced.toString(), coerced is IllegalArgumentException)
+        assertEquals("TIMER_TERMINAL_STORAGE_TYPE_CHANGED", coerced.message)
+        db.timeLogDao().deleteDayAllocations(session)
+        val failure = rejected { exactReplay(before, page) }
+        assertTrue(failure.toString(), failure is IllegalStateException)
+        assertEquals("TIMER_REMOTE_TERMINAL_DAYS_CHANGED", failure.message)
+        assertEquals(committed, db.nextSyncStateDao().rows().single())
+        assertEquals(row, db.withTransaction { RemoteTimerTerminalStorage(db).read(session) })
+        db.timeLogDao().upsertDayAllocations(days)
+        assertEquals(committed, exactReplay(before, page))
+        assertEquals(evidence, original())
         assertEquals(1, statusRequests())
     }
 
@@ -352,7 +440,16 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
             assertNull(RemoteTimerTerminalStorage(db).read(session))
         }
         requireColdRejection("TIMER_REMOTE_TERMINAL_REQUIRED")
+        val lateUndo = revert()
+        removal = lateUndo
+        val erasedSeal = rejected { runtime().syncRounds() }
+        assertTrue(erasedSeal.toString(), erasedSeal is IllegalStateException)
+        assertEquals("TIMER_REMOTE_TERMINAL_REQUIRED", erasedSeal.message)
+        assertEquals(22L, db.nextSyncStateDao().rows().single().cursor)
+        assertNull(db.syncOutboxDao().getState("activity_event", lateUndo.entityUuid))
+        assertEquals(days, db.timeLogDao().getDayAllocations(session))
         assertEquals(completed, db.timeLogDao().getTimeLogByUuid(session))
+        removal = null
 
         db.withTransaction {
             db.timeLogDao().deleteDayAllocations(session)
@@ -453,5 +550,85 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         assertEquals(2, statusRequests()); assertEquals(22L, db.nextSyncStateDao().rows().single().cursor)
         assertEquals(evidence, original()); assertNotNull(db.metricLogDao().getLogByUuid(observation))
         cursorFault.requireNotReinstalled()
+    }
+
+    private data class BeforePageEnd(val contents: JsonObject, val originalProofs: List<String>,
+        val segments: List<TimerSegmentEntity>)
+
+    private suspend fun failOriginalPageEnd(target: NextSyncDeferredCommitFault.Target): BeforePageEnd {
+        initialize()
+        val fault = NextSyncDeferredCommitFault(target)
+        endFault = fault
+        fault.installOnNextOpen()
+        storage.reopen()
+        val before = db.withTransaction { BeforePageEnd(NextReplicaStorageProof(db).readInTransaction().contents,
+            original(), db.timeLogDao().getTimerSegments(session)) }
+        val owner = requireNotNull(CountTrustRuntime.forDatabase(db))
+        publishCompletion = true
+        fault.arm()
+        val failure = rejected { runtime().syncRounds() }
+        if (target == NextSyncDeferredCommitFault.Target.REMOTE_TIMER_DEFERRED) fault.requireActualCommitConstraint(failure)
+        else fault.requireCommittedResultLost(failure)
+        assertTrue(owner.isRetired && CountTrustRetirementReason.UNKNOWN_END in owner.retirementReasons)
+        assertEquals(1, statusRequests())
+        // A failed END leaves this owner unable to certify either outcome. Cold open the same file first.
+        storage.reopen()
+        assertNotSame(owner, requireNotNull(CountTrustRuntime.forDatabase(db)))
+        assertEquals(before.originalProofs, original())
+        fault.requireNotReinstalled()
+        return before
+    }
+
+    private suspend fun assertColdCompletion(before: BeforePageEnd) {
+        assertEquals(22L, db.nextSyncStateDao().rows().single().cursor)
+        assertEquals(before.originalProofs, original())
+        val archive = requireNotNull(db.withTransaction { RemoteTimerTerminalStorage(db).read(session) })
+        assertEquals(before.segments, RemoteTimerPrefixCodec.decode(archive.prefixJson).second)
+        assertEquals(facts().last(), codec.decodeFromString<SyncV2Change>(archive.eventJson))
+        assertEquals(namedStatus().session, codec.decodeFromString<RoundActiveTimerResponse>(archive.statusJson).session)
+        for (fact in facts()) {
+            val shadow = requireNotNull(db.syncOutboxDao().getState(fact.entityType, fact.entityUuid))
+            assertEquals(fact.payload, Json.parseToJsonElement(requireNotNull(shadow.payloadJson)))
+        }
+        assertEquals(12.125, requireNotNull(db.metricLogDao().getLogByUuid(observation)).value, 0.0)
+        assertEquals(60_000L, db.timeLogDao().getDayAllocations(session).single().durationMillis)
+        assertTrue(db.timeLogDao().getTimerSegments(session).isEmpty())
+        val history = TimerHistoryReader(db, tokens, sessions).read(requireNotNull(db.habitDao().getHabitByUuid(timerHabit.uuid)))
+        assertNull(history.activeLog)
+        assertEquals(60_000L, history.completedMillis.getValue(java.time.LocalDate.parse("2026-10-06")))
+    }
+
+    private fun requireRetryCursor(cursor: Long, requestsBefore: Int) {
+        val retry = socket.requests.drop(requestsBefore)
+        assertFalse(retry.any { it.method == "POST" })
+        val pull = retry.single { it.path == "/api/v2/sync/rounds/changes" }
+        assertEquals("GET", pull.method)
+        assertEquals(cursor.toString(), pull.target.substringAfter("cursor=").substringBefore('&'))
+    }
+
+    @Test fun actualDeferredEndRejectsSealedPageAndColdRetryUsesOriginalCursor() = runBlocking<Unit> {
+        val before = failOriginalPageEnd(NextSyncDeferredCommitFault.Target.REMOTE_TIMER_DEFERRED)
+        assertEquals(before.contents, db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents })
+        assertUncommitted()
+        assertEquals(before.segments, db.timeLogDao().getTimerSegments(session))
+        val requests = socket.requests.size
+        runtime().syncRounds()
+        requireRetryCursor(20L, requests)
+        assertEquals(2, statusRequests())
+        storage.reopen()
+        assertColdCompletion(before)
+    }
+
+    @Test fun lostReturnFromSuccessfulNativeEndReopensCompletedPageAndRetriesFromCommittedCursor() = runBlocking<Unit> {
+        val before = failOriginalPageEnd(NextSyncDeferredCommitFault.Target.REMOTE_TIMER_RESULT_LOST)
+        assertColdCompletion(before)
+        val archive = db.withTransaction { requireNotNull(RemoteTimerTerminalStorage(db).read(session)) }
+        val requests = socket.requests.size
+        runtime().syncRounds()
+        requireRetryCursor(22L, requests)
+        assertEquals(1, statusRequests())
+        storage.reopen()
+        assertColdCompletion(before)
+        assertEquals(archive, db.withTransaction { RemoteTimerTerminalStorage(db).read(session) })
     }
 }

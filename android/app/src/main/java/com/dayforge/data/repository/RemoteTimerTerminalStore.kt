@@ -14,6 +14,7 @@ import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.NextSyncStateEntity
 import com.dayforge.data.local.entity.RemoteTimerTerminalEntity
 import com.dayforge.data.local.entity.TimeLogEntity
+import com.dayforge.domain.model.isContractUuid
 import kotlinx.serialization.json.*
 import kotlinx.serialization.encodeToString
 import java.time.Instant
@@ -102,27 +103,72 @@ internal class RemoteTimerTerminalStore(private val database: HabitDatabase, pri
         writeSet.apply()
     }
 
+    private fun revertTarget(change: SyncV2Change): String? =
+        if (change.entityType == "activity_event" && change.operation == "upsert" && change.payload["event_type"] == JsonPrimitive("revert") &&
+            change.payload["one_time"].let { it == null || it == JsonNull }) change.payload.getValue("reverts_event_uuid").jsonPrimitive.content else null
+
+    /** Reuse the ordinary typed shadow audit. A lost archive cannot remove a timer from its affected membership. */
+    suspend fun removalFacts(access: LocalSyncAccess, changes: List<SyncV2Change>, auditAll: Boolean): Map<String, String> {
+        val parents = changes.filter { it.entityType == "plan_node" && it.operation == "delete" }.mapTo(hashSetOf()) { it.entityUuid }
+        val targets = changes.mapNotNullTo(hashSetOf(), ::revertTarget)
+        if (!auditAll && parents.isEmpty() && targets.isEmpty()) return emptyMap()
+        val prior = mutableMapOf<String, String>()
+        NextAuthorityShadowReader(database).readInTransaction { change ->
+            if (change.entityType == "activity_event" && change.payload["event_type"] == JsonPrimitive("duration_session") &&
+                change.payload["source_device_id"] != JsonPrimitive(access.deviceId)) {
+                val habit = change.payload.getValue("activity_uuid").jsonPrimitive.content
+                if (habit in parents || change.entityUuid in targets) prior[change.entityUuid] = habit
+            }
+        }
+        return prior
+    }
+
+    private suspend fun affected(change: SyncV2Change, prior: Map<String, String>): Set<String> {
+        if (change.entityType == "plan_node" && change.operation == "delete")
+            return storage.idsForHabit(change.entityUuid) + prior.filterValues { it == change.entityUuid }.keys
+        val id = revertTarget(change) ?: return emptySet()
+        return if (id in prior || storage.read(id) != null) setOf(id) else emptySet()
+    }
+
+    private suspend fun requirePeerOnly(id: String, habit: String) {
+        requireTimerOrigins(database, habit, id, setOf(id))
+        val log = database.timeLogDao().getTimeLogByUuid(id)
+        check(!RemoteTimerPrefixReader(database).hasOriginalStart(id) && (log == null || log.endTime != null &&
+            log.timerControlGeneration == 0 && log.timerNextCommandSequence == 1 && log.timerLastCommandAt == null)) {
+            "TIMER_REMOTE_TERMINAL_REQUIRED"
+        }
+    }
+
     /** Recorded before applying the exact page change; an already absent projection cannot authorize a removal. */
     suspend fun projectedRemovalTargets(access: LocalSyncAccess, change: SyncV2Change, previous: ChallengeMetadata?,
-        removedEarlierInPage: Set<String>): List<String> {
+        removedEarlierInPage: Set<String>, page: ChallengeMetadata?, freshlySealed: Map<String, RemoteTimerStatusEvidence>,
+        prior: Map<String, String>): List<String> {
         check(database.inTransaction())
-        val candidates = when {
-            change.entityType == "plan_node" && change.operation == "delete" -> storage.idsForHabit(change.entityUuid)
-            change.entityType == "activity_event" && change.operation == "upsert" &&
-                change.payload["event_type"] == JsonPrimitive("revert") &&
-                change.payload["one_time"].let { it == null || it == JsonNull } -> {
-                val id = change.payload.getValue("reverts_event_uuid").jsonPrimitive.content
-                val row = storage.read(id) ?: return emptyList()
-                check(change.payload["activity_uuid"] == JsonPrimitive(row.habitUuid) && change.originDeviceId != null &&
-                    change.payload["source_device_id"] == JsonPrimitive(change.originDeviceId)) { "TIMER_REMOTE_TERMINAL_REVERT_SOURCE" }
-                setOf(id)
+        val candidates = affected(change, prior).filter { id ->
+            val row = storage.read(id)
+            if (row == null) { requirePeerOnly(id, prior.getValue(id)); false }
+            else {
+                if (change.entityType == "activity_event") check(change.payload["activity_uuid"] == JsonPrimitive(row.habitUuid) &&
+                    change.originDeviceId != null && change.payload["source_device_id"] == JsonPrimitive(change.originDeviceId)) {
+                    "TIMER_REMOTE_TERMINAL_REVERT_SOURCE"
+                }
+                true
             }
-            else -> return emptyList()
+        }
+        if (candidates.isNotEmpty() && change.entityType == "plan_node") {
+            check(change.originDeviceId?.let(::isContractUuid) == true) { "TIMER_REMOTE_TERMINAL_PARENT_SOURCE" }
         }
         return candidates.filter { id ->
-            if (database.timeLogDao().getTimeLogByUuid(id) != null) true else {
+            val row = requireNotNull(storage.read(id))
+            val log = database.timeLogDao().getTimeLogByUuid(id)
+            if (log != null) {
+                val sealed = freshlySealed[id]
+                val fact = sealed?.change ?: json.decodeFromString<SyncV2Change>(row.eventJson)
+                audit(access, row, log, fact, if (sealed != null) requireNotNull(page) else requireNotNull(previous), sealed)
+                true
+            } else {
                 // A new legitimate event cannot retrospectively authorize pre-existing loss.
-                if (id !in removedEarlierInPage) requirePreviousRemoval(access, requireNotNull(storage.read(id)), requireNotNull(previous))
+                if (id !in removedEarlierInPage) requirePreviousRemoval(access, row, requireNotNull(previous))
                 false
             }
         }
@@ -150,15 +196,44 @@ internal class RemoteTimerTerminalStore(private val database: HabitDatabase, pri
         audit(access, row, null, json.decodeFromString<SyncV2Change>(row.eventJson), metadata)
     }
 
+    /** The exact previously committed page may return its marker only after proving applicable retained evidence locally. */
+    suspend fun auditExactReplay(access: LocalSyncAccess, changes: List<SyncV2Change>, remote: List<SyncV2Change>,
+        metadata: ChallengeMetadata) {
+        check(database.inTransaction())
+        val prior = removalFacts(access, changes, auditAll = false)
+        val durations = remote.associateBy { it.entityUuid }
+        val removals = mutableMapOf<String, MutableList<SyncV2Change>>()
+        for (change in changes) for (id in affected(change, prior)) removals.getOrPut(id) { mutableListOf() }.add(change)
+        for (id in durations.keys + removals.keys) {
+            val fact = durations[id]
+            val row = storage.read(id)
+            if (row == null) {
+                requirePeerOnly(id, fact?.payload?.getValue("activity_uuid")?.jsonPrimitive?.content ?: prior.getValue(id))
+                continue
+            }
+            val original = json.decodeFromString<SyncV2Change>(row.eventJson)
+            if (fact != null) check(fact == original) { "TIMER_REMOTE_TERMINAL_REPLAY_CHANGED" }
+            val log = database.timeLogDao().getTimeLogByUuid(id)
+            val removed = removals[id].orEmpty()
+            if (removed.isNotEmpty()) {
+                check(log == null) { "TIMER_REMOTE_TERMINAL_REMOVAL_CHANGED" }
+                removed.forEach { requirePageRemoval(row, original, it, metadata) }
+                audit(access, row, null, original, metadata)
+            } else if (log == null) requirePreviousRemoval(access, row, metadata)
+            else audit(access, row, log, original, metadata)
+        }
+    }
+
     suspend fun requirePageRemoval(row: RemoteTimerTerminalEntity, fact: SyncV2Change, removal: SyncV2Change,
         metadata: ChallengeMetadata) {
         check(database.inTransaction() && removal.sequence > fact.sequence && row.sessionUuid == fact.entityUuid)
-        val shadow = requireNotNull(database.syncOutboxDao().getState(removal.entityType, removal.entityUuid))
+        val shadow = checkNotNull(database.syncOutboxDao().getState(removal.entityType, removal.entityUuid)) { "TIMER_REMOTE_TERMINAL_REMOVAL_SHADOW_MISSING" }
         val body = requireNotNull(shadow.payloadJson)
         check(shadow.revision == removal.revision && shadow.payloadHash == syncPayloadHash(body) &&
             json.parseToJsonElement(body) == removal.payload) { "TIMER_REMOTE_TERMINAL_REMOVAL_CHANGED" }
         when (removal.entityType) {
             "plan_node" -> {
+                check(removal.originDeviceId?.let(::isContractUuid) == true) { "TIMER_REMOTE_TERMINAL_PARENT_SOURCE" }
                 check(shadow.deleted && removal.operation == "delete" && removal.entityUuid == row.habitUuid &&
                     database.habitDao().getHabitByUuid(row.habitUuid) == null)
                 NextStructureMapper.validateTombstone(removal.payload, "plan_node", row.habitUuid, removal.revision)
@@ -178,11 +253,15 @@ internal class RemoteTimerTerminalStore(private val database: HabitDatabase, pri
 
     /** Current history readers additionally establish the effective revert before asking for a missing projection. */
     suspend fun audit(access: LocalSyncAccess, row: RemoteTimerTerminalEntity, log: TimeLogEntity?,
-        change: SyncV2Change, metadata: ChallengeMetadata) {
+        change: SyncV2Change, metadata: ChallengeMetadata, samePage: RemoteTimerStatusEvidence? = null) {
         check(database.inTransaction())
         requireCurrent(access, row.installationId)
         check(storage.read(change.entityUuid) == row)
-        val prefix = verifier.auditStored(access, row)
+        RemoteTimerPrefixReader(database).auditLocalRows(row.sessionUuid)
+        if (samePage != null) check(samePage.access == access && samePage.change == change &&
+            row.installationId == samePage.installationId)
+        val prefix = verifier.auditStored(access, row, metadata.takeIf { samePage != null })
+        if (samePage != null) check(prefix == samePage.prefix)
         val original = json.decodeFromString<SyncV2Change>(row.eventJson)
         // A retained authoritative shadow omits transport sequence, origin and delivery instant.
         check(original.entityType == change.entityType && original.entityUuid == change.entityUuid &&
@@ -203,7 +282,8 @@ internal class RemoteTimerTerminalStore(private val database: HabitDatabase, pri
             val habit = requireNotNull(database.habitDao().getHabitByUuid(row.habitUuid))
             val terminal = requireNotNull(json.decodeFromString<RoundActiveTimerResponse>(row.statusJson).session)
             val mapped = withRemoteControl(NextCommonFactMapper.duration(original, habit, prefix.active), terminal)
-            check(log == mapped.session && timers.getDayAllocations(id).sortedBy { it.localDate } == mapped.allocations)
+            check(log == mapped.session) { "TIMER_REMOTE_TERMINAL_PROJECTION_CHANGED" }
+            check(timers.getDayAllocations(id).sortedBy { it.localDate } == mapped.allocations) { "TIMER_REMOTE_TERMINAL_DAYS_CHANGED" }
         }
         requireCurrent(access, row.installationId)
     }
