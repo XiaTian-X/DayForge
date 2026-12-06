@@ -933,8 +933,7 @@ v5 的显式未完成工作进入退避，需人工处理的拒绝为有限失�
 
 Alembic 8 追加轮次、当前头和事实/计时出生绑定，Alembic 9 仅在原 `sync_operations` /
 `timer_commands` 末尾追加可空 `challenge_context_json`。不回填或改写旧请求、hash、结果。
-新档位仍是协议 5，不使用协议 6，也不改变正式/default v4：实际服务器版本 5、实际注册设备
-证明 5、三个单值原副本请求头仍全部必需。新入口是 `/api/v2/sync/rounds/{push,bootstrap,changes}`
+轮次合同随开发期的协议 5 加入。当时默认服务继续使用协议 4；[首发决议 D-026](DECISIONS.md#d-026-首发协议手机登记与开发数据) 已将正式服务统一为协议 5。轮次请求须有实际服务端和已登记设备的协议 5 证明，并携带三个单值副本请求头。轮次入口为 `/api/v2/sync/rounds/{push,bootstrap,changes}`
 和 `/api/v2/timers/rounds/{commands,active,session/{session_id}}`；JSON 必须显式整数
 `challenge_contract: 1`，GET 必须单个 `challenge_contract=1`。旧路径及严格 envelope 不放宽。
 
