@@ -53,6 +53,27 @@ jobs:
           check_jwt_config HS256 30 30
           export JWT_ALGORITHM=HS384 ACCESS_TOKEN_EXPIRE_MINUTES=5 REFRESH_TOKEN_EXPIRE_DAYS=1
           check_jwt_config HS384 5 1
+      - name: Check Compose isolation for two installations
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JWT_SECRET_KEY="$(openssl rand -hex 48)"
+          unset COMPOSE_PROJECT_NAME TAG DAYFORGE_PORT DAYFORGE_DATA_DIR DAYFORGE_BACKUP_DIR
+          check_project() {
+            docker compose --env-file /dev/null -f backend/docker-compose.yml config --format json |
+              jq -e --arg project "$1" --arg tag "$2" --arg port "$3" --arg data "$4" --arg backups "$5" '
+                .name == $project and .networks.default.name == ($project + "_default") and
+                (.services.backend |
+                  (has("container_name") | not) and .image == ($project + "-backend:" + $tag) and
+                  ([.ports[] | [(.published | tostring), .target]] == [[$port, 8000]]) and
+                  ([.volumes[] | select(.type == "bind") | [.target, .source]] | sort) ==
+                  ([["/app/data", $data], ["/app/backups", $backups]] | sort))' > /dev/null
+          }
+          backend_dir="$(cd backend && pwd -P)"
+          check_project dayforge-first-release latest 8000 "$backend_dir/data" "$backend_dir/backups"
+          export COMPOSE_PROJECT_NAME=dayforge-isolated TAG=rc1 DAYFORGE_PORT=18001
+          export DAYFORGE_DATA_DIR="$RUNNER_TEMP/isolated-data" DAYFORGE_BACKUP_DIR="$RUNNER_TEMP/isolated-backups"
+          check_project "$COMPOSE_PROJECT_NAME" "$TAG" "$DAYFORGE_PORT" "$DAYFORGE_DATA_DIR" "$DAYFORGE_BACKUP_DIR"
       - name: Build local image on its native architecture
         env:
           TARGET_ARCH: ${{ matrix.arch }}
@@ -60,6 +81,76 @@ jobs:
           docker build --pull --platform "linux/$TARGET_ARCH" \
             --tag "dayforge-ci:$GITHUB_SHA" --iidfile "$RUNNER_TEMP/dayforge-image-id" backend
           test "$(docker image inspect --format '{{.Architecture}}' "dayforge-ci:$GITHUB_SHA")" = "$TARGET_ARCH"
+      - name: Check restore stops only the intended Compose service
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          image_id=$(cat "$RUNNER_TEMP/dayforge-image-id")
+          expected_image=$(docker image inspect --format '{{.Id}}' "$image_id")
+          fixtures=$(mktemp -d "$RUNNER_TEMP/restore-target.XXXXXXXX")
+          target_uuid=7a50c931-3361-4ee9-afd9-49da6bea0f10
+          neighbour_uuid=4bc970c2-63b3-4630-abfc-43a77817f042
+          missing=dayforge-20260101T000000Z-a0.db
+          projects=()
+          project() { printf 'df-restore-%s-%s-%s' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$1"; }
+          compose() (cd "$fixtures/$1" && shift && docker compose -f docker-compose.yml "$@")
+          cleanup() {
+            local rc=$? slot
+            trap - EXIT
+            for slot in "${projects[@]}"; do
+              compose "$slot" down --volumes --timeout 5 || rc=1
+              docker image rm "$(project "$slot")-backend:latest" >/dev/null || rc=1
+            done
+            rm -rf -- "$fixtures" || rc=1
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          unset COMPOSE_PROJECT_NAME COMPOSE_FILE TAG
+          create_service() {
+            local slot=$1 uuid=$2 dir="$fixtures/$1"
+            mkdir -p "$dir"/{scripts,data,backups}
+            cp backend/docker-compose.yml "$dir/"
+            cp backend/scripts/*.sh "$dir/scripts/"
+            printf '%s\n' "COMPOSE_PROJECT_NAME=$(project "$slot")" "JWT_SECRET_KEY=$(openssl rand -hex 48)" \
+              "DAYFORGE_EXPECTED_INSTANCE_ID=$uuid" "PUID=$(id -u)" "PGID=$(id -g)" > "$dir/.env"
+            # Keep one canonical configuration file and avoid exposing a listener.
+            (cd "$dir" && docker compose -f docker-compose.yml config --format json |
+              jq '.services.backend |= (.command = ["sleep", "infinity"] | del(.ports) | .healthcheck = {disable: true})' > rendered.json &&
+              mv rendered.json docker-compose.yml)
+            docker image tag "$image_id" "$(project "$slot")-backend:latest"
+            projects+=("$slot")
+            compose "$slot" up -d --no-build --pull never backend
+          }
+          create_service target "$target_uuid"
+          create_service neighbour "$neighbour_uuid"
+          target=$(compose target ps -q backend)
+          neighbour=$(compose neighbour ps -q backend)
+          state() { docker container inspect --format '{{.State.Status}} {{.State.StartedAt}} {{.RestartCount}}' "$1"; }
+          target_start=$(state "$target")
+          neighbour_start=$(state "$neighbour")
+          [[ "$target" != "$neighbour" && $target_start == running* && $neighbour_start == running* ]]
+          for cid in "$target" "$neighbour"; do
+            test "$(docker container inspect --format '{{.Image}}' "$cid")" = "$expected_image"
+          done
+          refuse_restore() {
+            local uuid=$1 expected_error=$2
+            if (cd "$fixtures/neighbour" && "$fixtures/target/scripts/restore-sqlite.sh" \
+              "$missing" --expected-instance "$uuid") >"$fixtures/restore.log" 2>&1; then
+              echo 'Restore unexpectedly succeeded' >&2
+              return 1
+            fi
+            grep -Fq "$expected_error" "$fixtures/restore.log" || {
+              echo "Missing expected restore rejection: $expected_error" >&2
+              return 1
+            }
+          }
+          refuse_restore "$neighbour_uuid" 'not uniquely bound to the expected instance'
+          test "$(state "$target")" = "$target_start"
+          test "$(state "$neighbour")" = "$neighbour_start"
+          refuse_restore "$target_uuid" 'storage validation failed: backup component validation or I/O failed'
+          test "$(docker container inspect --format '{{.State.Status}}' "$target")" = exited
+          test "$(state "$neighbour")" = "$neighbour_start"
       - name: Verify native PNG, startup, sync, failed upgrade and backup recovery
         run: python3 tools/verify_container.py --image "$(cat "$RUNNER_TEMP/dayforge-image-id")"
       - name: Record scope

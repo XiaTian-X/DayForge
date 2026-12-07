@@ -15,7 +15,14 @@ if [ "$#" -ne 0 ]; then
     esac
 fi
 
-set -- compose exec -T backend python -m src.storage.cli sqlite-backup \
+script_file=$(realpath "$0")
+. "$(dirname "$script_file")/maintenance-compose.sh"
+container=$(backend_container)
+if [ -z "$container" ]; then
+    echo "No backend container in this Compose deployment" >&2; exit 1
+fi
+require_deployment_container "$container"
+set -- container exec "$container" python -m src.storage.cli sqlite-backup \
     --database /app/data/dayforge-v2.db --backup-dir /app/backups
 set -- "$@" --asset-root "$asset_root"
 docker "$@"

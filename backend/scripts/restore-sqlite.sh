@@ -57,12 +57,47 @@ if [ -z "$expected_instance" ]; then
 fi
 asset_root=${asset_root:-/app/data/assets}
 
-# A restore error can occur after the DB rename/COMMIT. Never automatically
-# start a server whose epoch/files or final fsync outcome has not been checked.
-if ! docker compose stop backend; then
-    echo "Could not confirm backend stop; inspect service state before retrying" >&2
-    exit 1
+script_file=$(realpath "$0")
+. "$(dirname "$script_file")/maintenance-compose.sh"
+container=$(backend_container)
+if [ -n "$container" ]; then
+    require_deployment_container "$container"
+    # Inspect works for stopped/broken containers. Emit verdicts only, never environment values.
+    format='{{- range .Config.Env -}}
+        {{- if eq (index (split . "=") 0) "DAYFORGE_EXPECTED_INSTANCE_ID" -}}
+            {{- if eq . "DAYFORGE_EXPECTED_INSTANCE_ID='"$expected_instance"'" -}}match{{- else -}}mismatch{{- end -}}
+        {{- end -}}
+    {{- end -}}'
+    binding=$(docker container inspect --format "$format" "$container")
+    if [ "$binding" != match ]; then
+        echo "Backend container is not uniquely bound to the expected instance; restore stopped before maintenance" >&2
+        exit 1
+    fi
+    state=$(docker container inspect --format '{{.State.Status}}' "$container")
+    case "$state" in
+        exited|created) ;;
+        running|paused|restarting) docker container stop "$container" >/dev/null ;;
+        *) echo "Cannot confirm backend container state before restore" >&2; exit 1 ;;
+    esac
 fi
+
+confirm_stopped_target() {
+    selected=$(backend_container) || return 1
+    if [ "$selected" != "$container" ]; then
+        echo "Compose backend container changed during maintenance" >&2; return 1
+    fi
+    if [ -n "$container" ]; then
+        state=$(docker container inspect --format '{{.State.Status}}' "$container") || return 1
+        case "$state" in
+            exited|created) ;;
+            *) echo "Backend container is not stopped; inspect service state" >&2; return 1 ;;
+        esac
+    fi
+}
+
+# Surface intervening replacements/restarts; the storage leases arbitrate concurrent DB/asset access.
+confirm_stopped_target
+# A restore error can occur after the DB rename/COMMIT. Never automatically restart it.
 report_failure() {
     result=$?
     if [ "$result" -ne 0 ]; then
@@ -73,7 +108,7 @@ trap report_failure EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-set -- compose run --rm --no-deps \
+set -- run --rm --no-deps \
     backend python -m src.storage.cli sqlite-restore \
     --backup-file "/app/backups/$backup_name" \
     --database /app/data/dayforge-v2.db --safety-backup-dir /app/backups \
@@ -81,7 +116,7 @@ set -- compose run --rm --no-deps \
 if [ -n "$cancel_flag" ]; then
     set -- "$@" "$cancel_flag"
 fi
-receipt=$(docker "$@")
+receipt=$(compose "$@")
 printf '%s\n' "$receipt"
 epoch=$(printf '%s\n' "$receipt" | sed -n 's/^sync_epoch=//p')
 if ! valid_uuid "$epoch"; then
@@ -89,11 +124,12 @@ if ! valid_uuid "$epoch"; then
     exit 1
 fi
 
-docker compose run --rm --no-deps backend python -m src.storage.cli sqlite-verify \
+compose run --rm --no-deps backend python -m src.storage.cli sqlite-verify \
     --database /app/data/dayforge-v2.db --asset-root "$asset_root"
-docker compose run --rm --no-deps backend python -m src.storage.cli sqlite-verify-startup \
+compose run --rm --no-deps backend python -m src.storage.cli sqlite-verify-startup \
     --database /app/data/dayforge-v2.db --asset-root "$asset_root" \
     --expected-instance "$expected_instance" --expected-epoch "$epoch"
 
+confirm_stopped_target
 trap - EXIT INT TERM
 echo "Restore verified. Backend is stopped. Set DAYFORGE_EXPECTED_SYNC_EPOCH=$epoch in the external deployment configuration before starting the service."

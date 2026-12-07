@@ -46,7 +46,17 @@
 
 ### 首次创建和日常启动
 
-在已授权的目标服务上进入 `backend/`。按 `.env.example` 准备卷外配置，替换生产 JWT 密钥、初始管理员凭据。预先创建两个独立且由运行 UID/GID 可读写的私有宿主目录，分别配置 `DAYFORGE_DATA_DIR` 和 `DAYFORGE_BACKUP_DIR`。数据卷中的数据库、SQLite 侧文件和 `assets` 必须尚不存在。
+在已授权的目标服务上进入该部署的 `backend/`。按 `.env.example` 准备该环境自己的卷外配置、JWT 密钥及初始管理员凭据。首发默认 Compose 项目名为 `dayforge-first-release`，服务名为 `backend`，本地构建镜像使用 `<实际项目名>-backend:<TAG>`，标签默认 `latest`。运行 `docker compose ls -a` 核对已有项目。
+
+同一宿主保留旧测试环境时，先为首发选择尚未占用的 `COMPOSE_PROJECT_NAME` 和 `DAYFORGE_PORT`，在首发的 `.env` 中固定。例如可使用项目 `dayforge-v5-home` 和端口 `18001`。预先创建该环境专属的数据和备份目录，分别将 `DAYFORGE_DATA_DIR`、`DAYFORGE_BACKUP_DIR` 配置为对应的宿主绝对路径，例如 `/srv/dayforge-v5-home/data`、`/srv/dayforge-v5-home/backups`。两者须在旧环境的数据和备份目录之外，互不嵌套，并由运行 UID/GID 可读写。首发目标中的数据库、SQLite 侧文件和 `assets` 必须尚不存在。初始化、启动和维护均使用同一部署目录及项目名；命令行 `-p` 和 shell 导出的变量可覆盖 `.env`，执行前核对生效的项目与镜像。
+
+以下命令只打印项目和镜像，可在持有密钥的宿主上核对目标而不显示容器环境变量。
+
+```sh
+docker compose config --format json | jq -r '[.name, .services.backend.image] | @tsv'
+```
+
+从已核验的首发源码本地构建时，先运行 `docker compose build backend`。使用预构建镜像时，核对版本与镜像摘要，并绑定到上一步显示的项目镜像名。两种方式均在确认镜像后执行首次初始化。
 
 ```sh
 docker compose run --rm --no-deps backend python -m src.storage.cli sqlite-first-install \
@@ -96,7 +106,9 @@ docker compose run --rm --no-deps backend python -m src.storage.cli sqlite-first
 ./scripts/restore-sqlite.sh "$BACKUP_NAME" --expected-instance "$EXPECTED_UUID"
 ```
 
-脚本停止服务并验证备份和目标，现有库的安全备份写入独立备份挂载，然后验证恢复后的业务数据、素材和新 epoch。脚本完成时服务保持停止。管理员复核账户、角色、设备、密码与本次恢复回执，将已核验的新 epoch 写入卷外配置，才执行 `docker compose up -d backend`，确认健康、登录和同步后再开放访问。恢复、中断或提交结果未知时保持停写，核对实例标识、epoch、原件和安全备份后再决定下一步。
+备份和恢复脚本从自身所在部署的 `backend/docker-compose.yml` 选择服务。已有容器时，脚本核对配置文件和工作目录。恢复还会在停服前将容器配置中的实例 UUID 与卷外记录比对，然后按确认的容器 ID 停服。已有容器使用了其他目录或额外的 Compose 文件时，先核对并按创建它的部署配置安排维护。新目标尚无容器时可以直接进入原有恢复流程。恢复前和报告成功前都会复查目标容器状态。维护期间须协调其他部署命令。
+
+脚本验证备份和目标，将现有库的安全备份写入独立备份挂载，再验证业务数据、素材和新 epoch。脚本完成时服务保持停止。管理员复核账户、角色、设备、密码与本次恢复回执，将已核验的新 epoch 写入卷外配置，才执行 `docker compose up -d backend`，确认健康、登录和同步后再开放访问。恢复、中断或提交结果未知时保持停写，核对实例标识、epoch、原件和安全备份后再决定下一步。
 
 全新替换卷恢复时，先在卷中用卷外实例 UUID 准备新素材目录，再执行同一恢复脚本。原环境与备份挂载保持独立。
 

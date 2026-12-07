@@ -1,8 +1,9 @@
+name: dayforge-first-release
+
 services:
   backend:
-    container_name: dayforge-backend
     restart: unless-stopped
-    image: dayforge-backend:${TAG:-latest}
+    image: "${COMPOSE_PROJECT_NAME}-backend:${TAG:-latest}"
     build:
       context: .
       dockerfile: Dockerfile
