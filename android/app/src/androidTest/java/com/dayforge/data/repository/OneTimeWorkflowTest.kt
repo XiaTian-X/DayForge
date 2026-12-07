@@ -110,7 +110,7 @@ class OneTimeWorkflowTest : NextObjectEditorFixture() {
             }.collect { (state, busy) -> onceUiProbe.detail(state, busy) }
         }
         try {
-        val originalWindows = OnceOriginalUiWindows(listOf("initial_load", "after_original_undo"))
+        val originalWindows = DetailUiWindows(listOf("initial_load", "after_original_undo"))
         withContext(Dispatchers.Main) { detail.loadHabit(task) }
         suspend fun awaitDetail(phase: String, condition: (com.dayforge.ui.screens.habitdetail.HabitDetailUiState) -> Boolean)
             : com.dayforge.ui.screens.habitdetail.HabitDetailUiState = try {
@@ -136,7 +136,7 @@ class OneTimeWorkflowTest : NextObjectEditorFixture() {
         assertEquals(2, db.completionDao().getByHabitOnce(task).size)
         onceUiProbe.emit(OnceUiCommitProbe.Stage.ORIGINAL_TAIL_REACHED)
         onceUiProbe.requireOriginalTailObserved()
-        originalWindows.assertOriginalBudgetsAfterFunctionalTail()
+        originalWindows.assertBudgetsAfterFunctionalTail()
         } finally {
             onceUiProbe.detail(detail.uiState.value, task in detail.busyHabitIds.value)
             onceUiProbe.emit(OnceUiCommitProbe.Stage.TEST_BODY_EXIT)
