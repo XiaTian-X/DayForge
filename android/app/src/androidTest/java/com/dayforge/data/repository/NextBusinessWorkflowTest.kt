@@ -34,20 +34,21 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
         val vm = withContext(Dispatchers.Main) { own(HabitDetailViewModel(app, repo, preferences,
             db.timeLogDao(), db.completionDao(), db.habitDao(), db.habitMetricLinkDao(), db.metricDao(), db.metricLogDao(),
             countActions = actions)) }
-        val countWindow = DetailUiWindows(listOf("local_count"), "HabitDetailWorkflowGate")
+        val detailWindows = DetailUiWindows(
+            listOf("initial_authority", "local_count", "undo_result"),
+            "HabitDetailWorkflowGate",
+            otherDevicesObservationMs = 5_000L,
+        )
         suspend fun awaitDetail(stage: String, submit: suspend () -> Unit = {},
             ready: (HabitDetailUiState) -> Boolean): HabitDetailUiState {
             val started = android.os.SystemClock.elapsedRealtime()
             try {
-                suspend fun observe(): HabitDetailUiState {
+                val result = detailWindows.await(stage, accepted = { state: HabitDetailUiState ->
+                    !state.readError && state.errorMessage == null
+                }) {
                     submit()
-                    return vm.uiState.first { it.readError || it.errorMessage != null || ready(it) }
+                    vm.uiState.first { it.readError || it.errorMessage != null || ready(it) }
                 }
-                val result = if (stage == "local_count") {
-                    countWindow.await(stage, accepted = { state: HabitDetailUiState ->
-                        !state.readError && state.errorMessage == null
-                    }) { observe() }
-                } else withTimeout(5000) { observe() }
                 assertFalse("Detail rejected $stage", result.readError || result.errorMessage != null)
                 return result
             } catch (failure: Throwable) {
@@ -88,7 +89,7 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
         assertEquals(origin, db.nextRequestDao().origin(NEXT_OPERATION, queued.operationId))
         assertEquals(0, db.syncOutboxDao().count())
-        countWindow.assertBudgetsAfterFunctionalTail("count_undo_acks_and_cold_reopen=complete")
+        detailWindows.assertBudgetsAfterFunctionalTail("count_undo_acks_and_cold_reopen=complete")
     }
 
     @Test fun actualMetricDetailRecordsChangesAggregationAndLinksThroughTypedAuthority() = runBlocking<Unit> {
