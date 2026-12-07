@@ -82,6 +82,8 @@ def test_representable_jwt_expirations_are_used_for_new_tokens(
     access = service.verify_token(service.create_access_token({}))
     refresh = service.verify_token(service.create_refresh_token({}))
     end = int(datetime.now(UTC).timestamp())
+    assert access is not None
+    assert refresh is not None
     assert start <= access["exp"] - minutes * 60 <= end
     assert start <= refresh["exp"] - days * 86_400 <= end
 
