@@ -312,15 +312,41 @@ class RealBackendMaterialJointTest {
 
     private val materialComplete get() = Result.success(workDataOf(AccountIconWorker.STATUS to "COMPLETE"))
     private suspend fun materialDone(context: AccountIconContext) {
+        suspend fun <T> observe(label: String, work: suspend () -> T, summary: (T) -> String): T {
+            android.util.Log.i("MaterialJoint", "$label event=start")
+            val started = SystemClock.elapsedRealtime()
+            val result = try {
+                work()
+            } catch (failure: Throwable) {
+                val elapsed = SystemClock.elapsedRealtime() - started
+                val event = if (failure is CancellationException) "cancelled" else "threw"
+                android.util.Log.i("MaterialJoint", "$label event=$event elapsed_ms=$elapsed")
+                throw failure
+            }
+            val elapsed = SystemClock.elapsedRealtime() - started
+            android.util.Log.i("MaterialJoint", "$label event=returned elapsed_ms=$elapsed ${summary(result)}")
+            return result
+        }
+
         var outcome: Result = Result.retry()
-        repeat(3) {
+        repeat(3) { index ->
             if (outcome != materialComplete) {
-                outcome = materialWorker()
+                outcome = observe("material-worker attempt=${index + 1}", { materialWorker() }) { returned ->
+                    when (returned) {
+                        Result.retry() -> "result=retry"
+                        materialComplete -> "result=complete"
+                        else -> "result=unexpected"
+                    }
+                }
                 assertTrue(outcome == Result.retry() || outcome == materialComplete)
             }
         }
         assertEquals(materialComplete, outcome)
-        val jobs = icons.transferJobs(context)
+        val jobs = observe("material-job-read", { icons.transferJobs(context) }) { rows ->
+            val counts = rows.groupingBy { it.state }.eachCount()
+            "pending=${counts[IconTransferState.PENDING] ?: 0} sending=${counts[IconTransferState.SENDING] ?: 0} " +
+                "blocked=${counts[IconTransferState.BLOCKED] ?: 0} complete=${counts[IconTransferState.COMPLETE] ?: 0}"
+        }
         assertTrue(jobs.isNotEmpty()); assertTrue(jobs.all { it.state == IconTransferState.COMPLETE })
     }
 
