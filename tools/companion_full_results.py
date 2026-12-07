@@ -1,6 +1,7 @@
 """Account for one physical three-shard + real Worker session. Never produces ordinary/P1 evidence."""
 
 import hashlib
+import codecs
 import json
 import os
 import re
@@ -410,7 +411,45 @@ def backend_proof(root, i, methods):
     return pins
 
 
-def original_execution(root, i, capture, plan, expected):
+def check_k60_core(core_text, expected_serial, xml_cases):
+    """Cross-check native Core identities against the same shard's independently read JUnit outcomes."""
+    meta = re.findall(r"(?ms)^test_suite_meta_data \{\n(.*?)^\}$", core_text)
+    require(len(meta) == 1 and re.findall(r"(?m)^  scheduled_test_case_count: (\d+)$", meta[0])
+            == [str(len(xml_cases))], "K60 Core suite count differs from JUnit")
+    require(re.findall(r'(?m)^  device \{\s*id: "([^"\n]+)"$', meta[0]) == [expected_serial],
+            "K60 Core suite belongs to another device")
+    statuses = {"PASS": {"PASSED"}, "FAIL": {"FAILED", "ERROR"},
+                "ERROR": {"ERROR", "FAILED"}, "SKIPPED": {"IGNORED", "SKIPPED"}}
+    seen = set()
+    for match in re.finditer(r"(?ms)^test_result \{\n(.*?)^\}$", core_text):
+        block = match.group(1)
+        # These are TextFormat strings. Decode escaped UTF-8 (including octal bytes)
+        # so parameterized display names retain their full JUnit identity.
+        parts = re.findall(r'(?m)^    test_(class|package|method): "((?:[^"\\\n]|\\.)*)"$', block)
+        require(len(parts) == 3 and {k for k, _ in parts} == {"class", "package", "method"},
+                "Missing or ambiguous K60 Core case identity")
+        fields = {k: codecs.escape_decode(v.encode())[0].decode() for k, v in parts}
+        identity = (fields["package"] + "." + fields["class"], fields["method"])
+        require(identity in xml_cases and identity not in seen, "Unexpected or duplicate K60 Core case")
+        require(re.findall(r'(?m)^    device \{\s*id: "([^"\n]+)"$', block) == [expected_serial],
+                "K60 Core case belongs to another device")
+        status = re.findall(r"(?m)^  test_status: (\w+)$", block)
+        require(len(status) == 1 and status[0] in statuses[xml_cases[identity]["state"]],
+                "K60 Core case outcome differs from JUnit")
+        seen.add(identity)
+    require(seen == set(xml_cases), "K60 Core case set differs from JUnit")
+    suite_status = re.findall(r"(?m)^test_status: (\w+)$", core_text)
+    xml_states = {row["state"] for row in xml_cases.values()}
+    allowed = {"PASSED"}
+    if xml_states & {"FAIL", "ERROR"}:
+        allowed = {"FAILED", "ERROR"}
+    elif "SKIPPED" in xml_states:
+        allowed.update({"FAILED", "IGNORED", "SKIPPED"})
+    require(len(suite_status) == 1 and suite_status[0] in allowed,
+            "K60 Core suite did not report a matching terminal")
+
+
+def original_execution(root, i, capture, plan, expected, xml_cases):
     prefix = f"shard-{i}"
     started = read_json(root, prefix + "-started.json")
     require(
@@ -525,12 +564,7 @@ def original_execution(root, i, capture, plan, expected):
         },
         "Actual UTP filter/profile/coverage differs from planned connected command",
     )
-    require(
-        re.search(
-            r'(?m)^\s*id: "' + re.escape(plan["serial"]) + r'"$', proto.read_text()
-        ),
-        "Original results lack the admitted device",
-    )
+    core = proto.read_text()
     k60 = is_k60_serial(plan["serial"])
     if k60:
         from tools.run_dual_physical_acceptance import suite_device
@@ -538,9 +572,12 @@ def original_execution(root, i, capture, plan, expected):
         (device_info,) = originals.rglob("device-info.pb")
         require(device_info.parent == proto.parent == utp.parent, "K60 UTP originals must belong to one suite")
         trace.append(pin(root, device_info))
-        device_ids = re.findall(r'(?m)^\s*device \{\s*id: "([^"\n]+)"$', proto.read_text())
-        require(suite_device(device_info.read_bytes()) == (plan["serial"], "36")
-                and set(device_ids) == {plan["serial"]}, "K60 shard UTP serial or SDK differs")
+        require(suite_device(device_info.read_bytes()) == (plan["serial"], "36"),
+                "K60 shard UTP serial or SDK differs")
+        check_k60_core(core, plan["serial"], xml_cases)
+    else:
+        require(re.search(r'(?m)^\s*id: "' + re.escape(plan["serial"]) + r'"$', core),
+                "Original results lack the admitted device")
     sample = read_json(root, prefix + "-installed.json")
     require(
         sample == capture["installed_sample"]
@@ -669,7 +706,7 @@ def ordinary_unit(root, i, expected, plan, original_pin):
             "Capture/actual method sets differ",
         )
         unit["ec"] = ordinary_ec(root, i, plan["ordinary_apk_sha256"])
-        unit["execution"] = original_execution(root, i, capture, plan, expected)
+        unit["execution"] = original_execution(root, i, capture, plan, expected, actual)
         require(
             type(capture["gradle_exit_code"]) is int
             and capture["gradle_exit_code"] == 0

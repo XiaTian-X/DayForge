@@ -47,6 +47,24 @@ def xml(path, cases, failed=None):
     write(path, ET.tostring(root, encoding="unicode"))
 
 
+def core_suite(serial, rows, suite_status="PASSED"):
+    lines = [
+        "test_suite_meta_data {",
+        f"  scheduled_test_case_count: {len(rows)}",
+        "  device {", f'    id: "{serial}"', "  }", "}",
+        "test_status: " + suite_status,
+    ]
+    for (cls, method), status in rows:
+        package, name = cls.rsplit(".", 1)
+        lines.extend([
+            "test_result {", "  test_case {", f'    test_class: "{name}"',
+            f'    test_package: "{package}"', f'    test_method: "{method}"',
+            "    device {", f'      id: "{serial}"', "    }", "  }",
+            "  test_status: " + status, "}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
 class FakeGate:
     rotate = Gate.rotate
 
@@ -129,8 +147,8 @@ class CompanionFullResultsTest(unittest.TestCase):
         methods = sorted(audit.C25_METHODS)
         self.parts = {
             i: {
-                (JOINT_CLASS if i == 0 else "Ordinary", f"one{i}"),
-                ("Ordinary", f"two{i}"),
+                (JOINT_CLASS if i == 0 else "com.dayforge.fixture.Ordinary", f"one{i}"),
+                ("com.dayforge.fixture.Ordinary", f"two{i}"),
                 methods[i],
             }
             for i in range(3)
@@ -315,7 +333,13 @@ class CompanionFullResultsTest(unittest.TestCase):
         ]
         utp.extend(f'args_map {{ key: "{k}" value: "{v}" }}' for k, v in args.items())
         write(root / name / "phone/utp.0.log", "\n".join(utp))
-        write(root / name / "phone/test-result.textproto", f'device {{\n  id: "{self.gate.serial}"\n}}\n')
+        proto = root / name / "phone/test-result.textproto"
+        if k60:
+            rows = [(case, "FAILED" if fail and case == min(expected) else "PASSED")
+                    for case in sorted(expected)]
+            write(proto, core_suite(self.gate.serial, rows, "FAILED" if fail else "PASSED"))
+        else:
+            write(proto, f'device {{\n  id: "{self.gate.serial}"\n}}\n')
         if k60:
             serial = self.gate.serial.encode()
             (root / name / "phone/device-info.pb").write_bytes(b"\x0a" + bytes([len(serial)]) + serial + b"\x12\x0236")
@@ -523,13 +547,56 @@ class CompanionFullResultsTest(unittest.TestCase):
         self.shard(0, recorded_scope="companion-full")
         self.shard(1, recorded_device="MI 6 - 15")
         proto = self.root / "shard-2-results/phone/test-result.textproto"
-        with proto.open("a") as out:
-            out.write('device {\n  id: "synthetic-other-phone"\n}\n')
+        original = proto.read_text()
+        source = f'      id: "{self.gate.serial}"'
+        self.assertEqual(original.count(source), 2)
+        write(proto, original.replace(source, '      id: "synthetic-other-phone"', 1))
         report = self.run_audit()
         self.assertFalse(report["passed"])
-        for i, reason in enumerate(("entry point", "finish the full shard", "K60 shard UTP")):
+        for i, reason in enumerate(("entry point", "finish the full shard", "K60 Core case belongs")):
             self.assertTrue(any(reason in m for m in report["units"][i]["issues"]))
         self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_native_failure_remains_a_failed_case_after_core_and_xml_agree(self):
+        self.activate_k60_fixture()
+        self.shard(1, fail=True)
+        report = self.run_audit()
+        unit = report["units"][1]
+        self.assertEqual(report["summary"]["states"], {"PASS": 8, "FAIL": 1})
+        self.assertEqual(unit["connected_exit_code"], 1)
+        self.assertIn("execution", unit)
+        failed = next(row for row in unit["cases"] if row["state"] == "FAIL")
+        self.assertTrue(failed["failure_sha256"])
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_core_from_other_shard_or_wrong_status_cannot_certify_green_xml(self):
+        self.activate_k60_fixture()
+        def proto(index):
+            return self.root / f"shard-{index}-results/phone/test-result.textproto"
+
+        write(proto(0), proto(1).read_text())
+        write(proto(1), proto(1).read_text().replace("  test_status: PASSED", "  test_status: ERROR", 1))
+        write(proto(2), proto(2).read_text().replace("\ntest_status: PASSED", "\ntest_status: ERROR", 1))
+        report = self.run_audit()
+        for index, reason in enumerate(("unexpected or duplicate", "case outcome differs", "matching terminal")):
+            self.assertTrue(any(reason in m.lower() for m in report["units"][index]["issues"]))
+        self.assertFalse(report["passed"])
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_core_parameter_names_decode_and_stay_distinct(self):
+        serial = "synthetic-android-k60"
+        cls = "com.dayforge.fixture.Parameters"
+        # Protobuf TextFormat writes the UTF-8 bytes for é as two octal escapes.
+        native = [((cls, r"record[0: caf\303\251]"), "PASSED"), ((cls, "record[1]"), "FAILED"),
+                  ((cls, "record[2]"), "ERROR"), ((cls, "record[3]"), "IGNORED")]
+        states = {(cls, "record[0: café]"): {"state": "PASS"}, (cls, "record[1]"): {"state": "FAIL"},
+                  (cls, "record[2]"): {"state": "ERROR"}, (cls, "record[3]"): {"state": "SKIPPED"}}
+        text = core_suite(serial, native, "FAILED")
+        audit.check_k60_core(text, serial, states)
+        for bad in (text.replace("record[1]", "record[2]"), text.replace("record[1]", "record"),
+                    text.replace("scheduled_test_case_count: 4", "scheduled_test_case_count: 3")):
+            with self.subTest(native=bad), self.assertRaises(ValueError):
+                audit.check_k60_core(bad, serial, states)
 
     def test_k60_ec_rejects_a_foreign_serial_even_when_recorded_bytes_match(self):
         self.activate_k60_fixture()
