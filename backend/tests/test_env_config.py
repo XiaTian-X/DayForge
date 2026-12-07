@@ -51,6 +51,41 @@ def test_settings_override_with_env(monkeypatch):
     assert settings.CORS_ORIGINS == ["https://example.com"]
 
 
+@pytest.mark.parametrize(
+    ("field", "units_per_day"),
+    [("ACCESS_TOKEN_EXPIRE_MINUTES", 1440), ("REFRESH_TOKEN_EXPIRE_DAYS", 1)],
+)
+@pytest.mark.parametrize("days", [0, -1, 4_000_000, 10**18])
+def test_invalid_jwt_expiration_is_rejected_at_config_load(
+    monkeypatch, field, units_per_day, days
+):
+    # Four million days fits timedelta, but goes beyond datetime's last year.
+    monkeypatch.setenv(field, str(days * units_per_day))
+    with pytest.raises(ValidationError) as failure:
+        Settings(ENVIRONMENT="production", JWT_SECRET_KEY=EXPLICIT_TEST_SECRET)
+    assert [error["loc"] for error in failure.value.errors()] == [(field,)]
+    assert EXPLICIT_TEST_SECRET not in str(failure.value)
+
+
+@pytest.mark.parametrize(("minutes", "days"), [(5, 1), (3_000_000_000, 1_000_000)])
+def test_representable_jwt_expirations_are_used_for_new_tokens(
+    monkeypatch, minutes, days
+):
+    from datetime import UTC, datetime
+    from src.auth import service
+
+    monkeypatch.setenv("ACCESS_TOKEN_EXPIRE_MINUTES", str(minutes))
+    monkeypatch.setenv("REFRESH_TOKEN_EXPIRE_DAYS", str(days))
+    config = Settings(ENVIRONMENT="production", JWT_SECRET_KEY=EXPLICIT_TEST_SECRET)
+    monkeypatch.setattr(service, "settings", config)
+    start = int(datetime.now(UTC).timestamp())
+    access = service.verify_token(service.create_access_token({}))
+    refresh = service.verify_token(service.create_refresh_token({}))
+    end = int(datetime.now(UTC).timestamp())
+    assert start <= access["exp"] - minutes * 60 <= end
+    assert start <= refresh["exp"] - days * 86_400 <= end
+
+
 def test_settings_dotenv_is_opt_in_for_isolated_tests(monkeypatch, tmp_path):
     """Ignore ambient .env files while still exercising explicit dotenv loading."""
     dotenv = tmp_path / ".env"

@@ -1,9 +1,10 @@
 """Configuration management for the backend application."""
 
 import warnings
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from pydantic import model_validator
+from pydantic import PositiveInt, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 
@@ -48,8 +49,8 @@ class Settings(BaseSettings):
     # JWT settings
     JWT_SECRET_KEY: str = DEFAULT_JWT_SECRET
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: PositiveInt = 30
 
     # Runtime environment and optional explicit admin bootstrap.
     ENVIRONMENT: str = "development"
@@ -63,6 +64,19 @@ class Settings(BaseSettings):
         "http://localhost:8080",
         "http://localhost:4200",
     ]
+
+    @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES", "REFRESH_TOKEN_EXPIRE_DAYS")
+    @classmethod
+    def require_representable_expiry(cls, value: int, info: ValidationInfo) -> int:
+        unit = (
+            timedelta(minutes=1)
+            if info.field_name == "ACCESS_TOKEN_EXPIRE_MINUTES"
+            else timedelta(days=1)
+        )
+        remaining = datetime.max.replace(tzinfo=UTC) - datetime.now(UTC)
+        if value > remaining // unit:
+            raise ValueError("Token expiration exceeds the UTC datetime range")
+        return value
 
     @model_validator(mode="after")
     def validate_runtime_settings(self):
