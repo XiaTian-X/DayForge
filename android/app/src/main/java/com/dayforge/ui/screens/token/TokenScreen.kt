@@ -43,18 +43,9 @@ fun TokenScreen(
 
     var showCreateDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf<ApiTokenListResponse?>(null) }
-    var showTokenDialog by remember { mutableStateOf<ApiTokenResponse?>(null) }
 
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
-
-    // Show created token dialog
-    LaunchedEffect(createdToken) {
-        createdToken?.let { token ->
-            showTokenDialog = token
-            viewModel.clearCreatedToken()
-        }
-    }
 
     // Show error
     LaunchedEffect(error) {
@@ -119,7 +110,7 @@ fun TokenScreen(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(tokens, key = { it.id }) { token ->
+                    items(tokens, key = { it.revocation_id }) { token ->
                         TokenCard(
                             token = token,
                             enabled = !isLoading,
@@ -174,10 +165,10 @@ fun TokenScreen(
     }
 
     // Show created token dialog
-    showTokenDialog?.let { token ->
+    createdToken?.let { token ->
         CreatedTokenDialog(
             token = token,
-            onDismiss = { showTokenDialog = null },
+            onDismiss = { viewModel.clearCreatedToken() },
             onCopy = { copyToClipboard(context, token.token ?: "") }
         )
     }

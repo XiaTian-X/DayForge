@@ -12,6 +12,7 @@ from fastapi import (
 from fastapi.security import APIKeyHeader
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.auth.http_privacy import AccountRoute
 from src.auth.models import User
 from src.auth.dependencies import get_current_user
 from src.database import get_session
@@ -27,7 +28,7 @@ from src.tokens.schemas import (
 from src.v2.invariants import require_internal
 from src.v2.write_validation import require_unambiguous_json
 
-router = APIRouter(prefix="/auth/tokens", tags=["User Tokens"])
+router = APIRouter(route_class=AccountRoute, tags=["User Tokens"])
 
 
 @router.post(
@@ -46,7 +47,7 @@ async def create_token(
 
 
 @router.post(
-    "/observations",
+    "/integrations/observations",
     dependencies=[
         Security(
             APIKeyHeader(
@@ -71,7 +72,7 @@ async def append(
     )
 
 
-@router.get("", response_model=list[TokenListResponse])
+@router.get("/grants", response_model=list[TokenListResponse])
 async def list_tokens(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session, scope="function"),

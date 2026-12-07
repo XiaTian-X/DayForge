@@ -48,7 +48,7 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         initialize(); materialReply = { materialResponse(it, emptyList()) }
         val context = object : ContextWrapper(app) { override fun getFilesDir() = directory }
         val network = mockk<NetworkMonitor>(); coEvery { network.localNetworks() } returns emptyList()
-        val business = BusinessSyncRepository(mockk(), mockk(), db, tokens, sessions, http,
+        val business = BusinessSyncRepository(mockk(), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
         val icons = AccountIconController({ runtime() }, tokens)
         val connection = ReplicaRecoveryConnection(EndpointResolver(network, preferences, tokens, Json, SelectedNetworkTransport()),

@@ -290,7 +290,7 @@ internal class G0CountRootStore(private val db:HabitDatabase,private val tokens:
             }
             Triple(bytes,before.lease,checkNotNull(hash))
         }
-        val response=channel.pushFrozen(prepared.first.copyOf())
+        val response=G0HistoricalPush.send(http, channel.origin, registered, prepared.first.copyOf())
         account {
             current();fresh(prepared.second)
             gate.transaction(db,G0DomainSqlGate.Phase.READ) {

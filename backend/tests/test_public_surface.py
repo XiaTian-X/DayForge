@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi.routing import iter_route_contexts
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from src.auth.models import User
 from src.main import app
-from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
+from tests.account_fixtures import TEST_ACCOUNT_PASSWORD, account_password_hash
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
 from tests.test_v5_production_sync import production_v5 as production_v5
 from tests.tokens.test_observation_grants import issue, setup_grant
@@ -39,13 +41,13 @@ def dependencies(node: Any) -> str:
 def policy(path: str) -> str:
     if path in PUBLIC:
         return "public"
-    if path == "/api/v1/auth/login":
+    if path == "/api/v2/auth/login":
         return "password"
-    if path == "/api/v1/auth/refresh":
+    if path == "/api/v2/auth/refresh":
         return "refresh JWT"
-    if path == "/api/v1/auth/tokens/observations":
+    if path == "/api/v2/integrations/observations":
         return "append grant"
-    if path.startswith("/api/v1/admin/"):
+    if path.startswith("/api/v2/admin/"):
         return "admin JWT"
     return "access JWT"
 
@@ -85,6 +87,98 @@ def test_all_mounted_methods_are_reviewed():
     assert inventory() == MANIFEST.read_text()
 
 
+async def test_retired_account_routes_cannot_mutate_a_logged_in_account(runtime_http):
+    client, engine, bearer, _, _ = runtime_http
+    before = await database_state(engine)
+    for method, suffix in [
+        ("POST", "auth/login"),
+        ("POST", "auth/refresh"),
+        ("GET", "auth/users/me"),
+        ("POST", "auth/tokens/observations"),
+        ("POST", "auth/tokens/grants"),
+        ("DELETE", "auth/tokens/grants/1"),
+        ("PUT", "admin/users/1/status"),
+    ]:
+        response = await client.request(
+            method, f"/api/v1/{suffix}", headers=bearer, follow_redirects=False
+        )
+        assert response.status_code == 404
+        assert response.headers["cache-control"] == "private, no-store"
+    assert await database_state(engine) == before
+
+
+def test_openapi_declares_the_credential_of_every_published_operation():
+    schema = app.openapi()
+    schemes = schema["components"]["securitySchemes"]
+    assert not schema.get("security")
+    assert set(schemes) == {"BearerAuth", "ObservationToken"}
+    assert schemes["BearerAuth"] == {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+    }
+    assert schemes["ObservationToken"]["type"] == "apiKey"
+    assert schemes["ObservationToken"]["in"] == "header"
+    assert schemes["ObservationToken"]["name"] == "Authorization"
+    for path, methods in schema["paths"].items():
+        for method, operation in methods.items():
+            expected: list[dict[str, list[str]]]
+            match policy(path):
+                case "public" | "password" | "refresh JWT":
+                    expected = []
+                case "append grant":
+                    expected = [{"ObservationToken": []}]
+                case "access JWT" | "admin JWT":
+                    expected = [{"BearerAuth": []}]
+                case other:
+                    raise AssertionError(f"Unreviewed credential {other}")
+            assert operation.get("security", []) == expected, (method, path)
+
+
+async def test_documented_json_login_and_refresh_issue_a_working_bearer(
+    runtime_client, runtime_engine
+):
+    client = runtime_client
+    async with async_sessionmaker(runtime_engine).begin() as session:
+        session.add(
+            User(username="contract-user", password_hash=account_password_hash())
+        )
+    spec = (await client.get("/openapi.json")).json()
+    paths = spec["paths"]
+    login_path = "/api/v2/auth/login"
+    refresh_path = "/api/v2/auth/refresh"
+    me_path = "/api/v2/me"
+    for path in [login_path, refresh_path]:
+        assert set(paths[path]["post"]["requestBody"]["content"]) == {
+            "application/json"
+        }
+    [security] = paths[me_path]["get"]["security"]
+    [scheme_name] = security
+    scheme = spec["components"]["securitySchemes"][scheme_name]
+    assert scheme["type"] == "http"
+    credentials = {"username": "contract-user", "password": TEST_ACCOUNT_PASSWORD}
+    assert (await client.post(login_path, data=credentials)).status_code == 422
+    login = await client.post(login_path, json=credentials)
+    assert login.status_code == 200
+    refresh = await client.post(
+        refresh_path, json={"refresh_token": login.json()["refresh_token"]}
+    )
+    assert refresh.status_code == 200
+    prefix = scheme["scheme"].capitalize()
+    for response in [login, refresh]:
+        pair = response.json()
+        me = await client.get(
+            me_path, headers={"Authorization": f"{prefix} {pair['access_token']}"}
+        )
+        assert me.status_code == 200
+        assert me.json()["public_id"] == login.json()["user_id"]
+        wrong_kind = await client.get(
+            me_path, headers={"Authorization": f"{prefix} {pair['refresh_token']}"}
+        )
+        assert wrong_kind.status_code == 401
+        assert wrong_kind.headers["WWW-Authenticate"] == "Bearer"
+
+
 async def test_only_owner_can_see_grant_choices_and_no_account_route_accepts_scoped_credential(
     production_v5,
     tmp_path,
@@ -93,7 +187,7 @@ async def test_only_owner_can_see_grant_choices_and_no_account_route_accepts_sco
     client, engine, headers, _ = production_v5
     target = await setup_grant(production_v5)
     _, restricted = await issue(production_v5, target)
-    choices = await client.get("/api/v1/auth/tokens/targets", headers=headers)
+    choices = await client.get("/api/v2/grants/targets", headers=headers)
     assert choices.status_code == 200
     assert [d["device_id"] for d in choices.json()["devices"]] == [target["device_id"]]
     assert [m["metric_uuid"] for m in choices.json()["metrics"]] == [
@@ -102,22 +196,29 @@ async def test_only_owner_can_see_grant_choices_and_no_account_route_accepts_sco
     # A different authenticated owner sees neither the metric nor the source.
     credentials = {"username": "grant_other", "password": TEST_ACCOUNT_PASSWORD}
     created = await client.post(
-        "/api/v1/admin/users", headers=headers, json={**credentials, "is_admin": False}
+        "/api/v2/admin/users", headers=headers, json={**credentials, "is_admin": False}
     )
     assert created.status_code == 201
-    login = await client.post("/api/v1/auth/login", json=credentials)
+    login = await client.post("/api/v2/auth/login", json=credentials)
     assert login.status_code == 200
     other = await client.get(
-        "/api/v1/auth/tokens/targets",
+        "/api/v2/grants/targets",
         headers={"Authorization": "Bearer " + login.json()["access_token"]},
     )
     assert other.status_code == 200 and other.json() == {"devices": [], "metrics": []}
-    root = tmp_path / "appearance"
-    root.mkdir()
+    root = tmp_path / "runtime-material"
+    from src.storage.database_adapter import build_database_adapter
+
+    monkeypatch.setattr(
+        "src.main.DATABASE_ADAPTER",
+        build_database_adapter("sqlite", None, engine.url.database),
+    )
     monkeypatch.setattr(
         "src.main.get_settings",
         lambda: SimpleNamespace(
-            ASSET_ROOT=root, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
+            ASSET_ROOT=root,
+            DAYFORGE_EXPECTED_INSTANCE_ID=headers["X-DayForge-Server-Instance"],
+            DAYFORGE_EXPECTED_SYNC_EPOCH=headers["X-DayForge-Sync-Epoch"],
         ),
     )
     async with app.router.lifespan_context(app):

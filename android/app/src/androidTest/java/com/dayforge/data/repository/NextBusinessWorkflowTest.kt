@@ -5,6 +5,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.local.entity.MetricEntity
 import com.dayforge.data.model.FailMode
+import com.dayforge.domain.service.CountActionGate
+import com.dayforge.ui.screens.habitdetail.HabitDetailUiState
 import com.dayforge.ui.screens.habitdetail.HabitDetailViewModel
 import com.dayforge.ui.screens.metricdetail.MetricDetailViewModel
 import kotlinx.coroutines.*
@@ -25,37 +27,75 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
     }
     @Test fun actualHabitDetailRecordsAndUndoesWithOriginalFactRequestsAndColdReopen() = runBlocking<Unit> {
         register()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val repo = creatingHabits()
+        val actions = CountActionGate(tokens)
         val vm = withContext(Dispatchers.Main) { own(HabitDetailViewModel(app, repo, preferences,
-            db.timeLogDao(), db.completionDao(), db.habitDao(), db.habitMetricLinkDao(), db.metricDao(), db.metricLogDao())) }
+            db.timeLogDao(), db.completionDao(), db.habitDao(), db.habitMetricLinkDao(), db.metricDao(), db.metricLogDao(),
+            countActions = actions)) }
+        val detailWindows = DetailUiWindows(
+            listOf("initial_authority", "local_count", "undo_result"),
+            "HabitDetailWorkflowGate",
+            otherDevicesObservationMs = 5_000L,
+        )
+        suspend fun awaitDetail(stage: String, submit: suspend () -> Unit = {},
+            ready: (HabitDetailUiState) -> Boolean): HabitDetailUiState {
+            val started = android.os.SystemClock.elapsedRealtime()
+            try {
+                val result = detailWindows.await(stage, accepted = { state: HabitDetailUiState ->
+                    !state.readError && state.errorMessage == null
+                }) {
+                    submit()
+                    vm.uiState.first { it.readError || it.errorMessage != null || ready(it) }
+                }
+                assertFalse("Detail rejected $stage", result.readError || result.errorMessage != null)
+                return result
+            } catch (failure: Throwable) {
+                val state = vm.uiState.value
+                android.util.Log.i("HabitDetailWorkflowGate", "stage=$stage elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started} " +
+                    "loading=${state.isLoading} authority=${state.writeAuthority != null} identity=${state.countActionIdentity != null} " +
+                    "busy=${habit.id in actions.busyHabitIds.value} completion=${state.lastCompletionId != null} " +
+                    "visible_count=${state.completions.size} read_error=${state.readError} error=${state.errorMessage != null}")
+                throw failure
+            }
+        }
         withContext(Dispatchers.Main) { vm.loadHabit(habit.id) }
-        withTimeout(5000) { vm.uiState.first { !it.isLoading && it.writeAuthority != null } }
-        withContext(Dispatchers.Main) { vm.logCompletion(3) }
-        val state = withTimeout(5000) { vm.uiState.first { it.lastCompletionId != null } }
+        val displayed = awaitDetail("initial_authority") { !it.isLoading && it.writeAuthority != null && it.countActionIdentity != null }
+        withContext(Dispatchers.Main) { vm.logCompletion(3, displayed) }
+        val state = awaitDetail("local_count") { it.lastCompletionId != null }
         val fact = db.completionDao().getCompletionById(state.lastCompletionId!!)!!
         assertEquals(3, fact.value)
         val queued = db.syncOutboxDao().getAll().single()
         val origin = originalIntent(queued)
-        assertEquals("count_snapshot", Json.parseToJsonElement(origin.intentJson).jsonObject
-            .getValue("payload").jsonObject.getValue("event_type").jsonPrimitive.content)
-        val (http, _) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), queued.operationId))
-        withContext(Dispatchers.Main) { vm.undoCompletion() }
-        withTimeout(5000) { vm.uiState.first { it.lastCompletionId == null && it.completions.isEmpty() } }
+        val countSource = requireNotNull(roundOperationIntent(origin.intentJson))
+        val head = requireNotNull(countSource.context.head)
+        assertEquals(habit.uuid, head.activityUuid)
+        assertEquals("count_snapshot", countSource.operation.payload.getValue("event_type").jsonPrimitive.content)
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), queued.operationId))
+        awaitDetail("undo_result", submit = {
+            actions.busyHabitIds.first { habit.id !in it }
+            withContext(Dispatchers.Main) { vm.undoCompletion() }
+        }) { it.lastCompletionId == null && it.completions.isEmpty() }
         val undo = db.syncOutboxDao().getAll().single()
-        val payload = Json.parseToJsonElement(originalIntent(undo).intentJson).jsonObject.getValue("payload").jsonObject
+        val undoSource = requireNotNull(roundOperationIntent(originalIntent(undo).intentJson))
+        assertEquals(head, undoSource.context.head)
+        val payload = undoSource.operation.payload
         assertEquals("revert", payload.getValue("event_type").jsonPrimitive.content)
         assertEquals(fact.uuid, payload.getValue("reverts_event_uuid").jsonPrimitive.content)
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), undo.operationId))
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), undo.operationId))
         withTimeout(5000) { withContext(Dispatchers.Main) { vm.viewModelScope.coroutineContext[Job]!!.cancelAndJoin() } }
         reopenEditors()
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
         assertEquals(origin, db.nextRequestDao().origin(NEXT_OPERATION, queued.operationId))
         assertEquals(0, db.syncOutboxDao().count())
+        detailWindows.assertBudgetsAfterFunctionalTail("count_undo_acks_and_cold_reopen=complete")
     }
 
     @Test fun actualMetricDetailRecordsChangesAggregationAndLinksThroughTypedAuthority() = runBlocking<Unit> {
         register()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val repo = creatingMetrics()
         val vm = withContext(Dispatchers.Main) { own(MetricDetailViewModel(app, db.metricDao(), db.metricLogDao(),
             db.habitMetricLinkDao(), db.habitDao(), repo, SavedStateHandle(mapOf("metricId" to metric.id)))) }
@@ -90,8 +130,7 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
         awaitState("recorded_log") { it.logs.size == 1 }
         val queue = db.syncOutboxDao().getAll().single()
         assertEquals(5, originalIntent(queue).protocol)
-        val (http, _) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), queue.operationId))
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), queue.operationId))
         withContext(Dispatchers.Main) { vm.updateAggregationType("sum") }
         awaitState("aggregation_sum") { it.metric?.aggregationType == "sum" }
         val changed = db.metricDao().getMetricById(metric.id)!!
@@ -122,19 +161,24 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
     }
 
     @Test fun lateFactOriginFailureRollsBackCompletionReactivationAndAllNewQueueRows() = runBlocking<Unit> {
+        val fault = OnceExistingFixtureFault()
+        storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) }
+        reopenEditors()
         val repo = creatingHabits()
         repo.updateIsActive(habit.id, false, app)
         val inactive = db.habitDao().getHabitById(habit.id)!!
         val before = db.syncOutboxDao().getAll()
-        db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER fail_new_fact_origin BEFORE INSERT ON next_request_origins
-            WHEN (SELECT recordType FROM sync_outbox WHERE id=NEW.queueId)='completion'
-            BEGIN SELECT RAISE(ABORT, 'fact origin unavailable'); END""")
-        rejected { repo.logCompletion(app, habit.id, 2) }
+        fault.arm(OnceExistingFixtureFault.Kind.REACTIVATED_COUNT_ORIGIN_ABORT,
+            OnceExistingFixtureFault.Targets(activityUuid = habit.uuid, habitId = habit.id))
+        fault.requireFailure(rejected { repo.logCompletion(app, habit.id, 2) })
         assertEquals(inactive, db.habitDao().getHabitById(habit.id))
         assertEquals(before, db.syncOutboxDao().getAll())
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
         reopenEditors()
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_new_fact_origin")
+        assertEquals(inactive, db.habitDao().getHabitById(habit.id))
+        fault.requireColdRollback()
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
         creatingHabits().logCompletion(app, habit.id, 2)
         assertTrue(db.habitDao().getHabitById(habit.id)!!.isActive)
         assertEquals(1, db.completionDao().getByHabitOnce(habit.id).size)
@@ -142,21 +186,32 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
     }
 
     @Test fun metricBatchRejectsMixedProtocolAndLateOriginFailureWithoutPartialObservations() = runBlocking<Unit> {
+        val fault = NextCoreRequestNativeFault()
+        fault.installOnNextOpen()
+        storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) }
+        reopenEditors()
         val repo = creatingMetrics()
         val otherId = repo.createMetric(metric.copy(id = 0, uuid = id(211), name = "Second"), creationAuthority = creator.capture())
         val oldId = db.metricDao().insert(MetricEntity(name = "Legacy", unit = "kg", iconResId = 1, colorHex = "#000000"))
         val before = db.syncOutboxDao().getAll()
         rejected { repo.recordValues(listOf(MetricValueDraft(metric.id, 1.0), MetricValueDraft(oldId, 2.0))) }
         assertEquals(0, db.metricLogDao().countAll()); assertEquals(before, db.syncOutboxDao().getAll())
-        db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER fail_second_metric_origin BEFORE INSERT ON next_request_origins
-            WHEN (SELECT referenceUuid FROM sync_outbox WHERE id=NEW.queueId)='${id(211)}'
-                AND (SELECT recordType FROM sync_outbox WHERE id=NEW.queueId)='metric_log'
-            BEGIN SELECT RAISE(ABORT, 'second metric origin unavailable'); END""")
-        rejected { repo.recordValues(listOf(MetricValueDraft(metric.id, 1.0), MetricValueDraft(otherId, 2.0))) }
+        val second = requireNotNull(db.metricDao().getMetricById(otherId))
+        val values = listOf(MetricValueDraft(metric.id, 1.0), MetricValueDraft(otherId, 2.0))
+        val recordedAt = System.currentTimeMillis()
+        fault.arm(NextCoreRequestNativeFault.Kind.ORIGIN_ABORT,
+            NextCoreRequestNativeFault.Targets(metricId = otherId, metricUuid = second.uuid, accountId = id(1),
+                expectedDate = recordedAt, expectedValue = 2.0, expectedNote = "", expectedUnit = second.unit))
+        fault.requireTriggered(rejected { repo.recordValues(values, recordedAt) })
+        fault.requireWarmRollback()
         assertEquals(0, db.metricLogDao().countAll()); assertEquals(before, db.syncOutboxDao().getAll())
         reopenEditors()
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_second_metric_origin")
-        assertEquals(2, creatingMetrics().recordValues(listOf(MetricValueDraft(metric.id, 1.0), MetricValueDraft(otherId, 2.0))).size)
+        assertEquals(0, db.metricLogDao().countAll())
+        fault.requireColdFaultAbsent()
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertEquals(2, creatingMetrics().recordValues(values, recordedAt).size)
+        assertEquals(1.0, db.metricLogDao().getAllLogsForMetric(metric.id).single().value, 0.0)
+        assertEquals(2.0, db.metricLogDao().getAllLogsForMetric(otherId).single().value, 0.0)
         assertEquals(2, db.metricLogDao().countAll())
     }
 

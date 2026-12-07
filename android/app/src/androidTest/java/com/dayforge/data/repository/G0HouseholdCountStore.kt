@@ -995,7 +995,7 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
             Triple(bytes,lease,requireNotNull(hash))
         } }
         val (bytes,lease,hash)=prepared
-        val response=timed("count_send_push") {channel.pushFrozen(bytes.copyOf())}
+        val response=timed("count_send_push") {G0HistoricalPush.send(http, channel.origin, registered, bytes.copyOf())}
         timed("count_send_after_response") {
             account {
                 authenticate()

@@ -24,8 +24,7 @@ class SyncProblemsDialogTest {
         val row = SyncOutboxEntity(id = 1, operationId = id, recordType = "metric", entityUuid = id,
             wireEntityUuid = id, action = "upsert", createdAt = 0, lastError = "legacy reason", deadLetteredAt = 1)
         compose.setContent { MaterialTheme { RejectedChangesDialog(listOf(row), emptyList(), emptyList(),
-            onDismiss = {}, onRetry = { actions++ }, onRetryTimerCommand = { actions++ },
-            onCancelTimerAndUseServer = { actions++ }, onUseServer = { actions++ }, onUseLocal = { actions++ },
+            onDismiss = {}, onRetry = { actions++ }, onUseServer = { actions++ }, onUseLocal = { actions++ },
             onDiscard = { actions++ }, problems = if (state is SyncProblems.Legacy) state.copy(changes = listOf(row)) else state,
             onPreviewRecovery = onPreview) } }
     }

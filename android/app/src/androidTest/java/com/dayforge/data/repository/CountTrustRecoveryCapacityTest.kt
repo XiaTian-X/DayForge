@@ -142,10 +142,19 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
 
     /** Shape-only budget inputs, never old-source identity or recovery permission. */
     private fun accounting19(contents: JsonObject): JsonObject = when (contents.getValue("user_version")) {
+        JsonPrimitive(22) -> accounting19(NextReplicaV21StorageView.forAccounting(contents))
         JsonPrimitive(21) -> accounting19(NextReplicaV20StorageView.forAccounting(contents))
         JsonPrimitive(20) -> requireNotNull(NextReplicaV19StorageView.accountingContents(ReplicaStorageProof(contents, "")))
         JsonPrimitive(19) -> contents
         else -> error("Unexpected budget fixture version")
+    }
+
+    /** Generate older inputs only from empty, validated additive tables; capacity tests below insert real-size payloads. */
+    private fun budgetBases(current: ReplicaStorageProof): List<JsonObject> {
+        assertEquals(JsonPrimitive(22), current.contents.getValue("user_version"))
+        val v21 = requireNotNull(NextReplicaV21StorageView.project(current))
+        val v20 = requireNotNull(NextReplicaV20StorageView.project(v21))
+        return listOf(accounting19(v20.contents), v20.contents, v21.contents, current.contents)
     }
 
     /** Typed storage budget fixture, not a valid source/receipt graph. Many individually bounded
@@ -172,9 +181,8 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
     }
 
     @Test(timeout = 600_000) fun fixedMetadataAllowanceKeepsExactOldDataLimitAndCannotExemptCommandRows() = runBlocking<Unit> {
-        register(); val current = raw().contents
-        assertEquals(JsonPrimitive(21), current.getValue("user_version"))
-        for (base in listOf(accounting19(current), NextReplicaV20StorageView.forAccounting(current), current)) {
+        register(); val current = raw()
+        for (base in budgetBases(current)) {
             val version = base.getValue("user_version").jsonPrimitive.int
             val atLimit = image(base, ReplicaStorageBudget.BUSINESS_LIMIT)
             assertEquals(base.getValue("user_version"), atLimit.getValue("user_version"))
@@ -191,6 +199,7 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
                 19 -> setOf("count_command_results")
                 20 -> commandTables - "count_command_recovery_roots"
                 21 -> commandTables - "count_command_recovery_roots" + "timer_metric_stops"
+                22 -> commandTables - "count_command_recovery_roots" + setOf("timer_metric_stops", "remote_timer_terminals")
                 else -> error("Unexpected version")
             }
             for (table in dataTables) {
@@ -204,8 +213,11 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
                 entry.jsonObject["name"]?.jsonObject?.get("value") == JsonPrimitive("count_trust_dirty_completions_insert")
             })))
             assertNotNull(runCatching { ReplicaStorageBudget.requireWithin(incomplete) }.exceptionOrNull())
-            val rowsToTamper = if (version == 21) listOf("count_trust_dirty_completions_insert", "timer_metric_stops")
-                else listOf("count_trust_dirty_completions_insert")
+            val rowsToTamper = buildList {
+                add("count_trust_dirty_completions_insert")
+                if (version >= 21) add("timer_metric_stops")
+                if (version == 22) add("remote_timer_terminals")
+            }
             for (name in rowsToTamper) {
                 val hiddenData = JsonObject(atLimit + ("schema" to JsonArray(schema.map { entry ->
                     val row = entry.jsonObject
@@ -240,10 +252,10 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
     }
 
     @Test(timeout = 600_000) fun coldArchiveReadbackRechecksDataBudgetRatherThanOnlyLargerPhysicalLimit() = runBlocking<Unit> {
-        register(); val expected = access(); val files = ReplicaPrivateArchiveStore(directory); val current = raw().contents
+        register(); val expected = access(); val files = ReplicaPrivateArchiveStore(directory); val current = raw()
         val old = archive(buildJsonObject { put("old_frame", true) })
         files.verify(old) { check(tokens.isCurrentSyncAuthority(expected)) }
-        for (base in listOf(accounting19(current), NextReplicaV20StorageView.forAccounting(current), current)) {
+        for (base in budgetBases(current)) {
             val valid = archive(image(base, ReplicaStorageBudget.BUSINESS_LIMIT))
             ReplicaStageArchive(valid.archiveId, valid.inputHash, valid.byteLength, valid.contentHash,
                 valid.entries.map { ReplicaStageArchiveEntry(it.name, it.byteLength, it.contentHash) })

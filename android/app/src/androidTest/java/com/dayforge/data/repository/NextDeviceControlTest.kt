@@ -22,7 +22,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class NextDeviceControlTest : NextObjectEditorFixture() {
     private val json = Json { encodeDefaults = true }
-    private val legacy = mockk<IncrementalSyncRepository>(relaxed = true)
+    private val legacy = mockk<SyncProblemRepository>(relaxed = true)
     private var primary = false
     private var editing = false
     private var revision = 2
@@ -32,7 +32,7 @@ class NextDeviceControlTest : NextObjectEditorFixture() {
         val monitor = mockk<NetworkMonitor>()
         coEvery { monitor.localNetworks() } returns emptyList()
         val resolver = EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport())
-        return BusinessSyncRepository(legacy, resolver, db, tokens, sessions, http,
+        return BusinessSyncRepository(resolver, db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
     }
 
@@ -99,7 +99,7 @@ class NextDeviceControlTest : NextObjectEditorFixture() {
         assertNotNull(creator.captureForNavigation())
         assertEquals(1, server.requests.count { it.path.endsWith("/register") })
         assertEquals(1, server.requests.count { it.path.endsWith("/make-primary") })
-        coVerify(exactly = 0) { legacy.changeDeviceForAuthentication(any(), any()) }
+        io.mockk.confirmVerified(legacy)
     }
 
     @Test fun explicitEditingTrueFalsePublishesExactServerProofWithoutPrimaryOrQueueCursorChanges() = runBlocking<Unit> {
@@ -247,7 +247,7 @@ class NextDeviceControlTest : NextObjectEditorFixture() {
         assertFalse(server.requests.any { it.path.endsWith("/make-primary") })
     }
 
-    @Test fun replicaAndUnknownVersionFailClosedAndV4DispatchRetainsOriginalAuthentication() = runBlocking<Unit> {
+    @Test fun replicaAndUnknownVersionsNeverChangeAuthorityOrDispatchPrivateControl() = runBlocking<Unit> {
         val (http, _) = channel { response(it) }; active(http)
         val original = access()
         for (changed in listOf(""""server_instance_id":"${id(99)}"""", """"protocol_version":6""")) {
@@ -265,10 +265,10 @@ class NextDeviceControlTest : NextObjectEditorFixture() {
                 dataStore.data.first().asMap().filterKeys { it.name != "active_server_url" })
             assertEquals(original, access())
         }
-        // Legacy dispatch is checked separately; the mocked engine does not masquerade as real v4 HTTP.
-        val (old, _) = channel { reply(it, 4) }
-        coEvery { legacy.changeDeviceForAuthentication(original.session.authentication, null) } returns device()
-        driver(old).makeCurrentDevicePrimary()
-        coVerify(exactly = 1) { legacy.changeDeviceForAuthentication(original.session.authentication, null) }
+        val (old, peer) = channel { reply(it, 4) }
+        assertTrue(rejected { driver(old).makeCurrentDevicePrimary() } is EndpointIdentityMismatchException)
+        assertTrue(peer.requests.all { it.path.endsWith("/identity") && it.headers["authorization"] == null })
+        assertEquals(original, access())
+        io.mockk.confirmVerified(legacy)
     }
 }

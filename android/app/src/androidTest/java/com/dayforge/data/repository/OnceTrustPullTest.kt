@@ -12,6 +12,8 @@ import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.*
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
@@ -199,27 +201,117 @@ class OnceTrustPullTest : NextCoreRequestFixture() {
         assertEquals(main, exactMain())
     }
 
+    @Test(timeout = 150_000) fun ordinaryOnceSourceRefusesFirstReleaseSendWithoutChangingLocalWork() = runBlocking<Unit> {
+        storage.ownRecoveryMethod(requireNotNull(coroutineContext[kotlinx.coroutines.Job]))
+        val (http, server) = channel(::response)
+        val state = initialize(http, rounds = false)
+        val queue = append(72_200)
+        assertNull(roundOperationIntent(originalIntent(queue).intentJson))
+        val before = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().hash }
+        val prefs = dataStore.data.first()
+        val failure = rejected { senderOnce(http).send(access(), queue.operationId) }
+        assertTrue(failure.toString(), failure is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_SOURCE_REQUIRED", failure.message)
+        assertEquals(listOf("/api/v2/system/identity"), server.requests.map { it.path })
+        assertEquals(before, db.withTransaction { NextReplicaStorageProof(db).readInTransaction().hash })
+        assertEquals(prefs, dataStore.data.first())
+        assertUnaccepted(queue)
+        assertEquals(state, db.nextSyncStateDao().rows().single())
+        assertNull(db.nextRequestDao().transmission(NEXT_OPERATION, queue.operationId))
+        assertNull(db.completionFollowUpDao().transmission(queue.operationId))
+    }
+
     @Test(timeout = 150_000) fun matchingPulledFactKeepsUnknownResultQueueAndExactLaterReplay() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[kotlinx.coroutines.Job]))
-        val (http, _) = channel(::response); val state = initialize(http, rounds = false)
+        val recorded = AtomicReference<Pair<ByteArray, RoundSyncPushResponse>>()
+        val (http, server) = channel { input ->
+            when (input.path) {
+                "/api/v2/system/identity" -> reply(input)
+                "/api/v2/sync/rounds/push" -> {
+                    val prior = recorded.get()
+                    if (prior == null) {
+                        val reply = response(input)
+                        val saved = json.decodeFromString<RoundSyncPushResponse>(reply.bytes.toString(Charsets.UTF_8))
+                        check(recorded.compareAndSet(null, input.body.copyOf() to saved))
+                        reply
+                    } else {
+                        assertArrayEquals(prior.first, input.body)
+                        val receipt = prior.second.results.single().copy(status = "already_applied")
+                        MaterialSocketServer.Reply(json.encodeToString(prior.second.copy(results = listOf(receipt))).toByteArray())
+                    }
+                }
+                "/api/v2/sync/rounds/changes" -> {
+                    assertEquals("20", input.target.substringAfter("cursor=").substringBefore('&'))
+                    val (wire, saved) = requireNotNull(recorded.get())
+                    val source = json.decodeFromString<RoundSyncPushRequest>(wire.toString(Charsets.UTF_8))
+                    val result = saved.results.single()
+                    val change = SyncV2Change(21, "activity_event", result.entityUuid, "upsert", requireNotNull(result.revision),
+                        requireNotNull(result.entity), time, source.deviceId)
+                    val page = RoundSyncPullResponse(listOf(change), 21, false, time, saved.challengeContract,
+                        saved.checkpoints, saved.births)
+                    MaterialSocketServer.Reply(json.encodeToString(page).toByteArray())
+                }
+                else -> error("Unexpected route ${input.path}")
+            }
+        }
+        val state = initialize(http, rounds = true)
         val queue = append(72_200)
-        val delivery = requireNotNull(senderOnce(http).send(access(), queue.operationId)) // Original response deliberately remains unaccepted.
-        val transmission = requireNotNull(db.nextRequestDao().transmission(NEXT_OPERATION, queue.operationId))
-        val result = delivery.result.results.single()
-        val change = SyncV2Change(state.cursor + 1, "activity_event", result.entityUuid, "upsert",
-            requireNotNull(result.revision), requireNotNull(result.entity), time)
-        val next = merger(http).page(access(), state, NextSyncPullResponse(listOf(change), state.cursor + 1, false, time))
+        val origin = originalIntent(queue)
+        val submission = requireNotNull(db.completionFollowUpDao().submission(queue.operationId))
+        val delivery = requireNotNull(senderOnce(http).send(access(), queue.operationId))
+        val frozen = transmission(NEXT_OPERATION, queue.operationId)
+        val binding = requireNotNull(db.completionFollowUpDao().transmission(queue.operationId))
+        val source = requireNotNull(roundOperationIntent(origin.intentJson))
+        val envelope = json.decodeFromString<RoundSyncPushRequest>(frozen.wireBytes.toString(Charsets.UTF_8))
+        assertEquals(listOf(source.context), envelope.contexts)
+        assertNull(source.context.head)
+        assertEquals("applied", delivery.result.results.single().status)
+        assertUnaccepted(queue)
+
+        // Pull the peer's accepted fact before either successful push reply is consumed locally.
+        val (next, more) = requireNotNull(merger(http).pull(access(), state, http))
+        assertFalse(more)
         assertEquals(state.cursor + 1, next.cursor)
+        assertEquals(state.generation + 1, next.generation)
+        assertEquals(metadata(), merger(http).challengeMetadata(access()))
+        assertEquals(0, count("next_challenge_births"))
         val pulled = warm("matching pulled unknown result")
         assertEquals(1, pulled.confirmed.version); assertEquals(listOf(queue.operationId), pulled.queue.awaitingReplayOperationIds)
         assertTrue(pulled.queue.blockedOperationIds.isEmpty())
-        assertEquals(queue, db.syncOutboxDao().getById(queue.id)); assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, queue.operationId))
-        val stillFrozen = requireNotNull(db.nextRequestDao().transmission(NEXT_OPERATION, queue.operationId))
-        assertArrayEquals(transmission.wireBytes, stillFrozen.wireBytes); assertEquals(transmission.wireHash, stillFrozen.wireHash)
+        assertUnaccepted(queue)
+        assertEquals(listOf(queue.entityUuid), db.completionDao().getByHabitOnce(habit.id).map { it.uuid })
+        val shadow = requireNotNull(db.syncOutboxDao().getState("activity_event", queue.entityUuid))
+        assertEquals(delivery.result.results.single().entity, json.parseToJsonElement(requireNotNull(shadow.payloadJson)))
+        val stillFrozen = transmission(NEXT_OPERATION, queue.operationId)
+        assertArrayEquals(frozen.wireBytes, stillFrozen.wireBytes); assertEquals(frozen.wireHash, stillFrozen.wireHash)
+        assertEquals(binding, db.completionFollowUpDao().transmission(queue.operationId))
+
+        val replay = requireNotNull(senderOnce(http).send(access(), queue.operationId))
+        assertEquals(delivery.result.results.single().copy(status = "already_applied"), replay.result.results.single())
+        val business = server.requests.filterNot { it.path.endsWith("/identity") }
+        assertEquals(listOf("POST", "GET", "POST"), business.map { it.method })
+        assertEquals(listOf("/api/v2/sync/rounds/push", "/api/v2/sync/rounds/changes", "/api/v2/sync/rounds/push"),
+            business.map { it.path })
+        assertArrayEquals(frozen.wireBytes, business.first().body)
+        assertArrayEquals(frozen.wireBytes, business.last().body)
+        assertUnaccepted(queue)
         assertEquals(NextOneTimeOutcome.Accepted(NextOperationAcceptance.COMMITTED), senderOnce(http).accept(delivery))
         val acknowledged = warm("exact later ACK")
         assertTrue(acknowledged.queue.awaitingReplayOperationIds.isEmpty()); assertEquals(1, acknowledged.confirmed.version)
         assertEquals(1, count("completions")); assertEquals(1, count("next_acceptances")); assertEquals(0, count("sync_outbox"))
+        val receipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, queue.operationId))
+        val requests = server.requests.size
+        storage.reopen()
+        assertEquals(NextOneTimeOutcome.Accepted(NextOperationAcceptance.REPLAYED), senderOnce(http).accept(replay))
+        assertEquals(NextOneTimeOutcome.Accepted(NextOperationAcceptance.REPLAYED), senderOnce(http).sendAndAccept(access(), queue.operationId))
+        assertEquals(requests, server.requests.size)
+        assertEquals(acknowledged, localOnce().read(habit.uuid))
+        assertEquals(next, db.nextSyncStateDao().rows().single())
+        assertEquals(receipt, db.nextRequestDao().acceptance(NEXT_OPERATION, queue.operationId))
+        assertEquals(origin, originalIntent(queue)); assertEquals(submission, db.completionFollowUpDao().submission(queue.operationId))
+        assertEquals(binding, db.completionFollowUpDao().transmission(queue.operationId))
+        assertEquals(shadow, db.syncOutboxDao().getState("activity_event", queue.entityUuid))
+        assertArrayEquals(frozen.wireBytes, transmission(NEXT_OPERATION, queue.operationId).wireBytes)
     }
 
     /** Independent legal remote wire; deliberately does not call production ONCE reducers. */

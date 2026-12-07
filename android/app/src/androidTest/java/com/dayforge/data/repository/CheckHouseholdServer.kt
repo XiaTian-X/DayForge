@@ -20,7 +20,7 @@ import org.junit.Assert.*
 /** Fixed two-CHECK, goal-continuation, optional two-metric real HTTP peer. It never supplies a database or an ACK receipt.
  * The one optional wait delays a fully validated real response outside the server monitor;
  * timestamps describe server receipt/readiness/release-to-transport, not client receipt. */
-internal class CheckHouseholdServer(private val withMetrics: Boolean) : AutoCloseable {
+internal class CheckHouseholdServer(private val withMetrics: Boolean) : AutoCloseable, FirstReleaseJourneyPeer {
     val zone: ZoneId = ZoneId.systemDefault()
     val today: LocalDate = LocalDate.now(zone)
     private val now = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
@@ -30,7 +30,7 @@ internal class CheckHouseholdServer(private val withMetrics: Boolean) : AutoClos
     private val births = linkedMapOf<String, ChallengeBirth>()
     private val results = linkedMapOf<String, NextSyncOperationResult>()
     private val caps = listOf("sync.read", "structure.write", "facts.append", "timer.control")
-    fun id(n: Int) = "ac630000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
+    override fun id(n: Int) = "ac630000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
     val selected = HabitEntity(uuid = id(10), name = "Household CHECK A", habitType = HabitType.CHECK_IN,
         iconResId = 0, colorHex = "#123456", schedule = HabitSchedule.Daily, targetValue = 1,
         targetCycles = 3, failMode = FailMode.STRICT, parentHabitId = null,
@@ -104,7 +104,7 @@ internal class CheckHouseholdServer(private val withMetrics: Boolean) : AutoClos
         release.countDown()
     }
 
-    val server = MaterialSocketServer { input, _ ->
+    override val server = freshLoginServer { input, _ ->
         val received = SystemClock.elapsedRealtimeNanos()
         val prepared = synchronized(monitor) {
             check(observations.size < 128) { "BACKLOG_PEER_REQUEST_CAPACITY" }
@@ -142,7 +142,7 @@ internal class CheckHouseholdServer(private val withMetrics: Boolean) : AutoClos
         if (input.path.endsWith("/identity")) {
             assertEquals("GET", input.method); assertTrue(input.body.isEmpty()); assertNull(input.headers["authorization"])
             return reply(buildJsonObject { put("server_instance_id", id(2)); put("sync_epoch", id(3)); put("protocol_version", 5)
-                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", now) }.toString())
+                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read"), JsonPrimitive(FIRST_RELEASE_CAPABILITY)))); put("server_time", now) }.toString())
         }
         assertEquals("Bearer synthetic-epoch-access", input.headers["authorization"])
         assertEquals("5", input.headers["x-dayforge-protocol"])

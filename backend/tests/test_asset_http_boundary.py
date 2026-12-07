@@ -25,7 +25,7 @@ async def asset_http(runtime_engine):
     factory, contexts = await setup(runtime_engine)
     bridge = FastAPI()
     bridge.exception_handlers.update(app.exception_handlers)
-    bridge.include_router(auth_router, prefix="/api/v1")
+    bridge.include_router(auth_router, prefix="/api/v2")
 
     @bridge.post("/__test/assets", response_model=AssetRecord)
     async def put_asset(
@@ -45,7 +45,7 @@ async def asset_http(runtime_engine):
         base_url="http://test",
     ) as client:
         login = await client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "asset-user-1", "password": TEST_ACCOUNT_PASSWORD},
         )
         assert login.status_code == 200

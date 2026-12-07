@@ -181,7 +181,7 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
                 assertNull(input.headers["authorization"])
                 MaterialSocketServer.Reply(buildJsonObject {
                     put("server_instance_id", id(2)); put("sync_epoch", id(3)); put("protocol_version", 5)
-                    put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", serverInstant)
+                    put("capabilities", JsonArray(listOf("sync.read", "dayforge_first_release_v1").map(::JsonPrimitive))); put("server_time", serverInstant)
                 }.toString().toByteArray())
             } else {
                 assertEquals("5", input.headers["x-dayforge-protocol"])
@@ -218,11 +218,11 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         http = configured.first; server = configured.second
         val monitor = mockk<NetworkMonitor>()
         coEvery { monitor.localNetworks() } returns emptyList()
-        val legacy = mockk<IncrementalSyncRepository>(relaxed = true)
+        val legacy = mockk<SyncProblemRepository>(relaxed = true)
         val resolver = EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport())
-        BusinessSyncRepository(legacy, resolver, db, tokens, sessions, http,
+        BusinessSyncRepository(resolver, db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences)).sync()
-        coVerify(exactly = 0) { legacy.syncForAuthentication(any(), any(), any()) }
+        io.mockk.confirmVerified(legacy)
         assertEquals(1, server.requests.count { it.path == "/api/v2/devices/register" })
         assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
         assertEquals(1, db.nextSyncStateDao().rows().single().challengeContract)

@@ -44,6 +44,8 @@ class ReplicaCommandObligationStageTest : NextObjectEditorFixture() {
     }
     @Test(timeout = 150_000) fun actualSavedUndeliveredMetricRefusesStageThenRealDeliveryAndAckRetainTerminalHistory() = runBlocking<Unit> {
         tokens.getOrCreateInstallationId(); register()
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val repository = editingMetrics(); val original = repository.getMetricForEditing(metric.id)
         val attempt = repository.beginIndependentValue(metric.id, 7.25, "replica obligation", millis,
             original.authority, metric.uuid)
@@ -56,9 +58,9 @@ class ReplicaCommandObligationStageTest : NextObjectEditorFixture() {
         refuse(stage())
         repository.acknowledgeIndependentValue(saved) { true }
         val operation = db.syncOutboxDao().getAll().single()
-        val (http, server) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), operation.operationId))
-        assertTrue(server.requests.isNotEmpty()); assertTrue(db.syncOutboxDao().getAll().isEmpty())
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), operation.operationId))
+        assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
+        assertTrue(db.syncOutboxDao().getAll().isEmpty())
         val terminal = commands.resolve(reference.native()).historical
         assertFalse(terminal.status.pending)
         assertEquals(CountCommandRecords.Delivery.DELIVERED, terminal.status.delivery)

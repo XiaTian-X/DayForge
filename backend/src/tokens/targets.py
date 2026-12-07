@@ -5,13 +5,14 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 
+from src.auth.http_privacy import AccountRoute
 from src.auth.dependencies import get_current_user
 from src.auth.models import User
 from src.database import get_session
 from src.v2.models import ClientDevice, ServerInstance, TrackedMetric
 from src.v2.invariants import require_internal
 
-router = APIRouter(prefix="/auth/tokens", tags=["User Tokens"])
+router = APIRouter(route_class=AccountRoute, prefix="/grants", tags=["User Tokens"])
 
 
 class SourceChoice(BaseModel):

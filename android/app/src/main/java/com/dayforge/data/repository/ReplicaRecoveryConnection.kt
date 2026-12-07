@@ -24,8 +24,7 @@ internal class ReplicaRecoveryConnection @Inject constructor(private val endpoin
         ReplicaRecoveryHttp(shared, endpoint.route).use { login ->
             suspend fun verifyIdentity() {
                 val identity = login.identity()
-                check(identity.serverInstanceId == endpoint.identity.serverInstanceId &&
-                    identity.syncEpoch == endpoint.identity.syncEpoch && identity.protocolVersion == 5) {
+                check(identity.matchesFirstRelease(endpoint.identity.serverInstanceId, endpoint.identity.syncEpoch)) {
                     "SYNC_RECOVERY_ENDPOINT_CHANGED"
                 }
                 tokens.requireReplicaLoginWitness(witness)

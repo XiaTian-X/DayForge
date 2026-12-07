@@ -3,6 +3,11 @@ package com.dayforge.data.local
 import android.content.Context
 import androidx.room.withTransaction
 import androidx.test.platform.app.InstrumentationRegistry
+import com.dayforge.data.repository.EmptyFirstReleaseJourneyPeer
+import com.dayforge.data.repository.FirstReleaseJointLogin
+import com.dayforge.data.repository.FirstReleaseJourneyPeer
+import com.dayforge.domain.service.SyncManager
+import okhttp3.HttpUrl
 import com.dayforge.data.repository.NextReplicaStorageProof
 import com.dayforge.domain.service.AccountIconController
 import com.dayforge.domain.service.AccountSessionCoordinator
@@ -12,6 +17,7 @@ import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -34,6 +40,9 @@ class PhysicalDatabaseEpochFixture : ExternalResource() {
         private set
     private lateinit var icons: AccountIconController
     private val databases: MutableSet<HabitDatabase> = Collections.newSetFromMap(IdentityHashMap())
+    private val firstRelease = lazy {
+        EntryPointAccessors.fromApplication(context, DatabaseEpochFixtureEntryPoint::class.java).firstReleaseLogin()
+    }
     private var connected = false
     /** Optional real-background-work owner proof; runs before tokens or Host can be released. */
     internal var beforeCleanup: (() -> Unit)? = null
@@ -68,6 +77,39 @@ class PhysicalDatabaseEpochFixture : ExternalResource() {
         host = entry.host(); tokens = entry.tokens(); sessions = entry.sessions(); icons = entry.icons()
         connected = true
     }
+
+    internal suspend fun loginAt(peer: FirstReleaseJourneyPeer) {
+        check(connected)
+        sessions.exclusive { tokens.clearTokens() }
+        val before = peer.server.requests.size
+        val account = firstRelease.value.loginAt(peer.server.origin, peer.id(2), peer.id(3), "member")
+        check(account == peer.accountId)
+        val beforeConfirmation = peer.server.requests.drop(before).map { it.path }
+        check(beforeConfirmation.filter { it.startsWith("/api/v2/auth/") } ==
+            listOf("/api/v2/auth/login", "/api/v2/auth/refresh"))
+        check(beforeConfirmation.none { it == "/api/v2/devices/register" || it.startsWith("/api/v2/sync/") })
+        current { }
+    }
+
+    internal suspend fun confirmPeer(sync: SyncManager) = firstRelease.value.confirm(sync)
+
+    /** The server closes before MainActivity starts. All ordinary writes use the committed offline replica. */
+    internal suspend fun prepareOfflineReplica(account: String, instance: String = UUID.randomUUID().toString(),
+        epoch: String = UUID.randomUUID().toString()) {
+        val peer = EmptyFirstReleaseJourneyPeer(account, instance, epoch)
+        peer.server.use { server ->
+            loginAt(peer)
+            current { firstRelease.value.confirm(it.businessSyncRepository) }
+            check(server.requests.count { it.path == "/api/v2/devices/register" } == 1)
+            check(server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" } == 1)
+        }
+        val authentication = requireNotNull(tokens.authenticationSnapshot()).session
+        check(authentication.userId == account)
+        current { check(it.businessSyncRepository.firstReleaseReplicaReady(authentication)) }
+    }
+
+    internal suspend fun bindRetainedPeer(origin: HttpUrl, instance: String) =
+        firstRelease.value.bindRetainedPeer(origin, instance)
 
     internal suspend fun login(accountId: String = "ac490000-0000-4000-8000-000000000001") {
         check(connected)
@@ -156,6 +198,7 @@ class PhysicalDatabaseEpochFixture : ExternalResource() {
         finish { shutdownTestHost(host) }
         if (!host.lifecycleEnded) throw requireNotNull(failure) { "Host lifecycle did not close" }
         finish { icons.awaitImages(); icons.close() }
+        if (firstRelease.isInitialized()) finish { firstRelease.value.restoreRoutes() }
         failure?.let { throw it }
         beforeDatabaseDeletion?.invoke()
         finish {
@@ -173,6 +216,7 @@ class PhysicalDatabaseEpochFixture : ExternalResource() {
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 internal interface DatabaseEpochFixtureEntryPoint {
+    fun firstReleaseLogin(): FirstReleaseJointLogin
     fun host(): DatabaseRuntimeHost
     fun tokens(): TokenManager
     fun sessions(): AccountSessionCoordinator

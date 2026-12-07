@@ -5,6 +5,7 @@ package com.dayforge.data.appearance
 
 import android.content.Context
 import android.net.ConnectivityManager
+import com.dayforge.data.api.dto.FIRST_RELEASE_CAPABILITY
 import com.dayforge.data.api.MaterialHttpRoute
 import com.dayforge.data.api.MaterialCallCancellation
 import com.dayforge.data.api.SelectedNetworkTransport
@@ -21,7 +22,6 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
@@ -31,7 +31,6 @@ import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -62,20 +61,18 @@ internal data class MaterialServerIdentity(
 @Singleton
 class AccountIconHttp private constructor(
     private val shared: OkHttpClient, private val tokens: TokenManager,
-    private val captureRoute: suspend () -> MaterialHttpRoute,
+    private val captureRoute: suspend (String) -> MaterialHttpRoute,
     private val requireConnection: suspend () -> Unit = {}
 ) {
     @Inject constructor(@ApplicationContext context: Context, shared: OkHttpClient, tokens: TokenManager, preferences: PreferencesManager,
-        selected: SelectedNetworkTransport) : this(shared, tokens, {
-        val base = (preferences.activeServerUrl.first() ?: preferences.serverUrl.first()
-            ?: "http://localhost:8000/").toHttpUrl()
-        require(base.username.isEmpty() && base.password.isEmpty())
+        selected: SelectedNetworkTransport) : this(shared, tokens, { instance ->
+        val base = preferences.trustedActiveOrigin(instance)
         // Loopback/adb reverse is independent of Wi-Fi/cellular; external origins must bind
         // an actual snapshot, not a SocketFactory that follows a later system default.
         val network = if (base.host in setOf("localhost", "127.0.0.1", "::1")) null
             else selected.currentNetwork() ?: context.getSystemService(ConnectivityManager::class.java).activeNetwork
                 ?: throw IOException("MATERIAL_NETWORK_UNAVAILABLE")
-        MaterialHttpRoute(base.newBuilder().encodedPath("/").query(null).fragment(null).build(), network)
+        MaterialHttpRoute(base, network)
     })
 
     internal constructor(shared: OkHttpClient, tokens: TokenManager, origin: HttpUrl) :
@@ -88,7 +85,7 @@ class AccountIconHttp private constructor(
     internal suspend fun <T> session(context: AccountIconContext, block: suspend (Session) -> T): T? {
         authorizeAccess(tokens, context)
         check(tokens.iconAuthenticationSnapshot(context.access) != null) { "ICON_SESSION_CHANGED" }
-        val route = try { captureRoute() } catch (_: IllegalArgumentException) { throw IOException("MATERIAL_ROUTE_INVALID") }
+        val route = try { captureRoute(context.namespace.serverInstanceId) } catch (_: IllegalArgumentException) { throw IOException("MATERIAL_ROUTE_INVALID") }
         val builder = shared.newBuilder()
         builder.interceptors().removeAll { it is HttpLoggingInterceptor }
         builder.networkInterceptors().removeAll { it is HttpLoggingInterceptor }
@@ -116,7 +113,7 @@ class AccountIconHttp private constructor(
             check(identity.serverInstanceId == context.namespace.serverInstanceId && identity.syncEpoch == context.namespace.syncEpoch) {
                 "ICON_SERVER_IDENTITY_CHANGED"
             }
-            if (identity.protocolVersion != 5) return null
+            if (identity.protocolVersion != 5 || (route.origin.isHttps && FIRST_RELEASE_CAPABILITY !in identity.capabilities)) return null
             return block(session)
         } finally {
             // All calls join their actual IO before returning; only this private pool is evicted.

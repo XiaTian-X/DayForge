@@ -7,6 +7,8 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.SupportSQLiteStatement
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.api.dto.ChallengeSourceContext
+import com.dayforge.data.api.dto.RoundSyncPushRequest
 import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.entity.CompletionMetricPromptEntity
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,6 +28,7 @@ import java.time.ZoneId
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
+import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -107,7 +110,7 @@ class OneTimeWorkflowTest : NextObjectEditorFixture() {
             }.collect { (state, busy) -> onceUiProbe.detail(state, busy) }
         }
         try {
-        val originalWindows = OnceOriginalUiWindows(listOf("initial_load", "after_original_undo"))
+        val originalWindows = DetailUiWindows(listOf("initial_load", "after_original_undo"))
         withContext(Dispatchers.Main) { detail.loadHabit(task) }
         suspend fun awaitDetail(phase: String, condition: (com.dayforge.ui.screens.habitdetail.HabitDetailUiState) -> Boolean)
             : com.dayforge.ui.screens.habitdetail.HabitDetailUiState = try {
@@ -133,7 +136,7 @@ class OneTimeWorkflowTest : NextObjectEditorFixture() {
         assertEquals(2, db.completionDao().getByHabitOnce(task).size)
         onceUiProbe.emit(OnceUiCommitProbe.Stage.ORIGINAL_TAIL_REACHED)
         onceUiProbe.requireOriginalTailObserved()
-        originalWindows.assertOriginalBudgetsAfterFunctionalTail()
+        originalWindows.assertBudgetsAfterFunctionalTail()
         } finally {
             onceUiProbe.detail(detail.uiState.value, task in detail.busyHabitIds.value)
             onceUiProbe.emit(OnceUiCommitProbe.Stage.TEST_BODY_EXIT)
@@ -143,6 +146,8 @@ class OneTimeWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun actualPromptPersistsTextAcrossCloseAndColdRestartAndCreatesOriginalMetricRequestAtBirth() = runBlocking<Unit> {
         register()
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val once = onceRepository(); val repo = onceHabits(once); val task = create(repo)
         repo.logCompletion(app, task)
         val prompt = coordinator(repo, once)
@@ -152,6 +157,8 @@ class OneTimeWorkflowTest : NextObjectEditorFixture() {
         prompt.closePrompt()
         assertEquals(setOf(task), once.pendingHabitIds.first())
         storage.reopen()
+        editor = NextObjectEditor(db, tokens, sessions, icons)
+        creator = NextObjectCreator(db, tokens, sessions, icons)
         val reopened = coordinator(onceHabits(onceRepository()), onceRepository())
         reopened.showPromptIfNeeded(task, "")
         assertEquals("12.250", reopened.postCheckInState.value!!.oneTimePrompt!!.entries.single().input)
@@ -163,8 +170,19 @@ class OneTimeWorkflowTest : NextObjectEditorFixture() {
         assertEquals(12.25, fact.value, 0.0); assertEquals("saved note", fact.note)
         withContext(Dispatchers.Main) { assertTrue(reopened.recordMetricValues(task, listOf(MetricValueInput(metric.id, 12.25, "saved note")))) }
         assertEquals(1, db.metricLogDao().countAll())
-        val (http, _) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), queue.operationId))
+        val source = requireNotNull(roundOperationIntent(original.intentJson))
+        val device = requireNotNull(access().deviceId)
+        assertEquals(device, source.capturedDeviceId)
+        assertEquals(ChallengeSourceContext(queue.operationId, null), source.context)
+        assertEquals("metric_observation", source.operation.entityType)
+        assertEquals(queue.operationId, source.operation.operationId)
+        assertEquals(fact.uuid, source.operation.entityUuid)
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), queue.operationId))
+        val sent = server.requests.single { it.path == "/api/v2/sync/rounds/push" }
+        assertEquals("POST", sent.method)
+        assertEquals(RoundSyncPushRequest(1, device, listOf(source.operation), listOf(source.context)),
+            Json.decodeFromString<RoundSyncPushRequest>(sent.body.toString(Charsets.UTF_8)))
+        assertArrayEquals(transmission(NEXT_OPERATION, queue.operationId).wireBytes, sent.body)
         assertEquals(1, db.metricLogDao().countAll()); assertNull(db.syncOutboxDao().getByOperationId(queue.operationId))
         assertEquals(original, db.nextRequestDao().origin(NEXT_OPERATION, queue.operationId))
     }

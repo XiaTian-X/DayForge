@@ -64,7 +64,7 @@ class RetainedReplicaObligationTest : RetainedSessionJourneyFixture() {
             assertEquals(0, epochs.realRoomCreates); assertNull(generation())
             auth.store.committedChanges.set(0)
             val peer = RetainedJourneyServer().also { sourcePeer = it }
-            settings.setServerUrl(peer.server.origin.toString()); settings.setRemoteServerUrl(null)
+            epochs.bindRetainedPeer(peer.server.origin, peer.id(2))
             val source = DatabaseRuntimeHost(factory, epochs.tokens).also { donorHost = it }
             SyncManager(source, coordination, epochs.tokens, settings).sync().getOrThrow()
             assertEquals(1, peer.server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
@@ -82,7 +82,7 @@ class RetainedReplicaObligationTest : RetainedSessionJourneyFixture() {
             } }
             val target = RetainedReplicaPreviewPeer(peer, requireNotNull(epochs.tokens.registeredInstallationId()))
                 .also { targetPeer = it }
-            settings.setServerUrl(target.server.origin.toString()); settings.setRemoteServerUrl(null)
+            epochs.bindRetainedPeer(target.server.origin, peer.id(2))
             requireNotNull(generation())
         }
     }

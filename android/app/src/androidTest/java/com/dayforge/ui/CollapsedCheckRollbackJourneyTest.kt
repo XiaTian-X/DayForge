@@ -88,13 +88,7 @@ class CollapsedCheckRollbackJourneyTest {
         hilt.inject()
         themes.current()
         epochs.connect()
-        epochs.login(account)
-        epochs.sessions.exclusive {
-            epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString())
-            epochs.tokens.getOrCreateInstallationId()
-            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
-                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
-        }
+        epochs.prepareOfflineReplica(account)
         val id = epochs.current { graph ->
             val appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#476476", "object")
             fun child(uuid: String, title: String) = HabitDraft(id = uuid, name = title, habitType = HabitType.CHECK_IN,

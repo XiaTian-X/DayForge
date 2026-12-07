@@ -26,6 +26,19 @@ from src.storage.backup_files import (
     verify_stream,
     write_manifest,
 )
+from src.storage.release_marker import (
+    APPLICATION_ID,
+    MATERIAL_MARKER,
+    public_uuid,
+    verify_root,
+    instance_lease,
+    check_path,
+)
+from src.storage.database_lease import (
+    database_lease,
+    has_target_lease,
+    verify_database_pair,
+)
 from src.storage.errors import StorageValidationError
 from src.storage.sqlite_inspection import (
     DatabaseInspection,
@@ -94,6 +107,23 @@ def _errors() -> Iterator[None]:
         ) from error
 
 
+def _formal(path: Path) -> bool:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
+        return database.execute("PRAGMA application_id").fetchone() == (APPLICATION_ID,)
+
+
+def _check_formal(
+    path: Path, root: Path | None, instance: str | None, epoch: str | None
+) -> None:
+    from src.storage.first_release import verify_content
+
+    if root is None:
+        raise StorageValidationError(
+            "first-release backup requires its paired material root"
+        )
+    verify_content(path, root, public_uuid(instance), public_uuid(epoch))
+
+
 def create(
     database: Path,
     directory: Path,
@@ -115,6 +145,19 @@ def create(
         entries: list[ArchiveBlob] = []
         inspection = _inspect_database(staged, verify_assets=entries.extend)
         _valid(inspection)
+        if _formal(staged):
+            if asset_root is None:
+                raise StorageValidationError(
+                    "first-release backup requires its paired material root"
+                )
+            verify_database_pair(
+                database.absolute(),
+                asset_root,
+                public_uuid(inspection.server_instance_id),
+            )
+            _check_formal(
+                staged, asset_root, inspection.server_instance_id, inspection.sync_epoch
+            )
         manifest = _manifest_for(staged, inspection, kind=kind)
         manifest["database_file"] = target.name
         manifest["assets"] = None
@@ -272,11 +315,19 @@ def restore(
     *,
     cancel_active_timers: bool,
     expected_alembic_head: str | None,
+    expected_instance_id: str | None = None,
+    safety_backup_directory: Path | None = None,
     asset_root: Path | None,
 ) -> tuple[Path | None, str]:
     target = target.absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
     with _errors(), ExitStack() as stack:
+        check_path(target)
+        lock = (
+            stack.enter_context(database_lease(target))
+            if has_target_lease(target)
+            else None
+        )
         if target.exists() or target.is_symlink():
             with regular_file(target):
                 pass
@@ -285,6 +336,53 @@ def restore(
                     "restore destination must not be the selected backup"
                 )
         source = stack.enter_context(verified(backup, staging_directory=target.parent))
+        formal = _formal(source.database)
+        paired_root = asset_root is not None and os.path.lexists(
+            asset_root / MATERIAL_MARKER
+        )
+        if formal or expected_instance_id is not None or paired_root:
+            if (
+                not formal
+                or expected_instance_id != source.inspection.server_instance_id
+                or asset_root is None
+            ):
+                raise StorageValidationError(
+                    "restore requires the retained first-release instance identity and material root"
+                )
+            if not target.exists() and any(
+                os.path.lexists(target.with_name(target.name + ext))
+                for ext in ("-wal", "-shm", "-journal")
+            ):
+                raise StorageValidationError(
+                    "restore target has unowned SQLite sidecars"
+                )
+            if lock is None:
+                verify_root(asset_root, public_uuid(expected_instance_id))
+                lock = stack.enter_context(
+                    database_lease(target, allow_create=not target.exists())
+                )
+            stack.enter_context(instance_lease(asset_root))
+            # Validate the old pairing before even opening the destination SQLite file.
+            if lock.bound or target.exists():
+                lock.pair(asset_root, public_uuid(expected_instance_id))
+            _check_formal(
+                source.database,
+                asset_root,
+                expected_instance_id,
+                source.inspection.sync_epoch,
+            )
+            if target.exists() and not _formal(target):
+                raise StorageValidationError(
+                    "cannot overwrite an unrelated database during formal restore"
+                )
+        else:
+            if lock is None:
+                lock = stack.enter_context(database_lease(target, allow_create=True))
+            lock.require_legacy()
+            if target.exists() and _formal(target):
+                raise StorageValidationError(
+                    "legacy backup cannot replace a first-release database"
+                )
         if (
             expected_alembic_head is not None
             and source.inspection.alembic_head != expected_alembic_head
@@ -313,16 +411,29 @@ def restore(
         if target.exists():
             current = inspect_database(target, asset_root=asset_root)
             _valid(current)
+            if formal:
+                _check_formal(
+                    target, asset_root, expected_instance_id, current.sync_epoch
+                )
             if current.alembic_head != source.inspection.alembic_head:
                 raise StorageValidationError(
                     "backup and current database Alembic heads differ"
                 )
             safety, _ = create(
                 target,
-                target.parent / "backups",
+                safety_backup_directory
+                if safety_backup_directory is not None
+                else target.parent / "backups",
                 kind="pre_restore",
                 apply_retention=False,
                 asset_root=asset_root,
+            )
+        if formal:
+            assert asset_root is not None
+            lock.pair(
+                asset_root,
+                public_uuid(expected_instance_id),
+                initialize=not target.exists(),
             )
         if files is not None:
             _prepare_files(source, files)
@@ -350,6 +461,8 @@ def restore(
                 "restored database still contains active timers"
             )
         _checkpoint(source.database)
+        if formal:
+            _check_formal(source.database, asset_root, expected_instance_id, new_epoch)
         durable_file(source.database)
         # Checkpoint first: a failed rename must leave the old DB complete even
         # if a previous crashed process left committed frames in its WAL.

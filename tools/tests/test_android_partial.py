@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.run_android_tests import SHARDS, main, parse_arguments, selected_shards
+from tools.android_joint_backend import CONFIG_PHASE_GROUPS, JOINT_CLASS
+from tools.run_android_tests import Gate, SHARDS, main, parse_arguments, selected_shards
 from tools.tests.test_android_shards import CASES, FakeGate, discovery
 
 
@@ -51,6 +52,46 @@ class AndroidPartialGateTest(unittest.TestCase):
         output = patch("sys.stdout", new=io.StringIO())
         output.start()
         self.addCleanup(output.stop)
+
+    def test_config_phase_discovery_requires_one_complete_owner_in_the_installed_apk(self):
+        for cls, (members, _, filename) in CONFIG_PHASE_GROUPS.items():
+            self.assert_phase_discovery(cls, members, filename)
+
+    def assert_phase_discovery(self, cls, members, filename):
+        phases = sorted(members)
+        controls = [(JOINT_CLASS, f"control{index}") for index in range(SHARDS)]
+        for label, subsets, accepted in [
+            ("whole", [[], phases, []], True),
+            ("split", [phases[:1], phases[1:], []], False),
+            ("missing", [[], phases[:-1], []], False),
+            ("omitted", [[], [], []], False),
+            ("extra", [[], phases + [(cls, "extra")], []], False),
+            ("overlap", [phases[:1], phases, []], False),
+        ]:
+            for probe in (False, True):
+                with self.subTest(label=label, probe=probe):
+                    gate = Gate(self.repo)
+                    gate.serial = "fixture"
+                    gate.required_full_cases = members
+                    def partition(name, *args, timeout):
+                        index = int(name.rsplit("-", 1)[1])
+                        if probe:
+                            self.assertIn(cls + "," + JOINT_CLASS, args)
+                        log = gate.run / (name + ".log")
+                        log.write_text(discovery([controls[index], *subsets[index]]))
+                        return log
+                    with patch.object(gate, "adb_command", side_effect=partition):
+                        expected = members if probe else members | set(controls)
+                        if accepted:
+                            gate.discover_shards(expected, phase_probe=probe)
+                            proof = json.loads((gate.run / filename).read_text())
+                            self.assertEqual(1, proof["owner_shard"])
+                            self.assertEqual(3, len(proof["partition_logs_sha256"]))
+                            self.assertEqual(sorted(name for _, name in phases), proof["methods"])
+                        else:
+                            with self.assertRaises(ValueError):
+                                gate.discover_shards(expected, phase_probe=probe)
+                            self.assertFalse((gate.run / filename).exists())
 
     def test_selection_requires_explicit_proper_subset_and_rejects_mixed_modes(self):
         self.assertEqual((False, (), (1, 2)), parse_arguments(["--shards", "2", "1"]))

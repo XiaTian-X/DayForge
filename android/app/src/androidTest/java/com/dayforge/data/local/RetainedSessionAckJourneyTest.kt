@@ -104,7 +104,7 @@ class RetainedSessionAckJourneyTest : RetainedSessionJourneyFixture() {
         check(server == null)
         return RetainedJourneyServer().also {
             server = it
-            settings.setServerUrl(it.server.origin.toString()); settings.setRemoteServerUrl(null)
+            epochs.bindRetainedPeer(it.server.origin, it.id(2))
         }
     }
     private suspend fun formalHistoricalSource(): RetainedJourneyServer {

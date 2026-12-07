@@ -47,6 +47,12 @@ internal fun originalSqlRowHash(table: String, cursor: android.database.Cursor):
 class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
 
 
+    private suspend fun establishRoundOrigins() {
+        register()
+        val (http, _) = channel()
+        establishFixtureRounds(http)
+    }
+
     @Test fun bufferedSourceHashesKeepOriginalFramingAcrossChunkBoundariesAndSignedIntegers() = runBlocking<Unit> {
         val rows = listOf(0, 1, 4067, 4095, 4096, 4097, 8192, 65_536, 262_144).mapIndexed { index, length ->
             val payload = "中\u0000😄" + "x".repeat(length)
@@ -72,8 +78,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun bufferedHashKeepsActualBlobJournalsAcceptancesAndReplacementProofsByteCompatible() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("Original"); val b = editMetric("Successor"); register()
-        val (http, _) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), a.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), b.operationId))
@@ -114,8 +121,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun boundedAncestorProofMatchesEveryOriginalRowAndAbsenceIncludingBlobJournals() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, _) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), a.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), b.operationId))
@@ -251,23 +259,23 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun threeOfflineSameFieldSuccessorsUseOriginalLocalBaselinesAndCanonicalRemoteOnlyFields() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); val c = editMetric("C")
         // The real metric trigger correctly emits nothing for identical editable fields. Allocate
         // an explicit NEW no-op source through the actual producer, never reuse/relabel c's identity.
-        producer().write(local()) {
+        writeFixtureSource {
             db.syncOutboxDao().insert(c.copy(id = 0, operationId = java.util.UUID.randomUUID().toString()))
         }
         val d = db.syncOutboxDao().getAll().last()
         assertEquals(4, listOf(a, b, c, d).map { it.operationId }.toSet().size)
         val originals = listOf(a, b, c, d).associateWith { originalIntent(it) }
         register()
-        var revision = 0L
+        var revision = 1L
         val (http, server) = channel { input ->
             if (input.path.endsWith("/identity")) reply(input) else {
                 val op = wireOperation(input)
-                if (revision == 0L) assertEquals(JsonNull, op["base_revision"])
-                else assertEquals(revision, op.getValue("base_revision").jsonPrimitive.long)
-                successReply(input, ++revision) { JsonObject(it + ("description" to JsonPrimitive("Remote-only description"))) }
+                assertEquals(revision, op.getValue("base_revision").jsonPrimitive.long)
+                fixtureRoundSuccessReply(input, ++revision) { JsonObject(it + ("description" to JsonPrimitive("Remote-only description"))) }
             }
         }
         for (row in listOf(a, b, c, d)) {
@@ -323,15 +331,16 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun logicalOrderSurvivesPhysicalReplacementAndNewEditDuringHttp() = runBlocking<Unit> {
+        establishRoundOrigins()
         register()
         val a = editMetric("A"); val b = editMetric("B"); val c = editMetric("C")
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
-        var revision = 0L
+        var revision = 1L
         val (http, _) = channel { input ->
             if (input.path.endsWith("/identity")) reply(input) else {
                 val rev = ++revision
-                if (rev == 2L) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
-                successReply(input, rev)
+                if (rev == 3L) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+                fixtureRoundSuccessReply(input, rev)
             }
         }
         val store = sender(http)
@@ -359,9 +368,10 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun genuineOverlapKeepsOriginalAndDoesNotBlockUnrelatedFact() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("Local A"); val b = editMetric("Local B"); val originB = originalIntent(b)
         register()
-        val (http, server) = channel { input -> successReply(input) { body ->
+        val (http, server) = channel { input -> fixtureRoundSuccessReply(input) { body ->
             if (body["name"] != null) JsonObject(body + ("name" to JsonPrimitive("Server name"))) else body
         } }
         val store = sender(http)
@@ -377,8 +387,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun concurrentFirstSendCreatesOneReplacementAndColdOriginalReceiptNeedsNoNetwork() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         store.sendAndAcceptOperation(access(), a.operationId)
         val deliveries = coroutineScope { List(2) { async(Dispatchers.IO) { requireNotNull(store.sendOperation(access(), b.operationId)) } }.awaitAll() }
@@ -396,11 +407,12 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun replacementResponseLossAndColdRetryKeepActualIdAndExactBytes() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); val c = editMetric("C"); register()
         var dropped = false
         val (http, server) = channel { input ->
-            if (input.path.endsWith("/identity")) reply(input) else if (wireOrIdentity(input) == a.operationId) successReply(input)
-            else if (!dropped) { dropped = true; null } else successReply(input, 2)
+            if (input.path.endsWith("/identity")) reply(input) else if (wireOrIdentity(input) == a.operationId) fixtureRoundSuccessReply(input)
+            else if (!dropped) { dropped = true; null } else fixtureRoundSuccessReply(input)
         }
         val store = sender(http)
         store.sendAndAcceptOperation(access(), a.operationId)
@@ -420,8 +432,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun knownDeviceAndReplicaChangesNeverRebindOfflineSuccessor() = runBlocking<Unit> {
+        establishRoundOrigins()
         register(); val a = editMetric("A"); val b = editMetric("B")
-        val (http, server) = channel { successReply(it) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         store.sendAndAcceptOperation(access(), a.operationId)
         register(device = id(99))
@@ -463,9 +476,10 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun replacementInsertRetirementAndLateTransmissionFaultsRollbackWithoutBusinessHttp() = runBlocking<Unit> {
+        establishRoundOrigins()
         val native = installCausalFault()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http); store.sendAndAcceptOperation(access(), a.operationId)
         val origin = originalIntent(b); val parentOrigin = originalIntent(a)
         val parentReceipt = db.nextRequestDao().acceptance(NEXT_OPERATION, a.operationId)
@@ -484,9 +498,10 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun replacementFinalCommitFailureColdReopenRetainsOriginalAndAllowsRealRetry() = runBlocking<Unit> {
+        establishRoundOrigins()
         val native = installCausalFault()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http); store.sendAndAcceptOperation(access(), a.operationId)
         val origin = originalIntent(b)
         native.arm(Fault.COMMIT, b.operationId)
@@ -513,19 +528,20 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun existingZeroAttemptJournalAlwaysReplaysOriginalEvenAfterParentConfirmation() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
         val captured = access()
         val original = originalIntent(b)
-        val operation = com.dayforge.data.api.decodeFrozenSyncRequest(original.intentJson.toByteArray(),
-            com.dayforge.data.api.dto.SyncV2Operation.serializer())
-        val bytes = com.dayforge.data.api.encodeSyncRequest(com.dayforge.data.api.dto.NextSyncPushRequest.serializer(),
-            com.dayforge.data.api.dto.NextSyncPushRequest(captured.deviceId!!, listOf(operation)))
+        val intent = requireNotNull(roundOperationIntent(original.intentJson))
+        val bytes = com.dayforge.data.api.encodeSyncRequest(com.dayforge.data.api.dto.RoundSyncPushRequest.serializer(),
+            com.dayforge.data.api.dto.RoundSyncPushRequest(1, requireNotNull(captured.deviceId),
+                listOf(intent.operation), listOf(intent.context)))
         // A persisted historical/unknown transmission is evidence even with zero queue attempts.
         db.nextRequestDao().insertTransmission(NextTransmissionEntity(NEXT_OPERATION, b.operationId, b.id, 5,
             captured.session.authentication.userId, captured.session.serverInstanceId!!, captured.session.syncEpoch!!,
-            captured.deviceId, nextRequestHash(bytes), bytes))
+            requireNotNull(captured.deviceId), nextRequestHash(bytes), bytes))
         val (http, server) = channel { input -> if (wireOrIdentity(input) == a.operationId || input.path.endsWith("/identity"))
-            successReply(input) else reply(input) }
+            fixtureRoundSuccessReply(input) else reply(input) }
         val store = sender(http); store.sendAndAcceptOperation(captured, a.operationId)
         val delivery = requireNotNull(store.sendOperation(captured, b.operationId))
         assertEquals(b.operationId, delivery.requestId)
@@ -539,8 +555,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun corruptSupersessionOrDependencyCannotAuthorizeColdReceiptReplay() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         store.sendAndAcceptOperation(access(), a.operationId); store.sendAndAcceptOperation(access(), b.operationId)
         val sup = db.nextStructuralCausalDao().supersession(b.operationId)!!
@@ -567,9 +584,10 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun replacementAcceptanceFaultRollsBackReceiptAndKeepsExactPreparedReplacement() = runBlocking<Unit> {
+        establishRoundOrigins()
         val native = installCausalFault()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, _) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http); store.sendAndAcceptOperation(access(), a.operationId)
         val delivery = requireNotNull(store.sendOperation(access(), b.operationId))
         val sup = db.nextStructuralCausalDao().supersession(b.operationId)!!
@@ -588,8 +606,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     // 2026-10-14: approved capacity for the complete 32-ACK chain. The retained
     // 150s failure reached 31/32 at 148.955s; all origins and final proofs remain.
     @Test(timeout = 180_000) fun oneTransactionCapturesThirtyTwoOrderedOriginsWithoutGuessingIntermediateProjection() = runBlocking<Unit> {
+        establishRoundOrigins()
         val started = System.nanoTime()
-        producer().write(local()) {
+        writeFixtureSource {
             repeat(32) { index -> metrics().updateMetric(db.metricDao().getMetricById(metric.id)!!.copy(name = "Batch $index")) }
         }
         val rows = db.syncOutboxDao().getAll()
@@ -599,11 +618,11 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
             assertEquals(row.id, dep.logicalOrder)
             assertEquals(rows.getOrNull(index - 1)?.operationId, dep.predecessorId)
             val original = originalIntent(row)
-            assertEquals(JsonPrimitive("Batch 31"), Json.parseToJsonElement(original.intentJson).jsonObject.getValue("payload").jsonObject["name"])
+            assertEquals(JsonPrimitive("Batch 31"), decodeNextOperationIntent(original.intentJson).payload["name"])
         }
         storage.reopen(); register()
-        var revision = 0L
-        val (http, server) = channel { input -> if (input.path.endsWith("/identity")) reply(input) else successReply(input, ++revision) }
+        var revision = 1L
+        val (http, server) = channel { input -> if (input.path.endsWith("/identity")) reply(input) else fixtureRoundSuccessReply(input, ++revision) }
         val store = sender(http)
         for ((index, row) in rows.withIndex()) {
             assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), row.operationId))
@@ -615,8 +634,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun sameCoordinatorNeverReusesProofRowsOrChangedJsonAcrossWrites() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), a.operationId))
         val delivery = requireNotNull(store.sendOperation(access(), b.operationId))
@@ -681,10 +701,11 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun warmedAncestryPresenceAndAbsenceAreReauditedAfterWritesAndFailedPasses() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); val c = editMetric("C"); register()
-        var revision = 0L
+        var revision = 1L
         val (http, server) = channel { input ->
-            if (input.path.endsWith("/identity")) reply(input) else successReply(input, ++revision)
+            if (input.path.endsWith("/identity")) reply(input) else fixtureRoundSuccessReply(input, ++revision)
         }
         val store = sender(http)
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), a.operationId))
@@ -734,8 +755,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun pureMemoNeverReusesDatabaseProofsAcrossTransactions() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), a.operationId))
         val delivery = requireNotNull(store.sendOperation(access(), b.operationId))
@@ -783,8 +805,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun overLimitCausalSnapshotIsRejectedBeforeRoomMaterializesItOrSendsBusiness() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
-        val (http, server) = channel { successReply(it, if (wireOrIdentity(it) == a.operationId) 1 else 2) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http); store.sendAndAcceptOperation(access(), a.operationId)
         val delivery = requireNotNull(store.sendOperation(access(), b.operationId))
         val sup = db.nextStructuralCausalDao().supersession(b.operationId)!!
@@ -801,8 +824,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun rawCausalIntegerAndSourceLengthChecksRejectBeforeRoomCoercion() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); register()
-        val (http, server) = channel { successReply(it) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         db.openHelper.writableDatabase.execSQL("UPDATE next_structural_dependencies SET logicalOrder='not-an-integer' WHERE operationId=?", arrayOf<Any>(a.operationId))
         assertEquals(NextRequestException.Reason.INVALID_LOCAL_STATE,
             (rejected { sender(http).sendAndAcceptOperation(access(), a.operationId) } as NextRequestException).reason)
@@ -817,13 +841,14 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun cancellingUnknownReplacementKeepsItsFrozenBytesForColdRetry() = runBlocking<Unit> {
+        establishRoundOrigins()
         val a = editMetric("A"); val b = editMetric("B"); register()
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
         val blockFirst = java.util.concurrent.atomic.AtomicBoolean(true)
         val (http, server) = channel { input ->
-            if (input.path.endsWith("/identity")) reply(input) else if (wireOrIdentity(input) == a.operationId) successReply(input)
+            if (input.path.endsWith("/identity")) reply(input) else if (wireOrIdentity(input) == a.operationId) fixtureRoundSuccessReply(input)
             else {
-                val result = successReply(input, 2)
+                val result = fixtureRoundSuccessReply(input)
                 if (blockFirst.getAndSet(false)) { entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
                 result.copy(allowClientClose = true)
             }
@@ -849,20 +874,20 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun habitAndLinkSuccessorsUseTheSameDurableReplacementAndCanonicalEndpointRules() = runBlocking<Unit> {
-        producer().write(local()) { habits().updateHabit(habit.copy(name = "Habit A")) }
+        establishRoundOrigins()
+        writeFixtureSource { habits().updateHabit(habit.copy(name = "Habit A")) }
         val habitA = db.syncOutboxDao().getAll().single()
-        producer().write(local()) { habits().updateHabit(db.habitDao().getHabitById(habit.id)!!.copy(name = "Habit B")) }
+        writeFixtureSource { habits().updateHabit(db.habitDao().getHabitById(habit.id)!!.copy(name = "Habit B")) }
         val habitB = db.syncOutboxDao().getAll().last()
         writePlainMetric { repository, selected, authority ->
             repository.linkHabits(selected, setOf(habit.id), authority, mapOf(habit.id to habit.uuid))
         }
         val linkA = db.syncOutboxDao().getAll().last()
         val link = db.habitMetricLinkDao().getLinkByUuid(linkA.entityUuid)!!
-        producer().write(local()) { db.habitMetricLinkDao().upsert(link.copy(promptOnComplete = false)) }
+        writeFixtureSource { db.habitMetricLinkDao().upsert(link.copy(promptOnComplete = false)) }
         val linkB = db.syncOutboxDao().getAll().last()
         register()
-        val (http, _) = channel { input -> successReply(input,
-            if (wireOrIdentity(input) in setOf(habitA.operationId, linkA.operationId)) 1 else 2) }
+        val (http, _) = channel { input -> fixtureRoundSuccessReply(input) }
         val store = sender(http)
         for (row in listOf(habitA, habitB, linkA, linkB))
             assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), row.operationId))
@@ -874,8 +899,9 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun coherentlyHashedRootStructuralReceiptStillRequiresACompleteValidCanonicalEntity() = runBlocking<Unit> {
+        establishRoundOrigins()
         val row = editMetric("Root"); register()
-        val (http, server) = channel { successReply(it) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         val delivery = requireNotNull(store.sendOperation(access(), row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))

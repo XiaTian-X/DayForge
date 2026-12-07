@@ -409,15 +409,12 @@ class SettingsViewModelTest {
         runTest(testDispatcher.scheduler) {
             var fault: Exception? = com.dayforge.data.repository.ProtocolNextDataRequiresUpgradeException()
             coEvery { mockSyncManager.retryRejectedChange(any()) } coAnswers { fault?.let { throw it }; Unit }
-            coEvery { mockSyncManager.retryRejectedTimerCommand(any()) } coAnswers { fault?.let { throw it }; Unit }
-            coEvery { mockSyncManager.cancelRejectedTimerCommandAndUseServer(any()) } coAnswers { fault?.let { throw it }; Unit }
             coEvery { mockSyncManager.discardRejectedChange(any()) } coAnswers { fault?.let { throw it }; Unit }
             coEvery { mockSyncManager.resolveConflictUseServer(any()) } coAnswers { fault?.let { throw it }; Unit }
             coEvery { mockSyncManager.resolveConflictUseLocal(any()) } coAnswers { fault?.let { throw it }; Unit }
             coEvery { mockSyncManager.sync(any()) } returns Result.success(Unit)
             val actions = listOf<() -> Unit>(
-                { viewModel.retryRejectedChange(1) }, { viewModel.retryRejectedTimerCommand(1) },
-                { viewModel.cancelRejectedTimerCommandAndUseServer(1) }, { viewModel.discardRejectedChange(1) },
+                { viewModel.retryRejectedChange(1) }, { viewModel.discardRejectedChange(1) },
                 { viewModel.resolveConflictUseServer(1) }, { viewModel.resolveConflictUseLocal(1) })
             for (action in actions) {
                 action(); testDispatcher.scheduler.runCurrent()
@@ -439,7 +436,7 @@ class SettingsViewModelTest {
                 action(); testDispatcher.scheduler.runCurrent()
                 assertFalse(viewModel.showSyncError.value)
             }
-            coVerify(exactly = 1) { mockSyncManager.sync(any()) } // Only the existing timer-use-server action syncs.
+            coVerify(exactly = 0) { mockSyncManager.sync(any()) }
         }
 
     @Test

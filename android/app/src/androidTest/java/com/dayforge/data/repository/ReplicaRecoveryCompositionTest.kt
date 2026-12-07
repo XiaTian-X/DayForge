@@ -36,7 +36,7 @@ class ReplicaRecoveryCompositionTest : NextReplicaDestinationFixture() {
     private fun repository(): ReplicaRecoveryRepository {
         val context = object : ContextWrapper(app) { override fun getFilesDir() = directory }
         val networks = mockk<NetworkMonitor>(); coEvery { networks.localNetworks() } returns emptyList()
-        val coordinator = BusinessSyncRepository(mockk(), mockk(), db, tokens, sessions, http,
+        val coordinator = BusinessSyncRepository(mockk(), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
         val controller = AccountIconController({ initialized.incrementAndGet(); runtime() }, tokens)
         val connection = ReplicaRecoveryConnection(EndpointResolver(networks, preferences, tokens, Json, SelectedNetworkTransport()),

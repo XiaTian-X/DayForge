@@ -209,7 +209,11 @@ class NextStructureRestoreTest {
         val id = db.timeLogDao().insertTimerCommand(TimerCommandEntity(sessionUuid = UUID.randomUUID().toString(),
             sequence = 1, commandType = "start", occurredAt = 1, expectedControlGeneration = 0, activityUuid = taskId))
         assertTrue(runCatching { restore(snapshot(recurring(first))) }.isFailure)
-        db.timeLogDao().deadLetterTimerCommand(id, "synthetic", "synthetic", 2)
+        // Historical rejection is fixture data. The release has no writer for legacy dead letters.
+        db.openHelper.writableDatabase.execSQL(
+            "UPDATE timer_command_outbox SET attemptCount=1, errorCode='synthetic', deadLetteredAt=2 WHERE id=?", arrayOf(id))
+        assertEquals(id, db.timeLogDao().getRejectedTimerCommands().single().id)
+        assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
         assertTrue(runCatching { restore(snapshot(recurring(first))) }.isFailure)
         assertEquals("one_and_done", db.habitDao().getHabitByUuid(taskId)!!.completionPolicy)
     }

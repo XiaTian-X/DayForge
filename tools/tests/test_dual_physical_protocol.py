@@ -1,4 +1,5 @@
 """Pure host negative protocol contracts. No Android/backend execution or discovery."""
+from contextlib import closing
 import copy
 import importlib.util
 import json
@@ -7,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from zipfile import ZipFile
 
 SPEC = importlib.util.spec_from_file_location("dual_protocol", Path(__file__).parents[1] / "run_dual_physical_acceptance.py")
 D = importlib.util.module_from_spec(SPEC)
@@ -41,6 +43,23 @@ class DualPhysicalProtocol(unittest.TestCase):
         params.update(change)
         with mock.patch.object(D.subprocess, "run", side_effect=AssertionError("Pure check cannot access devices")):
             return D.validate_report(**params)
+
+    def test_only_admitted_apk_with_matching_loopback_ca_can_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = root / "ca.pem"
+            ca.write_bytes(b"owned test trust anchor")
+            apk = root / "target.apk"
+            with ZipFile(apk, "w") as archive:
+                archive.writestr("res/raw/dayforge_loopback_ca.pem", ca.read_bytes())
+            self.assertEqual(D.sha(ca), D.verify_joint_ca(apk, ca))
+            ca.write_bytes(b"another owned run")
+            with self.assertRaisesRegex(D.P.Failed, "different test CAs"):
+                D.verify_joint_ca(apk, ca)
+            with ZipFile(apk, "w") as archive:
+                archive.writestr("assets/other.pem", ca.read_bytes())
+            with self.assertRaisesRegex(D.P.Failed, "unique isolated loopback CA"):
+                D.verify_joint_ca(apk, ca)
 
     def test_exact_original_ids_native_end_and_known_close(self):
         self.assertEqual(self.report["shared"], self.validate())
@@ -176,7 +195,7 @@ class DualFailureEvidence(unittest.TestCase):
                      mock.patch.object(D, "save", side_effect=save), \
                      mock.patch.object(D, "result_bundle", side_effect=original):
                     with self.assertRaises(type(original)) as raised:
-                        device.phase("B2", identity(1), "a" * 32, "b" * 64, {}, 40001, {})
+                        device.phase("B2", identity(1), "a" * 32, "b" * 64, {}, {"port": "40001", "instance": identity(2), "epoch": identity(3)}, {})
                 self.assertIs(original, raised.exception)
                 self.assertIn("PHASE_FORENSIC_FAILURE:OSError", original.__notes__)
                 self.assertIsNone(device.stage_deadline)
@@ -225,7 +244,7 @@ class DualSixRequestWitnesses(unittest.TestCase):
             operation = self.shared["count_operation"] if kind == "activity_event" else self.shared["metric_operation"] if kind == "metric_observation" else identity(200 + index)
             self.witnesses.append({"operation_id": operation, "device_id": device, "entity_type": kind, "entity_uuid": entity, "action": "upsert", "replay_status": "already_applied"} |
                                   {field: format(index + 9, "x") * 64 for field in D.WITNESS_HASHES})
-        with D.sqlite3.connect(self.database) as db:
+        with closing(D.sqlite3.connect(self.database)) as db, db:
             db.executescript("""
                 CREATE TABLE users(id INTEGER, public_id TEXT, username TEXT);
                 CREATE TABLE client_devices(id INTEGER, public_id TEXT, installation_id TEXT, registered_protocol_version INTEGER, structural_edit_enabled INTEGER, revoked_at TEXT, user_id INTEGER);
@@ -259,29 +278,29 @@ class DualSixRequestWitnesses(unittest.TestCase):
         self.assertTrue(all(row["wire_sha256"] != row["server_request_sha256"] for row in result["request_witnesses"]))
 
     def test_count_delta_is_rejected_for_the_counting_habit(self):
-        with D.sqlite3.connect(self.database) as db:
+        with closing(D.sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE activity_events SET event_type='count_delta'")
         with self.assertRaises(D.P.Failed): self.validate()
 
     def test_wrong_count_snapshot_value_is_rejected(self):
-        with D.sqlite3.connect(self.database) as db:
+        with closing(D.sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE activity_events SET value=2")
         with self.assertRaises(D.P.Failed): self.validate()
 
     def test_second_count_snapshot_is_rejected(self):
-        with D.sqlite3.connect(self.database) as db:
+        with closing(D.sqlite3.connect(self.database)) as db, db:
             db.execute("INSERT INTO activity_events VALUES(?,'count_snapshot',1,1)", (identity(999),))
         with self.assertRaises(D.P.Failed): self.validate()
 
     def test_definition_operation_substitution_fails_even_when_six_count_and_facts_match(self):
         definition = next(w for w in self.witnesses if w["entity_type"] == "plan_node")
-        with D.sqlite3.connect(self.database) as db:
+        with closing(D.sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE sync_operations SET operation_id=? WHERE operation_id=?", (identity(999), definition["operation_id"]))
         with self.assertRaises(D.P.Failed): self.validate()
 
     def test_new_primary_metric_cannot_be_attributed_to_old_device(self):
         definition = next(w for w in self.witnesses if w["entity_uuid"] == self.shared["new_metric"])
-        with D.sqlite3.connect(self.database) as db:
+        with closing(D.sqlite3.connect(self.database)) as db, db:
             db.execute("UPDATE sync_operations SET device_id=101 WHERE operation_id=?", (definition["operation_id"],))
         with self.assertRaises(D.P.Failed): self.validate()
 
@@ -433,7 +452,7 @@ class DualPrivateDeviceBinding(unittest.TestCase):
                  mock.patch.object(D.subprocess, "Popen", return_value=process) as launch, \
                  mock.patch.object(D, "result_bundle", side_effect=original):
                 with self.assertRaises(D.P.Failed) as raised:
-                    device.phase("B2", identity(1), "a" * 32, "b" * 64, {}, 40001, {})
+                    device.phase("B2", identity(1), "a" * 32, "b" * 64, {}, {"port": "40001", "instance": identity(2), "epoch": identity(3)}, {})
             self.assertIs(original, raised.exception)
             self.assertEqual(serial, launch.call_args.args[0][2])
             self.assertEqual({"serial": serial, "pid": 123}, json.loads((device.output / "B2/pid.json").read_text()))

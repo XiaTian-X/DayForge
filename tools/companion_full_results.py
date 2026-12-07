@@ -1,10 +1,12 @@
 """Account for one physical three-shard + real Worker session. Never produces ordinary/P1 evidence."""
 
 import hashlib
+import codecs
 import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -12,16 +14,19 @@ from pathlib import Path
 
 from tools import companion_full_warnings
 from tools.android_joint_backend import (
-    JOINT_CLASS,
-    JOINT_MATERIAL_CLASS,
-    JOINT_RECOVERY_401_CLASS,
+    DIRECT_SENDER_PHASE_CLASS,
+    CONFIG_PHASE_GROUPS,
+    JOINT_ARGUMENT_NAMES,
+    JOINT_CONFIG_PHASE_CLASS,
     JOINT_RECOVERY_CLASS,
-    JOINT_SCHEDULER_CLASS,
+    ORDINARY_JOINT_CLASSES,
+    phase_members_shard,
+    verify_config_worker_cursor,
 )
 from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_profile_ledger import decode_json, valid_hash, xml_outcomes
 from tools.companion_full_recovery import RecoveryUnsafe, validate_final_cleanup
-from tools.companion_full_shards import BUDGETS
+from tools.companion_full_shards import is_k60_serial, session_seconds, shard_budgets, shard_scope
 from tools.run_android_tests import (
     COVERAGE_INPUT,
     COVERAGE_REPORT,
@@ -55,6 +60,7 @@ COVERAGE_COMMAND = [
 ]
 EVIDENCE_ERRORS = (
     OSError,
+    subprocess.SubprocessError,
     ValueError,
     KeyError,
     IndexError,
@@ -131,8 +137,8 @@ def ordinary_ec(root, index, apk_hashes):
     capture = read_json(root, f"shard-{index}-capture.json")
     session = read_json(root, "session.json")
     require(
-        all(capture[k] == session[k] for k in ("session_id", "android_tree")),
-        "EC session/source mismatch",
+        all(capture[k] == session[k] for k in ("session_id", "android_tree", "serial")),
+        "EC session/source/device mismatch",
     )
     require(
         capture["run_id"] == root.name
@@ -348,12 +354,7 @@ def backend_proof(root, i, methods):
     capture = read_json(root, f"shard-{i}-backend/backend-capture.json")
     classes = {cls for cls, _ in methods}
     needs = {}
-    if classes & {
-        JOINT_CLASS,
-        JOINT_MATERIAL_CLASS,
-        JOINT_SCHEDULER_CLASS,
-        JOINT_RECOVERY_401_CLASS,
-    }:
+    if classes & ORDINARY_JOINT_CLASSES:
         needs["joint_backend"] = "joint-backend"
     if JOINT_RECOVERY_CLASS in classes:
         needs["recovery_backend"] = "recovery-backend"
@@ -371,6 +372,13 @@ def backend_proof(root, i, methods):
             "Backend capture and original terminal disagree",
         )
         if key == "joint_backend":
+            if JOINT_CONFIG_PHASE_CLASS in classes:
+                results = root / f"shard-{i}-results"
+                recorded = directory / folder / "config-worker-cursor.json"
+                expected = verify_config_worker_cursor(root, directory / folder, terminal, result_directory=results)
+                require(read_json(root, recorded.relative_to(root).as_posix()) == expected,
+                        "Archived configuration Worker cursor proof changed")
+                pins.extend([pin(root, recorded), pin(root, results / expected["utp_leaf"])])
             require(
                 terminal["valid"] is True
                 and terminal["active_timer_count"] == 0
@@ -403,7 +411,45 @@ def backend_proof(root, i, methods):
     return pins
 
 
-def original_execution(root, i, capture, plan, expected):
+def check_k60_core(core_text, expected_serial, xml_cases):
+    """Cross-check native Core identities against the same shard's independently read JUnit outcomes."""
+    meta = re.findall(r"(?ms)^test_suite_meta_data \{\n(.*?)^\}$", core_text)
+    require(len(meta) == 1 and re.findall(r"(?m)^  scheduled_test_case_count: (\d+)$", meta[0])
+            == [str(len(xml_cases))], "K60 Core suite count differs from JUnit")
+    require(re.findall(r'(?m)^  device \{\s*id: "([^"\n]+)"$', meta[0]) == [expected_serial],
+            "K60 Core suite belongs to another device")
+    statuses = {"PASS": {"PASSED"}, "FAIL": {"FAILED", "ERROR"},
+                "ERROR": {"ERROR", "FAILED"}, "SKIPPED": {"IGNORED", "SKIPPED"}}
+    seen = set()
+    for match in re.finditer(r"(?ms)^test_result \{\n(.*?)^\}$", core_text):
+        block = match.group(1)
+        # These are TextFormat strings. Decode escaped UTF-8 (including octal bytes)
+        # so parameterized display names retain their full JUnit identity.
+        parts = re.findall(r'(?m)^    test_(class|package|method): "((?:[^"\\\n]|\\.)*)"$', block)
+        require(len(parts) == 3 and {k for k, _ in parts} == {"class", "package", "method"},
+                "Missing or ambiguous K60 Core case identity")
+        fields = {k: codecs.escape_decode(v.encode())[0].decode() for k, v in parts}
+        identity = (fields["package"] + "." + fields["class"], fields["method"])
+        require(identity in xml_cases and identity not in seen, "Unexpected or duplicate K60 Core case")
+        require(re.findall(r'(?m)^    device \{\s*id: "([^"\n]+)"$', block) == [expected_serial],
+                "K60 Core case belongs to another device")
+        status = re.findall(r"(?m)^  test_status: (\w+)$", block)
+        require(len(status) == 1 and status[0] in statuses[xml_cases[identity]["state"]],
+                "K60 Core case outcome differs from JUnit")
+        seen.add(identity)
+    require(seen == set(xml_cases), "K60 Core case set differs from JUnit")
+    suite_status = re.findall(r"(?m)^test_status: (\w+)$", core_text)
+    xml_states = {row["state"] for row in xml_cases.values()}
+    allowed = {"PASSED"}
+    if xml_states & {"FAIL", "ERROR"}:
+        allowed = {"FAILED", "ERROR"}
+    elif "SKIPPED" in xml_states:
+        allowed.update({"FAILED", "IGNORED", "SKIPPED"})
+    require(len(suite_status) == 1 and suite_status[0] in allowed,
+            "K60 Core suite did not report a matching terminal")
+
+
+def original_execution(root, i, capture, plan, expected, xml_cases):
     prefix = f"shard-{i}"
     started = read_json(root, prefix + "-started.json")
     require(
@@ -455,7 +501,7 @@ def original_execution(root, i, capture, plan, expected):
             "./gradlew",
             "--no-daemon",
             "connectedDeviceTestAndroidTest",
-            "-Pdayforge.deviceTestScope=companion-full",
+            f"-Pdayforge.deviceTestScope={shard_scope(plan['serial'])}",
         ],
         "Wrong ordinary connected entry point",
     )
@@ -475,15 +521,10 @@ def original_execution(root, i, capture, plan, expected):
         "log": "false",
         "timeout_msec": "150000",
     }
-    joint_keys = {
-        "dayforgeJointPort",
-        "dayforgeRecoverySourcePort",
-        "dayforgeRecoveryRestoredPort",
-        "dayforgeRecoveryInstallationId",
-    }
     require(
-        all(args.get(k) == v for k, v in fixed.items())
-        and set(args) <= set(fixed) | joint_keys,
+        args.get("dayforgeConfigStageContract") == ("1" if any(cls == JOINT_CONFIG_PHASE_CLASS for cls, _ in expected) else None)
+        and all(args.get(k) == v for k, v in fixed.items())
+        and set(args) <= set(fixed) | JOINT_ARGUMENT_NAMES,
         "Unapproved runner filters or timeout",
     )
     originals = root / (prefix + "-results")
@@ -523,12 +564,20 @@ def original_execution(root, i, capture, plan, expected):
         },
         "Actual UTP filter/profile/coverage differs from planned connected command",
     )
-    require(
-        re.search(
-            r'(?m)^\s*id: "' + re.escape(plan["serial"]) + r'"$', proto.read_text()
-        ),
-        "Original results lack the admitted device",
-    )
+    core = proto.read_text()
+    k60 = is_k60_serial(plan["serial"])
+    if k60:
+        from tools.run_dual_physical_acceptance import suite_device
+
+        (device_info,) = originals.rglob("device-info.pb")
+        require(device_info.parent == proto.parent == utp.parent, "K60 UTP originals must belong to one suite")
+        trace.append(pin(root, device_info))
+        require(suite_device(device_info.read_bytes()) == (plan["serial"], "36"),
+                "K60 shard UTP serial or SDK differs")
+        check_k60_core(core, plan["serial"], xml_cases)
+    else:
+        require(re.search(r'(?m)^\s*id: "' + re.escape(plan["serial"]) + r'"$', core),
+                "Original results lack the admitted device")
     sample = read_json(root, prefix + "-installed.json")
     require(
         sample == capture["installed_sample"]
@@ -543,9 +592,11 @@ def original_execution(root, i, capture, plan, expected):
         and sample["progress"] in gradle,
         "No matching live progress during installed-image sample",
     )
-    terminals = re.findall(r"(?m)^Finished (\d+) tests? on .+$", gradle)
+    terminals = re.findall(r"(?m)^Finished (\d+) tests? on (.+)$", gradle)
     require(
-        terminals == [str(len(expected))]
+        [count for count, _ in terminals] == [str(len(expected))]
+        and (not k60 or (terminals[0][1] == "23078RKD5C - 16"
+                         and sample["progress"].startswith("23078RKD5C - 16 Tests ")))
         and not re.search(
             r"Test run failed to complete|Instrumentation run failed due to .*?(?:crash|disconnect)",
             gradle,
@@ -655,7 +706,7 @@ def ordinary_unit(root, i, expected, plan, original_pin):
             "Capture/actual method sets differ",
         )
         unit["ec"] = ordinary_ec(root, i, plan["ordinary_apk_sha256"])
-        unit["execution"] = original_execution(root, i, capture, plan, expected)
+        unit["execution"] = original_execution(root, i, capture, plan, expected, actual)
         require(
             type(capture["gradle_exit_code"]) is int
             and capture["gradle_exit_code"] == 0
@@ -699,6 +750,7 @@ def worker_unit(root, worker_run, plan, partitions):
             session_id=plan["session_id"],
             android_tree=plan["android_tree"],
             partitions=partitions,
+            **({"expected_serial": plan["serial"]} if is_k60_serial(plan["serial"]) else {}),
         )
         unit["capture"] = pin(worker_run, worker_run / "c25.json")
         require(
@@ -746,6 +798,60 @@ def verify_cleanup(root, session_id, cleanup):
     }
 
 
+CONFIG_PHASE_SOURCE = "app/src/androidTest/java/com/dayforge/data/repository/RealBackendConfigPhasesTest.kt"
+
+
+DIRECT_SENDER_PHASE_SOURCE = "app/src/androidTest/java/com/dayforge/data/repository/NextConfigDirectSenderPhasesTest.kt"
+
+
+def frozen_config_phase_members(repo, plan, source, cls):
+    # Consult the original Git tree even if every phase is missing from the supplied logs.
+    commit, tree = plan["source_commit"], plan["android_tree"]
+    require(all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (commit, tree)), "Invalid configuration source freeze")
+    actual = subprocess.check_output(["git", "-C", repo, "rev-parse", f"{commit}:android"], text=True, timeout=15)
+    require(actual.strip() == tree, "Configuration discovery source tree differs")
+    entry = subprocess.check_output(["git", "-C", repo, "ls-tree", tree, "--", source],
+                                    text=True, timeout=15)
+    if not entry:
+        return None
+    require(re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(source) + r"\n", entry),
+            "Invalid configuration phase class in the frozen Android tree")
+    current, label, _ = CONFIG_PHASE_GROUPS[cls]
+    if cls != DIRECT_SENDER_PHASE_CLASS:
+        return current, label
+    blob = entry.split()[2]
+    text = subprocess.check_output(["git", "-C", repo, "cat-file", "blob", blob], text=True, timeout=15)
+    stages = re.findall(r"^[ \t]*@Test\(\s*timeout\s*=\s*150_?000\s*\)\s+fun (phase\d+\w+)\(\)\s*=\s*selected\(\)\.execute\((\d+)\)\s*$",
+                        text, re.MULTILINE)
+    names = [name for name, _ in stages]
+    require(len(stages) == len(re.findall(r"^[ \t]*@Test\b", text, re.MULTILINE)) and len(set(names)) == len(names)
+            and [int(index) for _, index in stages] == list(range(1, len(stages) + 1)),
+            "Unknown direct sender phase declarations in frozen source")
+    legacy = ("phase1CreateOriginalGroup", "phase2AcceptDeletionPrerequisites", "phase3VerifyGoalCreates",
+              "phase4VerifyActivityCreates", "phase5VerifyLinkCreates", "phase6ReplayOriginalAckAgainstLaterGroup")
+    if tuple(names) == legacy:
+        return frozenset((cls, name) for name in names), "All six original direct sender phases"
+    require(names == sorted(name for _, name in current), "Unknown direct sender phase contract in frozen source")
+    return current, label
+
+
+def k60_identity(root, plan):
+    observed = plan["physical_identity"]
+    properties = {"ro.product.model": "23078RKD5C", "ro.product.device": "corot", "ro.build.version.sdk": "36"}
+    require(set(observed) == set(properties), "K60 physical identity fields differ")
+    pins = {}
+    for name, value in properties.items():
+        record = observed[name]
+        leaf = record["log"]
+        require(isinstance(leaf, str) and Path(leaf).name == leaf, "Invalid K60 device property path")
+        path = root / leaf
+        proof = pin(root, path)
+        require(proof["sha256"] == record["sha256"] and path.read_text().splitlines() == [value],
+                "K60 physical model, hardware or SDK differs")
+        pins[name] = proof
+    return pins
+
+
 def finalize(
     gate,
     *,
@@ -760,12 +866,13 @@ def finalize(
 ):
     """Independently reconstruct original method outcomes. In-memory receipts cannot replace raw artifacts."""
     root = gate.run
+    is_k60 = is_k60_serial(gate.serial)
     report = {
         "format": 1,
         "session_id": session_id,
         "android_tree": android_tree,
         "run_id": root.name,
-        "scope": "companion_full_three_shards_and_worker",
+        "scope": "k60_full_three_shards_and_worker" if is_k60 else "companion_full_three_shards_and_worker",
         "is_p1_admission": False,
         "ordinary_full": False,
         "issues": [],
@@ -786,7 +893,8 @@ def finalize(
             "Frozen session/source/device/APKs differ",
         )
         require(
-            plan["shard_seconds"] == list(BUDGETS)
+            plan["shard_seconds"] == list(shard_budgets(gate.serial))
+            and plan["session_seconds"] == session_seconds(gate.serial)
             and plan["ordinary_method_ms"] == 150000,
             "Unapproved ordinary shard budgets/deadline",
         )
@@ -797,6 +905,8 @@ def finalize(
             and all(plan.get(key) == value for key, value in initial.items()),
             "Frozen source/session changed after preflight",
         )
+        if is_k60:
+            report["physical_identity"] = k60_identity(root, plan)
         report["source_commit"] = plan["source_commit"]
         report["ordinary_apks"] = archived_apks(root, plan)
     except EVIDENCE_ERRORS as error:
@@ -838,6 +948,19 @@ def finalize(
             union == whole and sum(map(len, raw_partitions.values())) == len(whole),
             "Original partitions overlap or omit discovered methods",
         )
+        for cls, source, result in (
+            (JOINT_CONFIG_PHASE_CLASS, CONFIG_PHASE_SOURCE, "config_phases_owner_shard"),
+            (DIRECT_SENDER_PHASE_CLASS, DIRECT_SENDER_PHASE_SOURCE, "direct_sender_phases_owner_shard"),
+        ):
+            frozen = frozen_config_phase_members(gate.repo, plan, source, cls)
+            if frozen is None:
+                require(not any(case[0] == cls for cases in raw_partitions.values() for case in cases),
+                        f"Configuration discovery differs from frozen source: {cls}")
+                continue
+            expected, label = frozen
+            owner = phase_members_shard(raw_partitions, cls, expected, label, required=True)
+            if owner is not None:
+                report[result] = owner
         require(
             {case for case in whole if case[0] == C25} == C25_METHODS,
             "Original C25 class membership changed",
@@ -915,9 +1038,8 @@ def finalize(
         and all(not unit["issues"] for unit in report["units"])
     )
     report["passed"] = passed
-    report["status"] = (
-        "companion_full_passed" if passed else "companion_full_not_passed"
-    )
+    profile = "k60_full" if is_k60 else "companion_full"
+    report["status"] = profile + ("_passed" if passed else "_not_passed")
     ledger = root / "companion-full-results.json"
     immutable_json(ledger, report)
     if passed:

@@ -140,7 +140,7 @@ abstract class NextReplicaDestinationFixture internal constructor(
             .bootstrap(access(), null, snapshot)
     }
     internal fun workflow(): NextReplicaRecoveryWorkflow {
-        val coordinator = BusinessSyncRepository(io.mockk.mockk(), io.mockk.mockk(), db, tokens, sessions, http,
+        val coordinator = BusinessSyncRepository(io.mockk.mockk(), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
         val inputs = NextReplicaArchiveInputReader(app, db, tokens, sessions, preferences, http, iconDb,
             icons, transfers, files, dataStore, themes, builtIns)

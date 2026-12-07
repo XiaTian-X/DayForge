@@ -213,14 +213,15 @@ class CountCalculationReuseSafetyTest : NextObjectEditorFixture() {
 
     @Test fun actualAckCanReuseArithmeticButMustDeliverFreshNormalizedDetailAndRejectOldQueueReplay() = runBlocking<Unit> {
         register()
-        val fact = countAt(3)
+        val normalized = "2026-10-06T00:00:00.000123Z"
+        val (http, _) = channel { input -> fixtureRoundSuccessReply(input) { body ->
+            JsonObject(body + ("created_at" to JsonPrimitive(normalized)))
+        } }
+        establishFixtureRounds(http)
+        val fact = countAt(3, rounds = producer().captureRounds())
         val row = db.syncOutboxDao().getAll().single { it.entityUuid == fact.uuid }
         val candidate = reader()
         val before = candidate.read(current(), day)
-        val normalized = "2026-10-06T00:00:00.000123Z"
-        val (http, _) = channel { input -> successReply(input) { body ->
-            JsonObject(body + ("created_at" to JsonPrimitive(normalized)))
-        } }
         val core = sender(http)
         val delivery = requireNotNull(core.sendOperation(access(), row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED, core.acceptOperation(delivery))

@@ -125,6 +125,21 @@ class CiCapacityTest(unittest.TestCase):
                     if fault != "missing" or directory == "deviceTest":
                         (apk_dir / "app.apk").write_bytes(b"host fixture")
                 (gate.build / "reports/lint-results-debug.xml").write_text("<issues/>")
+                if lane == "app":
+                    manifest = gate.build / "intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml"
+                    manifest.parent.mkdir(parents=True)
+                    manifest.write_text('<manifest xmlns:android="http://schemas.android.com/apk/res/android" '
+                        'package="com.dayforge.mobile"><application android:name="com.dayforge.DayForgeApplication" '
+                        'android:allowBackup="false" android:usesCleartextTraffic="false">'
+                        '<activity android:name="com.dayforge.MainActivity"/>'
+                        '<provider android:authorities="com.dayforge.mobile.androidx-startup"/></application></manifest>')
+                    approved = manifest.read_text()
+                    for invalid in (approved.replace('package="com.dayforge.mobile"', 'package="com.dayforge"'),
+                                    approved.replace('com.dayforge.mobile.androidx-startup', 'com.dayforge.androidx-startup')):
+                        manifest.write_text(invalid)
+                        with self.assertRaises(ValueError):
+                            hosted.verify_release_manifest(gate.build)
+                    manifest.write_text(approved)
 
                 def fake_build(name, argv, seconds):
                     log = gate.run / (name + ".log")
@@ -139,10 +154,10 @@ class CiCapacityTest(unittest.TestCase):
                     else:
                         hosted.build(gate, lane)
                         artifacts = json.loads((gate.run / "outputs.json").read_text())
-                        self.assertEqual(2, len(artifacts))
+                        self.assertEqual(3 if lane == "app" else 2, len(artifacts))
                         for rel, digest in artifacts.items():
                             self.assertEqual(hosted.digest(gate.build / rel), digest)
-                    tasks = ["lintDebug", "assembleDebug"] if lane == "app" else [
+                    tasks = ["lintDebug", "assembleDebug", "processReleaseMainManifest"] if lane == "app" else [
                         "assembleDeviceTest", "assembleDeviceTestAndroidTest"]
                     options = ["-Pkotlin.daemon.jvmargs=-Xmx6144m"] if lane == "instrumentation" else []
                     run.assert_called_once_with("build", ["./gradlew", "--no-daemon", *options, *tasks], gate.build_timeout_seconds)
@@ -217,18 +232,21 @@ class CiCapacityTest(unittest.TestCase):
                          tuple(map(int, targeted.groups())))
         self.assertEqual(1, gradle.count('gradleProperty("dayforge.targetedTimeoutSeconds")'))
         # The explicitly authorized companion path must match its complete bounded contract.
-        companion_scope = '''"companion-full" -> {
+        companion_scope = '''"companion-full", "k60-full" -> {
             val prefix = "android.testInstrumentationRunnerArguments."
             require(calibrationMode.get() == "none" && !deviceTestCoverageCalibration.get())
             require(providers.gradleProperty(prefix + "notClass").orNull == "com.dayforge.widget.RealWidgetRefreshLifecycleTest")
             require(providers.gradleProperty(prefix + "numShards").orNull == "3")
             require(providers.gradleProperty(prefix + "log").orNull == "false")
             require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
-            when (providers.gradleProperty(prefix + "shardIndex").orNull) {
+            val shard = providers.gradleProperty(prefix + "shardIndex").orNull
+            require(shard in setOf("0", "1", "2")) { "Full verification requires a fixed shard index from 0 to 2" }
+            if (scope == "k60-full") {
+                if (shard == "1") 36000L else 32400L
+            } else when (shard) {
                 "0" -> 51300L
                 "1" -> 57000L
-                "2" -> 47100L
-                else -> error("Companion full verification requires a fixed shard index from 0 to 2")
+                else -> 47100L
             }
         }'''
         capacity = re.search(
@@ -277,7 +295,9 @@ class CiCapacityTest(unittest.TestCase):
             ),
             gradle.replace("timeout.set(physicalDeviceTestTimeoutSeconds.map { Duration.ofSeconds(it) })", ""),
             gradle.replace('= "150000"', '= "180000"'),
-            gradle.replace('"companion-full" ->', '"all-runs" ->'),
+            gradle.replace('"companion-full", "k60-full" ->', '"all-runs" ->'),
+            gradle.replace('if (shard == "1") 36000L else 32400L', '57000L'),
+            gradle.replace('require(shard in setOf("0", "1", "2"))', 'require(shard != null)'),
             gradle.replace("51300L", "90000L"),
             gradle.replace('== "150000"', '== "300000"'),
             gradle + "\ntimeout.set(Duration.ofSeconds(900))\n",

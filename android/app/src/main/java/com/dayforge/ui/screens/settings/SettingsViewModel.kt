@@ -18,7 +18,6 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.collect
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.SyncConflictEntity
-import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.domain.service.SyncManager
 import com.dayforge.domain.service.AccountSessionCoordinator
@@ -396,19 +395,6 @@ class SettingsViewModel private constructor(
         runSyncIssueAction { syncManager.retryRejectedChange(id) }
     }
 
-    fun retryRejectedTimerCommand(id: Long) {
-        if (databaseHost != null) { rejectProblemInput(); return }
-        runSyncIssueAction { syncManager.retryRejectedTimerCommand(id) }
-    }
-
-    fun cancelRejectedTimerCommandAndUseServer(id: Long) {
-        if (databaseHost != null) { rejectProblemInput(); return }
-        runSyncIssueAction {
-            syncManager.cancelRejectedTimerCommandAndUseServer(id)
-            syncManager.sync().getOrThrow()
-        }
-    }
-
     fun discardRejectedChange(id: Long) {
         if (databaseHost != null) { rejectProblemInput(); return }
         runSyncIssueAction { syncManager.discardRejectedChange(id) }
@@ -456,19 +442,6 @@ class SettingsViewModel private constructor(
         if (databaseHost == null) resolveConflictUseLocal(row.id)
         else runOriginalProblemAction(frame) { syncManager.resolveConflictUseLocal(it, row) }
     }
-    internal fun retryRejectedTimerCommandFrom(frame: SyncProblemFrame?, row: TimerCommandEntity) {
-        if (databaseHost == null) retryRejectedTimerCommand(row.id)
-        else runOriginalProblemAction(frame) { syncManager.retryRejectedTimerCommand(it, row) }
-    }
-    internal fun cancelRejectedTimerCommandAndUseServerFrom(frame: SyncProblemFrame?, row: TimerCommandEntity) {
-        if (databaseHost == null) cancelRejectedTimerCommandAndUseServer(row.id)
-        else runOriginalProblemAction(frame) {
-            syncManager.cancelRejectedTimerCommandAndUseServer(it, row)
-            // Preserve the original follow-up sync, but not after this original input expires.
-            requireNotNull(databaseHost).withSourceGraph(it.business) { syncManager.sync().getOrThrow() }
-        }
-    }
-
     /** A protected/stale action is feedback, not an uncaught coroutine failure; cancellation stays cancellation. */
     private fun runSyncIssueAction(action: suspend () -> Unit) {
         if (_actionBusy.value || _isLoggingOut.value || _manualSyncPending.value) return

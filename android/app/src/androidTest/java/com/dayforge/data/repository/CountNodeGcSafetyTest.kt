@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
+
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.history.CountTrustIndex
@@ -117,7 +119,7 @@ class CountNodeGcSafetyTest : CountNodeGcFixture() {
     @Test fun unknownOtherRootProviderAndFutureLayoutDeferInsteadOfAssumingWholePoolEmpty() = runBlocking<Unit> {
         register(); val digest = orphan(10)
         val originalVersion = sql.version
-        assertEquals(21, originalVersion)
+        assertEquals(CURRENT_HABIT_VERSION, originalVersion)
         val originalOwner = owner; val originalGeneration = owner.generation
         // Fixed external layout corruption in the already-open native connection. Normal
         // controlled DDL retires this owner, while cold20 must reject its old primary MAC

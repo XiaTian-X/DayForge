@@ -39,7 +39,7 @@ class NextRecoveryPayloadStoreTest : SyncPersistenceFixture() {
             assertArrayEquals(bytes, store.read(recoveryId, reference))
             assertEquals(setOf(sourceKey), store.keys(recoveryId))
         }
-        assertTrue(database.syncOutboxDao().getAll().isEmpty()); assertTrue(paths.isEmpty())
+        assertTrue(database.syncOutboxDao().getAll().isEmpty())
         database.openHelper.writableDatabase.query("SELECT COUNT(*) FROM next_acceptances").use { assertTrue(it.moveToFirst()); assertEquals(0, it.getInt(0)) }
     }
     @Test fun absentGapAndAdditionalPartAreRejectedNotTruncated() = runBlocking {

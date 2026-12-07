@@ -52,7 +52,7 @@ class ReplicaRecoveryPreviewHttpTest {
     private val wire = Json { encodeDefaults = true }
     private fun reply(value: String, status: Int = 200) = MaterialSocketServer.Reply(value.toByteArray(), status)
     private fun identity(epoch: String = id(5), sid: String = id(2), version: Int = 5) =
-        wire.encodeToJsonElement(ServerIdentityResponse(sid, epoch, version, listOf("sync.read"), time)).toString()
+        wire.encodeToJsonElement(ServerIdentityResponse(sid, epoch, version, listOf("sync.read", com.dayforge.data.api.dto.FIRST_RELEASE_CAPABILITY), time)).toString()
     private fun emptySnapshot() = RoundSyncBootstrapResponse(emptyList(), 20, time, emptyList(), 1, emptyList(), emptyList())
     private fun proof() = RecoveryDeviceProof(id(4), installation, "android", "interactive", null, null,
         false, false, 1, listOf("sync.read", "facts.append", "timer.control", "devices.manage_self"), time)
@@ -83,8 +83,8 @@ class ReplicaRecoveryPreviewHttpTest {
         failure?.let { throw it }
     }
     private suspend fun peer(respond: (MaterialSocketServer.Input, Socket) -> MaterialSocketServer.Reply?): Pair<NextSyncHttp, MaterialSocketServer> {
-        val server = MaterialSocketServer(respond); servers.add(server)
-        preferences.setServerUrl(server.origin.toString())
+        val server = MaterialSocketServer(tls = true, respond = respond); servers.add(server)
+        preferences.pinTestServer(server.origin, id(2))
         return NextSyncHttp(client, tokens, server.origin) to server
     }
     private suspend fun rejected(block: suspend () -> Unit): Throwable {

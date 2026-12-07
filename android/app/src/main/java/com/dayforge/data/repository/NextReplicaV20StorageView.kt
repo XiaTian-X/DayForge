@@ -1,6 +1,7 @@
 package com.dayforge.data.repository
 
 import android.database.Cursor
+import com.dayforge.data.local.RemoteTimerTerminalMigration
 import com.dayforge.data.local.ReplicaSchemaSql
 import com.dayforge.data.local.ReplicaSqlSchema
 import com.dayforge.data.local.TimerMetricStopMigration
@@ -8,12 +9,20 @@ import com.dayforge.data.local.TimerMetricStopV21Schema
 import kotlinx.serialization.json.*
 import java.util.Locale
 
-/** The empty additive STOP table can be compared to a frozen v20 archive. Rows are never imported as authority. */
-internal object NextReplicaV20StorageView {
-    const val ROOM_IDENTITY = TimerMetricStopV21Schema.ROOM_V21
+/** Compare only known additive edges. Projection requires an empty new table; accounting
+ * callers charge every actual new row against the business budget instead. */
+internal open class ReplicaAdditiveTableView(
+    private val version: Int,
+    private val owner: String,
+    private val identity: String,
+    private val oldIdentity: String,
+    private val ownedNames: () -> Set<String>,
+    private val stripSchema: (List<List<String?>>) -> List<List<String?>>,
+    private val primaryColumns: List<String>
+) {
     fun project(proof: ReplicaStorageProof): ReplicaStorageProof? {
-        if (proof.contents.getValue("user_version") != JsonPrimitive(21)) return null
-        if (proof.contents.getValue("tables").jsonObject.getValue(TimerMetricStopMigration.TABLE).jsonArray.isNotEmpty()) return null
+        if (proof.contents.getValue("user_version") != JsonPrimitive(version)) return null
+        if (proof.contents.getValue("tables").jsonObject.getValue(owner).jsonArray.isNotEmpty()) return null
         val previous = forAccounting(proof.contents)
         return ReplicaStorageProof(previous, syncPayloadHash(previous.toString()))
     }
@@ -34,10 +43,10 @@ internal object NextReplicaV20StorageView {
 
     /** Accounting callers add every removed user row back into the bounded data image. */
     fun forAccounting(contents: JsonObject): JsonObject {
-        require(contents.getValue("user_version") == JsonPrimitive(21))
+        require(contents.getValue("user_version") == JsonPrimitive(version))
         val tables = contents.getValue("tables").jsonObject
         val schema = contents.getValue("schema").jsonArray
-        val names = TimerMetricStopV21Schema.names
+        val names = ownedNames()
         val rows = schema.map { element ->
             val row = element.jsonObject
             // Both the retained v20 rows and the six v21 additions share the original proof row format.
@@ -49,16 +58,16 @@ internal object NextReplicaV20StorageView {
             listOf(type, name, text(row,"tbl_name"),
                 if (row["sql"] == cell(Cursor.FIELD_TYPE_NULL, JsonNull)) null else text(row,"sql"))
         }
-        TimerMetricStopV21Schema.previousSchema(rows)
+        stripSchema(rows)
         val master = tables.getValue("room_master_table").jsonArray.single().jsonObject
         require(master.keys == setOf("__recovery_rowid","id","identity_hash") && number(master,"__recovery_rowid") == 42L &&
-            number(master,"id") == 42L && text(master,"identity_hash") == ROOM_IDENTITY)
+            number(master,"id") == 42L && text(master,"identity_hash") == identity)
         val oldMaster = JsonObject(master + ("identity_hash" to
-            cell(Cursor.FIELD_TYPE_STRING, JsonPrimitive(NextReplicaV19StorageView.CURRENT_ROOM_IDENTITY))))
-        require(TimerMetricStopMigration.TABLE in tables)
-        return JsonObject(contents + mapOf("user_version" to JsonPrimitive(20),
+            cell(Cursor.FIELD_TYPE_STRING, JsonPrimitive(oldIdentity))))
+        require(owner in tables)
+        return JsonObject(contents + mapOf("user_version" to JsonPrimitive(version - 1),
             "schema" to JsonArray(schema.filter { text(it.jsonObject, "name") !in names }),
-            "tables" to JsonObject((tables - TimerMetricStopMigration.TABLE) + ("room_master_table" to JsonArray(listOf(oldMaster))))))
+            "tables" to JsonObject((tables - owner) + ("room_master_table" to JsonArray(listOf(oldMaster))))))
     }
 
     fun parsedPrevious(raw: ReplicaStorageProof, fresh: Map<String, ReplicaSqlSchema.SchemaObject>): Map<String, ReplicaSqlSchema.SchemaObject>? {
@@ -66,25 +75,35 @@ internal object NextReplicaV20StorageView {
         for (element in raw.contents.getValue("schema").jsonArray) {
             val row = element.jsonObject
             val name = text(row, "name")
-            if (name !in TimerMetricStopV21Schema.names) continue
+            if (name !in ownedNames()) continue
             val type = text(row, "type")
             val key = "$type.${name.lowercase(Locale.ROOT)}"
             val actual = fresh[key] ?: return null
-            val owner = TimerMetricStopMigration.TABLE
             if (actual.owner != owner || actual.type != type) return null
             val definition = when (type) {
                 "table" -> ReplicaSchemaSql.table(ReplicaSchemaSql.tokens(text(row,"sql")), owner)
                 "trigger" -> listOf(ReplicaSchemaSql.tokens(text(row,"sql")))
                 "index" -> {
-                    val primary = name == "sqlite_autoindex_timer_metric_stops_1"
-                    listOf(listOf(actual.name, if (primary) "1" else "0", if (primary) "pk" else "c", "0"),
-                        listOf("0","column",if (primary) "sessionuuid" else "habituuid","0","binary","1"),
-                        listOf("1","rowid","","0","binary","0"))
+                    val primary = name == "sqlite_autoindex_${owner}_1"
+                    val columns = if (primary) primaryColumns else listOf("habituuid")
+                    listOf(listOf(actual.name, if (primary) "1" else "0", if (primary) "pk" else "c", "0")) +
+                        columns.mapIndexed { i, field -> listOf(i.toString(), "column", field, "0", "binary", "1") } +
+                        listOf(listOf(columns.size.toString(), "rowid", "", "0", "binary", "0"))
                 }
                 else -> return null
             }
             if (definition != actual.definition || !removed.add(key)) return null
         }
-        return fresh.filterKeys { it !in removed }.takeIf { removed.size == TimerMetricStopV21Schema.names.size }
+        return fresh.filterKeys { it !in removed }.takeIf { removed.size == ownedNames().size }
     }
 }
+
+internal object NextReplicaV20StorageView : ReplicaAdditiveTableView(21, TimerMetricStopMigration.TABLE,
+    TimerMetricStopV21Schema.ROOM_V21, NextReplicaV19StorageView.CURRENT_ROOM_IDENTITY,
+    { TimerMetricStopV21Schema.names }, TimerMetricStopV21Schema::previousSchema, listOf("sessionuuid")) {
+    const val ROOM_IDENTITY = TimerMetricStopV21Schema.ROOM_V21
+}
+
+internal object NextReplicaV21StorageView : ReplicaAdditiveTableView(22, RemoteTimerTerminalMigration.TABLE,
+    RemoteTimerTerminalMigration.ROOM_IDENTITY, TimerMetricStopV21Schema.ROOM_V21,
+    { RemoteTimerTerminalMigration.objects.keys }, RemoteTimerTerminalMigration::previousSchema, listOf("sessionuuid", "part"))

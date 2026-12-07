@@ -43,16 +43,16 @@ internal class NextCoreRequestStore(
         memo: NextStructuralCausalStore.PureMemo): NextCoreDelivery<NextSyncPushResponse>? {
         require(isContractUuid(operationId) && captured.deviceId != null)
         val access = captured.copy(capabilities = captured.capabilities.toSet())
-        return http.session(access) { channel ->
+        return http.session(access, requireFirstRelease = true) { channel ->
             val prepared = prepare(access, NEXT_OPERATION, operationId, memo)
             // prepare has ended its account/Room scope; material I/O cannot nest those locks.
             materials.requireReady(access, prepared.declarations, prepared.content)
-            val round = if (prepared.challengeProfile) channel.roundPushFrozen(prepared.row.wireBytes) else null
-            val response = if (round == null) channel.pushFrozen(prepared.row.wireBytes) else NextSyncPushResponse(round.results)
+            val round = channel.roundPushFrozen(prepared.row.wireBytes)
+            val response = NextSyncPushResponse(round.results)
             if (CompletionActionTiming.enabled) CompletionActionTiming.markAck(
                 CompletionActionTiming.AckStage.PUSH_RESULT_AVAILABLE, prepared.row.requestId)
             requireStillCurrent(access, prepared, memo)
-            NextCoreDelivery(access, prepared.row.requestId, response, prepared.proof, round?.metadata(), prepared.importProof)
+            NextCoreDelivery(access, prepared.row.requestId, response, prepared.proof, round.metadata(), prepared.importProof)
         }
     }
 
@@ -60,13 +60,12 @@ internal class NextCoreRequestStore(
         firstSendOrder: (suspend (com.dayforge.data.local.entity.TimerCommandEntity) -> Unit)? = null): NextCoreDelivery<TimerCommandBatchResponse>? {
         require(isContractUuid(commandId) && captured.deviceId != null)
         val access = captured.copy(capabilities = captured.capabilities.toSet())
-        return http.session(access) { channel ->
+        return http.session(access, requireFirstRelease = true) { channel ->
             val prepared = prepare(access, NEXT_TIMER, commandId, timerOrder = firstSendOrder)
-            val round = if (prepared.challengeProfile) channel.roundCommandsFrozen(prepared.row.wireBytes) else null
-            val response = if (round == null) channel.commandsFrozen(prepared.row.wireBytes)
-                else TimerCommandBatchResponse(round.results, round.serverTime)
+            val round = channel.roundCommandsFrozen(prepared.row.wireBytes)
+            val response = TimerCommandBatchResponse(round.results, round.serverTime)
             requireStillCurrent(access, prepared)
-            NextCoreDelivery(access, commandId, response, prepared.proof, round?.metadata())
+            NextCoreDelivery(access, commandId, response, prepared.proof, round.metadata())
         }
     }
 
@@ -80,7 +79,7 @@ internal class NextCoreRequestStore(
         transmission: NextTransmissionEntity, access: LocalSyncAccess) =
         NextOriginalRequestProofStore(database).validateTimerJournalInTransaction(origin, transmission, access)
 
-    private data class Prepared(val row: NextTransmissionEntity, val proof: String, val challengeProfile: Boolean = false,
+    private data class Prepared(val row: NextTransmissionEntity, val proof: String,
         val importProof: String? = null, val declarations: Set<String> = emptySet(), val content: Set<String> = emptySet())
 
     /** Exact ordinary count ACK, not queue absence or a pulled shadow. No account lock is reacquired. */
@@ -497,8 +496,8 @@ internal class NextCoreRequestStore(
             val original = requireNotNull(database.nextRequestDao().origin(kind, requestedId))
             val challengeProfile = if (kind == NEXT_OPERATION) roundOperationIntent(original.intentJson) != null
                 else roundTimerIntent(original.intentJson) != null
-            if (challengeProfile) NextChallengeStore(database).activeInTransaction(access)
-            else NextChallengeStore(database).requirePlainInTransaction()
+            require(challengeProfile) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
+            NextChallengeStore(database).activeInTransaction(access)
             val restartProof = NextRestartBindingStore(database).requireReady(access, original)
             val imports = NextConfigImportBarrier(database)
             val importProof = if (kind == NEXT_OPERATION) imports.requireReady(decodeNextOperationIntent(original.intentJson), access) else null
@@ -529,10 +528,8 @@ internal class NextCoreRequestStore(
                     // preserve its original send/replay behavior, with dependency checks at acceptance.
                     if (operation.action == "delete") requireNotNull(causal).requireHead(
                         requireNotNull(database.syncOutboxDao().getById(origin.queueId)))
-                    val round = roundOperationIntent(origin.intentJson)
-                    if (round == null) encodeSyncRequest(NextSyncPushRequest.serializer(),
-                        NextSyncPushRequest(requireNotNull(access.deviceId), listOf(operation)))
-                    else encodeSyncRequest(RoundSyncPushRequest.serializer(),
+                    val round = requireNotNull(roundOperationIntent(origin.intentJson)) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
+                    encodeSyncRequest(RoundSyncPushRequest.serializer(),
                         RoundSyncPushRequest(1, requireNotNull(access.deviceId), listOf(operation), listOf(round.context)))
                 } else {
                     val command = decodeNextTimerIntent(origin.intentJson).command
@@ -540,10 +537,8 @@ internal class NextCoreRequestStore(
                     if (command.commandType == "start") NextTimerOrderingStore(database, tokens, sessions, this@NextCoreRequestStore)
                         .requireStartReady(requireNotNull(database.timeLogDao().getTimerCommand(origin.queueId)), access)
                     timerOrder?.invoke(requireNotNull(database.timeLogDao().getTimerCommand(origin.queueId)))
-                    val round = roundTimerIntent(origin.intentJson)
-                    if (round == null) encodeSyncRequest(TimerCommandBatchRequest.serializer(),
-                        TimerCommandBatchRequest(requireNotNull(access.deviceId), listOf(command)))
-                    else encodeSyncRequest(RoundTimerCommandBatchRequest.serializer(),
+                    val round = requireNotNull(roundTimerIntent(origin.intentJson)) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
+                    encodeSyncRequest(RoundTimerCommandBatchRequest.serializer(),
                         RoundTimerCommandBatchRequest(1, requireNotNull(access.deviceId), listOf(command), listOf(round.context)))
                 }
                 NextTransmissionEntity(kind, id, origin.queueId, 5, origin.accountId,
@@ -573,10 +568,10 @@ internal class NextCoreRequestStore(
             else trust.finish(trusted, CountTrustKernel.Mutation.SEND)
             authorize(access)
             require((if (kind == NEXT_OPERATION) roundOperationIntent(origin.intentJson) != null
-                else roundTimerIntent(origin.intentJson) != null) == challengeProfile)
+                else roundTimerIntent(origin.intentJson) != null)) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
             val declarations = if (kind == NEXT_OPERATION)
                 setOfNotNull(fixedMaterialAsset(decodeNextOperationIntent(origin.intentJson))) else emptySet()
-            Prepared(stored, proof, challengeProfile, importProof, declarations, imports.requiredContent)
+            Prepared(stored, proof, importProof, declarations, imports.requiredContent)
             }
         }
     }

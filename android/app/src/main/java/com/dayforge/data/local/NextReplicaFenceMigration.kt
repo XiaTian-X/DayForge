@@ -97,16 +97,19 @@ internal object NextReplicaFenceSql {
         }
     }
 
-    fun timerStopDefinitions(): Map<String, String> = listOf("INSERT", "UPDATE", "DELETE").associate { action ->
-        val table = TimerMetricStopMigration.TABLE
+    fun timerStopDefinitions() = tableFences(TimerMetricStopMigration.TABLE)
+    fun terminalDefinitions() = tableFences(RemoteTimerTerminalMigration.TABLE)
+
+    private fun tableFences(table: String): Map<String, String> = listOf("INSERT", "UPDATE", "DELETE").associate { action ->
         "replica_fence_${table}_${action.lowercase(java.util.Locale.ROOT)}" to
             guardSql(table, action, "EXISTS(SELECT 1 FROM $TABLE WHERE id IS NOT 1 OR mode IS NOT 'closed')")
     }
 
     /** The exact guard set temporarily removed by the dedicated replica replacement transaction. */
-    fun businessAndLocalDefinitions(version: Int = TimerMetricStopV21Schema.VERSION): Map<String, String> = buildMap {
+    fun businessAndLocalDefinitions(version: Int = RemoteTimerTerminalMigration.VERSION): Map<String, String> = buildMap {
         val active = "EXISTS(SELECT 1 FROM $TABLE WHERE id IS NOT 1 OR mode IS NOT 'closed')"
-        if (version == TimerMetricStopV21Schema.VERSION) putAll(timerStopDefinitions())
+        if (version in 21..22) putAll(timerStopDefinitions())
+        if (version == 22) putAll(terminalDefinitions())
         for (table in CountTrustSchema.BUSINESS_TABLES - TABLE + CountCommandV20Schema.currentLocalTables) {
             for (action in listOf("INSERT", "UPDATE", "DELETE")) {
                 put("replica_fence_${table}_${action.lowercase(java.util.Locale.ROOT)}", currentGuardSql(table, action, active, version))
@@ -115,9 +118,9 @@ internal object NextReplicaFenceSql {
     }
 
     private fun currentGuardSql(table: String, action: String, active: String, version: Int): String {
-        require(version <= TimerMetricStopV21Schema.VERSION)
+        require(version <= RemoteTimerTerminalMigration.VERSION)
         val original = guardSql(table, action, active)
-        return if (version in 20..21 && table == CountCommandControlSchema.TABLE && action == "UPDATE")
+        return if (version in 20..22 && table == CountCommandControlSchema.TABLE && action == "UPDATE")
             CountCommandControlSchema.upgradeGuard(original) else original
     }
 

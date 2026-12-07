@@ -49,7 +49,6 @@ class TokenRefresh(BaseModel):
 class UserResponse(BaseModel):
     """User response schema (excludes password)."""
 
-    id: int
     public_id: UUID
     username: str
     email: Optional[str] = None

@@ -16,9 +16,27 @@ import org.junit.runner.RunWith
 /** Ordinary result closure through actual file Room, DataStore and loopback HTTP. */
 @RunWith(AndroidJUnit4::class)
 class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
-    private fun tombstone(input: MaterialSocketServer.Input, body: JsonObject, revision: Long = 2): MaterialSocketServer.Reply {
+    private suspend fun prepareRounds(checkIn: Boolean = false) {
+        if (checkIn) db.withTransaction {
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
+            habit = habit.copy(habitType = HabitType.CHECK_IN, targetValue = 1)
+            db.habitDao().update(habit)
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
+        }
+        register()
+        val (http, _) = channel()
+        establishFixtureRounds(http)
+    }
+
+    private suspend fun baselineShadows() = listOf("plan_node", "metric").flatMap {
+        db.syncOutboxDao().getStatesForType(it)
+    }.toSet().also { assertEquals(it.size, count("sync_entity_state")) }
+
+    private fun tombstone(input: MaterialSocketServer.Input, body: JsonObject): MaterialSocketServer.Reply {
         if (input.path.endsWith("/identity")) return reply(input)
         val op = wireOperation(input)
+        assertEquals("/api/v2/sync/rounds/push", input.path)
+        val revision = body.getValue("revision").jsonPrimitive.long + 1
         val result = buildJsonObject {
             put("operation_id", op.getValue("operation_id")); put("entity_type", op.getValue("entity_type"))
             put("entity_uuid", op.getValue("entity_uuid")); put("status", "applied"); put("revision", revision)
@@ -26,11 +44,11 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
                 "updated_at" to JsonPrimitive("2026-10-06T00:00:02.123456Z"),
                 "deleted_at" to JsonPrimitive("2026-10-06T00:00:02.123456Z"))))
         }
-        return MaterialSocketServer.Reply(buildJsonObject { put("results", JsonArray(listOf(result))) }.toString().toByteArray())
+        return withFixtureRoundMetadata(MaterialSocketServer.Reply(buildJsonObject { put("results", JsonArray(listOf(result))) }.toString().toByteArray()))
     }
 
     private suspend fun createLink(): SyncOutboxEntity {
-        producer().write(local()) {
+        writeFixtureSource {
             db.habitMetricLinkDao().insertOrIgnore(HabitMetricLinkEntity(habitId = habit.id, habitUuid = habit.uuid,
                 metricId = metric.id, metricUuid = metric.uuid, uuid = id(600), coefficient = 0.5))
         }
@@ -38,7 +56,7 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     private suspend fun remove(type: String, uuid: String): SyncOutboxEntity {
-        producer().write(local()) {
+        writeFixtureSource {
             when (type) {
                 // This low-level acceptance fixture deliberately exercises hard-deleted caches.
                 // Formal typed repository deletion retains rows until ACK and is covered by
@@ -54,9 +72,9 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun allFourDeleteKindsCommitFullTombstoneAndColdReplayWithoutHttpOrResurrection() = runBlocking<Unit> {
-        register()
+        prepareRounds()
         val (http, server) = channel { input ->
-            if (input.path.endsWith("/identity") || wireOperation(input)["action"] != JsonPrimitive("delete")) successReply(input)
+            if (input.path.endsWith("/identity") || wireOperation(input)["action"] != JsonPrimitive("delete")) fixtureRoundSuccessReply(input)
             else {
                 val op = wireOperation(input)
                 val state = runBlocking { db.syncOutboxDao().getState(op.getValue("entity_type").jsonPrimitive.content,
@@ -65,7 +83,7 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
             }
         }
         val store = sender(http)
-        producer().write(local()) { habits().updateHabit(habit.copy(description = "Published")) }
+        writeFixtureSource { habits().updateHabit(habit.copy(description = "Published")) }
         val plan = db.syncOutboxDao().getAll().single()
         assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), plan.operationId))
         val metricIntent = editMetric("Published metric")
@@ -78,10 +96,13 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
             "plan_node" to habit.uuid, "metric" to metric.uuid)) {
             val row = remove(type, uuid); deletes += row
             val origin = originalIntent(row)
-            assertEquals(JsonPrimitive(1), Json.parseToJsonElement(origin.intentJson).jsonObject["base_revision"])
+            val expectedBase = if (type == "metric" || type == "plan_node") 2L else 1L
+            val frozen = requireNotNull(roundOperationIntent(origin.intentJson))
+            assertEquals(expectedBase, frozen.operation.baseRevision)
+            assertEquals(uuid, frozen.operation.entityUuid)
             assertEquals(NextOperationAcceptance.COMMITTED, store.sendAndAcceptOperation(access(), row.operationId))
             val shadow = db.syncOutboxDao().getState(type, uuid)!!
-            assertTrue(shadow.deleted); assertEquals(2L, shadow.revision)
+            assertTrue(shadow.deleted); assertEquals(expectedBase + 1, shadow.revision)
             assertEquals(syncPayloadHash(shadow.payloadJson!!), shadow.payloadHash)
             assertEquals("2026-10-06T00:00:02.123456Z", Json.parseToJsonElement(shadow.payloadJson).jsonObject["deleted_at"]!!.jsonPrimitive.content)
             assertEquals(origin, originalIntent(row)); assertNull(db.syncOutboxDao().getById(row.id))
@@ -100,8 +121,9 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun pendingParentDeletesPermitShadowOnlyFactAndLinkAcceptanceThenColdReplays() = runBlocking<Unit> {
+        prepareRounds()
         val check = completion(); val observation = observation(); val link = createLink()
-        register(); val (http, server) = channel { successReply(it) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http)
         val deliveries = listOf(check, observation, link).map { requireNotNull(store.sendOperation(access(), it.operationId)) }
         remove("plan_node", habit.uuid); remove("metric", metric.uuid)
@@ -121,6 +143,8 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun arbitraryParentAbsenceAndOldUnboundDeleteNeverAuthorizeFactAcceptance() = runBlocking<Unit> {
+        prepareRounds()
+        val originalShadows = baselineShadows()
         val row = observation(); val (store, delivery) = success(row)
         db.withTransaction {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
@@ -135,14 +159,15 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
         assertEquals(NextRequestException.Reason.OLD_INTENT,
             (rejected { store.acceptOperation(delivery) } as NextRequestException).reason)
         assertUnaccepted(row); assertEquals(old.copy(id = oldId), db.syncOutboxDao().getById(oldId))
-        assertEquals(0, count("next_acceptances")); assertEquals(0, count("sync_entity_state"))
+        assertEquals(0, count("next_acceptances")); assertEquals(originalShadows, baselineShadows())
     }
 
     @Test fun acceptedParentDeletionProofSurvivesColdReopenWithoutRecreatingParent() = runBlocking<Unit> {
-        val seed = editMetric("Published"); register()
+        prepareRounds()
+        val seed = editMetric("Published")
         var parent: JsonObject? = null
         val (http, _) = channel { input ->
-            if (input.path.endsWith("/identity") || wireOperation(input)["action"] != JsonPrimitive("delete")) successReply(input)
+            if (input.path.endsWith("/identity") || wireOperation(input)["action"] != JsonPrimitive("delete")) fixtureRoundSuccessReply(input)
             else tombstone(input, requireNotNull(parent))
         }
         val store = sender(http)
@@ -170,17 +195,21 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun lateParentDeletionProofMutationRollsBackShadowOnlyAcceptance() = runBlocking<Unit> {
+        val faults = OnceExistingFixtureFault()
+        storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, faults, storage.queryCallback) }
+        storage.reopen()
+        prepareRounds()
+        val originalShadows = baselineShadows()
         val row = observation(); val (store, delivery) = success(row)
         val deleted = remove("metric", metric.uuid)
         val original = originalIntent(deleted)
-        val sql = db.openHelper.writableDatabase
-        for (fault in listOf("UPDATE next_request_origins SET intentJson='{}' WHERE requestId='${deleted.operationId}'",
-            "UPDATE sync_outbox SET referenceUuid='${id(620)}' WHERE id=${deleted.id}")) {
-            sql.execSQL("CREATE TRIGGER parent_proof_fault AFTER INSERT ON next_acceptances BEGIN $fault; END")
-            assertNotNull(rejected { store.acceptOperation(delivery) })
-            sql.execSQL("DROP TRIGGER parent_proof_fault")
+        for (kind in listOf(OnceExistingFixtureFault.Kind.RECEIPT_PARENT, OnceExistingFixtureFault.Kind.RECEIPT_PARENT_QUEUE_MARKER)) {
+            faults.arm(kind, OnceExistingFixtureFault.Targets(requestId = row.operationId, queueId = row.id,
+                otherRequestId = deleted.operationId, replacementUuid = id(620)))
+            faults.requireFailure(rejected { store.acceptOperation(delivery) })
+            faults.clear()
             assertUnaccepted(row); assertEquals(deleted, db.syncOutboxDao().getById(deleted.id))
-            assertEquals(original, originalIntent(deleted)); assertEquals(0, count("sync_entity_state"))
+            assertEquals(original, originalIntent(deleted)); assertEquals(originalShadows, baselineShadows())
             assertEquals(0, count("metric_logs")); assertNull(db.metricDao().getMetricByUuid(metric.uuid))
         }
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
@@ -188,11 +217,12 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun coldFactReceiptReplaysIgnoreLaterParentEditsButRejectCoherentlyChangedImmutableValues() = runBlocking<Unit> {
-        val row = observation(); register(); val (http, server) = channel { successReply(it) }
+        prepareRounds()
+        val row = observation(); val (http, server) = channel { fixtureRoundSuccessReply(it) }
         val store = sender(http); val delivery = requireNotNull(store.sendOperation(access(), row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         val receipt = db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId)!!
-        producer().write(local()) { metrics().updateMetric(db.metricDao().getMetricById(metric.id)!!.copy(unit = "g")) }
+        writeFixtureSource { metrics().updateMetric(db.metricDao().getMetricById(metric.id)!!.copy(unit = "g")) }
         val suffix = db.syncOutboxDao().getAll().single()
         storage.reopen()
         assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), row.operationId))
@@ -217,14 +247,15 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun ordinaryUndoRemainsAnImmutableUpsertAndColdReplayDoesNotRestoreCompletion() = runBlocking<Unit> {
-        val row = completion(HabitType.CHECK_IN); register(); val (http, server) = channel { successReply(it) }
+        prepareRounds(checkIn = true)
+        val row = completion(HabitType.CHECK_IN); val (http, server) = channel { fixtureRoundSuccessReply(it) }
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
-        producer().write(local()) { db.completionDao().delete(requireNotNull(db.completionDao().getCompletionByUuid(row.entityUuid))) }
+        writeFixtureSource { db.completionDao().delete(requireNotNull(db.completionDao().getCompletionByUuid(row.entityUuid))) }
         val undo = db.syncOutboxDao().getAll().single()
-        val intent = Json.parseToJsonElement(originalIntent(undo).intentJson).jsonObject
-        assertEquals(JsonPrimitive("upsert"), intent["action"])
-        assertNotEquals(JsonPrimitive(row.entityUuid), intent["entity_uuid"])
-        assertEquals(JsonPrimitive(row.entityUuid), intent.getValue("payload").jsonObject["reverts_event_uuid"])
+        val intent = requireNotNull(roundOperationIntent(originalIntent(undo).intentJson)).operation
+        assertEquals("upsert", intent.action)
+        assertNotEquals(row.entityUuid, intent.entityUuid)
+        assertEquals(JsonPrimitive(row.entityUuid), intent.payload["reverts_event_uuid"])
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), undo.operationId))
         val requests = server.requests.size
         storage.reopen()
@@ -236,6 +267,7 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun malformedAndRegressingTombstonesNeverConsumeDeleteOrChangeAuthoritativeShadow() = runBlocking<Unit> {
+        prepareRounds()
         val seed = editMetric("Published"); val (store, delivered) = success(seed)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivered))
         val old = db.syncOutboxDao().getState("metric", metric.uuid)!!
@@ -252,6 +284,12 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
             assertNotNull(rejected { sender(http).acceptOperation(delivery.copy(result = NextSyncPushResponse(listOf(result.copy(entity = broken))))) })
             assertUnaccepted(row); assertEquals(old, db.syncOutboxDao().getState("metric", metric.uuid))
         }
+        // A matching envelope and entity still have to advance the frozen base revision.
+        val unchangedRevision = result.copy(revision = old.revision,
+            entity = JsonObject(good + ("revision" to JsonPrimitive(old.revision))))
+        rejected { sender(http).acceptOperation(delivery.copy(result = NextSyncPushResponse(listOf(unchangedRevision)))) }
+        assertUnaccepted(row)
+        assertEquals(old, db.syncOutboxDao().getState("metric", metric.uuid))
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
         val receipt = db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId)!!
         val goodReceipt = Json.parseToJsonElement(receipt.resultJson).jsonObject
@@ -264,14 +302,15 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun deleteConflictsPreserveFrozenBaseAndOriginalReplayBytes() = runBlocking<Unit> {
-        val row = remove("metric", metric.uuid); register()
+        prepareRounds()
+        val row = remove("metric", metric.uuid)
         val (http, server) = channel { input ->
             if (input.path.endsWith("/identity")) reply(input) else {
                 val op = wireOperation(input)
-                MaterialSocketServer.Reply(buildJsonObject { put("results", JsonArray(listOf(buildJsonObject {
+                withFixtureRoundMetadata(MaterialSocketServer.Reply(buildJsonObject { put("results", JsonArray(listOf(buildJsonObject {
                     put("operation_id", op.getValue("operation_id")); put("entity_type", op.getValue("entity_type"))
                     put("entity_uuid", op.getValue("entity_uuid")); put("status", "conflict"); put("error_code", "REVISION_CONFLICT")
-                }))) }.toString().toByteArray())
+                }))) }.toString().toByteArray()))
             }
         }
         val store = sender(http); val origin = originalIntent(row)
@@ -284,19 +323,25 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun freshDeleteCannotJumpSameEntityPredecessorOrInventRebasedDelete() = runBlocking<Unit> {
-        val first = editMetric("Before delete"); val row = remove("metric", metric.uuid); register()
-        val (http, server) = channel { successReply(it) }
+        prepareRounds()
+        val freshUuid = id(605)
+        writeFixtureSource { db.metricDao().insert(metric.copy(id = 0, uuid = freshUuid, name = "Before delete")) }
+        val first = db.syncOutboxDao().getAll().single()
+        val row = remove("metric", freshUuid)
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,
             (rejected { sender(http).sendOperation(access(), row.operationId) } as NextRequestException).reason)
         assertTrue(server.requests.all { it.path.endsWith("/identity") }); assertEquals(0, count("next_transmissions"))
         assertUnaccepted(row); assertUnaccepted(first); assertEquals(0, count("next_structural_supersessions"))
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), first.operationId))
-        assertNull(db.metricDao().getMetricByUuid(metric.uuid))
-        assertNull(Json.parseToJsonElement(originalIntent(row).intentJson).jsonObject["base_revision"]?.takeUnless { it == JsonNull })
+        assertNull(db.metricDao().getMetricByUuid(freshUuid))
+        assertNotNull(db.metricDao().getMetricByUuid(metric.uuid))
+        assertNull(requireNotNull(roundOperationIntent(originalIntent(row).intentJson)).operation.baseRevision)
         assertEquals(0, count("next_structural_supersessions")); assertUnaccepted(row)
     }
 
     @Test fun deleteAckFailuresRollbackShadowReceiptAndQueueIncludingFinalCommit() = runBlocking<Unit> {
+        prepareRounds()
         val native = NextCoreRequestNativeFault()
         native.installOnNextOpen()
         storage.isolatedBuilder = { context ->
@@ -348,6 +393,7 @@ class NextOrdinaryResultStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun staleAccountAndCancelledDeleteAcceptanceLeaveOriginalWorkIntact() = runBlocking<Unit> {
+        prepareRounds()
         val seed = editMetric("Published"); val (store, delivered) = success(seed)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivered))
         val old = db.syncOutboxDao().getState("metric", metric.uuid)!!

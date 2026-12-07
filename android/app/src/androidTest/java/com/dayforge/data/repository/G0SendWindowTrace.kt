@@ -124,7 +124,7 @@ internal class G0SendWindowTrace(private val maxEvents: Int = 1024) {
             override fun callStart(call: Call) {
                 val endpoint = when (call.request().url.encodedPath) {
                     MaterialHttpRoute.IDENTITY_PATH -> "identity"
-                    "/api/v2/sync/push" -> "push"
+                    "/g0/reference/push" -> "push"
                     else -> "other"
                 }
                 ticket = begin("http_$endpoint")

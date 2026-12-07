@@ -60,8 +60,8 @@ class TimerMetricStopTrustMigrationTest : CountCommandMigrationFixture() {
         raw(20) { anchor = CountCommandRootAnchor.digest(CountCommandNativeRows(it) {}.root()) }
         val db = openCurrent()
         val sql = db.openHelper.writableDatabase
-        assertEquals(21, sql.version)
-        TimerMetricStopV21Schema.requireIdentity(sql, 21)
+        assertEquals(CURRENT_HABIT_VERSION, sql.version)
+        TimerMetricStopV21Schema.requireIdentity(sql, CURRENT_HABIT_VERSION)
         assertEquals(anchor, CountCommandRootAnchor.digest(CountCommandStorageInitialization.verifyRootAnchor(sql).native()))
         assertEquals(old, CountTrustSeal.read(sql))
         val access = access()
@@ -118,7 +118,7 @@ class TimerMetricStopTrustMigrationTest : CountCommandMigrationFixture() {
         raw(20) { frozen = CountCommandMigrationFixture.snapshot(it) }
         val db = openCurrent()
         val current = db.withTransaction { com.dayforge.data.repository.NextReplicaStorageProof(db).readInTransaction() }
-        val projected = requireNotNull(com.dayforge.data.repository.NextReplicaV20StorageView.project(current))
+        val projected = requireNotNull(com.dayforge.data.repository.projectCountFixtureToV20(current))
         assertTrue("Retain each old table, typed cell, rootpage and native DDL", frozen.contents == projected.contents)
         assertEquals(frozen.hash, projected.hash)
 
@@ -128,18 +128,18 @@ class TimerMetricStopTrustMigrationTest : CountCommandMigrationFixture() {
             (TimerMetricStopMigration.TABLE to JsonArray(listOf(JsonObject(emptyMap())))))))
         val changed = com.dayforge.data.repository.ReplicaStorageProof(populated,
             com.dayforge.data.repository.syncPayloadHash(populated.toString()))
-        assertNull(com.dayforge.data.repository.NextReplicaV20StorageView.project(changed))
+        assertNull(com.dayforge.data.repository.projectCountFixtureToV20(changed))
     }
 
-    @Test(timeout = 150_000) fun coldV21RejectsMissingFenceBeforeRoomCanRepairIt() = runBlocking<Unit> {
+    @Test(timeout = 150_000) fun coldCurrentStoreRejectsMissingStopFenceBeforeRoomCanRepairIt() = runBlocking<Unit> {
         val db = openCurrent()
         val first = CountCommandStorageInitialization.verifyRootAnchor(db.openHelper.writableDatabase)
         assertEquals("EMPTY", first.native().mode)
         db.close()
         HabitDatabaseProvider.clearInstanceForTesting()
-        raw(21) { it.execSQL("DROP TRIGGER replica_fence_timer_metric_stops_update") }
+        raw(CURRENT_HABIT_VERSION) { it.execSQL("DROP TRIGGER replica_fence_timer_metric_stops_update") }
         assertNotNull(runCatching { openCurrent() }.exceptionOrNull())
-        raw(21) { it.query("SELECT name FROM sqlite_master WHERE name='replica_fence_timer_metric_stops_update'").use { c ->
+        raw(CURRENT_HABIT_VERSION) { it.query("SELECT name FROM sqlite_master WHERE name='replica_fence_timer_metric_stops_update'").use { c ->
             assertFalse(c.moveToFirst())
         } }
     }

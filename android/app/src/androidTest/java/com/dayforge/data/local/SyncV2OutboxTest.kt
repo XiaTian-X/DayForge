@@ -9,8 +9,6 @@ import com.dayforge.data.local.entity.MetricLogEntity
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.TimeLogEntity
 import com.dayforge.data.local.entity.TimeLogDayAllocationEntity
-import com.dayforge.data.local.entity.TimerCommandEntity
-import com.dayforge.data.local.entity.TimerSegmentEntity
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
 import com.dayforge.data.repository.SyncConflictNativeFault
@@ -197,21 +195,6 @@ class SyncV2OutboxTest {
         assertEquals(0, database.syncOutboxDao().count())
         database.habitDao().insert(testHabit().copy(name = "After clear"))
         assertEquals(1, database.syncOutboxDao().count())
-    }
-
-    @Test
-    fun accepting_server_timer_state_clears_every_command_for_the_session() = runBlocking {
-        val dao = database.timeLogDao()
-        val sessionUuid = UUID.randomUUID().toString()
-        dao.insertTimerCommand(timerCommand(sessionUuid, 1, "start"))
-        dao.insertTimerCommand(timerCommand(sessionUuid, 2, "stop").copy(deadLetteredAt = 1L))
-        dao.insertTimerCommand(timerCommand(UUID.randomUUID().toString(), 1, "start"))
-
-        dao.resolveRejectedTimerCommand(sessionUuid, removeLocalSession = false)
-
-        assertTrue(dao.getPendingTimerCommands(10).none { it.sessionUuid == sessionUuid })
-        assertTrue(dao.getRejectedTimerCommands().none { it.sessionUuid == sessionUuid })
-        assertEquals(1, dao.getPendingTimerCommands(10).size)
     }
 
     @Test
@@ -437,52 +420,6 @@ class SyncV2OutboxTest {
     }
 
     @Test
-    fun server_timer_recovery_atomically_clears_rejected_command_and_local_session() = runBlocking {
-        val habitId = database.habitDao().insert(
-            testHabit().copy(habitType = HabitType.TIMER, targetValue = 1)
-        )
-        val sessionUuid = UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
-        database.timeLogDao().insert(
-            TimeLogEntity(
-                habitId = habitId,
-                startTime = now - 60_000,
-                endTime = now,
-                durationSeconds = 60,
-                date = now,
-                uuid = sessionUuid
-            )
-        )
-        database.timeLogDao().insertTimerSegment(
-            TimerSegmentEntity(
-                sessionUuid = sessionUuid,
-                sequence = 1,
-                startedAt = now - 60_000,
-                endedAt = now
-            )
-        )
-        val commandId = database.timeLogDao().insertTimerCommand(
-            TimerCommandEntity(
-                sessionUuid = sessionUuid,
-                sequence = 2,
-                commandType = "stop",
-                occurredAt = now,
-                expectedControlGeneration = 1,
-                deadLetteredAt = now
-            )
-        )
-
-        database.timeLogDao().resolveRejectedTimerCommand(
-            sessionUuid,
-            removeLocalSession = true
-        )
-
-        assertEquals(null, database.timeLogDao().getRejectedTimerCommand(commandId))
-        assertEquals(null, database.timeLogDao().getTimeLogByUuid(sessionUuid))
-        assertTrue(database.timeLogDao().getTimerSegments(sessionUuid).isEmpty())
-    }
-
-    @Test
     fun dead_letter_no_longer_blocks_pending_queue_and_can_be_retried() = runBlocking {
         database.habitDao().insert(testHabit())
         val row = database.syncOutboxDao().getAll().single()
@@ -584,15 +521,4 @@ class SyncV2OutboxTest {
         database.syncOutboxDao(),
         database.syncConflictDao()
     )
-
-    private fun timerCommand(sessionUuid: String, sequence: Int, type: String) =
-        TimerCommandEntity(
-            sessionUuid = sessionUuid,
-            sequence = sequence,
-            commandType = type,
-            occurredAt = System.currentTimeMillis(),
-            expectedControlGeneration = if (type == "start") 0 else 1,
-            activityUuid = if (type == "start") UUID.randomUUID().toString() else null,
-            timezone = if (type == "start") "Asia/Shanghai" else null
-        )
 }

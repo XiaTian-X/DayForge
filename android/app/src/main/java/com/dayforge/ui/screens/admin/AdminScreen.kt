@@ -43,7 +43,7 @@ fun AdminScreen(
     val context = LocalContext.current
 
     var showCreateUserDialog by remember { mutableStateOf(false) }
-    var showDeleteTokenDialog by remember { mutableStateOf<ApiTokenListResponse?>(null) }
+    var showDeleteTokenDialog by remember(selectedUser?.publicId) { mutableStateOf<Pair<String, ApiTokenListResponse>?>(null) }
 
     LaunchedEffect(Unit) {
         viewModel.event.collect { event ->
@@ -127,11 +127,11 @@ fun AdminScreen(
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(users, key = { "user_${it.id}" }) { user ->
+                        items(users, key = { "user_${it.publicId}" }) { user ->
                             UserCard(
                                 enabled = !isLoading && !tokensLoading,
                                 user = user,
-                                isSelected = selectedUser?.id == user.id,
+                                isSelected = selectedUser?.publicId == user.publicId,
                                 onToggleStatus = { viewModel.toggleUserStatus(user) },
                                 onResetPassword = { viewModel.showResetPasswordDialog(user) },
                                 onSelect = { viewModel.selectUser(user) }
@@ -146,7 +146,7 @@ fun AdminScreen(
                                     enabled = !tokensLoading && !isLoading,
                                     username = selectedUser!!.username,
                                     onDismiss = { viewModel.dismissSelectedUser() },
-                                    onRefresh = { viewModel.loadUserTokens(selectedUser!!.id) }
+                                    onRefresh = { viewModel.loadUserTokens(selectedUser!!.publicId) }
                                 )
                             }
 
@@ -173,10 +173,10 @@ fun AdminScreen(
                                     )
                                 }
                             } else {
-                                items(userTokens, key = { "token_${it.id}" }) { token ->
+                                items(userTokens, key = { "token_${it.revocation_id}" }) { token ->
                                     AdminTokenCard(
                                         token = token,
-                                        onDelete = { if (!tokensLoading) showDeleteTokenDialog = token }
+                                        onDelete = { if (!tokensLoading) showDeleteTokenDialog = selectedUser!!.publicId to token }
                                     )
                                 }
                             }
@@ -210,14 +210,14 @@ fun AdminScreen(
     }
 
     // Token dialogs
-    showDeleteTokenDialog?.let { token ->
+    showDeleteTokenDialog?.let { (owner, token) ->
         AlertDialog(
             onDismissRequest = { showDeleteTokenDialog = null },
             title = { Text(stringResource(R.string.token_delete_title)) },
             text = { Text(stringResource(R.string.token_delete_message, token.name)) },
             confirmButton = {
                 TextButton(enabled = !tokensLoading, onClick = {
-                    viewModel.deleteUserToken(token.id, token.revocation_id)
+                    viewModel.deleteUserToken(owner, token.id, token.revocation_id)
                     showDeleteTokenDialog = null
                 }) {
                     Text(stringResource(R.string.action_delete))

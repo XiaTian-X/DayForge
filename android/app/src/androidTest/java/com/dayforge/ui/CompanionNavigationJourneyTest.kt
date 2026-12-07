@@ -138,29 +138,21 @@ class CompanionNavigationJourneyTest {
         hilt.inject()
         themes.current()
         epochs.connect()
-        epochs.sessions.exclusive {
-            epochs.tokens.clearTokens()
-            epochs.tokens.saveLoginSession("synthetic-journey-access", "synthetic-journey-refresh", "member", account, false)
-            epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString())
-            epochs.tokens.getOrCreateInstallationId()
-            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
-                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
-        }
+        epochs.prepareOfflineReplica(account)
         epochs.current { graph ->
-            val create = graph.nextObjectCreator.capture()
             fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#476476", "object")
             metricId = graph.metricRepository.createMetric(MetricEntity(name = metricName, unit = "pages",
-                iconResId = 0, colorHex = "#476476", appearance = art("metric.custom")), creationAuthority = create)
+                iconResId = 0, colorHex = "#476476", appearance = art("metric.custom")), creationAuthority = graph.nextObjectCreator.capture())
             val child = HabitDraft(id = checkUuid, name = checkName, habitType = HabitType.CHECK_IN, appearance = art("habit.custom"),
                 completionPolicy = "recurring", selectedMetricIds = setOf(metricId))
             graph.habitRepository.createGoal(HabitDraft(id = goalUuid, name = goalName, habitType = HabitType.GOAL,
-                appearance = art("goal.custom")), listOf(child), creationAuthority = create)
+                appearance = art("goal.custom")), listOf(child), creationAuthority = graph.nextObjectCreator.capture())
             val storedChild = graph.habitDao.getChildrenByParentUuidOnce(goalUuid).single()
             assertEquals(checkUuid, storedChild.uuid)
             checkId = storedChild.id
             suspend fun habit(name: String, kind: HabitType, target: Int, countdown: Boolean) =
                 graph.habitRepository.createHabit(name, "", kind, 0, "#476476", HabitSchedule.Daily, targetValue = target,
-                    isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = create)
+                    isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = graph.nextObjectCreator.capture())
             timerId = habit(timerName, HabitType.TIMER, 1, countdown)
             val timerHabit = requireNotNull(graph.habitDao.getHabitById(timerId))
             assertEquals(countdown, timerHabit.isCountdown)

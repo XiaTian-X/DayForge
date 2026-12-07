@@ -54,7 +54,6 @@ from src.v2.challenge_receipts import (
 )
 from src.v2.challenge_profile_service import (
     validate_timer_context,
-    validate_legacy_replay,
 )
 
 
@@ -602,14 +601,6 @@ async def process_timer_commands(
                     )
                 )
             else:
-                if context is not None and previous.challenge_context_json is None:
-                    await validate_legacy_replay(
-                        db,
-                        require_internal(user.id, "User.id"),
-                        command,
-                        context,
-                        previous.status,
-                    )
                 stored = parse_json(previous.result_json)
                 if not stored or previous.status == "processing":
                     raise DomainError(

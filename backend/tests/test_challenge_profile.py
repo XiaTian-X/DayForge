@@ -26,10 +26,7 @@ from src.v2.challenge_sync_contract import (
 )
 from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
-from tests.test_v5_production_sync import (
-    production_v5 as production_v5,
-    push as legacy_push,
-)
+from tests.test_v5_production_sync import production_v5 as production_v5
 from tests.test_next_structural_sync import node, operation, metric, goal
 from tests.test_timer_sync import timer_command
 from tests.test_logical_archive import migrate
@@ -284,7 +281,7 @@ async def test_offline_old_birth_new_round_fact_undo_and_day_policy(
 async def test_changed_context_rejects_even_cached_negative_receipt_and_legacy_route(
     production_v5,
 ):
-    client, _, headers, device = production_v5
+    client, engine, headers, device = production_v5
     activity, plan, initial = await seed(production_v5)
     current = (
         await call_push(client, headers, batch(device, [restart(activity, initial, 1)]))
@@ -301,18 +298,17 @@ async def test_changed_context_rejects_even_cached_negative_receipt_and_legacy_r
     assert (await call_push(client, headers, changed))["results"][0][
         "error_code"
     ] == "CHALLENGE_SOURCE_REUSED"
+    before = await database_state(engine)
     old = await client.post(
         "/api/v2/sync/push",
         headers=headers,
         json=dict(device_id=device, operations=[old_edit]),
     )
-    assert (
-        old.status_code == 200
-        and old.json()["results"][0]["error_code"] == "CLIENT_UPGRADE_REQUIRED"
-    )
+    assert old.status_code == 404
     for path in ("/api/v2/sync/bootstrap", "/api/v2/sync/changes"):
         denied = await client.get(path, headers=headers, params=dict(device_id=device))
-        assert denied.status_code == 426
+        assert denied.status_code == 404
+    assert await database_state(engine) == before
 
 
 @pytest.mark.parametrize("countdown", [False, True])
@@ -400,39 +396,143 @@ async def test_full_timer_chain_keeps_birth_and_blocks_restart_until_terminal(
         ).scalar_one() == 60_000
 
 
-async def test_old_frozen_v5_receipts_require_explicit_initial_marker_without_rewrite(
+@pytest.mark.parametrize(
+    "fault", ["legacy_claim", "missing_receipt", "missing_row", "missing_birth"]
+)
+async def test_original_fact_cannot_be_relabelled_as_an_initial_round(
+    production_v5, tmp_path, fault
+):
+    client, engine, headers, device = production_v5
+    identity, _, initial = await seed(production_v5)
+    original = fact(identity)
+    body = batch(device, [original], {original["operation_id"]: initial})
+    assert (await call_push(client, headers, body))["results"][0]["status"] == "applied"
+    await call_push(client, headers, batch(device, [restart(identity, initial, 1)]))
+    replay = await call_push(client, headers, body)
+    assert replay["results"][0]["status"] == "already_applied"
+    assert replay["births"][0]["head"] == initial
+    if fault == "legacy_claim":
+        context = body["contexts"][0]
+        assert context.pop("legacy_initial") is False
+        without_marker = await call_push(client, headers, body)
+        assert without_marker["results"] == replay["results"]
+        before = await database_state(engine)
+        for marker in (True, "true", "false", 0, 1, None):
+            response = await client.post(
+                PUSH,
+                headers=headers,
+                json=body | {"contexts": [context | {"legacy_initial": marker}]},
+            )
+            assert response.status_code == 422, response.text
+            [error] = response.json()["detail"]
+            if marker is True:
+                assert (error["type"], error["loc"]) == (
+                    "value_error",
+                    ["body", "contexts", 0],
+                )
+            else:
+                assert (error["type"], error["loc"]) == (
+                    "bool_type",
+                    ["body", "contexts", 0, "legacy_initial"],
+                )
+    else:
+        async with engine.begin() as connection:
+            if fault == "missing_row":
+                changed = await connection.execute(
+                    text("DELETE FROM sync_operations WHERE operation_id=:identity"),
+                    {"identity": original["operation_id"]},
+                )
+            elif fault == "missing_receipt":
+                changed = await connection.execute(
+                    text(
+                        "UPDATE sync_operations SET challenge_context_json=NULL WHERE operation_id=:identity"
+                    ),
+                    {"identity": original["operation_id"]},
+                )
+            else:
+                changed = await connection.execute(
+                    text(
+                        "DELETE FROM activity_challenge_event_bindings WHERE event_id="
+                        "(SELECT id FROM activity_events WHERE public_id=:identity)"
+                    ),
+                    {"identity": original["entity_uuid"]},
+                )
+            assert changed.rowcount == 1
+        before = await database_state(engine)
+        for result in [
+            await client.post(PUSH, headers=headers, json=body),
+            await client.get(
+                BOOT,
+                headers=headers,
+                params={"device_id": device, "challenge_contract": 1},
+            ),
+        ]:
+            assert result.status_code == 400, result.text
+            assert result.json()["detail"]["code"] in {
+                "CHALLENGE_RECEIPT_INVALID",
+                "CHALLENGE_HISTORY_INVALID",
+            }
+        if fault == "missing_row":
+            source = Path(engine.url.database)
+            assets = tmp_path / "runtime-material"
+            assert not inspect_database(source, asset_root=assets).valid
+            with pytest.raises(StorageValidationError):
+                create_backup(
+                    source, tmp_path / "backups", kind="manual", asset_root=assets
+                )
+            assert not list((tmp_path / "backups").glob("dayforge-*.db"))
+            archive = tmp_path / "incomplete.zip"
+            with pytest.raises(StorageValidationError):
+                export_archive(f"sqlite:///{source}", archive, asset_root=assets)
+            assert not archive.exists()
+    assert await database_state(engine) == before
+
+
+async def test_lost_pause_receipt_cannot_turn_a_committed_pause_into_a_new_command(
     production_v5,
 ):
     client, engine, headers, device = production_v5
+    activity, _, head = await seed(production_v5, "duration")
     identity = str(uuid4())
-    plan = node()
-    plan["activity"]["target_cycles"] = 3
-    creation = operation(plan, identity=identity)
-    original = fact(identity)
-    assert [
-        item["status"]
-        for item in await legacy_push(client, headers, device, [creation, original])
-    ] == ["applied", "applied"]
-    initial = initial_round_head(identity).model_dump(mode="json")
-    body = batch(device, [original], {original["operation_id"]: initial})
-    assert (await call_push(client, headers, body))["results"][0][
-        "error_code"
-    ] == "CHALLENGE_LEGACY_SOURCE_REQUIRED"
-    body["contexts"][0]["legacy_initial"] = True
-    assert (await call_push(client, headers, body))["results"][0][
-        "status"
-    ] == "already_applied"
-    await call_push(client, headers, batch(device, [restart(identity, initial, 1)]))
-    assert (await call_push(client, headers, body))["births"][0]["head"] == initial
+    when = datetime.now(UTC) - timedelta(minutes=1)
+    start = timer_command("start", identity, 1, when, activity_id=activity)
+    start["start_policy"] = dict(
+        target_seconds=60, is_countdown=False, max_duration_seconds=180
+    )
+    pause = timer_command(
+        "pause",
+        identity,
+        2,
+        when + timedelta(seconds=20),
+        revision=1,
+        active_elapsed_ms=20_000,
+    )
+    saved = await client.post(
+        COMMANDS, headers=headers, json=timer_batch(device, [start, pause], head)
+    )
+    assert [r["status"] for r in saved.json()["results"]] == ["applied", "applied"]
+    async with engine.begin() as connection:
+        changed = await connection.execute(
+            text("DELETE FROM timer_commands WHERE command_id=:id"),
+            {"id": pause["command_id"]},
+        )
+        assert changed.rowcount == 1
+    before = await database_state(engine)
+    replay = await client.post(
+        COMMANDS, headers=headers, json=timer_batch(device, [pause], head)
+    )
+    assert (
+        replay.status_code == 400
+        and replay.json()["detail"]["code"] == "CHALLENGE_RECEIPT_INVALID"
+    )
+    assert await database_state(engine) == before
     async with engine.connect() as connection:
         assert (
-            await connection.execute(
-                text(
-                    "SELECT challenge_context_json FROM sync_operations WHERE operation_id=:identity"
-                ),
-                {"identity": original["operation_id"]},
-            )
-        ).scalar_one() is None
+            await connection.execute(text("SELECT state FROM timer_sessions"))
+        ).scalar_one() == "paused"
+        assert (
+            await connection.execute(text("SELECT COUNT(*) FROM activity_events"))
+        ).scalar_one() == 0
 
 
 @pytest.mark.parametrize("kind", ["push", "timer", "bootstrap", "pull"])
@@ -534,17 +634,40 @@ async def test_backup_and_archive_preserve_original_scope_and_reject_tampered_co
     )
     await call_push(client, headers, batch(device, [restart(activity, initial, 1)]))
     source = Path(engine.url.database)
-    assert inspect_database(source).valid
-    backup, _ = create_backup(source, tmp_path / "backups", kind="manual")
+    from src.storage.release_marker import create_restore_asset_root
+
+    assets = tmp_path / "runtime-material"
+    instance = headers[INSTANCE_HEADER]
+
+    def destination_assets(name):
+        root = tmp_path / name
+        create_restore_asset_root(root, instance)
+        return root
+
+    assert inspect_database(source, asset_root=assets).valid
+    backup, _ = create_backup(
+        source, tmp_path / "backups", kind="manual", asset_root=assets
+    )
     restored = tmp_path / "physical.sqlite"
-    restore_backup(backup, restored, expected_alembic_head="000000000010")
-    assert inspect_database(restored).valid
+    restore_backup(
+        backup,
+        restored,
+        expected_alembic_head="000000000010",
+        expected_instance_id=instance,
+        asset_root=destination_assets("physical-assets"),
+    )
+    assert inspect_database(restored, asset_root=tmp_path / "physical-assets").valid
     archive = tmp_path / "archive.zip"
-    export_archive(f"sqlite:///{source}", archive)
+    export_archive(f"sqlite:///{source}", archive, asset_root=assets)
     target = tmp_path / "logical.sqlite"
     migrate(target)
-    import_archive(f"sqlite:///{target}", archive)
-    assert inspect_database(target).valid
+    import_archive(
+        f"sqlite:///{target}",
+        archive,
+        expected_instance_id=instance,
+        asset_root=destination_assets("logical-assets"),
+    )
+    assert inspect_database(target, asset_root=tmp_path / "logical-assets").valid
     bundle = read_bundle(archive)
     records = [
         json.loads(line)
@@ -563,7 +686,12 @@ async def test_backup_and_archive_preserve_original_scope_and_reject_tampered_co
     migrate(empty)
     before = database_dump(empty)
     with pytest.raises(StorageValidationError, match="challenge receipt"):
-        import_archive(f"sqlite:///{empty}", corrupt)
+        import_archive(
+            f"sqlite:///{empty}",
+            corrupt,
+            expected_instance_id=instance,
+            asset_root=destination_assets("invalid-assets"),
+        )
     assert database_dump(empty) == before
 
 
@@ -834,15 +962,14 @@ async def test_late_offline_timer_stays_in_its_initial_round_and_cancel_has_no_f
         rejected.status_code == 200
         and rejected.json()["results"][0]["error_code"] == "CHALLENGE_SOURCE_REUSED"
     )
+    before = await database_state(engine)
     old = await client.post(
         "/api/v2/timers/commands",
         headers=headers,
         json=dict(device_id=device, commands=[start]),
     )
-    assert (
-        old.status_code == 200
-        and old.json()["results"][0]["error_code"] == "CLIENT_UPGRADE_REQUIRED"
-    )
+    assert old.status_code == 404
+    assert await database_state(engine) == before
 
 
 async def test_stale_restart_can_be_rejected_without_poisoning_later_batch_operation(
@@ -877,8 +1004,13 @@ async def test_restart_cannot_appropriate_internal_round_with_missing_original_r
             ChallengeRestartIntent.model_validate(original["payload"]),
         )
         assert record.head.generation == 1
-    response = await call_push(client, headers, batch(device, [original]))
-    assert response["results"][0]["error_code"] == "CHALLENGE_RECEIPT_INVALID"
+    before = await database_state(engine)
+    response = await client.post(PUSH, headers=headers, json=batch(device, [original]))
+    assert (
+        response.status_code == 400
+        and response.json()["detail"]["code"] == "CHALLENGE_RECEIPT_INVALID"
+    )
+    assert await database_state(engine) == before
 
 
 @pytest.mark.parametrize("damage", ["context", "hash", "result-source", "birth"])
@@ -965,7 +1097,7 @@ async def test_context_source_set_is_strict_before_receipt_reservation(
 async def test_legacy_new_timer_commands_cannot_bypass_positive_birth_profile(
     production_v5,
 ):
-    client, _, headers, device = production_v5
+    client, engine, headers, device = production_v5
     activity, _, initial = await seed(production_v5, "duration")
     head = (
         await call_push(client, headers, batch(device, [restart(activity, initial, 1)]))
@@ -991,16 +1123,22 @@ async def test_legacy_new_timer_commands_cannot_bypass_positive_birth_profile(
         revision=1,
         active_elapsed_ms=20_000,
     )
+    before = await database_state(engine)
     old = await client.post(
         "/api/v2/timers/commands",
         headers=headers,
         json=dict(device_id=device, commands=[pause]),
     )
-    assert (
-        old.status_code == 200
-        and old.json()["results"][0]["error_code"] == "CLIENT_UPGRADE_REQUIRED"
+    assert old.status_code == 404
+    assert await database_state(engine) == before
+    current = await client.get(
+        f"/api/v2/timers/rounds/session/{identity}",
+        headers=headers,
+        params={"device_id": device, "challenge_contract": 1},
     )
-    assert old.json()["results"][0]["session"]["state"] == "running"
+    assert (
+        current.status_code == 200 and current.json()["session"]["state"] == "running"
+    )
     cancel = timer_command(
         "cancel",
         identity,
@@ -1018,11 +1156,11 @@ async def test_legacy_new_timer_commands_cannot_bypass_positive_birth_profile(
     )
 
 
-async def test_legacy_baseline_timer_can_finish_when_another_activity_has_new_round(
+async def test_initial_round_timer_can_finish_when_another_activity_has_new_round(
     production_v5,
 ):
     client, _, headers, device = production_v5
-    duration, _, _ = await seed(production_v5, "duration")
+    duration, _, duration_head = await seed(production_v5, "duration")
     check, _, initial = await seed(production_v5)
     identity = str(uuid4())
     occurred = datetime.now(UTC) - timedelta(minutes=1)
@@ -1031,9 +1169,9 @@ async def test_legacy_baseline_timer_can_finish_when_another_activity_has_new_ro
         target_seconds=60, is_countdown=False, max_duration_seconds=180
     )
     started = await client.post(
-        "/api/v2/timers/commands",
+        COMMANDS,
         headers=headers,
-        json=dict(device_id=device, commands=[start]),
+        json=timer_batch(device, [start], duration_head),
     )
     assert (
         started.status_code == 200
@@ -1051,9 +1189,9 @@ async def test_legacy_baseline_timer_can_finish_when_another_activity_has_new_ro
         active_elapsed_ms=20_000,
     )
     stopped = await client.post(
-        "/api/v2/timers/commands",
+        COMMANDS,
         headers=headers,
-        json=dict(device_id=device, commands=[cancel]),
+        json=timer_batch(device, [cancel], duration_head),
     )
     assert (
         stopped.status_code == 200

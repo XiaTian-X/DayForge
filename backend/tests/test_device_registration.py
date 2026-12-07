@@ -15,17 +15,19 @@ from src.v2.models import (
 )
 from src.v2.schemas import DeviceRegisterRequest, utc_iso
 from src.v2.device_service import register_device, require_device
+from tests.round_http_fixtures import journey_batch
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.test_household_device_capabilities import account
-from tests.test_sync_contract_matrix import fixture
 
 
 @pytest.fixture
 async def device_context(test_client, async_session):
     owner = await account(test_client, async_session, "device_boundary_owner")
-    headers = {"Authorization": f"Bearer {owner['access_token']}"}
+    headers = scoped_headers(owner["access_token"])
     payload = {
         "installation_id": "device-boundary-install",
-        "protocol_version": 4,
+        "protocol_version": 5,
+        "challenge_contract": 1,
         "platform": "desktop",
         "device_class": "interactive",
         "app_version": "1.0",
@@ -97,8 +99,8 @@ async def test_reregistration_only_refreshes_metadata_and_seen_time(
         ("platform", "DEVICE_IDENTITY_MISMATCH", 400),
         ("class", "DEVICE_IDENTITY_MISMATCH", 400),
         ("revoked", "DEVICE_REVOKED", 403),
-        ("missing-protocol", "CLIENT_UPGRADE_REQUIRED", 426),
-        ("old-protocol", "CLIENT_UPGRADE_REQUIRED", 426),
+        ("missing-protocol", "INVALID_SYNC_INPUT", 422),
+        ("old-protocol", "INVALID_SYNC_INPUT", 422),
     ],
 )
 async def test_rejected_registration_preserves_existing_device_and_policy(
@@ -139,7 +141,7 @@ async def test_same_installation_id_belongs_to_separate_accounts(
     other = await account(test_client, async_session, "other_device_boundary_owner")
     response = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {other['access_token']}"},
+        headers=scoped_headers(other["access_token"]),
         json=payload,
     )
     assert response.status_code == 200, response.text
@@ -165,27 +167,39 @@ async def test_all_sync_and_timer_entries_reject_unavailable_devices_without_wri
         device_id = str(uuid4())
     elif kind == "foreign":
         other = await account(test_client, async_session, "foreign_device_requester")
-        headers = {"Authorization": f"Bearer {other['access_token']}"}
+        headers = scoped_headers(other["access_token"])
     else:
         device.revoked_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
         await async_session.commit()
     before = await device_snapshot(async_session)
-    sync = fixture("client/push-all-entities.json")
+    sync = journey_batch("push", device_id)
     sync["device_id"] = device_id
-    timer = fixture("client/timer-commands.json")
+    timer = journey_batch("timer", device_id)
     timer["device_id"] = device_id
     timer_id = timer["commands"][0]["session_id"]
     cases = [
-        ("POST", "/api/v2/sync/push", {"json": sync}),
+        ("POST", "/api/v2/sync/rounds/push", {"json": sync}),
         (
             "GET",
-            "/api/v2/sync/changes",
-            {"params": {"device_id": device_id, "cursor": 0}},
+            "/api/v2/sync/rounds/changes",
+            {"params": {"challenge_contract": 1, "device_id": device_id, "cursor": 0}},
         ),
-        ("GET", "/api/v2/sync/bootstrap", {"params": {"device_id": device_id}}),
-        ("POST", "/api/v2/timers/commands", {"json": timer}),
-        ("GET", "/api/v2/timers/active", {"params": {"device_id": device_id}}),
-        ("GET", f"/api/v2/timers/{timer_id}", {"params": {"device_id": device_id}}),
+        (
+            "GET",
+            "/api/v2/sync/rounds/bootstrap",
+            {"params": {"challenge_contract": 1, "device_id": device_id}},
+        ),
+        ("POST", "/api/v2/timers/rounds/commands", {"json": timer}),
+        (
+            "GET",
+            "/api/v2/timers/rounds/active",
+            {"params": {"challenge_contract": 1, "device_id": device_id}},
+        ),
+        (
+            "GET",
+            f"/api/v2/timers/rounds/session/{timer_id}",
+            {"params": {"challenge_contract": 1, "device_id": device_id}},
+        ),
         (
             "POST",
             f"/api/v2/timers/{timer_id}/heartbeat",
@@ -206,7 +220,10 @@ async def test_device_registration_and_primary_assignment_rollback_with_caller(
 ):
     owner = await account(test_client, async_session, "device_rollback_owner")
     request = DeviceRegisterRequest(
-        installation_id="rollback-registration", platform="android", protocol_version=4
+        installation_id="rollback-registration",
+        platform="android",
+        protocol_version=5,
+        challenge_contract=1,
     )
     created = await register_device(owner["db_user"], request, async_session)
     assert created.is_primary_editor is True

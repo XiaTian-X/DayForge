@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from scripts.audit_metric_history import audit
 from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
+from tests.test_challenge_profile import batch
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
 from tests.test_next_structural_sync import metric, operation
 from tests.test_v5_production_sync import production_v5 as production_v5
@@ -66,9 +67,9 @@ async def test_history_triage_is_read_only_and_reports_divergent_evidence(
         ),
     ]
     result = await client.post(
-        "/api/v2/sync/push",
+        "/api/v2/sync/rounds/push",
         headers=headers,
-        json=dict(device_id=device, operations=operations),
+        json=batch(device, operations),
     )
     assert [r["status"] for r in result.json()["results"]] == ["applied", "applied"]
     from pathlib import Path

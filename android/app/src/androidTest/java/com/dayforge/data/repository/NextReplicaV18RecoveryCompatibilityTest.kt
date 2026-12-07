@@ -575,12 +575,14 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
         timed(Stage.INITIALIZE) { initialize() }
         previousDatabase { assertEquals(18, it.version) }
         val current = storageProof()
-        // v21 adds an empty-STOP projection to v20; the exact v19 and v18 views must still follow.
-        assertEquals(setOf(18, 19, 20), NextReplicaCompatibilityViews.projected(current).map {
+        assertEquals(JsonPrimitive(22), current.contents.getValue("user_version"))
+        val v21 = requireNotNull(NextReplicaV21StorageView.project(current))
+        val v20 = requireNotNull(NextReplicaV20StorageView.project(v21))
+        assertEquals(setOf(18, 19, 20, 21), NextReplicaCompatibilityViews.projected(current).map {
             it.contents.getValue("user_version").jsonPrimitive.int
         }.toSet())
         // Preserve the original single19->18 negative matrix on its actual supported input.
-        val proof = requireNotNull(NextReplicaV19StorageView.project(current))
+        val proof = requireNotNull(NextReplicaV19StorageView.project(v20))
         assertEquals(JsonPrimitive(19), proof.contents.getValue("user_version"))
         val schema = proof.contents.getValue("schema").jsonArray
         assertNotNull(NextReplicaV18StorageView.projectContents(proof))
@@ -598,7 +600,7 @@ class NextReplicaV18RecoveryCompatibilityTest : NextReplicaDestinationFixture() 
         val wrong = JsonObject(master + ("identity_hash" to JsonObject(master.getValue("identity_hash").jsonObject + ("value" to JsonPrimitive("unknown")))))
         assertNotNull(rejected { NextReplicaV18StorageView.project(changed(proof, JsonObject(proof.contents +
             ("tables" to JsonObject(tables + ("room_master_table" to JsonArray(listOf(wrong)))))))) })
-        for (version in listOf(17, 18, 20, 21)) assertNull(NextReplicaV18StorageView.project(changed(proof,
+        for (version in listOf(17, 18, 20, 21, 22)) assertNull(NextReplicaV18StorageView.project(changed(proof,
             JsonObject(proof.contents + ("user_version" to JsonPrimitive(version))))))
         val legacy = frozen18()
         previousDatabase(beforeCurrentUpgrade = { sql ->

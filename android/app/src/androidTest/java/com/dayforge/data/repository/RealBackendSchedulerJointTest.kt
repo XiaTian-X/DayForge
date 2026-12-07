@@ -7,13 +7,13 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NetworkMonitor
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.api.dto.LoginRequest
 import com.dayforge.data.appearance.AccountIconContext
 import com.dayforge.data.appearance.AccountIconDatabase
 import com.dayforge.data.appearance.AccountIconPackPreview
+import com.dayforge.data.appearance.IconTransferJob
+import com.dayforge.data.appearance.IconTransferKind
 import com.dayforge.data.appearance.IconTransferState
 import com.dayforge.data.appearance.ValidatedIconPack
 import com.dayforge.data.local.*
@@ -49,11 +49,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -87,7 +89,7 @@ class RealBackendSchedulerJointTest {
     @Inject lateinit var tokens: TokenManager
     @Inject lateinit var sessions: AccountSessionCoordinator
     @Inject lateinit var preferences: PreferencesManager
-    @Inject lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     @Inject lateinit var business: BusinessSyncRepository
     @Inject lateinit var network: NetworkMonitor
     @Inject internal lateinit var http: NextSyncHttp
@@ -134,19 +136,16 @@ class RealBackendSchedulerJointTest {
         assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
         sessions.exclusive { tokens.clearTokens() }
         epochs.clearAndAwaitReplacement()
-        preferences.setActiveServerUrl(null); preferences.setRemoteServerUrl(null)
         val port = requireNotNull(InstrumentationRegistry.getArguments().getString("dayforgeJointPort")).toInt()
         require(port in 1024..65535)
-        preferences.setServerUrl("http://127.0.0.1:$port/")
         val name = when {
             testName.methodName == "realOrdinaryMaterialWakeKeepsRunningOwnerAndOneSuccessor" -> "joint-scheduler-coalesced"
             testName.methodName.contains("Replacement") -> "joint-scheduler-replace"
             else -> "joint-scheduler"
         }
-        val reply = auth.login(LoginRequest(name, "TestPassword123!")) // Synthetic seed-only fixture.
-        sessions.exclusive { tokens.saveLoginSession(reply.accessToken, reply.refreshToken, name, reply.userId, false) }
+        jointLogin.login(name)
         // Only initial registration/bootstrap is foreground. All work under test uses real schedules.
-        business.sync()
+        jointLogin.confirm(business)
         assertNotNull(tokens.localIconAccess())
     }
 
@@ -181,7 +180,7 @@ class RealBackendSchedulerJointTest {
             if (::icons.isInitialized) { icons.awaitImages(); icons.close() }
             if (::themes.isInitialized) withTimeout(5_000) { themes.close() }
             if (::preferences.isInitialized) {
-                preferences.setServerUrl(null); preferences.setActiveServerUrl(null); preferences.setRemoteServerUrl(null)
+                jointLogin.restoreRoutes()
             }
             check(app.packageName == "com.dayforge.testbed"); ownersClosed = true
         } catch (failure: Throwable) { ownerFailure = failure; throw failure }
@@ -281,6 +280,9 @@ class RealBackendSchedulerJointTest {
     @Test fun realReplacementCancelsAccountLockWaitAndKeepsOriginalMaterialIntentIds() = journey<Unit> {
         val context = install()
         val original = icons.transferJobs(context)
+        assertTrue(original.isNotEmpty())
+        val replacement = OneTimeWorkRequestBuilder<AccountIconWorker>()
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
         val acquired = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val locked = launch(Dispatchers.IO) { sessions.exclusive { acquired.complete(Unit); release.await() } }
@@ -296,8 +298,6 @@ class RealBackendSchedulerJointTest {
             val first = newWork(AccountIconWorkCoordinator.ONE_TIME).single { it.state == WorkInfo.State.RUNNING }
             // Explicit real WorkManager replacement tests worker cancellation. Ordinary
             // material wakeups now coalesce and deliberately preserve a running owner.
-            val replacement = OneTimeWorkRequestBuilder<AccountIconWorker>()
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build()
             withContext(Dispatchers.IO) {
                 manager.enqueueUniqueWork(AccountIconWorkCoordinator.ONE_TIME,
                     ExistingWorkPolicy.REPLACE, replacement).result.get(5, TimeUnit.SECONDS)
@@ -311,23 +311,85 @@ class RealBackendSchedulerJointTest {
                     byId(replacement.id)?.state == WorkInfo.State.RUNNING
             }
         } finally { release.complete(Unit); locked.join() }
-        await("successor confirms original durable material", 90_000) {
-            icons.transferJobs(context).all { it.state == IconTransferState.COMPLETE } &&
-                newWork(AccountIconWorkCoordinator.ONE_TIME).any {
-                    it.state == WorkInfo.State.SUCCEEDED && it.outputData.getString(AccountIconWorker.STATUS) == "COMPLETE"
+        // transferJobs acquires the same account mutex and a real material transaction. Wait for
+        // this exact WorkSpec's committed result before reading its durable business effects once.
+        var lastSchedule = "not yet observed"
+        val confirmed = withTimeoutOrNull(90_000) {
+            val chain = manager.getWorkInfosForUniqueWorkFlow(AccountIconWorkCoordinator.ONE_TIME).first { rows ->
+                lastSchedule = rows.filter { it.id !in baseline }.joinToString { info ->
+                    "${info.id}=${info.state}(${info.runAttemptCount})"
                 }
-        }
-        val finalJobs = icons.transferJobs(context).associateBy { it.operationId }
-        for (job in original) {
-            val confirmed = finalJobs.getValue(job.operationId)
-            assertEquals(IconTransferState.COMPLETE, confirmed.state)
-            assertEquals(job.kind, confirmed.kind); assertEquals(job.targetId, confirmed.targetId)
-            assertEquals(2L, confirmed.generation) // One claim + confirmation; cancelled waiter never claimed.
-        }
+                rows.any { it.id == replacement.id && it.state.isFinished }
+            }
+            val result = chain.single { it.id == replacement.id }
+            assertEquals("replacement job ($lastSchedule)", WorkInfo.State.SUCCEEDED, result.state)
+            assertEquals("COMPLETE", result.outputData.getString(AccountIconWorker.STATUS))
+            assertConfirmedInstall(context, original)
+            true
+        } ?: false
+        assertTrue("Replacement did not confirm original material within 90s: $lastSchedule", confirmed)
         assertTrue(current { db.syncOutboxDao().getAll().isEmpty() })
         assertTrue(current { db.nextSyncStateDao().rejections().isEmpty() })
         assertNull(icons.library(context).selection.pack)
         assertTrue(newWork(AccountIconWorkCoordinator.PERIODIC).any { it.state == WorkInfo.State.ENQUEUED })
+    }
+
+    private suspend fun assertConfirmedInstall(context: AccountIconContext, original: List<IconTransferJob>) {
+        val assetId = id(10)
+        val packId = id(100)
+        val hash = MessageDigest.getInstance("SHA-256").digest(image).joinToString("") { "%02x".format(it) }
+        val queued = original.associateBy { it.kind }
+        assertEquals(3, original.size)
+        assertEquals(setOf(IconTransferKind.DECLARE_ASSET, IconTransferKind.UPLOAD, IconTransferKind.DECLARE_PACK), queued.keys)
+        assertEquals(assetId to "", queued.getValue(IconTransferKind.DECLARE_ASSET).let { it.targetId to it.variant })
+        assertEquals(assetId to "light", queued.getValue(IconTransferKind.UPLOAD).let { it.targetId to it.variant })
+        assertEquals(packId to 1, queued.getValue(IconTransferKind.DECLARE_PACK).let { it.targetId to it.revision })
+        val originalIds = original.map { it.operationId }.toSet()
+        assertEquals(3, originalIds.size)
+        icons.withReplicaRuntime { runtime ->
+            val snapshot = runtime.metadata.transferTransaction(context) { catalog ->
+                val asset = catalog.assets.getValue(assetId)
+                assertEquals(hash, asset.light.sha256)
+                assertNull(asset.dark)
+                val pack = catalog.packs.getValue(packId to 1)
+                assertEquals(listOf(asset), pack.assets)
+                assertEquals(assetId, pack.roles.getValue("metric.weight"))
+                // Read one authenticated snapshot, including each receipt's content and device binding.
+                runtime.catalog.recoveryInTransaction(context, catalog)
+            }
+            val checkpoint = requireNotNull(snapshot.state)
+            assertEquals(2L, checkpoint.cursor)
+            assertEquals(checkpoint.cursor, checkpoint.through)
+            assertEquals(listOf(Triple(1L, "asset", assetId), Triple(2L, "pack", packId)),
+                snapshot.entries.map { Triple(it.sequence, it.kind, it.targetId) })
+            assertEquals(listOf(0, 1), snapshot.entries.map { it.revision })
+            val rows = snapshot.transfers
+            val byId = rows.associateBy { it.operationId }
+            assertEquals(rows.size, byId.size)
+            for (job in original) {
+                val row = byId.getValue(job.operationId)
+                assertEquals(job.kind.wire, row.kind)
+                assertEquals(job.targetId, row.targetId)
+                assertEquals(job.revision, row.revision)
+                assertEquals(job.variant, row.variant)
+            }
+            // The directory creates exactly one download for the only published variant.
+            val download = rows.single { it.operationId !in originalIds }
+            assertEquals(IconTransferKind.DOWNLOAD.wire, download.kind)
+            assertEquals(assetId, download.targetId)
+            assertEquals(0, download.revision)
+            assertEquals("light", download.variant)
+            for (row in rows) {
+                assertEquals(context.namespace.accountId, row.accountId)
+                assertEquals(context.namespace.serverInstanceId, row.serverInstanceId)
+                assertEquals(context.namespace.syncEpoch, row.syncEpoch)
+                assertEquals(context.access.deviceId, row.deviceId)
+                assertEquals(IconTransferState.COMPLETE.wire, row.state)
+                assertEquals(2L, row.generation)
+                assertNull(row.failureCode)
+            }
+            assertArrayEquals(image, runtime.store.read(context, assetId, hash))
+        }
     }
 
     @Test fun realOrdinaryMaterialWakeKeepsRunningOwnerAndOneSuccessor() = journey<Unit> {

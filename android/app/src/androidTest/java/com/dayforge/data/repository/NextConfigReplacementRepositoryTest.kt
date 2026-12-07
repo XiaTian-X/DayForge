@@ -4,14 +4,14 @@ import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.MaterialHttpRoute
+import com.dayforge.data.api.pinTestServer
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.*
-import com.dayforge.data.local.entity.NextSyncStateEntity
+import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.*
 import com.dayforge.data.repository.ConfigImportSqlFault.Point
 import java.util.concurrent.atomic.AtomicBoolean
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -28,7 +28,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     private val canonical = mutableMapOf<String, JsonObject>()
     private val responses = mutableMapOf<String, MaterialSocketServer.Reply>()
     private val json = Json { encodeDefaults = true }
-    private var roundMetadata: ChallengeMetadata? = null
+    private var roundMetadata = ChallengeMetadata(1, emptyList(), emptyList())
     private var materialHttp: AccountIconHttp? = null
     private var materialOrigin: okhttp3.HttpUrl? = null
     private val remoteAssets = mutableMapOf<String, IconAsset>()
@@ -94,7 +94,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val work = transfers.work(context)
         if (!work.pending) { assertFalse(work.blocked); return }
         val http = materialHttp ?: run {
-            val server = MaterialSocketServer { input, _ ->
+            val server = MaterialSocketServer(tls = true) { input, _ ->
                 if (input.path == MaterialHttpRoute.IDENTITY_PATH) reply(input) else {
                     assertEquals("5", input.headers["x-dayforge-protocol"])
                     assertEquals("PUT", input.method)
@@ -106,7 +106,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
                             val blob = if (variant == "light") asset.light else requireNotNull(asset.dark)
                             assertEquals(blob.sha256, ConfigFileFixture.hash(input.body))
                             assertEquals(blob.byteLength, input.body.size)
-                            val url = ("http://localhost" + input.target).toHttpUrl()
+                            val url = requireNotNull(materialOrigin).resolve(input.target)!!
                             val binding = AssetSyncContext(requireNotNull(url.queryParameter("server_instance_id")),
                                 requireNotNull(url.queryParameter("sync_epoch")), requireNotNull(url.queryParameter("device_id")))
                             json.encodeToString(AssetTransferReceipt(binding, assetId, variant, blob))
@@ -135,13 +135,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         // Both real TCP peers are fixture-owned. Pin the selected material endpoint while its
         // calls run, then restore the business endpoint after all actual IO has joined.
         // Keep BaseUrlInterceptor/AuthInterceptor and their route/session guards intact.
-        assertNull(preferences.activeServerUrl.first())
-        val previous = preferences.serverUrl.first()
+        val original = requireNotNull(preferences.trustedServer.first())
+        val active = preferences.trustedActiveOrigin(original.serverId)
         try {
-            preferences.setServerUrl(requireNotNull(materialOrigin).toString())
+            preferences.pinTestServer(requireNotNull(materialOrigin), original.serverId)
             repeat(3) { if (transfers.work(context).pending) processor.run(context, http) }
-            assertFalse(transfers.work(context).pending); assertFalse(transfers.work(context).blocked)
-        } finally { withContext(NonCancellable) { preferences.setServerUrl(previous) } }
+            val remaining = transfers.work(context)
+            assertFalse(remaining.pending); assertFalse(remaining.blocked)
+        } finally { withContext(NonCancellable) { preferences.bindTrustedServer(original, active) } }
     }
 
     private suspend fun materialSender(http: NextSyncHttp): NextCoreRequestStore {
@@ -166,6 +167,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         "SELECT state FROM next_config_imports WHERE importId=?", arrayOf(id)).use { check(it.moveToFirst()); it.getString(0) }
     private fun response(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
         if (input.path.endsWith("/identity")) return reply(input)
+        if (input.path == "/api/v2/sync/rounds/bootstrap") {
+            require(canonical.isEmpty() && roundMetadata.checkpoints.isEmpty() && roundMetadata.births.isEmpty())
+            return MaterialSocketServer.Reply(json.encodeToString(
+                RoundSyncBootstrapResponse(emptyList(), 0, time, emptyList(), 1, emptyList(), emptyList())
+            ).toByteArray())
+        }
+        if (input.path == "/api/v2/sync/rounds/changes") return pageReply(emptyList())
+        assertEquals("/api/v2/sync/rounds/push", input.path)
         val op = wireOperation(input)
         val id = op.getValue("operation_id").jsonPrimitive.content
         responses[id]?.let { return it }
@@ -193,38 +202,72 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
             }
             canonical[uuid] = body; body
         }
-        val meta = roundMetadata
-        val wrapped = if (meta == null) result else {
-            assertEquals("/api/v2/sync/rounds/push", input.path)
-            val request = json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8))
-            val head = request.contexts.single().head
-            var updated = meta
-            if (head != null && updated.checkpoints.none { it.head.activityUuid == head.activityUuid }) {
-                val initial = ChallengeRoundRecord(head, null, null, null)
-                updated = updated.copy(checkpoints = updated.checkpoints + ChallengeCheckpoint(head, listOf(initial)))
-            }
-            roundMetadata = updated
-            val ordinary = json.decodeFromString<NextSyncPushResponse>(result.bytes.toString(Charsets.UTF_8))
-            MaterialSocketServer.Reply(json.encodeToString(RoundSyncPushResponse(ordinary.results, 1,
-                updated.checkpoints, updated.births)).toByteArray())
+        val request = json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8))
+        val head = request.contexts.single().head
+        if (head != null && roundMetadata.checkpoints.none { it.head.activityUuid == head.activityUuid }) {
+            val initial = ChallengeRoundRecord(head, null, null, null)
+            roundMetadata = roundMetadata.copy(checkpoints = roundMetadata.checkpoints + ChallengeCheckpoint(head, listOf(initial)))
         }
-        responses[id] = wrapped; return wrapped
+        if (type == "activity_event" && op.getValue("payload").jsonObject["one_time"] !is JsonObject) {
+            val birth = ChallengeBirth(type, uuid, requireNotNull(head))
+            roundMetadata = roundMetadata.copy(births = roundMetadata.births + birth)
+        }
+        val ordinary = json.decodeFromString<NextSyncPushResponse>(result.bytes.toString(Charsets.UTF_8))
+        val wrapped = MaterialSocketServer.Reply(json.encodeToString(
+            RoundSyncPushResponse(ordinary.results, 1, roundMetadata.checkpoints, roundMetadata.births)
+        ).toByteArray())
+        responses[id] = wrapped
+        return wrapped
     }
+
+    private fun pageReply(changes: List<SyncV2Change>): MaterialSocketServer.Reply = MaterialSocketServer.Reply(
+        json.encodeToString(RoundSyncPullResponse(changes, changes.lastOrNull()?.sequence ?: 0, false, time, 1,
+            roundMetadata.checkpoints, roundMetadata.births)).toByteArray()
+    )
+
     private suspend fun drain(http: NextSyncHttp) {
-        while (db.syncOutboxDao().getAll().isNotEmpty()) {
-            val row = db.syncOutboxDao().getAll().first()
-            assertEquals(NextOperationAcceptance.COMMITTED, materialSender(http).sendAndAcceptOperation(access(), row.operationId))
+        var row = db.syncOutboxDao().getAll().firstOrNull() ?: return
+        // This phase only consumes existing business requests. Import/resume owns material creation.
+        // Each production send still checks fresh authority and its real material/receipt dependencies.
+        transferMaterials()
+        val core = materialCore(http)
+        while (true) {
+            assertEquals(NextOperationAcceptance.COMMITTED, core.sendAndAcceptOperation(access(), row.operationId))
+            row = db.syncOutboxDao().getAll().firstOrNull() ?: return
         }
     }
+    private suspend fun acceptGroup(http: NextSyncHttp, steps: List<ConfigNetworkStep>) {
+        if (steps.isEmpty()) return
+        val core = materialSender(http)
+        timed("acknowledge ${steps.size} existing configuration operations") {
+            for (step in steps) {
+                assertEquals(NextOperationAcceptance.COMMITTED, core.sendAndAcceptOperation(access(), step.operationId))
+            }
+        }
+    }
+
     private suspend fun graph(): Pair<ValidatedConfigBundle, NextSyncHttp> {
         register(); db.clearAllData() // Testbed only; no application reset or production data.
+        val (http, _) = channel(::response)
+        val runtime = NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons))
+        val checkpoint = runtime.refreshChallengeCache()
+        assertEquals(1, checkpoint.challengeContract)
+        assertEquals(0L, checkpoint.cursor)
         val source = source()
-        val id = service().confirm(service().preview(source)); service().resume(id, source)
-        val (http, _) = channel(::response); drain(http)
-        db.nextSyncStateDao().insert(NextSyncStateEntity(id(1), id(2), id(3), id(4), 1, 0,
-            "a".repeat(64), "b".repeat(64))) // Explicit local cursor fixture, not backend bootstrap.
+        val id = service().confirm(service().preview(source))
+        timed("seed source graph through actual local commit") { service().resume(id, source) }
+        timed("seed source material and actual business acknowledgements") { drain(http) }
         return source to http
     }
+    private suspend fun recordCompletion(row: HabitEntity) {
+        val habits = creatingHabits()
+        val selected = habits.getHabitForEditing(row.id)
+        val authority = requireNotNull(selected.authority)
+        assertNotNull(authority.rounds)
+        assertEquals(row.uuid, selected.value?.uuid)
+        assertTrue(habits.logCompletion(app, row.id, authority = authority, expectedHabitUuid = row.uuid) > 0)
+    }
+
     private suspend fun confirm(source: ValidatedConfigBundle) = service().confirmReplacement(service().previewReplacement(source))
     private suspend fun blocked(http: NextSyncHttp, step: ConfigNetworkStep) {
         assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,
@@ -265,19 +308,33 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         assertEquals(selected, iconMetadata.selection(icons.capture())); assertEquals(receipt, service().resume(id, source))
     }
 
-    private suspend fun exercisePhase(http: NextSyncHttp, steps: List<ConfigNetworkStep>, phase: Int) = timed("phase $phase") {
+    private suspend fun exercisePhase(http: NextSyncHttp, steps: List<ConfigNetworkStep>, phase: Int,
+        activityStart: Int? = null) = timed(if (activityStart == null) "phase $phase" else "phase $phase activities from $activityStart") {
         timed("phase $phase future-phase refusal checks") {
             steps.filter { it.phase > phase }.forEach { blocked(http, it) }
         }
-        for ((index, step) in steps.filter { it.phase == phase }.withIndex()) {
+        val currentSteps = steps.filter { it.phase == phase }
+        val indices = if (activityStart == null) currentSteps.indices else {
+            check(phase == 4 && currentSteps.size == 6 && activityStart in setOf(0, 3))
+            activityStart until activityStart + 3
+        }
+        if (!indices.isEmpty() && (activityStart == null || activityStart == 0)) transferMaterials()
+        for (index in indices) {
+            val step = currentSteps[index]
             val delivery = timed("phase $phase step $index actual send") {
-                requireNotNull(materialSender(http).sendOperation(access(), step.operationId))
+                // Each cold reopen owns a new Room connection; obtain its actual business store.
+                requireNotNull(materialCore(http).sendOperation(access(), step.operationId))
             }
             assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, step.operationId))
             timed("phase $phase step $index actual ACK") {
                 assertEquals(NextOperationAcceptance.COMMITTED, materialCore(http).acceptOperation(delivery))
             }
-            timed("phase $phase step $index close and construct lazy Room") { storage.reopen() }
+            timed("phase $phase step $index close and construct lazy Room") {
+                val previous = db
+                storage.reopen()
+                assertNotSame(previous, db)
+                assertFalse(previous.isOpen)
+            }
             timed("phase $phase step $index cold exact ACK replay") {
                 assertEquals(NextOperationAcceptance.REPLAYED, materialCore(http).acceptOperation(delivery))
             }
@@ -299,44 +356,180 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     }
 
     @Test fun directSenderCannotJumpCreationPhasesAndLateExactAckReplayIsIdempotent() = runBlocking<Unit> {
-        val (source, http) = timed("original graph") { graph() }
-        val id = timed("first local replacement") { confirm(source).also { service().resume(it, source) } }
-        val steps = network(id).plan.steps
-        assertEquals((0..5).toList(), steps.map { it.phase }.distinct())
-        // Real predecessor HTTP/ACK preparation is included in this method's 150s budget.
-        // The complementary test exercises every deletion phase's premature/cold replay boundary.
-        timed("accepted deletion prerequisites") {
-            for (step in steps.filter { it.phase < 3 })
-                assertEquals(NextOperationAcceptance.COMMITTED, materialSender(http).sendAndAcceptOperation(access(), step.operationId))
+        val run = DirectSenderSteps()
+        run.createOriginalGroup()
+        run.acceptDeletionPrerequisites()
+        for (phase in 3..5) run.verifyCreationPhase(phase)
+        run.replayAgainstLaterGroup()
+    }
+
+    internal inner class DirectSenderSteps {
+        private lateinit var source: ValidatedConfigBundle
+        private lateinit var http: NextSyncHttp
+        private lateinit var id: String
+        private lateinit var steps: List<ConfigNetworkStep>
+        private var laterId: String? = null
+
+        internal suspend fun createOriginalGroup() {
+            val initial = timed("original graph") { graph() }
+            source = initial.first
+            http = initial.second
+            id = timed("first local replacement") { confirm(source).also { service().resume(it, source) } }
+            steps = network(id).plan.steps
+            assertEquals((0..5).toList(), steps.map { it.phase }.distinct())
         }
-        for (phase in 3..5) exercisePhase(http, steps, phase)
-        val accepted = network(id); assertEquals("operations_accepted", state(id))
-        assertEquals(steps.map { it.operationId }.toSet(), accepted.accepted!!.keys)
-        val another = confirm(source); assertNotEquals(id, another)
-        timed("later local import") { service().resume(another, source) }
-        val newer = db.syncOutboxDao().getAll()
-        timed("old receipt replay without new material transfer") {
-            assertEquals(NextOperationAcceptance.REPLAYED, materialCore(http).sendAndAcceptOperation(access(), steps.last().operationId))
+
+        internal suspend fun acceptDeletionPrerequisites() {
+            // Real predecessor HTTP/ACK preparation is included in this method's 150s budget.
+            // The complementary test exercises every deletion phase's premature/cold replay boundary.
+            timed("accepted deletion prerequisites") {
+                acceptGroup(http, steps.filter { it.phase < 3 })
+            }
         }
-        assertEquals(newer, db.syncOutboxDao().getAll()); assertEquals("local_committed", state(another))
+
+        internal suspend fun verifyCreationPhase(phase: Int) = exercisePhase(http, steps, phase)
+        internal suspend fun verifyActivityBatch(start: Int) = exercisePhase(http, steps, phase = 4, activityStart = start)
+
+
+        internal suspend fun replayAgainstLaterGroup() {
+            val accepted = network(id); assertEquals("operations_accepted", state(id))
+            assertEquals(steps.map { it.operationId }.toSet(), accepted.accepted!!.keys)
+            val another = confirm(source); assertNotEquals(id, another)
+            laterId = another
+            timed("later local import") { service().resume(another, source) }
+            val newer = db.syncOutboxDao().getAll()
+            timed("old receipt replay without new material transfer") {
+                assertEquals(NextOperationAcceptance.REPLAYED, materialCore(http).sendAndAcceptOperation(access(), steps.last().operationId))
+            }
+            assertEquals(newer, db.syncOutboxDao().getAll()); assertEquals("local_committed", state(another))
+        }
+
+        internal suspend fun evidence(boundary: Int): DirectSenderEvidence = sessions.exclusive {
+            val access = requireNotNull(tokens.localSyncAccess())
+            val installation = requireNotNull(tokens.registeredInstallationId())
+            val observed = db.withTransaction {
+                val sql = db.openHelper.writableDatabase
+                val actualFile = sql.query("PRAGMA database_list").use { cursor ->
+                    val name = cursor.getColumnIndexOrThrow("name")
+                    val file = cursor.getColumnIndexOrThrow("file")
+                    val main = buildList {
+                        while (cursor.moveToNext()) if (cursor.getString(name) == "main") {
+                            check(cursor.getType(file) == android.database.Cursor.FIELD_TYPE_STRING)
+                            add(java.io.File(cursor.getString(file)).canonicalFile)
+                        }
+                    }.single()
+                    assertEquals(app.getDatabasePath("habit_database").canonicalFile, main)
+                    main.canonicalPath
+                }
+                val archiveHash = ConfigFileFixture.hash(source.exportBytes())
+                fun requireArchive(group: String) {
+                    sql.query("SELECT archiveHash FROM next_config_imports WHERE importId=?", arrayOf<Any>(group)).use { cursor ->
+                        check(cursor.moveToFirst() && cursor.getType(0) == android.database.Cursor.FIELD_TYPE_STRING)
+                        assertEquals(archiveHash, cursor.getString(0))
+                        assertFalse(cursor.moveToNext())
+                    }
+                }
+                val first = NextConfigImportStore(db).network(id)
+                first.requireTarget(access)
+                requireArchive(id)
+                assertEquals(steps, first.plan.steps)
+                val activityIds = first.plan.steps.filter { it.phase == 4 }.map { it.operationId }
+                check(activityIds.size == 6 && activityIds.toSet().size == 6)
+                val groups = listOf(emptyList(), steps.filter { it.phase < 3 }.map { it.operationId },
+                    steps.filter { it.phase == 3 }.map { it.operationId }, activityIds.take(3), activityIds.drop(3),
+                    steps.filter { it.phase == 5 }.map { it.operationId }, emptyList())
+                check(boundary in 1..groups.size && groups.flatten() == steps.map { it.operationId })
+                val expected = groups.take(boundary).flatten().toSet()
+                for (table in listOf("completions", "timelogs", "metric_logs", "count_days")) {
+                    assertEquals("Configuration stages added a business fact in $table", 0, count(table))
+                }
+                val accepted = steps.filter { db.nextRequestDao().acceptance(NEXT_OPERATION, it.operationId) != null }
+                    .map { it.operationId }.toSet()
+                assertEquals(expected, accepted)
+                if (boundary >= 6) {
+                    assertEquals("operations_accepted", state(id))
+                    assertEquals(expected, requireNotNull(first.accepted).keys)
+                } else assertEquals("local_committed", state(id))
+                val stageOperations = groups[boundary - 1].toSet()
+                val newGroupOperations = if (boundary == 7) {
+                    val next = requireNotNull(laterId)
+                    assertNotEquals(id, next)
+                    val later = NextConfigImportStore(db).network(next)
+                    later.requireTarget(access)
+                    requireArchive(next)
+                    assertEquals("local_committed", state(next))
+                    later.plan.steps.map { it.operationId }.toSet().also { ids ->
+                        assertTrue(ids.isNotEmpty()); assertTrue(ids.intersect(expected).isEmpty())
+                    }
+                } else emptySet()
+                val queued = db.syncOutboxDao().getAll().map { it.operationId }
+                val pending = (steps.map { it.operationId }.toSet() - expected) + newGroupOperations
+                assertEquals(pending.size, queued.size)
+                assertEquals(pending, queued.toSet())
+                assertTrue(db.syncOutboxDao().getDeadLetters().isEmpty())
+                assertTrue(db.nextSyncStateDao().rejections().isEmpty())
+                val rows = listOf("next_request_origins", "next_transmissions", "next_acceptances").associateWith { table ->
+                    sql.query("SELECT kind,requestId FROM $table ORDER BY kind,requestId").use { cursor ->
+                        buildMap {
+                            while (cursor.moveToNext()) {
+                                val kind = cursor.getString(0)
+                                val request = cursor.getString(1)
+                                require(kind == NEXT_OPERATION && isContractUuid(request))
+                                put(request, requireNotNull(NextRequestSql.rowHash(sql, table,
+                                    "kind=? AND requestId=?", arrayOf(kind, request))))
+                            }
+                        }
+                    }
+                }
+                val origins = rows.getValue("next_request_origins").keys
+                val transmissions = rows.getValue("next_transmissions").keys
+                require(origins.containsAll(steps.map { it.operationId }) && origins.containsAll(transmissions))
+                require(transmissions.containsAll(rows.getValue("next_acceptances").keys))
+                val captured = servers.flatMap { it.requests }.filter { it.path == "/api/v2/sync/rounds/push" }
+                    .groupBy { requireNotNull(wireOrIdentity(it)) }
+                val groupIds = steps.map { it.operationId }.toSet()
+                assertEquals(accepted, captured.keys.intersect(groupIds))
+                assertTrue(newGroupOperations.intersect(captured.keys).isEmpty())
+                for (request in accepted) {
+                    val frozen = requireNotNull(db.nextRequestDao().transmission(NEXT_OPERATION, request))
+                    for (call in captured.getValue(request)) assertArrayEquals(frozen.wireBytes, call.body)
+                }
+                DirectSenderEvidence(db, actualFile, access, installation, id, archiveHash, first.sourceProof,
+                    stageOperations, newGroupOperations, rows)
+            }
+            check(tokens.isCurrentSyncAuthority(access) && tokens.registeredInstallationId() == installation)
+            observed
+        }
     }
 
     @Test fun lostDeleteResponseRetainsExactWireAndOldDataUntilRealAckThenColdRetryContinuesSameGroup() = runBlocking<Unit> {
-        val (source, _) = graph(); val id = confirm(source); service().resume(id, source)
+        val (source, _) = graph()
+        val id = timed("lost-delete replacement confirmation and local commit") {
+            confirm(source).also { service().resume(it, source) }
+        }
         val steps = network(id).plan.steps; val link = steps.first()
         val lose = AtomicBoolean(true)
         val (http, server) = channel { input ->
             val result = response(input)
             if (wireOrIdentity(input) == link.operationId && lose.compareAndSet(true, false)) null else result
         }
-        rejected { materialSender(http).sendOperation(access(), link.operationId) }
-        val wire = transmission(NEXT_OPERATION, link.operationId).wireBytes.copyOf()
+        val wire = timed("lost-delete acknowledged materials and dropped delete response") {
+            assertTrue(rejected { materialSender(http).sendOperation(access(), link.operationId) } is java.io.IOException)
+            assertFalse("The peer must actually receive the selected deletion before dropping its response", lose.get())
+            transmission(NEXT_OPERATION, link.operationId).wireBytes.copyOf()
+        }
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, link.operationId))
-        blocked(http, steps.first { it.phase == 3 }); assertEquals("local_committed", state(id))
-        storage.reopen(); service().resume(id, source)
-        drain(http); assertEquals("operations_accepted", state(id))
-        assertArrayEquals(wire, transmission(NEXT_OPERATION, link.operationId).wireBytes)
-        assertEquals(2, server.requests.count { wireOrIdentity(it) == link.operationId })
+        timed("lost-delete blocked successor and cold local replay") {
+            blocked(http, steps.first { it.phase == 3 }); assertEquals("local_committed", state(id))
+            storage.reopen(); service().resume(id, source)
+        }
+        timed("lost-delete original bytes and remaining business acknowledgements") {
+            drain(http); assertEquals("operations_accepted", state(id))
+            assertArrayEquals(wire, transmission(NEXT_OPERATION, link.operationId).wireBytes)
+            val attempts = server.requests.filter { wireOrIdentity(it) == link.operationId }
+            assertEquals(2, attempts.size)
+            attempts.forEach { assertArrayEquals(wire, it.body) }
+        }
     }
 
     @Test fun absenceShadowAndDeadLetterDoNotStandInForTheSavedOriginalDeletionAck() = runBlocking<Unit> {
@@ -352,14 +545,10 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val attempted = canonical.toMap()
         // A scheduling hint may pick a later queued phase after corruption removes the earlier
         // row. It cannot authorize that phase: the actual sender still requires the missing ACK.
-        val (runtimeHttp, peer) = channel { input -> when (input.path) {
-            "/api/v2/sync/changes" -> MaterialSocketServer.Reply(json.encodeToString(
-                NextSyncPullResponse(emptyList(), 0, false, time)).toByteArray())
-            else -> response(input)
-        } }
-        val error = rejected { NextSyncRuntime(db, tokens, sessions, runtimeHttp, preferences, AccountMaterialDependencyGate(icons)).sync() }
+        val (runtimeHttp, peer) = channel(::response)
+        val error = rejected { NextSyncRuntime(db, tokens, sessions, runtimeHttp, preferences, AccountMaterialDependencyGate(icons)).syncRounds() }
         assertTrue(error is NextSyncRetryRequired)
-        assertTrue(peer.requests.any { it.path == "/api/v2/sync/changes" })
+        assertTrue(peer.requests.any { it.path == "/api/v2/sync/rounds/changes" })
         assertTrue(peer.requests.none { it.path.endsWith("/push") })
         assertEquals(attempted, canonical); assertNull(network(id).accepted)
     }
@@ -368,7 +557,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val (source, _) = graph(); val preview = service().previewReplacement(source)
         val id = service().confirmReplacement(preview); val saved = entry(id, source)
         val row = db.habitDao().getAllHabitsOnce().first { it.habitType == HabitType.CHECK_IN && it.completionPolicy == "recurring" }
-        creatingHabits().logCompletion(app, row.id)
+        recordCompletion(row)
         val work = db.syncOutboxDao().getAll(); val before = db.habitDao().getAllHabitsOnce()
         assertEquals("CONFIG_REPLACEMENT_PREVIEW_CHANGED", rejected { service().resume(id, source) }.message)
         assertEquals(work, db.syncOutboxDao().getAll()); assertEquals(before, db.habitDao().getAllHabitsOnce())
@@ -408,6 +597,53 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         service().cancelPrepared(id, source)
         assertEquals(plan.iconPack, iconMetadata.pack(icons.capture(), plan.iconPack!!.packId, 1))
         assertEquals(before, db.habitDao().getAllHabitsOnce()); assertNull(service().pendingImportId())
+    }
+
+    @Test fun schedulingReusesTheAuditedStructuralRowOnlyInItsOwnReadTransaction() = runBlocking<Unit> {
+        val (source, _) = graph()
+        val id = confirm(source)
+        service().resume(id, source)
+        val plan = network(id).plan
+        val chosen = plan.steps.first { it.entityType == "metric" && it.action == "upsert" }.operationId
+        val expected = plan.steps.associate { it.operationId to it.phase }
+        val hashes = java.util.concurrent.atomic.AtomicInteger()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        storage.queryCallback = object : androidx.room.RoomDatabase.QueryCallback {
+            override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
+                if (bindArgs != listOf(NEXT_OPERATION, chosen)) return
+                if (sqlQuery.startsWith("SELECT (") && sqlQuery.contains(" FROM next_request_origins WHERE kind=? AND requestId=?"))
+                    hashes.incrementAndGet()
+                if (sqlQuery == "SELECT * FROM next_request_origins WHERE kind=? AND requestId=?") reads.incrementAndGet()
+            }
+        }
+        storage.reopen()
+        val called = access()
+        val shared = NextConfigImportStore(db)
+        suspend fun phases() = sessions.exclusive { db.withTransaction {
+            shared.schedulingPhases(db.syncOutboxDao().getAll().map { NEXT_OPERATION to it.operationId }, called)
+        } }
+        val original = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, chosen))
+        hashes.set(0); reads.set(0)
+        assertEquals(expected, db.withTransaction { shared.network(id).plan.steps.associate { it.operationId to it.phase } })
+        val nativeReads = hashes.get() to reads.get()
+        assertEquals(1 to 2, nativeReads) // raw storage bounds + exact row hash and typed DAO projection
+        hashes.set(0); reads.set(0)
+        assertEquals(expected, phases())
+        assertEquals(nativeReads, hashes.get() to reads.get())
+        // A matching request ID after a commit cannot reuse the previously verified bytes.
+        val changed = (if (original.sourceHash.first() == '0') "1" else "0") + original.sourceHash.drop(1)
+        fun setHash(hash: String) = db.openHelper.writableDatabase.execSQL(
+            "UPDATE next_request_origins SET sourceHash=? WHERE kind=? AND requestId=?", arrayOf<Any>(hash, NEXT_OPERATION, chosen))
+        setHash(changed)
+        assertEquals(changed, db.nextRequestDao().origin(NEXT_OPERATION, chosen)!!.sourceHash)
+        val originalFailure = rejected { db.withTransaction { shared.network(id) } }
+        val scheduleFailure = rejected { phases() }
+        assertTrue(originalFailure is IllegalArgumentException)
+        assertEquals(originalFailure.javaClass, scheduleFailure.javaClass)
+        assertEquals(originalFailure.message, scheduleFailure.message)
+        assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, chosen))
+        setHash(original.sourceHash)
+        assertEquals(expected, phases())
     }
 
     @Test fun tamperedNetworkChunksOrChangedSourceCannotBeAdoptedDuringPreparedColdRecovery() = runBlocking<Unit> {
@@ -457,7 +693,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     @Test fun metricDeleteReceiptWithMatchingHashButInvalidTombstoneCannotReleaseTheNextPhase() = runBlocking<Unit> {
         val (source, http) = graph(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
-        for (step in steps.filter { it.phase <= 1 }) materialSender(http).sendAndAcceptOperation(access(), step.operationId)
+        acceptGroup(http, steps.filter { it.phase <= 1 })
         val metric = steps.single { it.entityType == "metric" && it.action == "delete" }
         val original = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, metric.operationId))
         val result = json.parseToJsonElement(original.resultJson).jsonObject
@@ -478,8 +714,8 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     @Test fun finalAckAndCompletionReceiptRollBackTogetherOnTerminalJournalFailureThenColdReplayFinishes() = runBlocking<Unit> {
         val (source, http) = graph(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
-        for (step in steps.dropLast(1)) materialSender(http).sendAndAcceptOperation(access(), step.operationId)
-        val last = steps.last(); val delivery = requireNotNull(materialSender(http).sendOperation(access(), last.operationId))
+        acceptGroup(http, steps.dropLast(1))
+        val last = steps.last(); val delivery = requireNotNull(materialCore(http).sendOperation(access(), last.operationId))
         faults.expect(Point.TERMINAL, id) { materialCore(http).acceptOperation(delivery) }
         storage.reopen()
         assertEquals("local_committed", state(id)); assertNull(network(id).accepted)
@@ -504,9 +740,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     }
 
     @Test fun priorReceiptChangedInsideActualHttpResponseCannotReturnAUsableDelivery() = runBlocking<Unit> {
-        val (source, originalHttp) = graph(); val id = confirm(source); service().resume(id, source)
+        val (source, originalHttp) = graph()
+        val id = timed("changed-receipt replacement confirmation and local commit") {
+            confirm(source).also { service().resume(it, source) }
+        }
         val steps = network(id).plan.steps; val first = steps.first()
-        materialSender(originalHttp).sendAndAcceptOperation(access(), first.operationId)
+        timed("changed-receipt original deletion acknowledgement") {
+            assertEquals(NextOperationAcceptance.COMMITTED, materialSender(originalHttp).sendAndAcceptOperation(access(), first.operationId))
+        }
         val old = db.nextRequestDao().acceptance(NEXT_OPERATION, first.operationId)!!
         val next = steps.first { it.phase == 1 }; val change = AtomicBoolean(true)
         val (http, _) = channel { input ->
@@ -516,29 +757,30 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
                     arrayOf("f".repeat(64), first.operationId))
             result
         }
-        rejected { materialSender(http).sendOperation(access(), next.operationId) }
+        timed("changed-receipt reject changed predecessor during the actual response") {
+            rejected { materialCore(http).sendOperation(access(), next.operationId) }
+            assertFalse("The original receipt must actually change on this response", change.get())
+        }
         assertNotNull(db.syncOutboxDao().getByOperationId(next.operationId))
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, next.operationId)); assertEquals("local_committed", state(id))
         db.openHelper.writableDatabase.execSQL("UPDATE next_acceptances SET resultHash=? WHERE requestId=?", arrayOf(old.resultHash, first.operationId))
-        storage.reopen(); drain(http); assertEquals("operations_accepted", state(id))
+        timed("changed-receipt cold recovery and remaining acknowledgements") {
+            storage.reopen(); drain(http); assertEquals("operations_accepted", state(id))
+        }
     }
 
     @Test fun realRuntimeDefersNewCreatesDrainsDeletesThenPullsWithoutClaimingMaterialTransferSuccess() = runBlocking<Unit> {
         val (source, _) = graph(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
-        val (http, server) = channel { input -> when {
-            input.path == "/api/v2/sync/changes" -> MaterialSocketServer.Reply(json.encodeToString(
-                NextSyncPullResponse(emptyList(), 0, false, time)).toByteArray())
-            else -> response(input)
-        } }
+        val (http, server) = channel(::response)
         transferMaterials()
-        NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).sync()
+        NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).syncRounds()
         assertEquals("operations_accepted", state(id)); assertEquals(0, count("sync_outbox"))
         val sent = server.requests.filter { it.path.endsWith("/push") }.mapNotNull(::wireOrIdentity)
         assertEquals(steps.map { it.operationId }.toSet(), sent.toSet())
         val phases = sent.map { id -> steps.single { it.operationId == id }.phase }
         assertEquals(phases.sorted(), phases)
-        assertTrue(server.requests.any { it.path == "/api/v2/sync/changes" })
+        assertTrue(server.requests.any { it.path == "/api/v2/sync/rounds/changes" })
         // This is business operation acceptance only; material still has its separate real queue.
         assertTrue(iconMetadata.library(icons.capture()).packs.isNotEmpty())
         storage.reopen(); assertEquals(steps.map { it.operationId }.toSet(), network(id).accepted!!.keys)
@@ -550,10 +792,14 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val check = old.single { it.habitType == HabitType.CHECK_IN && it.completionPolicy == "recurring" }
         val counts = old.filter { it.habitType == HabitType.COUNTING }
         assertEquals(setOf(false, true), counts.map { it.isCountdown }.toSet())
-        creatingHabits().logCompletion(app, check.id)
-        for (row in counts) creatingHabits().logCompletion(app, row.id, value = 1)
+        recordCompletion(check)
+        for (row in counts) recordCompletion(row)
         val metric = db.metricDao().getAllMetricsOnce().single()
-        creatingMetrics().recordValue(metric.id, 21.125, "Original metric history")
+        val metrics = creatingMetrics()
+        val metricAuthority = requireNotNull(metrics.getMetricForEditing(metric.id).authority)
+        assertNotNull(metricAuthority.rounds)
+        metrics.recordValue(metric.id, 21.125, "Original metric history", authority = metricAuthority,
+            expectedMetricUuid = metric.uuid)
         val work = db.syncOutboxDao().getAll()
         assertEquals(4, work.size); timed("history initial fact ACKs") { drain(originalHttp) }
         val origins = work.associate { it.operationId to db.nextRequestDao().origin(NEXT_OPERATION, it.operationId)!! }
@@ -591,15 +837,15 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
             SyncV2Change(i + 1L, type, uuid, "upsert", body.getValue("revision").jsonPrimitive.long, body,
                 body.getValue("updated_at").jsonPrimitive.content)
         }
-        val (http, server) = channel { input -> if (input.path == "/api/v2/sync/changes")
-            MaterialSocketServer.Reply(json.encodeToString(NextSyncPullResponse(changes, changes.size.toLong(), false, time)).toByteArray())
+        val (http, server) = channel { input -> if (input.path == "/api/v2/sync/rounds/changes")
+            pageReply(changes)
             else response(input) }
         val parent = requireNotNull(db.syncOutboxDao().getState("metric", metric.uuid))
         assertTrue(parent.deleted)
         db.syncOutboxDao().deleteState("metric", metric.uuid)
         val before = db.nextSyncStateDao().rows().single()
         timed("history missing-parent pull rejection") {
-            rejected { NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).sync() }
+            rejected { NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).syncRounds() }
         }
         storage.reopen(); assertEquals(before, db.nextSyncStateDao().rows().single())
         assertNull(db.syncOutboxDao().getState("metric_observation", unseenId))
@@ -607,7 +853,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         db.syncOutboxDao().upsertState(parent)
         transferMaterials()
         timed("history exact-parent pull") {
-            NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).sync()
+            NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons)).syncRounds()
         }
         storage.reopen(); assertEquals(changes.size.toLong(), db.nextSyncStateDao().rows().single().cursor)
         assertEquals(unseen.toString(), db.syncOutboxDao().getState("metric_observation", unseenId)!!.payloadJson)
@@ -620,7 +866,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
             assertEquals(receipts[row.operationId], db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
             assertArrayEquals(wires[row.operationId], transmission(NEXT_OPERATION, row.operationId).wireBytes)
         }
-        assertEquals(2, server.requests.count { it.path == "/api/v2/sync/changes" })
+        assertEquals(2, server.requests.count { it.path == "/api/v2/sync/rounds/changes" })
         assertTrue(server.requests.none { it.path.endsWith("/push") })
     }
 
@@ -662,7 +908,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         val merge = NextSyncMergeStore(db, tokens, sessions, OneTimeAcceptedEventStore(db, tokens, sessions,
             OneTimeLocalIntentStore(db, tokens, sessions, preferences), timerRequests = timers), timers)
         merge.bootstrap(access(), null, RoundSyncBootstrapResponse(changes, 20, time, emptyList(), 1,
-            roundMetadata!!.checkpoints, roundMetadata!!.births))
+            roundMetadata.checkpoints, roundMetadata.births))
         val source = source(); val id = confirm(source); service().resume(id, source)
         val steps = network(id).plan.steps
         val goalDelete = steps.single { it.entityUuid == goal.uuid }

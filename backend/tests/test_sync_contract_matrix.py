@@ -1,4 +1,4 @@
-"""Executable cross-stack fixtures and Sync V2 failure-recovery scenarios."""
+"""Mounted protocol 5 round fixtures, account isolation and recoverable failures."""
 
 import json
 from copy import deepcopy
@@ -7,9 +7,19 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ValidationError
 from src.auth.models import User
+from tests.round_http_fixtures import journey_batch
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.account_fixtures import (
     TEST_ACCOUNT_PASSWORD as PASSWORD,
     account_password_hash,
+)
+from src.v2.challenge_sync_contract import (
+    RoundSyncPushRequest,
+    RoundSyncPushResponse,
+    RoundSyncBootstrapResponse,
+    RoundSyncPullResponse,
+    RoundTimerCommandBatchRequest,
+    RoundTimerCommandBatchResponse,
 )
 from src.v2.schemas import (
     ServerIdentityResponse,
@@ -23,6 +33,7 @@ from src.v2.schemas import (
 
 
 FIXTURES = Path(__file__).resolve().parents[2] / "contracts" / "sync-v2"
+# Retained only for the offline schema-upgrade oracle in test_validation_upgrade_contract.
 VALID_FIXTURES: list[tuple[str, type[BaseModel]]] = [
     ("client/push-all-entities.json", SyncPushRequest),
     ("client/delete-goal.json", SyncPushRequest),
@@ -40,7 +51,6 @@ VALID_FIXTURES: list[tuple[str, type[BaseModel]]] = [
     ("server/identity-after-epoch-reset-response.json", ServerIdentityResponse),
     ("server/timer-commands-response.json", TimerCommandBatchResponse),
 ]
-INVALID_FIXTURES = {"invalid/push-missing-operation-id.json"}
 
 
 def fixture(path: str) -> dict:
@@ -58,7 +68,7 @@ async def register_account(test_client, async_session, username: str) -> dict[st
     async_session.add(User(username=username, password_hash=account_password_hash()))
     await async_session.commit()
     response = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": username, "password": PASSWORD},
     )
     assert response.status_code == 200, response.text
@@ -68,10 +78,11 @@ async def register_account(test_client, async_session, username: str) -> dict[st
 async def register_device(test_client, token: str, installation_id: str) -> str:
     response = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
         json={
             "installation_id": installation_id,
-            "protocol_version": 4,
+            "protocol_version": 5,
+            "challenge_contract": 1,
             "platform": "android",
             "device_class": "interactive",
             "app_version": "2.0",
@@ -84,45 +95,64 @@ async def register_device(test_client, token: str, installation_id: str) -> str:
 
 async def push(test_client, token: str, body: dict):
     return await test_client.post(
-        "/api/v2/sync/push",
-        headers={"Authorization": f"Bearer {token}"},
+        "/api/v2/sync/rounds/push",
+        headers=scoped_headers(token),
         json=body,
     )
 
 
-@pytest.mark.parametrize(
-    ("path", "model"),
-    VALID_FIXTURES,
-)
-def test_contract_fixture_has_a_stable_typed_round_trip(
-    path: str, model: type[BaseModel]
-):
-    parsed = model.model_validate(fixture(path))
-    first = parsed.model_dump_json(exclude_none=True)
-    reparsed = model.model_validate_json(first)
-    second = reparsed.model_dump_json(exclude_none=True)
-
-    assert reparsed == parsed
-    assert second == first
+def typed_roundtrip(model, payload):
+    parsed = model.model_validate(payload)
+    encoded = parsed.model_dump_json(exclude_none=False)
+    recovered = model.model_validate_json(encoded)
+    assert (
+        recovered == parsed and recovered.model_dump_json(exclude_none=False) == encoded
+    )
 
 
-def test_every_json_fixture_is_registered_in_the_contract_suite():
-    discovered = {str(path.relative_to(FIXTURES)) for path in FIXTURES.rglob("*.json")}
-    registered = {path for path, _ in VALID_FIXTURES} | INVALID_FIXTURES
-
-    assert discovered == registered
-
-
-def test_malformed_client_fixture_is_rejected_by_the_backend_schema():
-    with pytest.raises(ValidationError):
-        SyncPushRequest.model_validate(
-            fixture("invalid/push-missing-operation-id.json")
+def test_all_formal_journey_examples_roundtrip_their_frozen_sources():
+    samples = json.loads(
+        (FIXTURES.parent / "next/first-release-journey.json").read_text()
+    )
+    assert set(samples) == {
+        "push",
+        "timer",
+        "account-a",
+        "account-b",
+        "conflict-create",
+        "conflict-remote",
+        "conflict-stale",
+        "delete-goal",
+    }
+    for name, body in samples.items():
+        typed_roundtrip(
+            RoundTimerCommandBatchRequest if name == "timer" else RoundSyncPushRequest,
+            body,
         )
+
+
+def test_malformed_first_release_source_is_rejected_by_the_backend_schema():
+    body = journey_batch("push", "00000000-0000-4000-8000-000000000001")
+    del body["operations"][0]["operation_id"]
+    with pytest.raises(ValidationError):
+        RoundSyncPushRequest.model_validate(body)
 
 
 @pytest.mark.asyncio
 async def test_live_server_identity_matches_the_versioned_fixture(test_client):
-    expected = fixture("server/identity-before-response.json")
+    expected = {
+        "protocol_version": 5,
+        "capabilities": [
+            "sync_v2",
+            "timer_commands",
+            "timer_takeover",
+            "duration_day_allocations",
+            "iana_timezones",
+            "device_capabilities",
+            "household_admin",
+            "appearance_default_pack_v1",
+        ],
+    }
     response = await test_client.get("/api/v2/system/identity")
 
     assert response.status_code == 200, response.text
@@ -139,23 +169,25 @@ async def test_lost_response_replay_timezones_and_tombstones_share_one_fixture_m
     token = account["access_token"]
     writer = await register_device(test_client, token, "contract-recovery-writer")
     reader = await register_device(test_client, token, "contract-recovery-reader")
-    queued = with_device(fixture("client/push-all-entities.json"), writer)
+    queued = journey_batch("push", writer)
 
     first = await push(test_client, token, queued)
     replay_after_lost_response = await push(test_client, token, deepcopy(queued))
 
     assert first.status_code == 200, first.text
+    typed_roundtrip(RoundSyncPushResponse, first.json())
     assert [item["status"] for item in first.json()["results"]] == ["applied"] * 7
     assert [
         item["status"] for item in replay_after_lost_response.json()["results"]
     ] == ["already_applied"] * 7
 
     pulled = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": reader, "cursor": 0},
     )
     assert pulled.status_code == 200, pulled.text
+    typed_roundtrip(RoundSyncPullResponse, pulled.json())
     changes = pulled.json()["changes"]
     assert len(changes) == 7
     by_uuid = {change["entity_uuid"]: change for change in changes}
@@ -167,15 +199,19 @@ async def test_lost_response_replay_timezones_and_tombstones_share_one_fixture_m
     assert observation["local_date"] == "2025-12-31"
     assert observation["timezone"] == "America/Los_Angeles"
 
-    deletion = with_device(fixture("client/delete-goal.json"), writer)
+    deletion = journey_batch("delete-goal", writer)
     deleted = await push(test_client, token, deletion)
     assert deleted.status_code == 200, deleted.text
     assert deleted.json()["results"][0]["status"] == "applied"
 
     after_delete = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": pulled.json()["next_cursor"]},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={
+            "challenge_contract": 1,
+            "device_id": reader,
+            "cursor": pulled.json()["next_cursor"],
+        },
     )
     tombstones = {
         change["entity_uuid"]
@@ -197,16 +233,17 @@ async def test_shared_conflict_fixtures_produce_the_canonical_conflict_shape(
     account = await register_account(test_client, async_session, "contractconflict")
     token = account["access_token"]
     device = await register_device(test_client, token, "contract-conflict-device")
-    for path in ("client/conflict-create.json", "client/conflict-remote.json"):
-        response = await push(test_client, token, with_device(fixture(path), device))
+    for path in ("conflict-create", "conflict-remote"):
+        response = await push(test_client, token, journey_batch(path, device))
         assert response.status_code == 200, response.text
         assert response.json()["results"][0]["status"] == "applied"
 
     response = await push(
         test_client,
         token,
-        with_device(fixture("client/conflict-stale.json"), device),
+        journey_batch("conflict-stale", device),
     )
+    typed_roundtrip(RoundSyncPushResponse, response.json())
     actual = response.json()["results"][0]
     expected = fixture("server/conflict-response.json")["results"][0]
 
@@ -237,12 +274,12 @@ async def test_same_public_entity_id_is_isolated_by_authenticated_account(
     first_push = await push(
         test_client,
         first["access_token"],
-        with_device(fixture("client/account-a.json"), first_device),
+        journey_batch("account-a", first_device),
     )
     second_push = await push(
         test_client,
         second["access_token"],
-        with_device(fixture("client/account-b.json"), second_device),
+        journey_batch("account-b", second_device),
     )
     assert first_push.json()["results"][0]["status"] == "applied"
     assert second_push.json()["results"][0]["status"] == "applied"
@@ -252,19 +289,20 @@ async def test_same_public_entity_id_is_isolated_by_authenticated_account(
         (second, second_device, "Second account"),
     ):
         response = await test_client.get(
-            "/api/v2/sync/bootstrap",
-            headers={"Authorization": f"Bearer {account['access_token']}"},
-            params={"device_id": device},
+            "/api/v2/sync/rounds/bootstrap",
+            headers=scoped_headers(account["access_token"]),
+            params={"challenge_contract": 1, "device_id": device},
         )
         assert response.status_code == 200, response.text
+        typed_roundtrip(RoundSyncBootstrapResponse, response.json())
         assert [item["payload"]["title"] for item in response.json()["changes"]] == [
             expected
         ]
 
     stolen = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {second['access_token']}"},
-        params={"device_id": first_device},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(second["access_token"]),
+        params={"challenge_contract": 1, "device_id": first_device},
     )
     assert stolen.status_code == 404
     assert stolen.json()["detail"]["code"] == "DEVICE_NOT_FOUND"
@@ -278,23 +316,24 @@ async def test_ordered_cross_midnight_timer_fixture_is_idempotent(
     account = await register_account(test_client, async_session, "contracttimer")
     token = account["access_token"]
     device = await register_device(test_client, token, "contract-timer-device")
-    setup = with_device(fixture("client/push-all-entities.json"), device)
+    setup = journey_batch("push", device)
     created = await push(test_client, token, setup)
     assert [item["status"] for item in created.json()["results"]] == ["applied"] * 7
 
-    commands = with_device(fixture("client/timer-commands.json"), device)
+    commands = journey_batch("timer", device)
     first = await test_client.post(
-        "/api/v2/timers/commands",
-        headers={"Authorization": f"Bearer {token}"},
+        "/api/v2/timers/rounds/commands",
+        headers=scoped_headers(token),
         json=commands,
     )
     replay = await test_client.post(
-        "/api/v2/timers/commands",
-        headers={"Authorization": f"Bearer {token}"},
+        "/api/v2/timers/rounds/commands",
+        headers=scoped_headers(token),
         json=deepcopy(commands),
     )
 
     assert first.status_code == 200, first.text
+    typed_roundtrip(RoundTimerCommandBatchResponse, first.json())
     assert [item["status"] for item in first.json()["results"]] == ["applied"] * 4
     assert first.json()["results"][-1]["session"]["state"] == "completed"
     assert first.json()["results"][-1]["session"]["active_elapsed_ms"] == 60_000
@@ -303,9 +342,9 @@ async def test_ordered_cross_midnight_timer_fixture_is_idempotent(
     ] * 4
 
     pulled = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device, "cursor": 0},
     )
     timer_event = next(
         item
@@ -334,15 +373,16 @@ async def test_malformed_fixture_returns_422_without_creating_a_change(
     account = await register_account(test_client, async_session, "contractmalformed")
     token = account["access_token"]
     device = await register_device(test_client, token, "contract-malformed-device")
-    malformed = with_device(fixture("invalid/push-missing-operation-id.json"), device)
+    malformed = journey_batch("push", device)
+    del malformed["operations"][0]["operation_id"]
 
     response = await push(test_client, token, malformed)
     assert response.status_code == 422
 
     snapshot = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device},
     )
     assert snapshot.status_code == 200, snapshot.text
     assert snapshot.json()["changes"] == []

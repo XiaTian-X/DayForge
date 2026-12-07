@@ -7,7 +7,6 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.local.TokenCipher
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.NextSyncStateEntity
@@ -103,9 +102,9 @@ class ReplicaRecoveryEntryTest : NextCoreRequestFixture() {
         registerProfile(); installProfile(); makeOldCipherUnreadable()
         assertNull(tokens.accessToken.first()) // The navigation graph chooses Login in this case.
         val model = openModel(); awaitEntry(model, true)
-        val auth = mockk<AuthApi>()
+        val endpoint = mockk<com.dayforge.data.api.EndpointResolver>()
         val login = withContext(Dispatchers.Main) {
-            LoginViewModel(auth, mockk(), tokens, mockk(), habits(), preferences, sessions, app).also {
+            LoginViewModel(endpoint, tokens, mockk(), habits(), preferences, sessions, app).also {
                 models.put("login", it); jobs += it.viewModelScope.coroutineContext.job
             }
         }
@@ -123,6 +122,6 @@ class ReplicaRecoveryEntryTest : NextCoreRequestFixture() {
         compose.onNodeWithTag("replica-recovery-login").performClick()
         compose.onNodeWithTag("replica-recovery-password").assertExists()
         assertNull(tokens.accessToken.first()); assertNull(tokens.activeReplicaStage())
-        coVerify(exactly = 0) { auth.login(any()) }
+        coVerify(exactly = 0) { endpoint.loginAtVerifiedOrigin(any(), any(), any()) }
     }
 }

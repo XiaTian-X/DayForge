@@ -1,5 +1,6 @@
 """Host tests for the fixed budgets, evidence retention, and restart boundaries. No Android execution."""
 
+import hashlib
 import json
 import os
 import tempfile
@@ -133,6 +134,8 @@ class ShardGate(Gate):
             if self.mode == "wrong_discovery":
                 cases.add((shards.C25, f"worker{i}"))
             log.write_text(discovery(sorted(cases)))
+        elif args == shards.K60_POPUP_QUERY:
+            log.write_text("10021: ignore\n")
         elif "pidof" in args:
             log.write_text("1234\n")
         elif "path" in args:
@@ -162,6 +165,7 @@ class CompanionFullShardsTest(unittest.TestCase):
                 clear=True,
             )
         )
+        self.enterContext(patch.object(shards, "MI6_SERIAL", "one-phone"))
         self.enterContext(patch.object(shards, "PROGRESS_POLL_SECONDS", 0.005))
         self.gate = ShardGate(repo)
         self.hashes = shards.archive_ordinary_apks(self.gate)
@@ -259,6 +263,31 @@ class CompanionFullShardsTest(unittest.TestCase):
         self.assertEqual(calls, len(self.gate.calls))
         (self.gate.run / next(iter(first["xml_sha256"]))).write_text("replaced capture")
         with self.assertRaisesRegex(ValueError, "evidence changed"):
+            self.run_one(0, ordinary)
+
+    def test_k60_uses_its_own_budget_and_retains_failed_shard_across_resume(self):
+        serial = "fixture-k60"
+        self.enterContext(patch.dict(os.environ, ANDROID_SERIAL=serial))
+        self.enterContext(patch.object(shards, "K60_SERIAL_SHA256", hashlib.sha256(serial.encode()).hexdigest()))
+        self.gate.serial = serial
+        ordinary = self.discover()
+        for index in range(3):
+            receipt = self.run_one(index, ordinary, "business_red" if index == 1 else "pass")
+            self.assertEqual("assertion_failed" if index == 1 else "passed", receipt["status"])
+            budget = (32400, 36000, 32400)[index]
+            self.assertEqual((budget, budget, 150000), (receipt["command_timeout_seconds"],
+                             receipt["gradle_timeout_seconds"], receipt["case_timeout_msec"]))
+            self.assertIn("-Pdayforge.deviceTestScope=k60-full", receipt["command"])
+            log = self.gate.run / f"shard-{index}-utp-popup.log"
+            self.assertEqual(digest(log), receipt["installed_sample"]["popup_observation_sha256"])
+            self.assertIn(shards.PREFIX + "notClass=" + shards.C25, receipt["command"])
+            count = len(self.gate.calls)
+            self.assertEqual(receipt, self.run_one(index, ordinary))
+            self.assertEqual(count, len(self.gate.calls))
+        self.assertEqual(112500, shards.session_seconds(serial))
+        self.assertEqual(167100, shards.session_seconds("one-phone"))
+        self.gate.serial = "one-phone"
+        with self.assertRaisesRegex(ValueError, "Incompatible persisted"):
             self.run_one(0, ordinary)
 
     def test_disconnected_xml_retains_observed_identity_and_missing_ec_for_later_reconciliation(

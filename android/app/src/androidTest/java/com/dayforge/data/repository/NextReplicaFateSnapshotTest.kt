@@ -76,16 +76,20 @@ class NextReplicaFateSnapshotTest : NextCoreRequestFixture() {
             })
         }.toString())
 
+    private lateinit var generatedTerminalSchema: Map<String, ReplicaSqlSchema.SchemaObject>
     private lateinit var generatedStopSchema: Map<String, ReplicaSqlSchema.SchemaObject>
 
     /** The existing complete source fixture creates a real KSP18 file and copies every
      * original18 native row/rowid. It never leaves20 command objects under a fake18 version.
-     * Observe the real old schema, then use the original controlled18->19->20->21 builder. */
+     * Observe the real old schema, then use the original controlled18->19->20->21->22 builder. */
     private suspend fun legacyHash(): String {
-        // Independent expected metadata for all six new objects, including actual index_xinfo.
+        // Independent expected metadata for both additive edges, including actual index_xinfo.
         // The template has its own connection. The historical target still comes from the original v18 file.
         val template = ReplicaBusinessReferenceSchema.read(app)
-        assertEquals(21, template.version)
+        assertEquals(RemoteTimerTerminalMigration.VERSION, template.version)
+        generatedTerminalSchema = template.objects.filterValues { it.owner == RemoteTimerTerminalMigration.TABLE }
+        assertEquals(RemoteTimerTerminalMigration.objects.keys.map { it.lowercase(Locale.ROOT) }.toSet(),
+            generatedTerminalSchema.values.map { it.name }.toSet())
         assertEquals(currentHabitIdentity(), template.roomIdentity)
         generatedStopSchema = template.objects.filterValues { it.owner == TimerMetricStopMigration.TABLE }
         assertEquals(TimerMetricStopV21Schema.names.map { it.lowercase(Locale.ROOT) }.toSet(),
@@ -146,7 +150,9 @@ class NextReplicaFateSnapshotTest : NextCoreRequestFixture() {
         val version = actual.contents.getValue("user_version").jsonPrimitive.int
         // Reconstruct the migration-only raw images first. In particular a v21 STOP row must
         // never disappear just because this test compares to an old schema with no such table.
-        val previous = if (version == 21) NextReplicaV20StorageView.project(actual) ?: return false else actual
+        val v21 = if (version == 22) NextReplicaV21StorageView.project(actual) ?: return false else actual
+        val previous = if (v21.contents.getValue("user_version") == JsonPrimitive(21))
+            NextReplicaV20StorageView.project(v21) ?: return false else v21
         val previous19 = when (previous.contents.getValue("user_version").jsonPrimitive.int) {
             20 -> NextReplicaV19StorageView.project(previous) ?: return false
             19 -> previous
@@ -156,16 +162,20 @@ class NextReplicaFateSnapshotTest : NextCoreRequestFixture() {
         val additions = CountTrustSchema.ownedDefinitions() + NextReplicaFenceSql.localTrustDefinitions().mapValues { "trigger" to it.value }
         val removed = additions.map { (name, value) -> "${value.first}.${name.lowercase(Locale.ROOT)}" }.toSet() +
             setOf("index.sqlite_autoindex_count_trust_nodes_1", "index.sqlite_autoindex_count_trust_routes_1", "index.sqlite_autoindex_count_command_results_1") +
-            if (version == 20 || version == 21) CountCommandV20Schema.definitions.map { (name, value) -> "${value.type}.${name.lowercase(Locale.ROOT)}" }.toSet()
+            if (version in 20..22) CountCommandV20Schema.definitions.map { (name, value) -> "${value.type}.${name.lowercase(Locale.ROOT)}" }.toSet()
             else emptySet()
         // A second actual parsed schema/index-PRAGMA read remains independent, exactly as
         // in the old full-read oracle. The target is18, so control/table/guard are removed,
         // not normalized or re-signed. All original full-image/fate/read-count asserts stay.
         val fresh = ReplicaSqlSchema.read(sql)
-        val oldObjects = if (version == 21) {
-            if (fresh.filterValues { it.owner == TimerMetricStopMigration.TABLE } != generatedStopSchema) return false
-            fresh - generatedStopSchema.keys
+        val withoutTerminal = if (version == 22) {
+            if (fresh.filterValues { it.owner == RemoteTimerTerminalMigration.TABLE } != generatedTerminalSchema) return false
+            fresh - generatedTerminalSchema.keys
         } else fresh
+        val oldObjects = if (version in 21..22) {
+            if (withoutTerminal.filterValues { it.owner == TimerMetricStopMigration.TABLE } != generatedStopSchema) return false
+            withoutTerminal - generatedStopSchema.keys
+        } else withoutTerminal
         return observedSchemaHash(oldObjects.filterKeys { it !in removed }, 18) == expected
     }
     private suspend fun oldMatches(stage: ReplicaSwitchStage, snapshot: ReplicaStageSnapshot): Boolean {

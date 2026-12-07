@@ -3,7 +3,6 @@ package com.dayforge.data.repository
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.*
 import com.dayforge.domain.model.*
@@ -17,9 +16,9 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Real local delete/confirmation, retained facts and original HTTP journals, without activation. */
+/** Real local delete/confirmation, retained facts and original round-bound HTTP journals. */
 @RunWith(AndroidJUnit4::class)
-class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
+class NextPlanDeletionWorkflowTest : NextDeletionRoundFixture() {
     private val nativeFault = NextPlanDeletionNativeFault()
     init { storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, nativeFault, storage.queryCallback) } }
     private fun installFaultOnFreshConnection() {
@@ -33,43 +32,45 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         nativeFault.requireColdFaultAbsent()
     }
     private suspend fun mainImage() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
-    private val canonical = mutableMapOf<String, JsonObject>()
-    private val replies = mutableMapOf<String, MaterialSocketServer.Reply>()
-
-    private fun response(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
-        if (input.path.endsWith("/identity")) return reply(input)
-        val op = wireOperation(input)
-        val operation = op.getValue("operation_id").jsonPrimitive.content
-        replies[operation]?.let { return it }
-        val uuid = op.getValue("entity_uuid").jsonPrimitive.content
-        val type = op.getValue("entity_type").jsonPrimitive.content
-        val old = canonical[uuid]
-        val revision = (old?.get("revision")?.jsonPrimitive?.long ?: 0L) + 1
-        val result = if (op.getValue("action") == JsonPrimitive("delete")) {
-            assertNotNull("Delete requires an existing authoritative entity", old)
-            assertEquals(old!!.getValue("revision"), op.getValue("base_revision"))
-            val body = JsonObject(old + mapOf("revision" to JsonPrimitive(revision),
-                "updated_at" to JsonPrimitive(time), "deleted_at" to JsonPrimitive(time)))
-            canonical[uuid] = body
-            MaterialSocketServer.Reply(buildJsonObject { put("results", JsonArray(listOf(buildJsonObject {
-                put("operation_id", operation); put("entity_type", type); put("entity_uuid", uuid)
-                put("status", "applied"); put("revision", revision); put("entity", body)
-            }))) }.toString().toByteArray())
-        } else successReply(input, revision) { body ->
-            val value = if (type == "activity_event" && body["one_time"] != null) {
-                val intent = body.getValue("one_time").jsonObject
-                JsonObject(body + ("one_time_state_after" to buildJsonObject {
-                    put("version", intent.getValue("expected_version").jsonPrimitive.int + 1)
-                    put("head_event_uuid", intent.getValue("event_uuid"))
-                    put("completion_event_uuid", if (intent.getValue("action") == JsonPrimitive("complete"))
-                        intent.getValue("event_uuid") else JsonNull)
-                }))
-            } else body
-            canonical[uuid] = value
-            value
+    /** Compare the complete stored JSON; render only locations if a complete comparison fails. */
+    private fun assertSameMain(stage: String, expected: JsonObject, actual: JsonObject) {
+        if (expected == actual) return
+        val sections = (expected.keys + actual.keys).filter { expected[it] != actual[it] }
+        val before = expected.getValue("tables").jsonObject
+        val after = actual.getValue("tables").jsonObject
+        val tables = (before.keys + after.keys).filter { before[it] != after[it] }.sorted()
+        val detail = tables.take(8).map { name ->
+            val old = before[name]?.jsonArray.orEmpty()
+            val now = after[name]?.jsonArray.orEmpty()
+            val index = (0 until maxOf(old.size, now.size)).firstOrNull { old.getOrNull(it) != now.getOrNull(it) }
+            val left = index?.let { old.getOrNull(it)?.jsonObject }
+            val right = index?.let { now.getOrNull(it)?.jsonObject }
+            val fields = (left?.keys.orEmpty() + right?.keys.orEmpty()).filter { left?.get(it) != right?.get(it) }
+            "$name rows=${old.size}->${now.size} first=$index columns=${fields.take(12)}"
         }
-        replies[operation] = result
-        return result
+        fail("$stage: sections=$sections tables=${tables.take(32)} count=${tables.size}; $detail")
+    }
+
+    private fun expectedAfterMarkerReplay(accepted: JsonObject): JsonObject {
+        val tables = accepted.getValue("tables").jsonObject
+        assertTrue("Deletion fixture uses the unsealed ACK path", tables.getValue("count_trust_root").jsonArray.isEmpty())
+        assertEquals(1, tables.getValue("next_challenge_state").jsonArray.size)
+        val control = tables.getValue("count_trust_control").jsonArray.single().jsonObject
+        fun integer(name: String): Long {
+            val cell = control.getValue(name).jsonObject
+            assertEquals(android.database.Cursor.FIELD_TYPE_INTEGER, cell.getValue("sqlite_type").jsonPrimitive.int)
+            return cell.getValue("value").jsonPrimitive.long
+        }
+        assertEquals(1L, integer("id"))
+        assertTrue(integer("dirty") in 0L..1L)
+        val old = integer("generation")
+        assertTrue(old >= 0L)
+        fun replace(name: String, value: Long) =
+            JsonObject(control.getValue(name).jsonObject + ("value" to JsonPrimitive(value)))
+        // The unchanged sidecar marker executes one UPDATE; its validated dirty trigger owns this delta.
+        val updated = JsonObject(control + mapOf("generation" to replace("generation", Math.addExact(old, 1L)),
+            "dirty" to replace("dirty", 1L)))
+        return JsonObject(accepted + ("tables" to JsonObject(tables + ("count_trust_control" to JsonArray(listOf(updated))))))
     }
 
     private fun reopen() {
@@ -111,6 +112,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun completedOnceDeletionRetainsOriginalFactReleasesNameAndWaitsForItsExactAckAcrossColdRestart() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val task = once()
         val repo = onceHabits(onceRepository())
         val completion = repo.logCompletion(app, task.id)
@@ -127,7 +129,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         val fresh = once(task.name)
         assertNotEquals(task.uuid, fresh.uuid)
         assertFalse(repo.getOneTimeStatus(fresh.id).completed)
-        val (http, _) = channel(::response)
         blocked(http, original)
         val origin = originalIntent(original)
         reopen()
@@ -150,6 +151,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun actualGoalConfirmationCascadesOnlyAfterChildFactsAndLinksAreAccepted() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val repo = onceHabits(onceRepository())
         val goal = HabitDraft(id = id(280), name = "Container", habitType = HabitType.GOAL,
             appearance = ObjectAppearance(IconReference.Role("goal.default"), "#123456", "theme"))
@@ -172,7 +174,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         val rootDelete = db.syncOutboxDao().getAll().single { it.entityUuid == root.uuid && it.action == "delete" }
         assertEquals(JsonPrimitive("cascade_children"), NextPlanDeletionStore.payload(rootDelete)!!["child_policy"])
         assertFalse(db.syncOutboxDao().getAll().any { it.recordType == "completion" && it.action == "delete" })
-        val (http, _) = channel(::response)
         structures(http)
         blocked(http, rootDelete)
         for (row in db.syncOutboxDao().getAll().filter { it.recordType in setOf("completion", "one_time_completion") }) accept(http, row)
@@ -186,6 +187,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun keepingChildrenLeavesThemVisibleAndBlocksParentBeforeOriginalAttachAndDetachFinish() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val repo = creatingHabits()
         val goal = HabitDraft(id = id(290), name = "Detach container", habitType = HabitType.GOAL,
             appearance = ObjectAppearance(IconReference.Role("goal.default"), "#123456", "theme"))
@@ -201,7 +203,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         assertTrue(repo.allHabits.first().any { it.id == item.id })
         val deletion = db.syncOutboxDao().getAll().single { it.entityUuid == root.uuid && it.action == "delete" }
         assertEquals(JsonPrimitive("detach_children"), NextPlanDeletionStore.payload(deletion)!!["child_policy"])
-        val (http, _) = channel(::response)
         accept(http, rootCreate)
         blocked(http, deletion)
         accept(http, db.syncOutboxDao().getAll().first { it.entityUuid == item.uuid && it.action == "upsert" })
@@ -247,6 +248,7 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun pendingPromptKeepsOriginalNameAndDraftAndBlocksLinkAndParentWithoutDiscardingInput() = runBlocking<Unit> {
         register()
+        val (http, _) = deletionChannel()
         val task = once(linked = true)
         val once = onceRepository(); val repo = onceHabits(once)
         repo.logCompletion(app, task.id)
@@ -254,7 +256,6 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         repo.deleteHabit(task, app)
         val stillPending = once.prompt(task.id)!!
         assertEquals(task.name, stillPending.habitName); assertEquals(prompt.snapshot.row, stillPending.snapshot.row)
-        val (http, _) = channel(::response)
         structures(http)
         accept(http, db.syncOutboxDao().getAll().single { it.recordType == "one_time_completion" })
         val deletes = db.syncOutboxDao().getAll().filter { it.action == "delete" }
@@ -271,12 +272,9 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun lostDeleteResponseAndLateAckFailureRetainHiddenRowsAndReplayIdenticalJournalAfterColdRestart() = runBlocking<Unit> {
         register()
-        val task = once()
         val lose = AtomicBoolean(false)
-        val (http, server) = channel { input ->
-            val value = response(input)
-            if (input.path.endsWith("/push") && wireOperation(input)["action"] == JsonPrimitive("delete") && lose.compareAndSet(true, false)) null else value
-        }
+        val (http, server) = deletionChannel(lose)
+        val task = once()
         structures(http)
         creatingHabits().deleteHabit(task, app)
         val deletion = db.syncOutboxDao().getAll().single()
@@ -294,12 +292,12 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         nativeFault.armAck(deletion.operationId, task.uuid)
         val failure = rejected { sender(http).acceptOperation(delivery) }
         nativeFault.requireTriggered(failure)
-        assertEquals("Actual receipt ABORT must roll back only the ACK transaction", beforeAck, mainImage())
+        assertSameMain("native ACK rollback", beforeAck, mainImage())
         assertNotNull(db.habitDao().getHabitById(task.id)); assertNull(db.habitDao().getVisibleHabitById(task.id))
         assertEquals(origin, originalIntent(deletion))
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, deletion.operationId))
         reopenWithoutFault()
-        assertEquals(beforeAck, mainImage())
+        assertSameMain("cold open after ACK rollback", beforeAck, mainImage())
         val requestCount = server.requests.size
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
         assertEquals(requestCount, server.requests.size)
@@ -308,10 +306,11 @@ class NextPlanDeletionWorkflowTest : NextObjectEditorFixture() {
         assertTrue(requests.size >= 2); requests.forEach { assertArrayEquals(frozen, it.body) }
         val accepted = mainImage()
         reopenWithoutFault()
+        assertSameMain("cold open after accepted deletion", accepted, mainImage())
         assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), deletion.operationId))
         assertEquals(requestCount, server.requests.size)
         assertEquals(origin, originalIntent(deletion)); assertNull(db.habitDao().getHabitById(task.id))
-        assertEquals(accepted, mainImage())
+        assertSameMain("one verified marker replay", expectedAfterMarkerReplay(accepted), mainImage())
     }
 
     @Test fun realEditorDoesNotNavigateOnStaleAccountDeletionAndKnownReadOnlyDeletionIsAtomic() = runBlocking<Unit> {

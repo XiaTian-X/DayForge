@@ -562,7 +562,7 @@ class NextReplicaDestinationTest : NextReplicaDestinationFixture() {
             val invalid = listOf(valid.newBuilder().delete().build(), valid.newBuilder().url(url.newBuilder()
                 .addQueryParameter("limit", "4").build()).build(), valid.newBuilder().url(url.newBuilder()
                 .setQueryParameter("sync_epoch", id(3)).build()).build(), valid.newBuilder().url(url.newBuilder()
-                .encodedPath("/api/v1/auth/refresh").build()).build(), valid.newBuilder().url(url.newBuilder()
+                .encodedPath("/api/v2/auth/refresh").build()).build(), valid.newBuilder().url(url.newBuilder()
                 .setQueryParameter("after", "00").build()).build())
             val calls = peer.requests.size
             for (request in invalid) {

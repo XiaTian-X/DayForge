@@ -125,39 +125,13 @@ async def require_sync_protocol(
     protocol_headers: tuple[str, ...],
     instance_headers: tuple[str, ...],
     epoch_headers: tuple[str, ...],
-) -> ReplicaIdentity | None:
-    """Select an admitted version in the actual business transaction.
-
-    Only an exact v5 declaration can select next semantics. Legacy requests keep
-    their existing v4 header behavior, but cannot run against a v5/unknown server.
-    A not-yet-created legacy identity retains its historical default-v4 behavior;
-    it can never authorize v5. No discovery snapshot or caller flag grants entry.
-    """
-    if type(protocol_headers) is not tuple:
-        raise _upgrade_required()
-    if protocol_headers == ("5",):
-        if device_id is None:
-            return await require_next_replica(
-                session, protocol_headers, instance_headers, epoch_headers
-            )
-        _, replica = await require_next_business(
-            session,
-            user,
-            device_id,
-            protocol_headers,
-            instance_headers,
-            epoch_headers,
+) -> ReplicaIdentity:
+    """Admit the captured v5 replica and, for device operations, its current authority."""
+    if device_id is None:
+        return await require_next_replica(
+            session, protocol_headers, instance_headers, epoch_headers
         )
-        return replica
-    identity = (
-        await session.execute(
-            select(ServerInstance)
-            .where(col(ServerInstance.id) == 1)
-            .execution_options(populate_existing=True, autoflush=False)
-        )
-    ).scalar_one_or_none()
-    if identity is not None and (
-        type(identity.protocol_version) is not int or identity.protocol_version != 4
-    ):
-        raise _upgrade_required()
-    return None
+    _, replica = await require_next_business(
+        session, user, device_id, protocol_headers, instance_headers, epoch_headers
+    )
+    return replica

@@ -109,6 +109,8 @@ android {
             enableAndroidTestCoverage = !deviceTestCoverageCalibration.get()
         }
         release {
+            // The first supported installation has its own OS data, work queue and Keystore namespace.
+            applicationIdSuffix = ".mobile"
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("release")
         }
@@ -126,6 +128,11 @@ android {
     }
 
     sourceSets {
+        for (buildType in listOf("deviceTest", "releaseCalibration")) {
+            getByName(buildType).res.srcDir("src/testbed/res")
+            getByName(buildType).res.srcDir(layout.buildDirectory.dir("first-release-test-tls/res"))
+        }
+        getByName("androidTest").assets.srcDir(layout.buildDirectory.dir("first-release-test-tls/assets"))
         if (calibrationMode.get() == "debug-real") {
             getByName("deviceTest").manifest.srcFile("src/realWorkerDeviceTest/AndroidManifest.xml")
         }
@@ -134,6 +141,19 @@ android {
         getByName("androidTest").assets.srcDir(rootProject.file("../docs/designs/examples"))
     }
 }
+
+// Only the two isolated target APKs trust this checkout's loopback CA. Server credentials
+// are packaged solely in the instrumentation APK and generated on the test host.
+val prepareLoopbackTls by tasks.registering(Exec::class) {
+    val generator = rootProject.file("../tools/first_release_test_tls.py")
+    inputs.file(generator)
+    outputs.dir(layout.buildDirectory.dir("first-release-test-tls"))
+    outputs.upToDateWhen { false } // The generator also checks the certificate expiry.
+    commandLine("python3", generator.absolutePath, layout.buildDirectory.get().asFile.absolutePath)
+}
+tasks.matching { it.name == "preDeviceTestBuild" || it.name == "preReleaseCalibrationBuild" ||
+    it.name == "preDeviceTestAndroidTestBuild" || it.name == "preReleaseCalibrationAndroidTestBuild" }
+    .configureEach { dependsOn(prepareLoopbackTls) }
 
 kotlin {
     compilerOptions {
@@ -266,18 +286,21 @@ val physicalDeviceTestTimeoutSeconds = providers.gradleProperty("dayforge.device
     when (scope) {
         "full" -> 10800L
         "targeted" -> targetedDeviceTestTimeoutSeconds.get()
-        "companion-full" -> {
+        "companion-full", "k60-full" -> {
             val prefix = "android.testInstrumentationRunnerArguments."
             require(calibrationMode.get() == "none" && !deviceTestCoverageCalibration.get())
             require(providers.gradleProperty(prefix + "notClass").orNull == "com.dayforge.widget.RealWidgetRefreshLifecycleTest")
             require(providers.gradleProperty(prefix + "numShards").orNull == "3")
             require(providers.gradleProperty(prefix + "log").orNull == "false")
             require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
-            when (providers.gradleProperty(prefix + "shardIndex").orNull) {
+            val shard = providers.gradleProperty(prefix + "shardIndex").orNull
+            require(shard in setOf("0", "1", "2")) { "Full verification requires a fixed shard index from 0 to 2" }
+            if (scope == "k60-full") {
+                if (shard == "1") 36000L else 32400L
+            } else when (shard) {
                 "0" -> 51300L
                 "1" -> 57000L
-                "2" -> 47100L
-                else -> error("Companion full verification requires a fixed shard index from 0 to 2")
+                else -> 47100L
             }
         }
         else -> error("Unknown DayForge device test scope")

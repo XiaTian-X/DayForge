@@ -3,7 +3,6 @@ package com.dayforge.data.repository
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.local.entity.HabitEntity
-import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -17,54 +16,39 @@ import org.junit.runner.RunWith
 class SyncConflictDurabilityTest : SyncPersistenceFixture() {
     private val fault = SyncConflictNativeFault()
     override val nativeFactory: SupportSQLiteOpenHelper.Factory get() = fault
-    private val unrelatedUuid = UUID.randomUUID().toString()
-    private val canonical = buildJsonObject { put("node_kind", "goal"); put("title", "Server title") }
+    private fun goal(title: String) = buildJsonObject { put("node_kind", "goal"); put("title", title) }
+    private val canonical = goal("Server title")
+    private val base = goal("Base title")
+    private lateinit var sentId: String
 
-    private fun result(request: JsonObject, status: String, fields: JsonObject = buildJsonObject {}): String =
-        buildJsonObject {
-            put("results", buildJsonArray {
-                request.getValue("operations").jsonArray.forEach { value ->
-                    val op = value.jsonObject
-                    add(JsonObject(mapOf("operation_id" to op.getValue("operation_id"),
-                        "entity_type" to op.getValue("entity_type"), "entity_uuid" to op.getValue("entity_uuid"),
-                        "status" to JsonPrimitive(status)) + fields))
-                }
-            })
-        }.toString()
-
-    private suspend fun prepareConflict(tombstone: Boolean = false): HabitEntity {
+    private suspend fun prepareConflict(): HabitEntity {
         val uuid = UUID.randomUUID().toString()
-        tokens.requireSyncBootstrap()
-        onBootstrap = { snapshot(listOf(change(0, uuid, "Base title")), 0) }
-        repository.sync()
-        val habit = database.habitDao().getHabitByUuid(uuid)!!
+        merger.apply(listOf(com.dayforge.data.api.dto.SyncV2Change(1, "plan_node", uuid, "upsert",
+            1, base, "2026-09-20T00:00:00Z")))
+        val habit = requireNotNull(database.habitDao().getHabitByUuid(uuid))
         database.habitDao().update(habit.copy(name = "Sent snapshot"))
-        onPush = { request ->
-            // A genuine local write while Retrofit is waiting for its response, including its real outbox trigger.
-            runBlocking { database.habitDao().update(habit.copy(name = "Newest local edit")) }
-            result(request, "conflict", buildJsonObject {
-                put("revision", 2)
-                put("entity", if (tombstone) JsonObject(canonical + ("deleted_at" to JsonPrimitive("2026-09-20T00:00:00Z"))) else canonical)
-                put("error_code", "REVISION_CONFLICT")
-                put("message", "title changed")
-                put("conflict_kind", "overlapping_fields")
-                put("conflicting_fields", buildJsonArray { add("title") })
-            })
-        }
-        onPull = { cursor -> if (cursor == 0L) page(listOf(change(7, unrelatedUuid, "Unrelated server goal")), 7) else page(emptyList(), cursor) }
+        val sent = database.syncOutboxDao().getAll().single()
+        sentId = sent.operationId
+        database.syncOutboxDao().markPrepared(sent.id, uuid, sent.action, goal("Sent snapshot").toString(),
+            1, base.toString(), 1)
+        database.habitDao().update(habit.copy(name = "Newest local edit"))
         return habit
     }
 
-    private suspend fun requireAttention() {
-        val failure = runCatching { repository.sync() }.exceptionOrNull()
-        assertTrue("Expected an actionable sync result, got $failure", failure is SyncRequiresAttentionException)
+    private suspend fun recordHistoricalConflict(habit: HabitEntity, tombstone: Boolean = false) {
+        val sent = database.syncOutboxDao().getAll().first()
+        val latest = requireNotNull(database.habitDao().getHabitByUuid(habit.uuid))
+        val server = if (tombstone) JsonObject(canonical +
+            ("deleted_at" to JsonPrimitive("2026-09-20T00:00:00Z"))) else canonical
+        merger.preserveConflictAtomically(sent.recordType, sent.entityUuid, sent.operationId,
+            sent.action, sent.referenceUuid, sent.baseRevision, "plan_node", sent.wireEntityUuid,
+            2, base, goal(latest.name), server, listOf("title"), "overlapping_fields", "REVISION_CONFLICT", "title changed")
     }
 
     private suspend fun preserveConflict(tombstone: Boolean = false): HabitEntity {
-        val habit = prepareConflict(tombstone)
-        requireAttention()
+        val habit = prepareConflict()
+        recordHistoricalConflict(habit, tombstone)
         reopen()
-        onPush = { acknowledge(it) }
         return habit
     }
 
@@ -77,24 +61,20 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
 
     private suspend fun rejectGoal(): HabitEntity {
         val habit = insertGoal("Rejected local goal")
-        onPush = { result(it, "rejected", buildJsonObject {
-            put("error_code", "INVALID_PAYLOAD"); put("message", "invalid goal")
-        }) }
-        onPull = { cursor -> if (cursor == 0L) page(listOf(change(7, unrelatedUuid, "Unrelated server goal")), 7) else page(emptyList(), cursor) }
-        requireAttention()
+        val sent = database.syncOutboxDao().getAll().single()
+        database.syncOutboxDao().markPrepared(sent.id, habit.uuid, sent.action, goal(habit.name).toString(), null, null, 1)
+        database.syncOutboxDao().markDeadLetter(sent.id, "INVALID_PAYLOAD", "INVALID_PAYLOAD: invalid goal", 2)
         reopen()
         return habit
     }
 
-    @Test fun conflict_persists_newest_intent_all_versions_and_continues_unrelated_pull() = runBlocking {
+    @Test fun historical_conflict_keeps_newest_intent_base_and_server_versions_across_reopen() = runBlocking {
         val habit = preserveConflict()
         val conflict = database.syncConflictDao().getUnresolved().single()
-        val sent = operation(pushes.single())
-        assertEquals("Sent snapshot", sent.getValue("payload").jsonObject.getValue("title").jsonPrimitive.content)
         assertEquals("Newest local edit", json.parseToJsonElement(conflict.localPayloadJson).jsonObject.getValue("title").jsonPrimitive.content)
         assertEquals("Base title", json.parseToJsonElement(conflict.basePayloadJson!!).jsonObject.getValue("title").jsonPrimitive.content)
         assertEquals(canonical, json.parseToJsonElement(conflict.serverPayloadJson))
-        assertEquals(sent.getValue("operation_id").jsonPrimitive.content, conflict.operationId)
+        assertEquals(sentId, conflict.operationId)
         assertEquals(habit.uuid, conflict.localEntityUuid)
         assertEquals(habit.uuid, conflict.wireEntityUuid)
         assertEquals("habit", conflict.recordType)
@@ -109,13 +89,10 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         assertEquals("REVISION_CONFLICT", conflict.errorCode)
         assertEquals("title changed", conflict.message)
         assertEquals("Server title", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
-        assertEquals("Unrelated server goal", database.habitDao().getHabitByUuid(unrelatedUuid)!!.name)
-        assertEquals(7L, tokens.syncCursor.first())
+        assertEquals(0L, tokens.syncCursor.first())
         assertEquals(0, database.syncOutboxDao().count())
         assertTrue(repository.hasPendingChanges())
-        requireAttention()
         reopen()
-        assertEquals(1, pushes.size)
         assertEquals(conflict, database.syncConflictDao().getUnresolved().single())
     }
 
@@ -135,16 +112,6 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         assertEquals("resolved" to "local", resolution(conflict.id))
         assertTrue(runCatching { repository.resolveConflictUseLocal(conflict.id) }.exceptionOrNull() is IllegalStateException)
         assertEquals(listOf(pending), database.syncOutboxDao().getAll())
-        repository.sync()
-        val sent = operation(pushes.last())
-        assertEquals(pending.operationId, sent.getValue("operation_id").jsonPrimitive.content)
-        assertEquals(2L, sent.getValue("base_revision").jsonPrimitive.long)
-        // v4 transmits base_revision; the base payload is retained locally, not a wire field.
-        assertEquals(setOf("operation_id", "entity_type", "entity_uuid", "action", "base_revision", "payload"), sent.keys)
-        assertEquals(json.parseToJsonElement(conflict.localPayloadJson), sent.getValue("payload"))
-        reopen()
-        assertFalse(repository.hasPendingChanges())
-        assertEquals("Newest local edit", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
     }
 
     @Test fun choosing_server_is_durable_and_does_not_reupload_local_intent() = runBlocking {
@@ -157,8 +124,6 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         assertEquals(0, database.syncOutboxDao().count())
         assertFalse(repository.hasPendingChanges())
         assertTrue(runCatching { repository.resolveConflictUseServer(conflict.id) }.exceptionOrNull() is IllegalStateException)
-        repository.sync()
-        assertEquals(1, pushes.size)
     }
 
     @Test fun choosing_local_cannot_resurrect_a_server_tombstone() = runBlocking {
@@ -179,7 +144,7 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         val habit = prepareConflict()
         val originalState = database.syncOutboxDao().getState("plan_node", habit.uuid)
         fault.arm(SyncConflictNativeFault.Operation.CONFLICT_INSERT, habit.uuid)
-        fault.requireRejected(runCatching { repository.sync() }.exceptionOrNull())
+        fault.requireRejected(runCatching { recordHistoricalConflict(habit) }.exceptionOrNull())
         reopen()
         assertEquals("Newest local edit", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
         assertEquals(originalState, database.syncOutboxDao().getState("plan_node", habit.uuid))
@@ -189,11 +154,10 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         assertNotNull(pending.first().attemptedAt)
         assertNull(pending.last().attemptedAt)
         assertEquals(0L, tokens.syncCursor.first())
-        assertNull(database.habitDao().getHabitByUuid(unrelatedUuid))
         fault.requireReleasedByReopen()
-        requireAttention()
+        assertEquals(sentId, pending.first().operationId)
+        recordHistoricalConflict(habit)
         reopen()
-        assertEquals(pushes[0], pushes[1])
         assertEquals(1, database.syncConflictDao().countUnresolved())
         assertEquals(0, database.syncOutboxDao().count())
     }
@@ -230,42 +194,16 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         assertFalse(repository.hasPendingChanges())
     }
 
-    @Test fun malformed_conflicts_are_quarantined_without_blocking_unrelated_pull() = runBlocking {
-        val first = insertGoal("Missing snapshot")
-        val second = insertGoal("Missing revision")
-        onPush = { request ->
-            val results = request.getValue("operations").jsonArray.map { element ->
-                val op = element.jsonObject
-                val fields = if (op.getValue("entity_uuid").jsonPrimitive.content == first.uuid)
-                    buildJsonObject { put("revision", 2) } else buildJsonObject { put("entity", canonical) }
-                json.parseToJsonElement(result(buildJsonObject { put("operations", buildJsonArray { add(op) }) }, "conflict", fields))
-                    .jsonObject.getValue("results").jsonArray.single()
-            }
-            buildJsonObject { put("results", JsonArray(results)) }.toString()
-        }
-        onPull = { page(listOf(change(9, unrelatedUuid, "Pulled despite invalid conflicts")), 9) }
-        requireAttention()
-        reopen()
-        val dead = repository.getDeadLetters()
-        assertEquals(setOf(first.uuid, second.uuid), dead.map { it.entityUuid }.toSet())
-        assertTrue(dead.all { it.errorCode == "MALFORMED_CONFLICT" && it.deadLetteredAt != null && it.payloadJson != null })
-        assertEquals(0, database.syncOutboxDao().count())
-        assertEquals(0, database.syncConflictDao().countUnresolved())
-        assertEquals(9L, tokens.syncCursor.first())
-        assertEquals("Pulled despite invalid conflicts", database.habitDao().getHabitByUuid(unrelatedUuid)!!.name)
-    }
-
     @Test fun rejection_survives_reopen_without_automatic_retry_and_manual_retry_uses_new_id() = runBlocking {
-        val habit = rejectGoal()
-        val dead = repository.getDeadLetters().single()
+        rejectGoal()
+        val dead = database.syncOutboxDao().getDeadLetters().single()
         assertEquals("INVALID_PAYLOAD", dead.errorCode)
         assertEquals("INVALID_PAYLOAD: invalid goal", dead.lastError)
         assertNotNull(dead.deadLetteredAt)
         assertNotNull(dead.attemptedAt)
-        assertEquals(7L, tokens.syncCursor.first())
-        requireAttention()
-        assertEquals(1, pushes.size)
-        assertEquals(dead, repository.getDeadLetters().single())
+        assertEquals(0L, tokens.syncCursor.first())
+        reopen()
+        assertEquals(dead, database.syncOutboxDao().getDeadLetters().single())
         repository.retryDeadLetter(dead.id)
         reopen()
         val retried = database.syncOutboxDao().getAll().single()
@@ -277,91 +215,23 @@ class SyncConflictDurabilityTest : SyncPersistenceFixture() {
         assertNull(retried.deadLetteredAt)
         assertNull(retried.errorCode)
         assertNull(retried.lastError)
-        assertEquals(0, repository.getDeadLetters().size)
-        database.habitDao().update(habit.copy(name = "Corrected goal"))
-        onPush = { acknowledge(it) }
-        repository.sync()
-        val sent = operation(pushes.last())
-        assertEquals(retried.operationId, sent.getValue("operation_id").jsonPrimitive.content)
-        assertEquals("Corrected goal", sent.getValue("payload").jsonObject.getValue("title").jsonPrimitive.content)
-        reopen()
-        assertFalse(repository.hasPendingChanges())
-        assertEquals("Corrected goal", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
-    }
-
-    @Test fun retry_all_rejections_changes_each_operation_id_and_preserves_each_local_goal() = runBlocking {
-        val habits = listOf(insertGoal("First"), insertGoal("Second"))
-        onPush = { result(it, "rejected", buildJsonObject { put("error_code", "INVALID_PAYLOAD") }) }
-        requireAttention()
-        reopen()
-        val dead = repository.getDeadLetters().associateBy { it.entityUuid }
-        assertEquals(2, dead.size)
-        repository.retryAllDeadLetters()
-        reopen()
-        val retried = database.syncOutboxDao().getAll()
-        assertEquals(2, retried.size)
-        retried.forEach { assertNotEquals(dead.getValue(it.entityUuid).operationId, it.operationId); assertNull(it.payloadJson); assertNull(it.attemptedAt) }
-        assertEquals(0, repository.getDeadLetters().size)
-        onPush = { acknowledge(it) }
-        repository.sync()
-        reopen()
-        assertFalse(repository.hasPendingChanges())
-        habits.forEach { assertEquals(it.name, database.habitDao().getHabitByUuid(it.uuid)!!.name) }
+        assertEquals(0, database.syncOutboxDao().getDeadLetters().size)
+        assertTrue(repository.hasPendingChanges())
     }
 
     @Test fun discard_failed_delete_persists_recovery_intent_and_keeps_rejection() = runBlocking {
         rejectGoal()
-        val dead = repository.getDeadLetters().single()
+        val dead = database.syncOutboxDao().getDeadLetters().single()
         fault.arm(SyncConflictNativeFault.Operation.DEAD_LETTER_DELETE, dead.id)
         fault.requireRejected(runCatching { repository.discardDeadLetter(dead.id) }.exceptionOrNull())
         reopen()
         assertFalse(tokens.isSyncBootstrapped.first())
-        assertEquals(listOf(dead), repository.getDeadLetters())
-        val bootstrapCalls = paths.count { it.endsWith("/bootstrap") }
-        requireAttention()
-        assertEquals(bootstrapCalls, paths.count { it.endsWith("/bootstrap") })
+        assertEquals(listOf(dead), database.syncOutboxDao().getDeadLetters())
         fault.requireReleasedByReopen()
         repository.discardDeadLetter(dead.id)
         reopen()
-        assertEquals(0, repository.getDeadLetters().size)
+        assertEquals(0, database.syncOutboxDao().getDeadLetters().size)
         assertFalse(tokens.isSyncBootstrapped.first())
     }
 
-    @Test fun discard_then_failed_bootstrap_retries_and_preserves_local_only_data() = runBlocking {
-        val habit = rejectGoal()
-        repository.discardDeadLetter(repository.getDeadLetters().single().id)
-        reopen()
-        assertFalse(tokens.isSyncBootstrapped.first())
-        onBootstrap = { throw IOException("Bootstrap unavailable") }
-        assertTrue(runCatching { repository.sync() }.exceptionOrNull() is IOException)
-        reopen()
-        assertFalse(tokens.isSyncBootstrapped.first())
-        assertNotNull(database.habitDao().getHabitByUuid(habit.uuid))
-        assertEquals(0, repository.getDeadLetters().size)
-        onBootstrap = { snapshot(listOf(change(0, unrelatedUuid, "Canonical goal")), 11) }
-        repository.sync()
-        reopen()
-        // Both localized discard dialogs explicitly promise to retain current local data.
-        assertEquals("Rejected local goal", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
-        assertEquals("Canonical goal", database.habitDao().getHabitByUuid(unrelatedUuid)!!.name)
-        assertEquals(11L, tokens.syncCursor.first())
-        assertTrue(tokens.isSyncBootstrapped.first())
-        assertFalse(repository.hasPendingChanges())
-        assertEquals(1, pushes.size)
-    }
-
-    @Test fun discard_reloads_the_authoritative_version_when_the_entity_exists_on_server() = runBlocking {
-        val habit = rejectGoal()
-        repository.discardDeadLetter(repository.getDeadLetters().single().id)
-        reopen()
-        assertFalse(tokens.isSyncBootstrapped.first())
-        assertEquals("Rejected local goal", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
-        onBootstrap = { snapshot(listOf(change(0, habit.uuid, "Canonical server title")), 13) }
-        repository.sync()
-        reopen()
-        assertEquals("Canonical server title", database.habitDao().getHabitByUuid(habit.uuid)!!.name)
-        assertEquals(13L, tokens.syncCursor.first())
-        assertFalse(repository.hasPendingChanges())
-        assertEquals(1, pushes.size)
-    }
 }

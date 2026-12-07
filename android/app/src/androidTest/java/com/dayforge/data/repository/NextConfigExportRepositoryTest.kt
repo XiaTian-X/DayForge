@@ -2,6 +2,8 @@ package com.dayforge.data.repository
 
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.api.dto.ChallengeSourceContext
+import com.dayforge.data.api.dto.RoundSyncPushRequest
 import com.dayforge.data.appearance.*
 import com.dayforge.data.local.entity.NextSyncStateEntity
 import com.dayforge.data.model.*
@@ -109,24 +111,49 @@ class NextConfigExportRepositoryTest : NextObjectEditorFixture() {
     }
 
     @Test fun pendingUndoOfConfirmedCompletionUsesRealQueueProjectionNotTheStoredCompletedHeader() = runBlocking<Unit> {
-        val item = once(); val repo = onceHabits(onceRepository()); repo.logCompletion(app, item)
-        val row = db.habitDao().getHabitById(item)!!
-        val queue = db.syncOutboxDao().getActivityIntents(row.uuid).single()
-        val (http, _) = channel { input ->
-            if (input.path.endsWith("/identity")) reply(input) else successReply(input) { entity ->
-                val intent = entity.getValue("one_time").jsonObject
-                JsonObject(entity + ("one_time_state_after" to buildJsonObject {
-                    put("version", intent.getValue("expected_version").jsonPrimitive.int + 1)
-                    put("head_event_uuid", intent.getValue("event_uuid")); put("completion_event_uuid", intent.getValue("event_uuid"))
-                }))
+        val (http, server) = channel { input ->
+            fixtureRoundSuccessReply(input) { entity ->
+                if (wireOperation(input).getValue("entity_type") == JsonPrimitive("plan_node")) {
+                    JsonObject(entity + ("updated_at" to entity.getValue("created_at")))
+                } else {
+                    val intent = entity.getValue("one_time").jsonObject
+                    assertEquals("complete", intent.getValue("action").jsonPrimitive.content)
+                    JsonObject(entity + ("one_time_state_after" to buildJsonObject {
+                        put("version", intent.getValue("expected_version").jsonPrimitive.int + 1)
+                        put("head_event_uuid", intent.getValue("event_uuid")); put("completion_event_uuid", intent.getValue("event_uuid"))
+                    }))
+                }
             }
         }
+        establishFixtureRounds(http)
+        val item = once()
+        val row = requireNotNull(db.habitDao().getHabitById(item))
+        val plan = db.syncOutboxDao().getEntityIntents("habit", row.uuid).single()
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), plan.operationId))
+        val repo = onceHabits(onceRepository())
+        repo.logCompletion(app, item)
+        val queue = db.syncOutboxDao().getActivityIntents(row.uuid).single()
+        val origin = originalIntent(queue)
+        val source = requireNotNull(roundOperationIntent(origin.intentJson))
+        val device = requireNotNull(access().deviceId)
+        assertEquals(device, source.capturedDeviceId)
+        assertEquals(ChallengeSourceContext(queue.operationId, null), source.context)
+        assertEquals("activity_event", source.operation.entityType)
+        assertEquals(queue.entityUuid, source.operation.entityUuid)
         val local = OneTimeLocalIntentStore(db, tokens, sessions, preferences)
         val core = sender(http)
         val timers = NextTimerRequestStore(db, tokens, sessions, core)
         val facts = OneTimeAcceptedEventStore(db, tokens, sessions, local, timerRequests = timers)
-        assertTrue(NextOneTimeRequestStore(db, tokens, sessions, http, facts, core)
-            .sendAndAccept(access(), queue.operationId) is NextOneTimeOutcome.Accepted)
+        assertEquals(NextOneTimeOutcome.Accepted(NextOperationAcceptance.COMMITTED),
+            NextOneTimeRequestStore(db, tokens, sessions, http, facts, core).sendAndAccept(access(), queue.operationId))
+        val pushes = server.requests.filter { it.path == "/api/v2/sync/rounds/push" }
+        assertEquals(listOf(plan.operationId, queue.operationId), pushes.map { wireOperation(it).getValue("operation_id").jsonPrimitive.content })
+        val sent = pushes.last()
+        assertEquals("POST", sent.method)
+        assertEquals(RoundSyncPushRequest(1, device, listOf(source.operation), listOf(source.context)),
+            Json.decodeFromString<RoundSyncPushRequest>(sent.body.toString(Charsets.UTF_8)))
+        assertArrayEquals(transmission(NEXT_OPERATION, queue.operationId).wireBytes, sent.body)
+        assertEquals(origin, originalIntent(queue))
         assertFalse(bundle().nodes.any { it.name == row.name })
         repo.undoCompletion(app, db.completionDao().getByHabitOnce(item).single().id)
         val confirmed = db.habitDao().getHabitById(item)!!

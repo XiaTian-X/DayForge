@@ -226,8 +226,7 @@ class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
     private fun business(http: NextSyncHttp): BusinessSyncRepository {
         val monitor = mockk<NetworkMonitor>()
         coEvery { monitor.localNetworks() } returns emptyList()
-        return BusinessSyncRepository(mockk(relaxed = true),
-            EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport()), db, tokens, sessions, http,
+        return BusinessSyncRepository(EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport()), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
     }
     private suspend fun edit(name: String): SyncOutboxEntity {

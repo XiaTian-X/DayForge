@@ -7,6 +7,8 @@ import pytest
 from sqlmodel import col, select
 
 from src.auth.models import User
+from tests.round_http_fixtures import initial_push, initial_timers, appearance
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.account_fixtures import (
     TEST_ACCOUNT_PASSWORD as PASSWORD,
     account_password_hash,
@@ -18,7 +20,7 @@ async def register_account(test_client, async_session, username: str) -> dict[st
     async_session.add(User(username=username, password_hash=account_password_hash()))
     await async_session.commit()
     response = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": username, "password": PASSWORD},
     )
     assert response.status_code == 200, response.text
@@ -28,10 +30,11 @@ async def register_account(test_client, async_session, username: str) -> dict[st
 async def register_device(test_client, token: str, installation_id: str) -> str:
     response = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
         json={
             "installation_id": installation_id,
-            "protocol_version": 4,
+            "protocol_version": 5,
+            "challenge_contract": 1,
             "platform": "android",
             "app_version": "3.0.0",
             "display_name": installation_id,
@@ -50,38 +53,44 @@ async def create_timer_activity(
 ) -> str:
     activity_id = str(uuid4())
     response = await test_client.post(
-        "/api/v2/sync/push",
-        headers={"Authorization": f"Bearer {token}"},
-        json={
-            "device_id": device_id,
-            "operations": [
-                {
-                    "operation_id": str(uuid4()),
-                    "entity_type": "plan_node",
-                    "entity_uuid": activity_id,
-                    "action": "upsert",
-                    "base_revision": None,
-                    "payload": {
-                        "node_kind": "activity",
-                        "title": f"Timer {activity_id[:8]}",
-                        "activity": {
-                            "tracking_mode": "duration",
-                            "is_countdown": countdown,
-                            "recurrence_rule": {
-                                "schema_version": 1,
-                                "type": "daily",
-                                "interval": 1,
+        "/api/v2/sync/rounds/push",
+        headers=scoped_headers(token),
+        json=initial_push(
+            {
+                "device_id": device_id,
+                "operations": [
+                    {
+                        "operation_id": str(uuid4()),
+                        "entity_type": "plan_node",
+                        "entity_uuid": activity_id,
+                        "action": "upsert",
+                        "base_revision": None,
+                        "payload": {
+                            "node_kind": "activity",
+                            "appearance": appearance("habit.water"),
+                            "title": f"Timer {activity_id[:8]}",
+                            "activity": {
+                                "tracking_mode": "duration",
+                                "is_countdown": countdown,
+                                "recurrence_rule": {
+                                    "schema_version": 1,
+                                    "type": "daily",
+                                    "interval": 1,
+                                },
+                                "completion_policy": "recurring",
+                                "target_value": "60",
+                                "target_unit": "second",
+                                "failure_policy": {
+                                    "schema_version": 1,
+                                    "type": "strict",
+                                },
+                                "timezone": "Asia/Shanghai",
                             },
-                            "completion_policy": "recurring",
-                            "target_value": "60",
-                            "target_unit": "second",
-                            "failure_policy": {"schema_version": 1, "type": "strict"},
-                            "timezone": "Asia/Shanghai",
                         },
-                    },
-                }
-            ],
-        },
+                    }
+                ],
+            }
+        ),
     )
     assert response.status_code == 200, response.text
     assert response.json()["results"][0]["status"] == "applied"
@@ -99,6 +108,7 @@ def timer_command(
     generation: int = 1,
     revision: int | None = None,
     active_elapsed_ms: int | None = None,
+    countdown: bool | None = None,
 ) -> dict:
     body = {
         "command_id": command_id or str(uuid4()),
@@ -112,16 +122,29 @@ def timer_command(
     if command_type == "start":
         body["activity_uuid"] = activity_id
         body["timezone"] = "Asia/Shanghai"
+        if countdown is not None:
+            body["start_policy"] = {
+                "target_seconds": 60,
+                "is_countdown": countdown,
+                "max_duration_seconds": 60 if countdown else 180,
+            }
     if active_elapsed_ms is not None:
         body["active_elapsed_ms"] = active_elapsed_ms
     return body
 
 
-async def submit(test_client, token: str, device_id: str, commands: list[dict]):
+async def submit(
+    test_client,
+    token: str,
+    device_id: str,
+    commands: list[dict],
+    *,
+    activity,
+):
     return await test_client.post(
-        "/api/v2/timers/commands",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"device_id": device_id, "commands": commands},
+        "/api/v2/timers/rounds/commands",
+        headers=scoped_headers(token),
+        json=initial_timers({"device_id": device_id, "commands": commands}, activity),
     )
 
 
@@ -150,9 +173,10 @@ async def test_invalid_iana_timezone_is_rejected_before_storage(
         1,
         datetime(2026, 8, 3, 0, 0, tzinfo=timezone.utc),
         activity_id=activity,
+        countdown=False,
     )
     command["timezone"] = "+08:00"
-    response = await submit(test_client, token, device, [command])
+    response = await submit(test_client, token, device, [command], activity=activity)
     assert response.status_code == 422
 
 
@@ -172,12 +196,14 @@ async def test_cross_midnight_stop_is_idempotent_and_allocates_both_days(
     first_day_ms = 30_000 - (microsecond + 999) // 1000
     second_day_ms = 60_000 - first_day_ms
     commands = [
-        timer_command("start", session_id, 1, start_at, activity_id=activity),
+        timer_command(
+            "start", session_id, 1, start_at, activity_id=activity, countdown=False
+        ),
         timer_command(
             "stop", session_id, 2, start_at + timedelta(seconds=60), revision=1
         ),
     ]
-    response = await submit(test_client, token, device, commands)
+    response = await submit(test_client, token, device, commands, activity=activity)
     assert response.status_code == 200, response.text
     assert [item["status"] for item in response.json()["results"]] == [
         "applied",
@@ -187,7 +213,7 @@ async def test_cross_midnight_stop_is_idempotent_and_allocates_both_days(
     assert completed["state"] == "completed"
     assert completed["active_elapsed_ms"] == 60_000
 
-    replay = await submit(test_client, token, device, commands)
+    replay = await submit(test_client, token, device, commands, activity=activity)
     assert [item["status"] for item in replay.json()["results"]] == [
         "already_applied",
         "already_applied",
@@ -214,9 +240,9 @@ async def test_cross_midnight_stop_is_idempotent_and_allocates_both_days(
         ("2026-08-04", second_day_ms),
     ]
     pulled = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device, "cursor": 0},
     )
     event_change = next(
         item for item in pulled.json()["changes"] if item["entity_uuid"] == session_id
@@ -259,7 +285,9 @@ async def test_pause_spanning_midnight_is_excluded_from_daily_allocations(
         token,
         device,
         [
-            timer_command("start", session_id, 1, start_at, activity_id=activity),
+            timer_command(
+                "start", session_id, 1, start_at, activity_id=activity, countdown=False
+            ),
             timer_command(
                 "pause", session_id, 2, start_at + timedelta(seconds=30), revision=1
             ),
@@ -270,6 +298,7 @@ async def test_pause_spanning_midnight_is_excluded_from_daily_allocations(
                 "stop", session_id, 4, start_at + timedelta(seconds=120), revision=3
             ),
         ],
+        activity=activity,
     )
     assert response.status_code == 200, response.text
     assert [item["status"] for item in response.json()["results"]] == ["applied"] * 4
@@ -306,7 +335,9 @@ async def test_integer_millisecond_segments_reach_target_without_float_loss(
     session_id = str(uuid4())
     start = datetime(2026, 8, 3, 0, 0, 0, 500, tzinfo=timezone.utc)
     commands = [
-        timer_command("start", session_id, 1, start, activity_id=activity),
+        timer_command(
+            "start", session_id, 1, start, activity_id=activity, countdown=False
+        ),
         timer_command(
             "pause", session_id, 2, start + timedelta(milliseconds=1001), revision=1
         ),
@@ -317,14 +348,14 @@ async def test_integer_millisecond_segments_reach_target_without_float_loss(
             "stop", session_id, 4, start + timedelta(milliseconds=60999), revision=3
         ),
     ]
-    response = await submit(test_client, token, device, commands)
+    response = await submit(test_client, token, device, commands, activity=activity)
     assert response.status_code == 200, response.text
     results = response.json()["results"]
     assert [item["status"] for item in results] == ["applied"] * 4
     assert results[1]["session"]["active_elapsed_ms"] == 1001
     assert results[-1]["session"]["active_elapsed_ms"] == 60_000
     assert results[-1]["session"]["state"] == "completed"
-    replay = await submit(test_client, token, device, commands)
+    replay = await submit(test_client, token, device, commands, activity=activity)
     assert replay.status_code == 200, replay.text
     assert [item["status"] for item in replay.json()["results"]] == [
         "already_applied"
@@ -364,7 +395,9 @@ async def test_monotonic_elapsed_corrects_wall_clock_and_clamps_at_timer_limit(
         token,
         device,
         [
-            timer_command("start", session_id, 1, start_at, activity_id=activity),
+            timer_command(
+                "start", session_id, 1, start_at, activity_id=activity, countdown=True
+            ),
             # The wall clock jumped forward, while monotonic active time says
             # only 61 seconds passed. Countdown limit clamps this to 60s.
             timer_command(
@@ -384,6 +417,7 @@ async def test_monotonic_elapsed_corrects_wall_clock_and_clamps_at_timer_limit(
                 active_elapsed_ms=60_000,
             ),
         ],
+        activity=activity,
     )
     assert response.status_code == 200, response.text
     assert [item["status"] for item in response.json()["results"]] == ["applied"] * 3
@@ -405,22 +439,27 @@ async def test_takeover_fences_the_old_controller(test_client, async_session):
         test_client,
         token,
         first,
-        [timer_command("start", session_id, 1, start_at, activity_id=activity)],
+        [
+            timer_command(
+                "start", session_id, 1, start_at, activity_id=activity, countdown=False
+            )
+        ],
+        activity=activity,
     )
     assert started.json()["results"][0]["status"] == "applied"
 
     heartbeat = await test_client.post(
         f"/api/v2/timers/{session_id}/heartbeat",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
         json={"device_id": first, "control_generation": 1},
     )
     assert heartbeat.status_code == 200
     assert heartbeat.json()["accepted"] is True
 
     visible = await test_client.get(
-        "/api/v2/timers/active",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": second},
+        "/api/v2/timers/rounds/active",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": second},
     )
     assert visible.json()["session"]["controller_device_id"] == first
 
@@ -438,6 +477,7 @@ async def test_takeover_fences_the_old_controller(test_client, async_session):
                 revision=1,
             )
         ],
+        activity=activity,
     )
     snapshot = takeover.json()["results"][0]["session"]
     assert snapshot["controller_device_id"] == second
@@ -457,6 +497,7 @@ async def test_takeover_fences_the_old_controller(test_client, async_session):
                 revision=2,
             )
         ],
+        activity=activity,
     )
     result = old_pause.json()["results"][0]
     assert result["status"] == "conflict"
@@ -465,7 +506,7 @@ async def test_takeover_fences_the_old_controller(test_client, async_session):
 
     fenced_heartbeat = await test_client.post(
         f"/api/v2/timers/{session_id}/heartbeat",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
         json={"device_id": first, "control_generation": 1},
     )
     assert fenced_heartbeat.status_code == 409
@@ -488,7 +529,12 @@ async def test_late_takeover_clamps_elapsed_and_remains_completable(
         test_client,
         token,
         first,
-        [timer_command("start", session_id, 1, start_at, activity_id=activity)],
+        [
+            timer_command(
+                "start", session_id, 1, start_at, activity_id=activity, countdown=True
+            )
+        ],
+        activity=activity,
     )
     assert started.json()["results"][0]["status"] == "applied"
 
@@ -506,6 +552,7 @@ async def test_late_takeover_clamps_elapsed_and_remains_completable(
                 revision=1,
             )
         ],
+        activity=activity,
     )
     taken_over = takeover.json()["results"][0]
     assert taken_over["status"] == "applied"
@@ -526,6 +573,7 @@ async def test_late_takeover_clamps_elapsed_and_remains_completable(
                 active_elapsed_ms=60_000,
             )
         ],
+        activity=activity,
     )
     completed = stopped.json()["results"][0]
     assert completed["status"] == "applied"
@@ -551,13 +599,18 @@ async def test_timer_status_is_account_scoped_and_returns_missing_without_leakin
         test_client,
         owner["access_token"],
         owner_device,
-        [timer_command("start", session_id, 1, start_at, activity_id=activity)],
+        [
+            timer_command(
+                "start", session_id, 1, start_at, activity_id=activity, countdown=False
+            )
+        ],
+        activity=activity,
     )
 
     owner_status = await test_client.get(
-        f"/api/v2/timers/{session_id}",
-        headers={"Authorization": f"Bearer {owner['access_token']}"},
-        params={"device_id": owner_device},
+        f"/api/v2/timers/rounds/session/{session_id}",
+        headers=scoped_headers(owner["access_token"]),
+        params={"challenge_contract": 1, "device_id": owner_device},
     )
     assert owner_status.status_code == 200
     assert owner_status.json()["session"]["session_id"] == session_id
@@ -567,9 +620,9 @@ async def test_timer_status_is_account_scoped_and_returns_missing_without_leakin
         test_client, other["access_token"], "timer-status-other-device"
     )
     hidden = await test_client.get(
-        f"/api/v2/timers/{session_id}",
-        headers={"Authorization": f"Bearer {other['access_token']}"},
-        params={"device_id": other_device},
+        f"/api/v2/timers/rounds/session/{session_id}",
+        headers=scoped_headers(other["access_token"]),
+        params={"challenge_contract": 1, "device_id": other_device},
     )
     assert hidden.status_code == 200
     assert hidden.json()["session"] is None
@@ -585,7 +638,9 @@ async def test_out_of_order_command_can_be_retried_after_its_predecessor(
     activity = await create_timer_activity(test_client, token, device)
     session_id = str(uuid4())
     start_at = datetime(2026, 8, 3, 0, 0, tzinfo=timezone.utc)
-    start = timer_command("start", session_id, 1, start_at, activity_id=activity)
+    start = timer_command(
+        "start", session_id, 1, start_at, activity_id=activity, countdown=False
+    )
     pause = timer_command(
         "pause", session_id, 2, start_at + timedelta(seconds=30), revision=1
     )
@@ -593,16 +648,20 @@ async def test_out_of_order_command_can_be_retried_after_its_predecessor(
         "resume", session_id, 3, start_at + timedelta(seconds=40), revision=2
     )
 
-    assert (await submit(test_client, token, device, [start])).json()["results"][0][
-        "status"
-    ] == "applied"
-    early = (await submit(test_client, token, device, [resume])).json()["results"][0]
+    assert (
+        await submit(test_client, token, device, [start], activity=activity)
+    ).json()["results"][0]["status"] == "applied"
+    early = (
+        await submit(test_client, token, device, [resume], activity=activity)
+    ).json()["results"][0]
     assert early["status"] == "conflict"
     assert early["error_code"] == "MISSING_PREDECESSOR"
-    assert (await submit(test_client, token, device, [pause])).json()["results"][0][
-        "status"
-    ] == "applied"
-    retried = (await submit(test_client, token, device, [resume])).json()["results"][0]
+    assert (
+        await submit(test_client, token, device, [pause], activity=activity)
+    ).json()["results"][0]["status"] == "applied"
+    retried = (
+        await submit(test_client, token, device, [resume], activity=activity)
+    ).json()["results"][0]
     assert retried["status"] == "applied"
 
 
@@ -613,15 +672,16 @@ async def test_revoked_device_is_not_silently_reactivated(test_client, async_ses
     device = await register_device(test_client, token, "timer-revoked-device")
     revoke = await test_client.delete(
         f"/api/v2/devices/{device}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
     )
     assert revoke.status_code == 204
     retry = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
         json={
             "installation_id": "timer-revoked-device",
-            "protocol_version": 4,
+            "protocol_version": 5,
+            "challenge_contract": 1,
             "platform": "android",
             "app_version": "3.0.0",
             "display_name": "Revoked",

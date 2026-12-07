@@ -81,10 +81,10 @@ class MetricSubmissionPhasePhysicalTest {
     }
 
     private suspend fun prepare() {
-        hilt.inject(); epochs.connect(); epochs.login()
+        hilt.inject(); epochs.connect()
         val server = FormalCountJourneyServer(false).also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
-        sync.sync().getOrThrow() // Actual registration and round bootstrap, not seeded proof rows.
+        epochs.loginAt(server)
+        epochs.confirmPeer(sync) // Actual registration and round bootstrap, not seeded proof rows.
         prepareCurrentPrompt(server)
     }
 
@@ -330,13 +330,10 @@ class MetricSubmissionPhasePhysicalTest {
             native.release()
             assertFalse(operation.await())
         } finally { native.release(); withTimeout(5_000) { operation.cancelAndJoin() } }
-        epochs.sessions.exclusive {
-            epochs.tokens.saveLoginSession("synthetic-phase-new", "synthetic-phase-refresh", "member",
-                "ac490000-0000-4000-8000-000000000001", false)
-        }
+        epochs.loginAt(requireNotNull(peer))
         val (old, fresh) = epochs.clearAndAwaitReplacement()
         assertNotSame(old, fresh); assertFalse(originalFrame.publication.isCurrentInMemory())
-        sync.sync().getOrThrow()
+        epochs.confirmPeer(sync)
         prepareCurrentPrompt(requireNotNull(peer))
         val nextFrame = frame; val nextPrompt = prompt
         assertNotSame(original, nextPrompt)

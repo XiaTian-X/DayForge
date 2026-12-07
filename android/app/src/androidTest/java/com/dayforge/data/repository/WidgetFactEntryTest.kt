@@ -162,7 +162,7 @@ class WidgetFactEntryTest {
             com.dayforge.data.local.DatabaseEpochFixtureEntryPoint::class.java).host()
         onceUiProbe.bindWidgetHost(host) // Memory identity only; does not open or replace Room.
         platform.onceDiagnostic = onceUiProbe
-        val originalWindows = OnceOriginalUiWindows(
+        val originalWindows = DetailUiWindows(
             listOf("initial_toggle", "retained_stale_claim", "fresh_undo"))
         suspend fun launch(claim: WidgetFactClaim, phase: String) {
             val diagnosticPhase = when (phase) {
@@ -201,7 +201,7 @@ class WidgetFactEntryTest {
         assertNotNull(habits.getHabitById(task))
         onceUiProbe.emit(OnceUiCommitProbe.Stage.ORIGINAL_TAIL_REACHED)
         onceUiProbe.requireOriginalTailObserved()
-        originalWindows.assertOriginalBudgetsAfterFunctionalTail()
+        originalWindows.assertBudgetsAfterFunctionalTail()
         } finally { onceUiProbe.emit(OnceUiCommitProbe.Stage.TEST_BODY_EXIT) }
     }
 

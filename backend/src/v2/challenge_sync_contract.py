@@ -47,20 +47,19 @@ RoundOperation = SyncOperationRequest | ChallengeRestartOperation
 class ChallengeSourceContext(ContractModel):
     source_uuid: PublicId
     head: ChallengeRoundHead | None
-    legacy_initial: StrictBool = False
+    legacy_initial: StrictBool = Field(
+        default=False, json_schema_extra={"const": False}
+    )
     affected_heads: list[ChallengeRoundHead] = Field(
         default_factory=list, max_length=1000
     )
 
     @model_validator(mode="after")
-    def legacy_is_only_initial(self):
-        if self.legacy_initial and self.head is not None and self.head.generation != 0:
-            raise ValueError("legacy sources can only claim the initial baseline")
+    def validate_source(self):
+        if self.legacy_initial:
+            raise ValueError("original source evidence is required")
         identities = [head.activity_uuid for head in self.affected_heads]
-        if len(set(identities)) != len(identities) or (
-            self.legacy_initial
-            and any(head.generation != 0 for head in self.affected_heads)
-        ):
+        if len(set(identities)) != len(identities):
             raise ValueError("affected activities require unique original heads")
         return self
 
@@ -99,11 +98,7 @@ class RoundSyncPushRequest(ChallengeProfile):
         for item in self.operations:
             if isinstance(item, ChallengeRestartOperation):
                 context = self.context_for(str(item.operation_id))
-                if (
-                    context.head is not None
-                    or context.legacy_initial
-                    or context.affected_heads
-                ):
+                if context.head is not None or context.affected_heads:
                     raise ValueError("restart carries its own immutable predecessor")
         return self
 

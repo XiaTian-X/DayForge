@@ -1,10 +1,12 @@
-"""Client-lifecycle acceptance tests for the Android Sync V2 contract."""
+"""Client lifecycle against the first-release /api/v2 round routes."""
 
 from copy import deepcopy
 from uuid import uuid4
 
 import pytest
 from src.auth.models import User
+from tests.round_http_fixtures import initial_push, appearance
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD, account_password_hash
 
 
@@ -12,7 +14,7 @@ async def register_account(test_client, async_session, username: str) -> dict[st
     async_session.add(User(username=username, password_hash=account_password_hash()))
     await async_session.commit()
     response = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": username, "password": TEST_ACCOUNT_PASSWORD},
     )
     assert response.status_code == 200, response.text
@@ -22,10 +24,11 @@ async def register_account(test_client, async_session, username: str) -> dict[st
 async def register_device(test_client, token: str, installation_id: str) -> str:
     response = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
         json={
             "installation_id": installation_id,
-            "protocol_version": 4,
+            "protocol_version": 5,
+            "challenge_contract": 1,
             "platform": "android",
             "app_version": "2.0.0",
             "display_name": "Acceptance phone",
@@ -35,11 +38,23 @@ async def register_device(test_client, token: str, installation_id: str) -> str:
     return response.json()["device_id"]
 
 
-async def push(test_client, token: str, device_id: str, operations: list[dict]):
+async def push(
+    test_client,
+    token: str,
+    device_id: str,
+    operations: list[dict],
+    *,
+    captured_recurring=(),
+    affected_heads=None,
+):
     return await test_client.post(
-        "/api/v2/sync/push",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"device_id": device_id, "operations": operations},
+        "/api/v2/sync/rounds/push",
+        headers=scoped_headers(token),
+        json=initial_push(
+            {"device_id": device_id, "operations": operations},
+            captured_recurring=captured_recurring,
+            affected_heads=affected_heads,
+        ),
     )
 
 
@@ -52,6 +67,7 @@ def goal_operation(entity_uuid: str, title: str = "Health") -> dict:
         "base_revision": None,
         "payload": {
             "node_kind": "goal",
+            "appearance": appearance("goal.focus"),
             "title": title,
             "goal": {"evaluation_policy": {"schema_version": 1, "type": "manual"}},
         },
@@ -67,6 +83,7 @@ def activity_operation(entity_uuid: str, parent_uuid: str | None = None) -> dict
         "base_revision": None,
         "payload": {
             "node_kind": "activity",
+            "appearance": appearance("habit.water"),
             "title": "Drink water",
             "parent_uuid": parent_uuid,
             "activity": {
@@ -103,7 +120,12 @@ async def test_fresh_android_device_bootstraps_an_ordered_complete_snapshot(
             "entity_type": "metric",
             "entity_uuid": metric_uuid,
             "action": "upsert",
-            "payload": {"name": "Weight", "unit": "kg", "decimal_places": 1},
+            "payload": {
+                "appearance": appearance("metric.weight"),
+                "name": "Weight",
+                "unit": "kg",
+                "decimal_places": 1,
+            },
         },
         {
             "operation_id": str(uuid4()),
@@ -148,9 +170,9 @@ async def test_fresh_android_device_bootstraps_an_ordered_complete_snapshot(
     ] * 6
 
     bootstrap = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": reader},
     )
     assert bootstrap.status_code == 200, bootstrap.text
     body = bootstrap.json()
@@ -171,9 +193,13 @@ async def test_fresh_android_device_bootstraps_an_ordered_complete_snapshot(
     )
 
     caught_up = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": body["next_cursor"]},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={
+            "challenge_contract": 1,
+            "device_id": reader,
+            "cursor": body["next_cursor"],
+        },
     )
     assert caught_up.status_code == 200, caught_up.text
     assert caught_up.json()["changes"] == []
@@ -203,9 +229,9 @@ async def test_offline_batch_replay_is_idempotent_and_visible_to_another_device(
     ]
 
     pulled = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": tablet, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": tablet, "cursor": 0},
     )
     body = pulled.json()
     assert [change["entity_uuid"] for change in body["changes"]] == [
@@ -216,7 +242,7 @@ async def test_offline_batch_replay_is_idempotent_and_visible_to_another_device(
 
 
 @pytest.mark.asyncio
-async def test_duplicate_operation_inside_one_batch_is_applied_only_once(
+async def test_duplicate_sources_in_one_batch_reject_without_writes_and_single_retries_apply_once(
     test_client, async_session
 ):
     account = await register_account(test_client, async_session, "acceptsamebatch")
@@ -227,15 +253,21 @@ async def test_duplicate_operation_inside_one_batch_is_applied_only_once(
 
     response = await push(test_client, token, phone, [operation, deepcopy(operation)])
 
-    assert response.status_code == 200, response.text
-    assert [item["status"] for item in response.json()["results"]] == [
-        "applied",
-        "already_applied",
-    ]
+    assert response.status_code == 422, response.text
+    empty = await test_client.get(
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"device_id": reader, "cursor": 0, "challenge_contract": 1},
+    )
+    assert empty.status_code == 200 and empty.json()["changes"] == []
+    for outcome in ("applied", "already_applied"):
+        retry = await push(test_client, token, phone, [operation])
+        assert retry.status_code == 200
+        assert [item["status"] for item in retry.json()["results"]] == [outcome]
     pulled = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": reader, "cursor": 0},
     )
     matching = [
         change
@@ -264,9 +296,9 @@ async def test_rejected_middle_operation_does_not_block_later_batch_items(
     assert [item["status"] for item in results] == ["applied", "rejected", "applied"]
     assert results[1]["error_code"] == "PARENT_NOT_FOUND"
     pulled = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": reader, "cursor": 0},
     )
     assert [change["entity_uuid"] for change in pulled.json()["changes"]] == [
         first["entity_uuid"],
@@ -294,9 +326,14 @@ async def test_pull_pagination_has_strict_monotonic_resumable_cursors(
     has_more_values: list[bool] = []
     for _ in range(3):
         page = await test_client.get(
-            "/api/v2/sync/changes",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"device_id": reader, "cursor": cursor, "limit": 1},
+            "/api/v2/sync/rounds/changes",
+            headers=scoped_headers(token),
+            params={
+                "challenge_contract": 1,
+                "device_id": reader,
+                "cursor": cursor,
+                "limit": 1,
+            },
         )
         assert page.status_code == 200, page.text
         body = page.json()
@@ -314,9 +351,14 @@ async def test_pull_pagination_has_strict_monotonic_resumable_cursors(
     assert has_more_values == [True, True, False]
 
     caught_up = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": cursor, "limit": 1},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={
+            "challenge_contract": 1,
+            "device_id": reader,
+            "cursor": cursor,
+            "limit": 1,
+        },
     )
     assert caught_up.status_code == 200, caught_up.text
     assert caught_up.json()["changes"] == []
@@ -338,17 +380,17 @@ async def test_cursor_ahead_of_server_is_rejected_without_breaking_valid_resume(
     ] == "applied"
 
     invalid = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": 999_999},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": reader, "cursor": 999_999},
     )
     assert invalid.status_code == 400
     assert invalid.json()["detail"]["code"] == "INVALID_CURSOR"
 
     resumed = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": reader, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": reader, "cursor": 0},
     )
     assert resumed.status_code == 200, resumed.text
     assert [change["entity_uuid"] for change in resumed.json()["changes"]] == [
@@ -391,9 +433,9 @@ async def test_accounts_with_the_same_entity_uuid_remain_fully_isolated(
         (second, second_device, "Second account"),
     ):
         snapshot = await test_client.get(
-            "/api/v2/sync/bootstrap",
-            headers={"Authorization": f"Bearer {account['access_token']}"},
-            params={"device_id": device},
+            "/api/v2/sync/rounds/bootstrap",
+            headers=scoped_headers(account["access_token"]),
+            params={"challenge_contract": 1, "device_id": device},
         )
         changes = snapshot.json()["changes"]
         assert len(changes) == 1
@@ -401,9 +443,9 @@ async def test_accounts_with_the_same_entity_uuid_remain_fully_isolated(
         assert changes[0]["payload"]["title"] == expected_title
 
     stolen_device = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {second['access_token']}"},
-        params={"device_id": first_device},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(second["access_token"]),
+        params={"challenge_contract": 1, "device_id": first_device},
     )
     assert stolen_device.status_code == 404
     assert stolen_device.json()["detail"]["code"] == "DEVICE_NOT_FOUND"
@@ -424,9 +466,9 @@ async def test_rejected_offline_change_does_not_poison_canonical_bootstrap(
     assert result["status"] == "rejected"
     assert result["error_code"] == "PARENT_NOT_FOUND"
     empty_snapshot = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device},
     )
     assert empty_snapshot.json()["changes"] == []
 
@@ -439,9 +481,9 @@ async def test_rejected_offline_change_does_not_poison_canonical_bootstrap(
         "applied",
     ]
     snapshot = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device},
     )
     assert [change["entity_uuid"] for change in snapshot.json()["changes"]] == [
         missing_parent,

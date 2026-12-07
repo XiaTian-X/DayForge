@@ -1,18 +1,13 @@
 package com.dayforge.di
 
 import android.content.Context
-import android.net.ConnectivityManager
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
-import com.dayforge.data.api.SyncV2Api
-import com.dayforge.data.api.AuthApi
-import com.dayforge.data.local.DataStoreProvider
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.TokenCipher
-import com.dayforge.data.local.AndroidKeystoreTokenCipher
 import com.dayforge.data.local.dao.CompletionDao
 import com.dayforge.data.local.dao.HabitDao
 import com.dayforge.data.local.dao.HabitMetricLinkDao
@@ -22,7 +17,7 @@ import com.dayforge.data.local.dao.TimeLogDao
 import com.dayforge.data.local.dao.SyncConflictDao
 import com.dayforge.data.local.dao.SyncOutboxDao
 import com.dayforge.domain.service.StructuralEditGuard
-import com.dayforge.data.repository.IncrementalSyncRepository
+import com.dayforge.data.repository.SyncProblemRepository
 import com.dayforge.data.repository.SyncV2Merger
 import com.dayforge.domain.service.ConfigImportService
 import dagger.Module
@@ -31,7 +26,6 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import javax.inject.Singleton
-import kotlinx.serialization.json.Json
 
 /** Original raw bindings are test-only fixed-graph fixtures. Production assembly/lint must
  * compile without this module. These tests do not prove automatic Host graph replacement;
@@ -120,43 +114,13 @@ object FixedBusinessGraphTestModule {
 
     @Provides
     @Singleton
-    fun provideIncrementalSyncRepository(
-            api: SyncV2Api,
-            endpointResolver: com.dayforge.data.api.EndpointResolver,
-            authApi: AuthApi,
-            tokenManager: TokenManager,
-            preferencesManager: PreferencesManager,
-            habitDao: HabitDao,
-            completionDao: CompletionDao,
-            timeLogDao: TimeLogDao,
-            metricDao: MetricDao,
-            metricLogDao: MetricLogDao,
-            habitMetricLinkDao: HabitMetricLinkDao,
-            outboxDao: SyncOutboxDao,
-            conflictDao: SyncConflictDao,
-            timerSyncRepository: com.dayforge.data.repository.TimerSyncRepository,
-            merger: SyncV2Merger,
-            json: Json,
-            accountSessionCoordinator: com.dayforge.domain.service.AccountSessionCoordinator
-        ): IncrementalSyncRepository = IncrementalSyncRepository(
-            api,
-            endpointResolver,
-            authApi,
-            tokenManager,
-            preferencesManager,
-            habitDao,
-            completionDao,
-            timeLogDao,
-            metricDao,
-            metricLogDao,
-            habitMetricLinkDao,
-            outboxDao,
-            conflictDao,
-            timerSyncRepository,
-            merger,
-            json,
-            accountSessionCoordinator
-        )
+    fun provideSyncProblemRepository(
+        tokens: TokenManager, preferences: PreferencesManager, habits: HabitDao, completions: CompletionDao,
+        timers: TimeLogDao, metrics: MetricDao, outbox: SyncOutboxDao, conflicts: SyncConflictDao,
+        merger: SyncV2Merger,
+        sessions: com.dayforge.domain.service.AccountSessionCoordinator, database: HabitDatabase
+    ): SyncProblemRepository = SyncProblemRepository(tokens, preferences, habits, completions, timers,
+        metrics, outbox, conflicts, merger, sessions, database)
 
     @Provides
     @Singleton

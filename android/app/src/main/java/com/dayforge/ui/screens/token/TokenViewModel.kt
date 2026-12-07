@@ -3,6 +3,8 @@ package com.dayforge.ui.screens.token
 import androidx.lifecycle.ViewModel
 import com.dayforge.R
 import androidx.lifecycle.viewModelScope
+import com.dayforge.data.api.AccountManagementScope
+import com.dayforge.data.local.TokenManager
 import com.dayforge.data.api.TokenApi
 import com.dayforge.data.api.dto.ApiTokenCreateRequest
 import com.dayforge.data.api.dto.ApiTokenListResponse
@@ -16,8 +18,8 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltViewModel
-class TokenViewModel @Inject constructor(
-    private val tokenApi: TokenApi
+class TokenViewModel @Inject internal constructor(
+    private val tokenApi: TokenApi, authority: TokenManager
 ) : ViewModel() {
 
     private val _tokens = MutableStateFlow<List<ApiTokenListResponse>>(emptyList())
@@ -34,10 +36,22 @@ class TokenViewModel @Inject constructor(
     private val _listAvailable = MutableStateFlow(false)
     val listAvailable = _listAvailable.asStateFlow()
 
+    private val _targets = MutableStateFlow<TokenTargets?>(null)
+    val targets = _targets.asStateFlow()
+    private val scope = AccountManagementScope(authority) {
+        _tokens.value = emptyList()
+        _listAvailable.value = false
+        _targets.value = null
+        _createdToken.value = null
+    }
+
     private suspend fun refresh(): Boolean {
         return try {
-            _tokens.value = tokenApi.listTokens()
-            _listAvailable.value = true
+            val result = scope.call(tokenApi::listTokens)
+            scope.publish {
+                _tokens.value = result
+                _listAvailable.value = true
+            }
             true
         } catch (failure: Exception) {
             if (failure is kotlinx.coroutines.CancellationException) throw failure
@@ -64,16 +78,14 @@ class TokenViewModel @Inject constructor(
         }
     }
 
-    private val _targets = MutableStateFlow<TokenTargets?>(null)
-    val targets = _targets.asStateFlow()
-
     fun loadTargets() {
         if (_isLoading.value) return
         _isLoading.value = true
         _targets.value = null
         viewModelScope.launch {
             try {
-                _targets.value = tokenApi.targets()
+                val result = scope.call(tokenApi::targets)
+                scope.publish { _targets.value = result }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _error.value = R.string.token_unavailable
@@ -89,12 +101,17 @@ class TokenViewModel @Inject constructor(
         viewModelScope.launch {
             _error.value = null
             try {
-                val issued = tokenApi.createToken(request)
+                val issued = scope.call { access ->
+                    val targets = checkNotNull(_targets.value)
+                    check(targets.devices.any { it.device_id == request.device_id && it.source_type == request.source_type } &&
+                        targets.metrics.any { it.metric_uuid == request.metric_uuid }) { "GRANT_TARGET_CHANGED" }
+                    tokenApi.createToken(access, request)
+                }
                 check(issued.active && issued.scope == "metric_observation.append" &&
                     issued.device_id == request.device_id && issued.metric_uuid == request.metric_uuid &&
                     issued.source_type == request.source_type && !issued.expires_at.isNullOrBlank() &&
                     !issued.token.isNullOrBlank()) { "Unexpected authorization. Review and revoke the new token." }
-                _createdToken.value = issued
+                scope.publish { _createdToken.value = issued }
                 if (!refresh()) _error.value = R.string.token_unavailable
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -113,8 +130,11 @@ class TokenViewModel @Inject constructor(
         viewModelScope.launch {
             _error.value = null
             try {
-                tokenApi.deleteToken(tokenId, revocationId)
-                _tokens.value = _tokens.value.filter { it.revocation_id != revocationId }
+                scope.call { access ->
+                    check(_listAvailable.value && _tokens.value.any { it.id == tokenId && it.revocation_id == revocationId }) { "GRANT_TARGET_CHANGED" }
+                    tokenApi.deleteToken(access, tokenId, revocationId)
+                }
+                scope.publish { _tokens.value = _tokens.value.filter { it.revocation_id != revocationId } }
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 refresh()

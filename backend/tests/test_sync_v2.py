@@ -1,4 +1,4 @@
-"""Contract and invariant tests for the v2 incremental sync protocol."""
+"""Business invariants of the /api/v2 protocol 5 round sync endpoints."""
 
 from copy import deepcopy
 from typing import Any
@@ -9,6 +9,8 @@ import pytest
 from sqlalchemy import delete
 from sqlmodel import col
 from src.auth.models import User
+from tests.round_http_fixtures import initial_push, appearance
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD, account_password_hash
 from src.v2.models import EntityRevisionSnapshot
 
@@ -17,7 +19,7 @@ async def register_account(test_client, async_session, username: str) -> dict[st
     async_session.add(User(username=username, password_hash=account_password_hash()))
     await async_session.commit()
     response = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": username, "password": TEST_ACCOUNT_PASSWORD},
     )
     assert response.status_code == 200, response.text
@@ -30,10 +32,11 @@ async def register_account(test_client, async_session, username: str) -> dict[st
 async def register_device(test_client, token: str, installation_id: str) -> str:
     response = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=scoped_headers(token),
         json={
             "installation_id": installation_id,
-            "protocol_version": 4,
+            "protocol_version": 5,
+            "challenge_contract": 1,
             "platform": "android",
             "app_version": "2.0.0",
             "display_name": "Test phone",
@@ -52,6 +55,7 @@ def goal_operation(*, entity_uuid=None, operation_id=None, title="Health") -> di
         "base_revision": None,
         "payload": {
             "node_kind": "goal",
+            "appearance": appearance("goal.focus"),
             "title": title,
             "goal": {"evaluation_policy": {"schema_version": 1, "type": "manual"}},
         },
@@ -80,6 +84,7 @@ def activity_operation(
         "base_revision": None,
         "payload": {
             "node_kind": "activity",
+            "appearance": appearance("habit.water"),
             "title": "Drink water",
             "parent_uuid": str(parent_uuid) if parent_uuid else None,
             "activity": {
@@ -100,11 +105,23 @@ def activity_operation(
     }
 
 
-async def push(test_client, token: str, device_id: str, operations: list[dict]):
+async def push(
+    test_client,
+    token: str,
+    device_id: str,
+    operations: list[dict],
+    *,
+    captured_recurring=(),
+    affected_heads=None,
+):
     return await test_client.post(
-        "/api/v2/sync/push",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"device_id": device_id, "operations": operations},
+        "/api/v2/sync/rounds/push",
+        headers=scoped_headers(token),
+        json=initial_push(
+            {"device_id": device_id, "operations": operations},
+            captured_recurring=captured_recurring,
+            affected_heads=affected_heads,
+        ),
     )
 
 
@@ -142,9 +159,14 @@ async def test_push_pull_idempotency_and_revision_conflict(test_client, async_se
     assert result["entity"]["title"] == "Updated health"
 
     pull = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id, "cursor": 0, "limit": 20},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={
+            "challenge_contract": 1,
+            "device_id": device_id,
+            "cursor": 0,
+            "limit": 20,
+        },
     )
     assert pull.status_code == 200, pull.text
     changes = pull.json()["changes"]
@@ -238,9 +260,14 @@ async def test_stale_same_value_is_applied_without_creating_an_extra_revision(
     assert result["entity"]["title"] == "Shared title"
 
     pull = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id, "cursor": 0, "limit": 20},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={
+            "challenge_contract": 1,
+            "device_id": device_id,
+            "cursor": 0,
+            "limit": 20,
+        },
     )
     assert [change["revision"] for change in pull.json()["changes"]] == [1, 2]
 
@@ -315,6 +342,7 @@ async def test_missing_merge_base_is_reported_instead_of_guessing(
 def metric_operation(*, entity_uuid=None, name="Weight", target_value="70") -> dict:
     """A metric carrying a Decimal target, unlike the Decimal-free goal payload."""
     payload = {
+        "appearance": appearance("metric.weight"),
         "name": name,
         "unit": "kg",
         "decimal_places": 1,
@@ -533,9 +561,14 @@ async def test_stale_same_decimal_value_is_applied_without_creating_an_extra_rev
     assert result["revision"] == 2, "an identical stale edit must not bump the revision"
 
     pull = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id, "cursor": 0, "limit": 20},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={
+            "challenge_contract": 1,
+            "device_id": device_id,
+            "cursor": 0,
+            "limit": 20,
+        },
     )
     assert [change["revision"] for change in pull.json()["changes"]] == [1, 2]
 
@@ -594,9 +627,9 @@ async def test_android_configuration_fields_round_trip_without_loss(
     assert [item["status"] for item in response.json()["results"]] == ["applied"] * 5
 
     snapshot = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device_id},
     )
     assert snapshot.status_code == 200, snapshot.text
     entities = {
@@ -830,14 +863,20 @@ async def test_goal_delete_detaches_children_and_propagates_tombstone(
         "base_revision": 1,
         "payload": {"child_policy": "detach_children"},
     }
-    deleted = await push(test_client, token, device_id, [delete])
+    deleted = await push(
+        test_client,
+        token,
+        device_id,
+        [delete],
+        affected_heads={delete["operation_id"]: [activity["entity_uuid"]]},
+    )
     assert deleted.json()["results"][0]["status"] == "applied"
     assert deleted.json()["results"][0]["revision"] == 2
 
     bootstrap = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device_id},
     )
     assert bootstrap.status_code == 200, bootstrap.text
     nodes = [c for c in bootstrap.json()["changes"] if c["entity_type"] == "plan_node"]
@@ -847,9 +886,9 @@ async def test_goal_delete_detaches_children_and_propagates_tombstone(
     assert nodes[0]["payload"]["parent_uuid"] is None
 
     pull = await test_client.get(
-        "/api/v2/sync/changes",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id, "cursor": 0},
+        "/api/v2/sync/rounds/changes",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device_id, "cursor": 0},
     )
     operations = [
         (c["entity_uuid"], c["operation"], c["revision"])
@@ -923,9 +962,9 @@ async def test_activity_event_validation_revert_and_bootstrap(
     assert rejected.json()["results"][0]["error_code"] == "EVENT_ALREADY_REVERTED"
 
     bootstrap = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device_id},
     )
     event_changes = [
         change
@@ -1037,6 +1076,7 @@ async def test_external_count_event_round_trip_is_utc_and_unique(
             "timezone": "Asia/Shanghai",
             "source_type": "smart_device",
             "external_event_id": "counter-event-001",
+            "count_policy": {"target_value": 1, "is_countdown": False},
         },
     }
     created = await push(test_client, token, device_id, [event])
@@ -1049,9 +1089,9 @@ async def test_external_count_event_round_trip_is_utc_and_unique(
     assert rejected.json()["results"][0]["error_code"] == "DUPLICATE_EXTERNAL_EVENT"
 
     bootstrap = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device_id},
     )
     count_event = next(
         change
@@ -1096,7 +1136,12 @@ async def test_bootstrap_excludes_facts_and_links_whose_parent_is_deleted(
         "entity_type": "metric",
         "entity_uuid": str(metric_uuid),
         "action": "upsert",
-        "payload": {"name": "Weight", "unit": "kg", "decimal_places": 1},
+        "payload": {
+            "appearance": appearance("metric.weight"),
+            "name": "Weight",
+            "unit": "kg",
+            "decimal_places": 1,
+        },
     }
     observation = {
         "operation_id": str(uuid4()),
@@ -1139,9 +1184,9 @@ async def test_bootstrap_excludes_facts_and_links_whose_parent_is_deleted(
     assert deleted.json()["results"][0]["status"] == "applied"
 
     bootstrap = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"device_id": device_id},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=scoped_headers(token),
+        params={"challenge_contract": 1, "device_id": device_id},
     )
     assert bootstrap.status_code == 200, bootstrap.text
     entity_types = [change["entity_type"] for change in bootstrap.json()["changes"]]
@@ -1164,7 +1209,11 @@ async def test_deleted_activity_metric_link_can_be_created_again(
         "entity_type": "metric",
         "entity_uuid": str(metric_uuid),
         "action": "upsert",
-        "payload": {"name": "Mood", "unit": "point"},
+        "payload": {
+            "appearance": appearance("metric.weight"),
+            "name": "Mood",
+            "unit": "point",
+        },
     }
     first_link_uuid = uuid4()
     first_link = {
@@ -1213,7 +1262,11 @@ async def test_conflict_always_contains_authoritative_revision_and_entity(
         "entity_type": "metric",
         "entity_uuid": str(metric_uuid),
         "action": "upsert",
-        "payload": {"name": "Mood", "unit": "point"},
+        "payload": {
+            "appearance": appearance("metric.weight"),
+            "name": "Mood",
+            "unit": "point",
+        },
     }
     link: dict[str, Any] = {
         "operation_id": str(uuid4()),

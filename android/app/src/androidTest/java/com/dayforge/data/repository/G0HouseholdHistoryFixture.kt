@@ -144,7 +144,7 @@ abstract class G0HouseholdHistoryFixture:G0HouseholdCountPageFixture() {
                         requireNotNull(seed.registered.session.syncEpoch),device,nextRequestHash(wire),wire)
                     dao.insertTransmission(sent)
                     val response=decodeFrozenSyncRequest(successReply(MaterialSocketServer.Input("POST",
-                        "/api/v2/sync/push",emptyMap(),wire)).bytes,NextSyncPushResponse.serializer())
+                        "/g0/reference/push",emptyMap(),wire)).bytes,NextSyncPushResponse.serializer())
                     val result=response.results.single().copy(status="applied")
                     val change=NextOrdinaryResultMapper.validate(operation,result,device)
                     val row=seed.habits.single {it.uuid==entry.fact.habitUuid}

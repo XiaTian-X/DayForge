@@ -3,6 +3,7 @@ package com.dayforge.data.repository
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.api.NextSyncReplyInvalid
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.entity.*
@@ -326,13 +327,14 @@ class NextRoundSyncRuntimeTest : NextCoreRequestFixture() {
         assertTrue(db.syncOutboxDao().getAll().isEmpty()); assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
         assertEquals(2, localOnce().read(onceHabit.uuid).confirmed.version); assertNull(localOnce().read(onceHabit.uuid).confirmed.completionEventUuid)
         assertEquals(60_000L, db.timeLogDao().getDayAllocations(id(20)).single().durationMillis)
+        assertEquals(60, db.timeLogDao().getTimeLogByUuid(id(20))!!.durationSeconds)
         assertEquals(3, db.completionDao().getCompletionByUuid(id(210))!!.value); assertEquals(10, db.countDayDao().get(habit.id, "2026-10-06")!!.targetValue)
         assertEquals(26L, merger(http).state(access(), true)!!.cursor); assertNotNull(preferences.lastSyncTimestamp.first())
         val posts = server.requests.filter { it.method == "POST" }; assertEquals(7, posts.size)
         assertEquals("/api/v2/sync/rounds/push", posts.first().path); assertEquals(listOf("/api/v2/timers/rounds/commands", "/api/v2/timers/rounds/commands"), posts.drop(1).take(2).map { it.path })
         val calls = posts.size; storage.reopen(); runtime(http).syncRounds()
         assertEquals(calls, server.requests.count { it.method == "POST" }); assertEquals(26L, merger(http).state(access(), true)!!.cursor)
-        rejected { runtime(http).sync() }; assertEquals(calls, server.requests.count { it.method == "POST" })
+        assertTrue(server.requests.none { it.path in setOf("/api/v2/sync/push", "/api/v2/sync/changes", "/api/v2/timers/commands") })
         val point = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().hash }
         val proof = NextReplicaSchemaValidator(app, db, tokens, sessions).validate(access(), point)
         val image = storage.snapshotClosedDatabase(); val prefs = dataStore.data.first(); val totalCalls = server.requests.size
@@ -341,6 +343,35 @@ class NextRoundSyncRuntimeTest : NextCoreRequestFixture() {
         assertFalse(ledger.hasUnsettledRequests); assertFalse(ledger.activationAuthorized)
         assertArrayEquals(image, storage.snapshotClosedDatabase()); assertEquals(prefs, dataStore.data.first())
         assertEquals(totalCalls, server.requests.size)
+    }
+
+    @Test fun oncePageRejectsFutureVersionAndAcceptsTheOriginalHeadsImmediateSuccessor() = runBlocking {
+        val (http, _) = channel(::respond)
+        initialize(http)
+        onceChain()
+        runtime(http).syncRounds()
+        val merge = merger(http)
+        val cursor = requireNotNull(merge.state(access(), true))
+        val confirmed = localOnce().read(onceHabit.uuid).confirmed
+        assertEquals(2, confirmed.version)
+        assertEquals(id(601), confirmed.headEventUuid)
+        assertNull(confirmed.completionEventUuid)
+        val original = accepted.single { it.entityUuid == id(600) }
+        val meta = metadata()
+        fun page(before: Int, event: String, previous: String): RoundSyncPullResponse {
+            val next = original.copy(sequence = cursor.cursor + 1, entityUuid = event,
+                payload = JsonObject(original.payload + mapOf("public_id" to JsonPrimitive(event),
+                    "one_time" to json.encodeToJsonElement(OneTimeIntent(event, "complete", before, previous, null)),
+                    "one_time_state_after" to json.encodeToJsonElement(OneTimeState(before + 1, event, event)))))
+            return RoundSyncPullResponse(listOf(next), next.sequence, false, time, 1, meta.checkpoints, meta.births)
+        }
+        rejected { merge.page(access(), cursor, page(4, id(604), id(603))) }
+        assertEquals(cursor, merge.state(access(), true))
+        assertEquals(confirmed, localOnce().read(onceHabit.uuid).confirmed)
+        assertNull(db.completionDao().getCompletionByUuid(id(604)))
+        val next = merge.page(access(), cursor, page(2, id(602), id(601)))
+        assertEquals(cursor.cursor + 1, next.cursor)
+        assertEquals(OneTimeState(3, id(602), id(602)), localOnce().read(onceHabit.uuid).confirmed)
     }
 
     @Test fun coldProfileBootstrapUsesOnlyExplicitRoutesButLegacyPendingWorkStopsBeforeNetwork() = runBlocking {
@@ -366,6 +397,95 @@ class NextRoundSyncRuntimeTest : NextCoreRequestFixture() {
         assertEquals(3, bodies.size); assertArrayEquals(frozen.wireBytes, bodies[0]); assertArrayEquals(frozen.wireBytes, bodies[1])
         assertEquals(1, accepted.size); assertEquals(21L, merger(http).state(access(), true)!!.cursor)
         assertEquals(60_000L, db.timeLogDao().getDayAllocations(id(20)).single().durationMillis)
+    }
+
+    @Test fun missingTimerPredecessorRetainsTheFrozenStopUntilColdRetryCommitsOneFact() = runBlocking<Unit> {
+        val waitForStart = AtomicBoolean(true)
+        val (http, server) = channel { input ->
+            if (waitForStart.get() && input.path == "/api/v2/timers/rounds/commands") {
+                val request = json.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
+                val command = request.commands.single()
+                if (command.commandType == "stop") {
+                    val result = TimerCommandResult(command.commandId, command.sessionId, "conflict",
+                        errorCode = "MISSING_PREDECESSOR")
+                    val meta = metadata()
+                    return@channel MaterialSocketServer.Reply(json.encodeToString(
+                        RoundTimerCommandBatchResponse(listOf(result), time, 1, meta.checkpoints, meta.births)
+                    ).toByteArray())
+                }
+            }
+            respond(input)
+        }
+        initialize(http)
+        timerChain()
+        val stop = db.timeLogDao().getPendingTimerCommands().single { it.commandType == "stop" }
+        val completed = requireNotNull(db.timeLogDao().getTimeLogByUuid(stop.sessionUuid))
+        assertTrue(rejected { runtime(http).syncRounds() } is NextSyncRetryRequired)
+        val frozen = transmission(NEXT_TIMER, stop.commandId).wireBytes
+        assertEquals(listOf(stop), db.timeLogDao().getPendingTimerCommands())
+        assertEquals(completed, db.timeLogDao().getTimeLogByUuid(stop.sessionUuid))
+        assertNull(db.nextRequestDao().acceptance(NEXT_TIMER, stop.commandId))
+        assertEquals(0, count("next_rejections"))
+        assertEquals(20L, merger(http).state(access(), true)!!.cursor)
+        assertTrue(accepted.isEmpty())
+        assertNull(preferences.lastSyncTimestamp.first())
+
+        storage.reopen()
+        waitForStart.set(false)
+        runtime(http).syncRounds()
+        val stops = server.requests.filter { input ->
+            input.path == "/api/v2/timers/rounds/commands" &&
+                json.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
+                    .commands.single().commandType == "stop"
+        }
+        assertEquals(2, stops.size)
+        stops.forEach { assertArrayEquals(frozen, it.body) }
+        assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
+        assertNotNull(db.nextRequestDao().acceptance(NEXT_TIMER, stop.commandId))
+        assertEquals(stop.sessionUuid, accepted.single().entityUuid)
+        assertEquals(60_000L, db.timeLogDao().getDayAllocations(stop.sessionUuid).single().durationMillis)
+        assertEquals(21L, merger(http).state(access(), true)!!.cursor)
+    }
+
+    @Test fun missingOrForeignStopAcknowledgementCannotConsumeItsCommandOrCommitTheFactPage() = runBlocking<Unit> {
+        val stopReplies = AtomicInteger()
+        val (http, server) = channel { input ->
+            val actual = respond(input)
+            if (actual == null || input.path != "/api/v2/timers/rounds/commands") return@channel actual
+            val reply = json.decodeFromString<RoundTimerCommandBatchResponse>(actual.bytes.toString(Charsets.UTF_8))
+            val result = reply.results.single()
+            if (result.commandId != id(22)) return@channel actual
+            val corrupted = when (stopReplies.getAndIncrement()) {
+                0 -> emptyList()
+                1 -> listOf(result.copy(commandId = id(701)))
+                2 -> listOf(result.copy(sessionId = id(702)))
+                else -> return@channel actual
+            }
+            val bytes = json.encodeToString(reply.copy(results = corrupted)).toByteArray()
+            actual.copy(bytes = bytes, length = bytes.size)
+        }
+        initialize(http)
+        timerChain()
+        val stop = db.timeLogDao().getPendingTimerCommands().single { it.commandType == "stop" }
+        val original = requireNotNull(db.timeLogDao().getTimeLogByUuid(stop.sessionUuid))
+        repeat(3) {
+            assertTrue(rejected { runtime(http).syncRounds() } is NextSyncReplyInvalid)
+            storage.reopen()
+            assertEquals(listOf(stop), db.timeLogDao().getPendingTimerCommands())
+            assertEquals(original, db.timeLogDao().getTimeLogByUuid(stop.sessionUuid))
+            assertNull(db.nextRequestDao().acceptance(NEXT_TIMER, stop.commandId))
+            assertEquals(20L, merger(http).state(access(), true)!!.cursor)
+            assertTrue(db.timeLogDao().getDayAllocations(stop.sessionUuid).isEmpty())
+        }
+        val frozen = transmission(NEXT_TIMER, stop.commandId).wireBytes
+        runtime(http).syncRounds()
+        val commands = server.requests.filter { it.path == "/api/v2/timers/rounds/commands" }
+        assertEquals(5, commands.size) // One start and four deliveries of the original stop.
+        commands.drop(1).forEach { assertArrayEquals(frozen, it.body) }
+        assertEquals(stop.sessionUuid, accepted.single().entityUuid)
+        assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
+        assertEquals(60_000L, db.timeLogDao().getDayAllocations(stop.sessionUuid).single().durationMillis)
+        assertEquals(21L, merger(http).state(access(), true)!!.cursor)
     }
 
     @Test fun permanentCountRejectionDoesNotStarveObservationAndCannotMarkWholeSyncSuccessful() = runBlocking {

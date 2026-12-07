@@ -301,13 +301,13 @@ class CompanionCountComparisonTest {
         if (BuildConfig.BUILD_TYPE == "releaseCalibration") check(widgets.real)
         val seen = CountJourneyWindows(evidence, inspectTags = true).also { observer = it }
         hilt.inject()
-        epochs.connect(); epochs.login()
+        epochs.connect()
         val server = FormalCountJourneyServer(nested = false, linkSelectedMetrics = false).also { peer = it }
         oldDeviceFlag = preferences.countCompanionEnabled.first()
         preferences.setCountCompanionEnabled(true)
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
+        epochs.loginAt(server)
         preferences.setFilterMode("all")
-        sync.sync().getOrThrow()
+        epochs.confirmPeer(sync)
         val habits = epochs.current { graph -> server.counts.map { requireNotNull(graph.habitDao.getHabitByUuid(it.uuid)) } }
         val baseline = epochs.current { graph ->
             assertTrue(graph.syncOutboxDao.getAll().isEmpty())

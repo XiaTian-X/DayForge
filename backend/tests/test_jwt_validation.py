@@ -38,7 +38,7 @@ def create_expired_token(
 
 @pytest.mark.asyncio
 async def test_protected_route_without_token():
-    """GET /api/v1/auth/users/me without Authorization header returns 401."""
+    """GET /api/v2/me without Authorization header returns 401."""
     # Override engine for test isolation
     engine = create_async_engine(TEST_DATABASE_URL, echo=False, future=True)
     set_engine(engine)
@@ -46,7 +46,7 @@ async def test_protected_route_without_token():
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
-        response = await client.get("/api/v1/auth/users/me")
+        response = await client.get("/api/v2/me")
         assert response.status_code == 401
         detail = response.json().get("detail", "")
         assert (
@@ -56,7 +56,7 @@ async def test_protected_route_without_token():
 
 @pytest.mark.asyncio
 async def test_protected_route_with_invalid_token_format():
-    """GET /api/v1/auth/users/me with invalid Bearer token returns 401."""
+    """GET /api/v2/me with invalid Bearer token returns 401."""
     # Override engine for test isolation
     engine = create_async_engine(TEST_DATABASE_URL, echo=False, future=True)
     set_engine(engine)
@@ -65,14 +65,14 @@ async def test_protected_route_with_invalid_token_format():
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.get(
-            "/api/v1/auth/users/me", headers={"Authorization": "Bearer invalid-token"}
+            "/api/v2/me", headers={"Authorization": "Bearer invalid-token"}
         )
         assert response.status_code == 401
 
 
 @pytest.mark.asyncio
 async def test_protected_route_with_expired_token():
-    """GET /api/v1/auth/users/me with expired token returns 401."""
+    """GET /api/v2/me with expired token returns 401."""
     # Override engine for test isolation
     engine = create_async_engine(TEST_DATABASE_URL, echo=False, future=True)
     set_engine(engine)
@@ -84,7 +84,7 @@ async def test_protected_route_with_expired_token():
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.get(
-            "/api/v1/auth/users/me",
+            "/api/v2/me",
             headers={"Authorization": f"Bearer {expired_token}"},
         )
         assert response.status_code == 401
@@ -92,7 +92,7 @@ async def test_protected_route_with_expired_token():
 
 @pytest.mark.asyncio
 async def test_protected_route_with_valid_token(auth_tokens, async_session):
-    """GET /api/v1/auth/users/me with valid token returns 200 and user data."""
+    """GET /api/v2/me with valid token returns 200 and user data."""
     # Use auth_tokens fixture to register and login
     access_token = auth_tokens["access_token"]
 
@@ -100,7 +100,7 @@ async def test_protected_route_with_valid_token(auth_tokens, async_session):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.get(
-            "/api/v1/auth/users/me", headers={"Authorization": f"Bearer {access_token}"}
+            "/api/v2/me", headers={"Authorization": f"Bearer {access_token}"}
         )
         assert response.status_code == 200
         data = response.json()

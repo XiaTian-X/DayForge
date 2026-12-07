@@ -1,8 +1,8 @@
 # Protocol 5 contracts
 
-These files describe the guarded protocol 5 operations and shared domain examples.
-The default instance protocol remains 4. Check the deployed instance identity before
-selecting a protocol. The HTTP prefixes `/api/v1` and `/api/v2` identify API groups.
+These files describe protocol 5 operations and shared domain examples. The first-release
+instance is installed explicitly and serves the `/api/v2` namespace. Validate its public
+instance, epoch and first-release capability against the intended replica before registering.
 See the [access and upgrade contract](../../docs/API_SECURITY.md).
 
 All identities and catalog hashes here are synthetic. Validate actual image bytes
@@ -28,10 +28,17 @@ independently at installation.
 - `one-time-sync.json`: request/event binding, immutable state-after proofs, monotonic
   projection merge, complete-history recovery and pending causal-chain views. A lost
   reply requires original-ID replay, not an inferred rejection or a rewritten intent.
-- `api.json`: protocol 5 sync envelopes, explicit item policy/appearance, complete bootstrap
-  checkpoints, separate rejection context and authenticated asset transport values.
-  Wrong server/device/epoch/content acknowledgements are rejected by binding helpers;
-  helpers are not authorization or durable storage.
+- `first-release-cross-day-pages.json` contains three complete one-change HTTP responses from an isolated `/api/v2/sync/rounds/changes` run of the shared journey (cursors 3, 5 and 9, limit 1). They exercise the accepted metric definition, its cross-day observation and the deleted goal, including the server's original source fields and round checkpoints.
+- `first-release-journey.json` contains the frozen seven sync operations and
+  four timer commands used by the container restore rehearsal, plus account, conflict
+  and cascade cases for the API matrix. The fixture's
+  device ID is bound to its registered installation before its first send;
+  every retry preserves the original command, operation and birth context.
+- `api.json` retains the retired plain protocol 5 push and bootstrap shapes for offline decoding tests.
+  It also covers item policies, appearance, rejection context and asset transfer values. Binding tests
+  reject acknowledgements with an incorrect server, device, epoch or content. For live round requests,
+  use [challenge examples](challenge-sync.json) or the [first-release journey](first-release-journey.json).
+  The [mounted API contract](openapi.json) defines the required request fields.
 - `svg.json`: actual UTF-8 XML strings and independent path/structure expectations for
   the bounded static SVG profile. Both `test_svg_inspection.py` and physical-device
   `SvgInspectorTest` validate bytes and complete syntax; neither claims pixel rendering
@@ -40,9 +47,9 @@ independently at installation.
   `test_png_shared.py` and physical-device `PngInspectorTest` use the same bytes, including
   all filters, seven Adam7 passes, 16-bit and transparent images, ICC and malformed inputs.
   These checks perform actual pixel decoding but do not install or transport assets.
-- `openapi.json`: guarded protocol 5 operations on mounted routes. Generate with
+- `openapi.json`: first-release protocol 5 operations on mounted routes. Generate with
   `cd backend && uv run --frozen python scripts/export_next_openapi.py`; `--check` is
-  included in the backend suite. Unchanged live endpoints remain in `../openapi.json`.
+  included in the backend suite. The full HTTP contract is in [openapi.json](../openapi.json).
 
 Consumed by `backend/tests/test_next_contracts.py`, `test_theme_config_contract.py`
 and `backend/tests/test_one_time_sync_contract.py`, `test_next_api_contract.py`; Android instrumentation
@@ -50,5 +57,4 @@ and `backend/tests/test_one_time_sync_contract.py`, `test_next_api_contract.py`;
 Do not copy vectors into either module or generate their
 expected results from the implementation. New vectors must be consumed by both.
 
-See [the target contract and activation gates](../../docs/APPEARANCE_CONTRACT.md).
-Protocol 4 clients continue to use the [v4 examples](../sync-v2/).
+See the [appearance contract](../../docs/APPEARANCE_CONTRACT.md). The [archived protocol 4 examples](../sync-v2/) support offline comparison and retirement tests.

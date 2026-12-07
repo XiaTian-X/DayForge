@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import signal
 import sqlite3
+import ssl
 import time
 
 from httpx import AsyncClient
@@ -28,7 +29,7 @@ from tests.asset_file_fixtures import SVG, blob
 from tests.test_asset_declarations import asset, pack
 from tests.test_challenge_profile import batch, snapshot
 from tests.test_jwt_runtime_server import isolated_server
-from tests.test_logical_archive import migrate
+from src.storage.first_release import initialize_instance, create_restore_asset_root
 from tests.test_next_structural_sync import node, operation
 from tests.test_product_restore_http import accepted, authenticated, context
 
@@ -46,8 +47,14 @@ USERNAME = "joint-recovery"
 ISOLATED_USERNAME = "joint-recovery-isolated"
 
 
-def source_accounts(database):
-    engine = create_engine(migrate(database))
+def source_accounts(database, assets):
+    initialized = initialize_instance(
+        database,
+        assets,
+        admin_username="jwt_acceptance_admin",
+        admin_password=TEST_ACCOUNT_PASSWORD,
+    )
+    engine = create_engine(f"sqlite:///{database}")
     try:
         with Session(engine) as session:
             for username, public in (
@@ -64,11 +71,7 @@ def source_accounts(database):
             session.commit()
     finally:
         engine.dispose()
-    # Account seeds and this explicit opt-in affect only the newly migrated
-    # fixture. Devices, all business data and material writes use real HTTP.
-    with closing(sqlite3.connect(database)) as connection:
-        connection.execute("UPDATE server_instances SET protocol_version=5")
-        connection.commit()
+    return initialized
 
 
 async def write_habit(client, headers, device, identity, title, revision=None):
@@ -80,8 +83,8 @@ async def write_habit(client, headers, device, identity, title, revision=None):
     await accepted(client, headers, batch(device, [item], {item["operation_id"]: head}))
 
 
-async def seed_source(url):
-    async with AsyncClient(base_url=url) as client:
+async def seed_source(url, tls):
+    async with AsyncClient(base_url=url, verify=tls, trust_env=False) as client:
         tokens, headers, device = await authenticated(client, USERNAME, INSTALLATION)
         assert tokens["user_id"] == ACCOUNT
         declaration = asset(
@@ -117,11 +120,11 @@ async def seed_source(url):
         return tokens, headers, device
 
 
-async def prepare_live_peers(source, restored, saved):
+async def prepare_live_peers(source, restored, saved, tls):
     tokens, old_headers, original_device = saved
     async with (
-        AsyncClient(base_url=source) as source_client,
-        AsyncClient(base_url=restored) as restored_client,
+        AsyncClient(base_url=source, verify=tls, trust_env=False) as source_client,
+        AsyncClient(base_url=restored, verify=tls, trust_env=False) as restored_client,
     ):
         _, source_headers, source_device = await authenticated(
             source_client, USERNAME, INSTALLATION, original_device=original_device
@@ -142,11 +145,9 @@ async def prepare_live_peers(source, restored, saved):
             MISSING,
             "Recovery acknowledged missing",
         )
-        old_access = await restored_client.get(
-            "/api/v1/auth/users/me", headers=old_headers
-        )
+        old_access = await restored_client.get("/api/v2/me", headers=old_headers)
         old_refresh = await restored_client.post(
-            "/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+            "/api/v2/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
         )
         assert old_access.status_code == old_refresh.status_code == 401
         _, new_headers, restored_device = await authenticated(
@@ -270,33 +271,40 @@ def terminal_proof(
 
 
 @contextmanager
-def recovery_servers(directory):
+def recovery_servers(directory: Path, tls_directory: Path):
+    tls = ssl.create_default_context(cafile=tls_directory / "ca.pem")
     directory.mkdir(exist_ok=False)
     source = directory / "source.sqlite"
     restored = directory / "restored.sqlite"
     assets = directory / "source-assets"
     restored_assets = directory / "restored-assets"
-    assets.mkdir()
-    restored_assets.mkdir()
-    source_accounts(source)
+    initialized = source_accounts(source, assets)
     credentials = (secrets.token_urlsafe(48), TEST_ACCOUNT_PASSWORD)
     initial = directory / "initial-server"
     initial.mkdir()
     with isolated_server(
-        initial, database=source, asset_root=assets, credentials=credentials
+        initial,
+        tls_directory=tls_directory,
+        database=source,
+        asset_root=assets,
+        credentials=credentials,
+        expected_instance_id=initialized.server_instance_id,
+        expected_epoch=initialized.sync_epoch,
     ) as (server, _, _):
-        saved = asyncio.run(seed_source(server.base_url))
+        saved = asyncio.run(seed_source(server.base_url, tls))
     # Both source process and all file workers have exited before backup.
     inspected = inspect_database(source, asset_root=assets)
     assert inspected.valid and inspected.alembic_head is not None
     backup, _ = create_backup(
         source, directory / "backups", kind="manual", asset_root=assets
     )
+    create_restore_asset_root(restored_assets, initialized.server_instance_id)
     _, epoch = restore_backup(
         backup,
         restored,
         asset_root=restored_assets,
         expected_alembic_head=inspected.alembic_head,
+        expected_instance_id=initialized.server_instance_id,
     )
     assert epoch != inspected.sync_epoch
     with ExitStack() as stack:
@@ -309,12 +317,20 @@ def recovery_servers(directory):
             logs.mkdir()
             server, _, _ = stack.enter_context(
                 isolated_server(
-                    logs, database=database, asset_root=root, credentials=credentials
+                    logs,
+                    tls_directory=tls_directory,
+                    database=database,
+                    asset_root=root,
+                    credentials=credentials,
+                    expected_instance_id=initialized.server_instance_id,
+                    expected_epoch=initialized.sync_epoch
+                    if database == source
+                    else epoch,
                 )
             )
             servers.append(server)
         ready = asyncio.run(
-            prepare_live_peers(servers[0].base_url, servers[1].base_url, saved)
+            prepare_live_peers(servers[0].base_url, servers[1].base_url, saved, tls)
         )
         assert ready["restored_epoch"] == epoch
         yield ready
@@ -348,7 +364,7 @@ def recovery_servers(directory):
     (directory / "complete.json").write_text(json.dumps(proof, indent=2) + "\n")
 
 
-def serve(directory: Path) -> None:
+def serve(directory: Path, tls_directory: Path) -> None:
     stopping = False
 
     def request_stop(_signal, _frame):
@@ -359,7 +375,7 @@ def serve(directory: Path) -> None:
     # defaults here lets a delayed signal interrupt successful teardown.
     for kind in (signal.SIGTERM, signal.SIGINT):
         signal.signal(kind, request_stop)
-    with recovery_servers(directory) as ready:
+    with recovery_servers(directory, tls_directory) as ready:
         temporary = directory / "ready.tmp"
         temporary.write_text(json.dumps(ready) + "\n")
         temporary.rename(directory / "ready.json")
@@ -370,4 +386,6 @@ def serve(directory: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", required=True, type=Path)
-    serve(parser.parse_args().directory)
+    parser.add_argument("--tls-directory", required=True, type=Path)
+    args = parser.parse_args()
+    serve(args.directory, args.tls_directory)

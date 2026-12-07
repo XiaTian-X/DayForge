@@ -46,6 +46,7 @@ class NextRoundTimerStoreTest : NextCoreRequestFixture() {
 
     private val json = Json { encodeDefaults = true }
     private val policies = mutableMapOf<String, TimerStartPolicy>()
+    private val starts = mutableMapOf<String, String>()
     private var returnedRestart = false
     private fun initial(activity: String) = ChallengeRoundRecord(initialChallengeRoundHead(activity), null, null, null)
     private fun restart() = ChallengeRoundRecord(ChallengeRoundHead(timerHabit.uuid, id(301), 1), id(4), id(302),
@@ -93,12 +94,15 @@ class NextRoundTimerStoreTest : NextCoreRequestFixture() {
         val request = json.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
         val command = request.commands.single()
         assertEquals(initial(timerHabit.uuid).head, request.contexts.single().head)
-        command.startPolicy?.let { policies[command.sessionId] = it }
+        command.startPolicy?.let {
+            policies[command.sessionId] = it
+            starts[command.sessionId] = command.occurredAt
+        }
         val policy = policies[command.sessionId]!!
         val state = when (command.commandType) { "pause" -> "paused"; "stop" -> "completed"; "cancel" -> "cancelled"; else -> "running" }
         val elapsed = when (command.commandType) { "start" -> 0L; "resume" -> 30_000L; else -> command.activeElapsedMs ?: 0L }
         val timer = TimerSessionResponse(command.sessionId, timerHabit.uuid, state, id(4), 1, command.sequence,
-            command.sequence + 1, time, command.occurredAt, endedAt = command.occurredAt.takeIf { state in setOf("completed", "cancelled") },
+            command.sequence + 1, starts.getValue(command.sessionId), command.occurredAt, endedAt = command.occurredAt.takeIf { state in setOf("completed", "cancelled") },
             timezone = "Asia/Shanghai", isCountdown = policy.isCountdown, targetSeconds = policy.targetSeconds,
             maxDurationSeconds = policy.maxDurationSeconds, activeElapsedMs = elapsed,
             completedEventId = command.sessionId.takeIf { state == "completed" })
@@ -109,34 +113,34 @@ class NextRoundTimerStoreTest : NextCoreRequestFixture() {
             TimerCommandResult(command.commandId, command.sessionId, "applied", session = timer)), time, 1,
             meta.checkpoints, meta.births)).toByteArray())
     }
-    private suspend fun startRound(ticket: NextRoundWriteScope? = null): TimerCommandEntity {
+    private suspend fun startRound(ticket: NextRoundWriteScope? = null, at: Long = millis): TimerCommandEntity {
         producer().writeRounds(ticket ?: producer().captureRounds()) {
-            db.timeLogDao().insertSyncedTimer(TimeLogEntity(habitId = timerHabit.id, startTime = millis, endTime = null,
-                durationSeconds = 0, date = millis, uuid = id(20), timerNextCommandSequence = 2,
-                timerControlGeneration = 1, timerLastCommandAt = millis, timerTimezone = "Asia/Shanghai"),
+            db.timeLogDao().insertSyncedTimer(TimeLogEntity(habitId = timerHabit.id, startTime = at, endTime = null,
+                durationSeconds = 0, date = at, uuid = id(20), timerNextCommandSequence = 2,
+                timerControlGeneration = 1, timerLastCommandAt = at, timerTimezone = "Asia/Shanghai"),
                 TimerCommandEntity(commandId = id(21), sessionUuid = id(20), sequence = 1, commandType = "start",
-                    occurredAt = millis, expectedControlGeneration = 0, activityUuid = timerHabit.uuid, timezone = "Asia/Shanghai"),
-                TimerSegmentEntity(sessionUuid = id(20), sequence = 1, startedAt = millis))
+                    occurredAt = at, expectedControlGeneration = 0, activityUuid = timerHabit.uuid, timezone = "Asia/Shanghai"),
+                TimerSegmentEntity(sessionUuid = id(20), sequence = 1, startedAt = at))
         }
         return db.timeLogDao().getPendingTimerCommands().single()
     }
-    private suspend fun offlineChain(): List<TimerCommandEntity> {
-        val first = startRound(); val dao = db.timeLogDao(); val log = dao.getTimeLogByUuid(first.sessionUuid)!!
+    private suspend fun offlineChain(at: Long = millis, stop: Boolean = true): List<TimerCommandEntity> {
+        val first = startRound(at = at); val dao = db.timeLogDao(); val log = dao.getTimeLogByUuid(first.sessionUuid)!!
         producer().writeRounds(producer().captureRounds()) {
-            dao.updatePauseAndQueue(log.id, true, millis + 30_000, 0, 3, millis + 30_000, 30_000, null, null,
+            dao.updatePauseAndQueue(log.id, true, at + 30_000, 0, 3, at + 30_000, 30_000, null, null,
                 TimerCommandEntity(commandId = id(22), sessionUuid = first.sessionUuid, sequence = 2, commandType = "pause",
-                    occurredAt = millis + 30_000, expectedControlGeneration = 1, activeElapsedMillis = 30_000))
+                    occurredAt = at + 30_000, expectedControlGeneration = 1, activeElapsedMillis = 30_000))
         }
         producer().writeRounds(producer().captureRounds()) {
-            dao.updatePauseAndQueue(log.id, false, null, 10_000, 4, millis + 40_000, 30_000, null, null,
+            dao.updatePauseAndQueue(log.id, false, null, 10_000, 4, at + 40_000, 30_000, null, null,
                 TimerCommandEntity(commandId = id(23), sessionUuid = first.sessionUuid, sequence = 3, commandType = "resume",
-                    occurredAt = millis + 40_000, expectedControlGeneration = 1),
-                TimerSegmentEntity(sessionUuid = first.sessionUuid, sequence = 2, startedAt = millis + 40_000))
+                    occurredAt = at + 40_000, expectedControlGeneration = 1),
+                TimerSegmentEntity(sessionUuid = first.sessionUuid, sequence = 3, startedAt = at + 40_000))
         }
-        producer().writeRounds(producer().captureRounds()) {
-            dao.finishTimerAndQueue(log.id, millis + 70_000, 60, 10_000, 5, 60_000,
+        if (stop) producer().writeRounds(producer().captureRounds()) {
+            dao.finishTimerAndQueue(log.id, at + 70_000, 60, 10_000, 5, 60_000,
                 TimerCommandEntity(commandId = id(24), sessionUuid = first.sessionUuid, sequence = 4, commandType = "stop",
-                    occurredAt = millis + 70_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), false)
+                    occurredAt = at + 70_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), false)
         }
         return dao.getPendingTimerCommands()
     }
@@ -421,20 +425,142 @@ class NextRoundTimerStoreTest : NextCoreRequestFixture() {
         assertEquals(NextOperationAcceptance.COMMITTED, timers(http).sendAndAccept(access(), first.commandId))
     }
 
+    private fun durationBody(end: String, device: String) = buildJsonObject {
+        put("public_id", id(20)); put("revision", 1); put("created_at", end); put("updated_at", end); put("deleted_at", JsonNull)
+        put("activity_uuid", timerHabit.uuid); put("event_type", "duration_session"); put("value", JsonNull)
+        put("duration_seconds", 60); put("duration_milliseconds", 60_000); put("started_at", time); put("ended_at", end)
+        put("occurred_at", end); put("received_at", end); put("local_date", "2026-10-06"); put("timezone", "Asia/Shanghai")
+        put("source_type", "app"); put("source_device_id", device); put("external_event_id", id(20)); put("reverts_event_uuid", JsonNull)
+        put("note", ""); put("metadata", buildJsonObject { put("timer_session_id", id(20)) })
+        put("day_allocations", JsonArray(listOf(buildJsonObject {
+            put("local_date", "2026-10-06"); put("timezone", "Asia/Shanghai"); put("duration_milliseconds", 60_000)
+        })))
+    }
+
+    @Test fun remoteTerminalBindsActualStartBytesRoundDeviceAndUnknownOpenSegment() = runBlocking<Unit> {
+        val (http, _) = channel(::respond)
+        initialize(http)
+        val start = startRound()
+        val session = start.sessionUuid
+        assertEquals(NextOperationAcceptance.COMMITTED, timers(http).sendAndAccept(access(), start.commandId))
+        val end = Instant.ofEpochMilli(millis + 70_000).toString()
+        val remoteDevice = id(88)
+        val change = SyncV2Change(21, "activity_event", session, "upsert", 1, durationBody(end, remoteDevice), end, remoteDevice)
+        val head = initial(timerHabit.uuid).head
+        val page = metadata(listOf(ChallengeBirth("timer_session", session, head), ChallengeBirth("activity_event", session, head)))
+        val captured = access()
+        val before = exactMain()
+        db.withTransaction {
+            val verifier = RemoteTimerTerminalVerifier(db)
+            val prefix = verifier.capture(captured, change, page)
+            assertEquals(listOf(start.commandId), prefix.sources.map { it.requestId })
+            assertNull(prefix.segments.single().endedAt)
+            assertEquals(prefix.active to prefix.segments, RemoteTimerPrefixCodec.decode(RemoteTimerPrefixCodec.encode(prefix)))
+            val complete = prefix.lastReceipt.copy(state = "completed", controllerDeviceId = remoteDevice, activeElapsedMs = 60_000,
+                controlGeneration = 2, revision = 3, nextCommandSequence = 4, endedAt = end, stateChangedAt = end, completedEventId = session)
+            val status = RoundActiveTimerResponse(complete, end, 1, page.checkpoints, page.births)
+            verifier.verify(captured, change, page, prefix, status)
+            for (changed in listOf(complete.copy(revision = 4), complete.copy(nextCommandSequence = 5),
+                    complete.copy(controlGeneration = 3), complete.copy(controllerDeviceId = captured.deviceId!!),
+                    complete.copy(activeElapsedMs = 59_999), complete.copy(targetSeconds = 0), complete.copy(timezone = "UTC"))) {
+                rejected { verifier.verify(captured, change, page, prefix, status.copy(session = changed)) }
+            }
+            rejected { verifier.verify(captured, change.copy(originDeviceId = id(89)), page, prefix, status) }
+            rejected { verifier.verify(captured, change, metadata(), prefix, status) }
+            rejected { verifier.revalidate(captured, prefix.active, prefix.segments.map { it.copy(endedAt = millis + 500) }) }
+        }
+        assertEquals(before, exactMain())
+        val rollback = IllegalStateException("restore fixture")
+        assertSame(rollback, rejected { db.withTransaction {
+            db.openHelper.writableDatabase.execSQL("DELETE FROM next_acceptances WHERE kind=? AND requestId=?",
+                arrayOf(NEXT_TIMER, start.commandId))
+            rejected { RemoteTimerTerminalVerifier(db).capture(captured, change, page) }
+            throw rollback
+        } })
+        assertEquals(before, exactMain())
+    }
+
+    @Test fun remotePausedTerminalCannotAccrueNewTimeAcrossTakeoverAndStop() = runBlocking<Unit> {
+        val (http, _) = channel(::respond)
+        initialize(http)
+        val first = startRound()
+        val dao = db.timeLogDao()
+        val log = requireNotNull(dao.getTimeLogByUuid(first.sessionUuid))
+        producer().writeRounds(producer().captureRounds()) {
+            dao.updatePauseAndQueue(log.id, true, millis + 60_000, 0, 3, millis + 60_000, 60_000, null, null,
+                TimerCommandEntity(commandId = id(22), sessionUuid = log.uuid, sequence = 2, commandType = "pause",
+                    occurredAt = millis + 60_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), null)
+        }
+        assertEquals(2, timers(http).pushPending(access()))
+        val end = Instant.ofEpochMilli(millis + 70_000).toString()
+        val peer = id(89)
+        val change = SyncV2Change(21, "activity_event", log.uuid, "upsert", 1, durationBody(end, peer), end, peer)
+        val head = initial(timerHabit.uuid).head
+        val page = metadata(listOf(ChallengeBirth("timer_session", log.uuid, head), ChallengeBirth("activity_event", log.uuid, head)))
+        val before = exactMain()
+        db.withTransaction {
+            val verifier = RemoteTimerTerminalVerifier(db)
+            val authority = access()
+            val prefix = verifier.capture(authority, change, page)
+            assertEquals(listOf(id(21), id(22)), prefix.sources.map { it.requestId })
+            assertEquals(millis + 60_000, prefix.segments.single().endedAt)
+            val completed = prefix.lastReceipt.copy(controllerDeviceId = peer, controlGeneration = 2, revision = 4,
+                nextCommandSequence = 5, state = "completed", stateChangedAt = end, endedAt = end, completedEventId = log.uuid)
+            val status = RoundActiveTimerResponse(completed, end, 1, page.checkpoints, page.births)
+            verifier.verify(authority, change, page, prefix, status)
+            val increased = JsonObject(change.payload + mapOf("duration_seconds" to JsonPrimitive(61),
+                "duration_milliseconds" to JsonPrimitive(61_000), "day_allocations" to JsonArray(listOf(buildJsonObject {
+                    put("local_date", "2026-10-06"); put("timezone", "Asia/Shanghai"); put("duration_milliseconds", 61_000)
+                }))))
+            rejected { verifier.verify(authority, change.copy(payload = increased), page, prefix,
+                status.copy(session = completed.copy(activeElapsedMs = 61_000))) }
+        }
+        assertEquals(before, exactMain())
+    }
+
+    @Test fun remoteCompletionKeepsBothObservedSegmentsAndTheKnownDayAcrossMidnight() = runBlocking<Unit> {
+        val (http, _) = channel(::respond)
+        initialize(http)
+        val at = Instant.parse("2026-10-06T15:59:45Z").toEpochMilli()
+        val rows = offlineChain(at, stop = false)
+        assertEquals(3, timers(http).pushPending(access()))
+        val session = rows.first().sessionUuid
+        val peer = id(88)
+        val end = Instant.ofEpochMilli(at + 70_000).toString()
+        fun days(first: Int) = JsonArray(listOf("2026-10-06" to first, "2026-10-07" to 60_000 - first).map { (day, n) ->
+            buildJsonObject { put("local_date", day); put("timezone", "Asia/Shanghai"); put("duration_milliseconds", n) }
+        })
+        val body = JsonObject(durationBody(end, peer) + mapOf("started_at" to JsonPrimitive(Instant.ofEpochMilli(at).toString()),
+            "day_allocations" to days(15_000)))
+        val change = SyncV2Change(21, "activity_event", session, "upsert", 1, body, end, peer)
+        val head = initial(timerHabit.uuid).head
+        val meta = metadata(listOf(ChallengeBirth("timer_session", session, head), ChallengeBirth("activity_event", session, head)))
+        val original = exactMain()
+        db.withTransaction {
+            val verifier = RemoteTimerTerminalVerifier(db)
+            val authority = access()
+            val prefix = verifier.capture(authority, change, meta)
+            assertEquals(rows.map { it.commandId }, prefix.sources.map { it.requestId })
+            assertEquals(listOf(at + 30_000, null), prefix.segments.map { it.endedAt })
+            assertEquals(mapOf("2026-10-06" to 15_000L, "2026-10-07" to 15_000L), prefix.confirmedDays)
+            val completed = prefix.lastReceipt.copy(controllerDeviceId = peer, controlGeneration = 2, revision = 5,
+                nextCommandSequence = 6, state = "completed", activeElapsedMs = 60_000, stateChangedAt = end,
+                endedAt = end, completedEventId = session)
+            val status = RoundActiveTimerResponse(completed, end, 1, meta.checkpoints, meta.births)
+            verifier.verify(authority, change, meta, prefix, status)
+            for (firstDay in listOf(14_999, 15_001)) {
+                val wrong = JsonObject(body + ("day_allocations" to days(firstDay)))
+                rejected { verifier.verify(authority, change.copy(payload = wrong), meta, prefix, status) }
+            }
+            rejected { verifier.revalidate(authority, prefix.active, prefix.segments.drop(1)) }
+        }
+        assertEquals(original, exactMain())
+    }
+
     @Test fun completedBirthAndOriginalStopEnableActualFactPageAndSharedAllocationWithoutManualResult() = runBlocking {
         val (http, _) = channel(::respond); initialize(http); offlineChain(); assertEquals(4, timers(http).pushPending(access()))
         val end = Instant.ofEpochMilli(millis + 70_000).toString()
-        val body = buildJsonObject {
-            put("public_id", id(20)); put("revision", 1); put("created_at", end); put("updated_at", end); put("deleted_at", JsonNull)
-            put("activity_uuid", timerHabit.uuid); put("event_type", "duration_session"); put("value", JsonNull)
-            put("duration_seconds", 60); put("duration_milliseconds", 60_000); put("started_at", time); put("ended_at", end)
-            put("occurred_at", end); put("received_at", end); put("local_date", "2026-10-06"); put("timezone", "Asia/Shanghai")
-            put("source_type", "app"); put("source_device_id", id(4)); put("external_event_id", id(20)); put("reverts_event_uuid", JsonNull)
-            put("note", ""); put("metadata", buildJsonObject { put("timer_session_id", id(20)) })
-            put("day_allocations", JsonArray(listOf(buildJsonObject {
-                put("local_date", "2026-10-06"); put("timezone", "Asia/Shanghai"); put("duration_milliseconds", 60_000)
-            })))
-        }
+        val body = durationBody(end, id(4))
         val store = merger(http); val before = store.state(access(), true)!!; val meta = store.challengeMetadata(access())!!
         val fact = SyncV2Change(21, "activity_event", id(20), "upsert", 1, body, end)
         val page = RoundSyncPullResponse(listOf(fact), 21, false, end, 1, meta.checkpoints, meta.births)

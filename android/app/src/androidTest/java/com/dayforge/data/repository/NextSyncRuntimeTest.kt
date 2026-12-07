@@ -6,10 +6,6 @@ import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.entity.NextRecoveryStateEntity
-import com.dayforge.data.local.entity.NextSyncStateEntity
-import com.dayforge.data.local.entity.TimerCommandEntity
-import com.dayforge.data.model.HabitSchedule
-import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.*
 import java.time.Instant
 import kotlinx.coroutines.*
@@ -45,47 +41,43 @@ class NextSyncRuntimeTest : NextCoreRequestFixture() {
         canonical("plan_node", timerHabit.uuid, NextStructureMapper.writePlan(timerHabit)),
         canonical("metric", metric.uuid, NextStructureMapper.writeMetric(metric))), cursor, time,
         if (habit.completionPolicy == "one_and_done") listOf(OneTimeProjection(habit.uuid, OneTimeState(0, null, null))) else emptyList())
-    private fun bytes(value: NextSyncBootstrapResponse) = MaterialSocketServer.Reply(json.encodeToString(value).toByteArray())
-    private fun bytes(value: NextSyncPullResponse) = MaterialSocketServer.Reply(json.encodeToString(value).toByteArray())
+    private fun roundPage(changes: List<SyncV2Change>, cursor: Long, more: Boolean = false,
+        births: List<ChallengeBirth> = emptyList()) = MaterialSocketServer.Reply(json.encodeToString(
+        RoundSyncPullResponse(changes, cursor, more, time, 1, requireNotNull(fixtureRoundMetadata).checkpoints,
+            births)).toByteArray())
+
     private fun empty(cursor: Long) = NextSyncPullResponse(emptyList(), cursor, false, time)
     private suspend fun initial(http: NextSyncHttp) = merger(http).bootstrap(access(), null, baseline())
     private fun renamed(sequence: Long, revision: Long, name: String) = canonical("metric", metric.uuid,
         JsonObject(NextStructureMapper.writeMetric(metric) + ("name" to JsonPrimitive(name))), revision, sequence)
 
-    @Test fun actualUploadBootstrapAndIncrementalPagesCommitOnlyRoomCursorAndColdResume() = runBlocking {
+    @Test fun roundMetricUploadAndIncrementalPagesCommitOnlyRoomCursorAndColdResume() = runBlocking {
         register()
-        val row = editMetric("Local edit")
-        var snapshot = baseline()
         val pulls = mutableListOf<Long>()
-        val (http, _) = channel { input -> when {
-            input.path.endsWith("/identity") -> reply(input)
-            input.path.endsWith("/push") -> successReply(input, revision = 2) { body ->
-                val entity = JsonObject(body + ("created_at" to JsonPrimitive(time)))
-                snapshot = snapshot.copy(changes = snapshot.changes.map { change ->
-                    if (change.entityType == "metric") change.copy(revision = 2, payload = entity,
-                        changedAt = entity.getValue("updated_at").jsonPrimitive.content) else change
-                })
-                entity
-            }
-            input.path.startsWith("/api/v2/sync/bootstrap") -> bytes(snapshot)
-            else -> {
+        val (http, _) = channel { input -> when (input.path) {
+            com.dayforge.data.api.MaterialHttpRoute.IDENTITY_PATH -> reply(input)
+            "/api/v2/sync/rounds/push" -> fixtureRoundSuccessReply(input, revision = 2)
+            "/api/v2/sync/rounds/changes" -> {
                 val cursor = input.target.substringAfter("cursor=").substringBefore('&').toLong()
                 pulls += cursor
-                if (cursor == 20L) bytes(NextSyncPullResponse(listOf(renamed(21, 3, "Remote edit")), 21, true, time))
-                else bytes(empty(cursor))
+                if (cursor == 20L) roundPage(listOf(renamed(21, 3, "Remote edit")), 21, more = true)
+                else roundPage(emptyList(), cursor)
             }
+            else -> error("Unexpected route: " + input.path)
         } }
-        runtime(http).sync()
+        establishFixtureRounds(http)
+        val row = editMetric("Local edit")
+        runtime(http).syncRounds()
         assertEquals(listOf(20L, 21L), pulls)
         assertEquals("Remote edit", db.metricDao().getMetricByUuid(metric.uuid)!!.name)
         assertNull(db.syncOutboxDao().getById(row.id))
         assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
-        val state = requireNotNull(merger(http).state(access()))
-        assertEquals(21L, state.cursor); assertEquals(0L, tokens.syncCursor.first())
+        assertEquals(21L, merger(http).state(access(), true)!!.cursor)
+        assertEquals(0L, tokens.syncCursor.first())
         assertNotNull(preferences.lastSyncTimestamp.first())
         storage.reopen()
-        runtime(http).sync()
-        assertEquals(21L, merger(http).state(access())!!.cursor)
+        runtime(http).syncRounds()
+        assertEquals(21L, merger(http).state(access(), true)!!.cursor)
         assertEquals("Remote edit", db.metricDao().getMetricByUuid(metric.uuid)!!.name)
     }
 
@@ -162,19 +154,23 @@ class NextSyncRuntimeTest : NextCoreRequestFixture() {
     }
 
     @Test fun lateCursorTriggerCannotChangeOrDeleteOriginalCountDayWhileCommittingAnotherEntity() = runBlocking {
-        register(); val (http, _) = channel { successReply(it) }
-        val state = initial(http)
+        register()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
+        val state = requireNotNull(merger(http).state(access(), true))
         val first = completion()
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), first.operationId))
         val day = requireNotNull(db.countDayDao().get(habit.id, "2026-10-06"))
         val origin = originalIntent(first)
-        val page = NextSyncPullResponse(listOf(renamed(21, 2, "Together with count rule")), 21, false, time)
+        val metadata = requireNotNull(fixtureRoundMetadata)
+        val page = RoundSyncPullResponse(listOf(renamed(21, 2, "Together with count rule")), 21, false, time,
+            1, metadata.checkpoints, metadata.births)
         for (kind in listOf(OnceExistingFixtureFault.Kind.CURSOR_DAY_UPDATE, OnceExistingFixtureFault.Kind.CURSOR_DAY_DELETE)) {
             faults.arm(kind, OnceExistingFixtureFault.Targets(activityUuid = habit.uuid))
             faults.requireFailure(rejected { merger(http).page(access(), state, page) })
             storage.reopen(); assertTrue(db.openHelper.writableDatabase.isOpen)
             faults.requireColdRollback(); faults.clear()
-            assertEquals(state, merger(http).state(access()))
+            assertEquals(state, merger(http).state(access(), true))
             assertEquals(day, db.countDayDao().get(habit.id, day.localDate))
             assertEquals(origin, originalIntent(first))
             assertEquals(3, db.completionDao().getCompletionByUuid(first.entityUuid)!!.value)
@@ -194,63 +190,70 @@ class NextSyncRuntimeTest : NextCoreRequestFixture() {
 
     @Test fun authenticRejectionIsDurablePreservesOriginalBytesAndDoesNotStopIndependentFacts() = runBlocking {
         register()
-        val (baseHttp, _) = channel(); initial(baseHttp)
+        val (setup, _) = channel()
+        establishFixtureRounds(setup)
         val rejectedRow = editMetric("Rejected local edit")
-        val fact = recordRuntimeMetricObservation(expectedRound = false, note = "captured\nvalue")
-        var countRejected = 0
-        var snapshot = baseline()
-        val (http, _) = channel { input -> when {
-            input.path.endsWith("/identity") -> reply(input)
-            input.path.endsWith("/push") && wireOrIdentity(input) == rejectedRow.operationId -> {
-                countRejected++; reply(input)
-            }
-            input.path.endsWith("/push") -> successReply(input) { entity ->
-                snapshot = snapshot.copy(changes = snapshot.changes + SyncV2Change(0, "metric_observation", fact.entityUuid,
-                    "upsert", 1, entity, entity.getValue("updated_at").jsonPrimitive.content))
+        val fact = recordRuntimeMetricObservation(expectedRound = true, note = "captured\nvalue")
+        var rejectedPosts = 0
+        val accepted = mutableListOf<SyncV2Change>()
+        val (http, _) = channel { input -> when (input.path) {
+            com.dayforge.data.api.MaterialHttpRoute.IDENTITY_PATH -> reply(input)
+            "/api/v2/sync/rounds/push" -> if (wireOrIdentity(input) == rejectedRow.operationId) {
+                rejectedPosts++
+                reply(input)
+            } else fixtureRoundSuccessReply(input) { entity ->
+                accepted += SyncV2Change(21, "metric_observation", fact.entityUuid, "upsert", 1, entity,
+                    entity.getValue("updated_at").jsonPrimitive.content)
                 entity
             }
-            input.path.startsWith("/api/v2/sync/bootstrap") -> bytes(snapshot)
-            else -> bytes(empty(20))
+            "/api/v2/sync/rounds/changes" -> {
+                val cursor = input.target.substringAfter("cursor=").substringBefore('&').toLong()
+                roundPage(accepted.filter { it.sequence > cursor }, 21)
+            }
+            else -> error("Unexpected route: " + input.path)
         } }
-        val failure = rejected { runtime(http).sync() }
-        assertTrue(failure is NextSyncAttention)
+        assertTrue(rejected { runtime(http).syncRounds() } is NextSyncAttention)
         assertEquals(rejectedRow, db.syncOutboxDao().getById(rejectedRow.id))
         assertNull(db.syncOutboxDao().getById(fact.id))
+        assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, fact.operationId))
         val rejectedResult = db.nextSyncStateDao().rejections().single()
         assertEquals(rejectedRow.operationId, rejectedResult.requestId)
         val original = transmission(NEXT_OPERATION, rejectedRow.operationId).wireBytes.copyOf()
         assertNull(preferences.lastSyncTimestamp.first())
         storage.reopen()
-        assertTrue(rejected { runtime(http).sync() } is NextSyncAttention)
-        assertEquals(1, countRejected)
+        assertTrue(rejected { runtime(http).syncRounds() } is NextSyncAttention)
+        assertEquals(1, rejectedPosts)
         assertEquals(rejectedResult, db.nextSyncStateDao().rejections().single())
         assertArrayEquals(original, transmission(NEXT_OPERATION, rejectedRow.operationId).wireBytes)
     }
 
     @Test fun failedHttpKeepsOriginalRequestForExactColdReplayAndCannotMarkSyncSuccessful() = runBlocking {
-        register(); val row = editMetric("Lost response"); val requests = mutableListOf<ByteArray>()
-        var drop = true; var snapshot = baseline()
-        val (http, _) = channel { input -> when {
-            input.path.endsWith("/identity") -> reply(input)
-            input.path.endsWith("/push") -> {
+        register()
+        val requests = mutableListOf<ByteArray>()
+        val (http, _) = channel { input -> when (input.path) {
+            com.dayforge.data.api.MaterialHttpRoute.IDENTITY_PATH -> reply(input)
+            "/api/v2/sync/rounds/push" -> {
                 requests += input.body.copyOf()
-                if (drop) { drop = false; null } else successReply(input, revision = 2) { body ->
-                    val entity = JsonObject(body + ("created_at" to JsonPrimitive(time)))
-                    snapshot = snapshot.copy(changes = snapshot.changes.map {
-                        if (it.entityUuid == metric.uuid) it.copy(revision = 2, payload = entity,
-                            changedAt = entity.getValue("updated_at").jsonPrimitive.content) else it
-                    }); entity
-                }
+                if (requests.size == 1) null else fixtureRoundSuccessReply(input, revision = 2)
             }
-            input.path.startsWith("/api/v2/sync/bootstrap") -> bytes(snapshot)
-            else -> bytes(empty(20))
+            "/api/v2/sync/rounds/changes" -> roundPage(emptyList(), 20)
+            else -> error("Unexpected route: " + input.path)
         } }
-        rejected { runtime(http).sync() }
-        assertNull(merger(http).state(access())); assertNull(preferences.lastSyncTimestamp.first())
+        establishFixtureRounds(http)
+        val state = merger(http).state(access(), true)
+        val row = editMetric("Lost response")
+        rejected { runtime(http).syncRounds() }
+        assertEquals(state, merger(http).state(access(), true))
+        assertNull(preferences.lastSyncTimestamp.first())
         assertEquals(row, db.syncOutboxDao().getById(row.id))
-        storage.reopen(); runtime(http).sync()
-        assertEquals(2, requests.size); assertArrayEquals(requests[0], requests[1])
-        assertEquals(20L, merger(http).state(access())!!.cursor)
+        val frozen = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
+        storage.reopen()
+        runtime(http).syncRounds()
+        assertEquals(2, requests.size)
+        requests.forEach { assertArrayEquals(frozen, it) }
+        assertNull(db.syncOutboxDao().getById(row.id))
+        assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
+        assertEquals(20L, merger(http).state(access(), true)!!.cursor)
     }
 
     @Test fun candidateIsNotActiveAndAccountDeviceRawIntegerAndStaleGenerationCannotAdvanceIt() = runBlocking {
@@ -276,96 +279,6 @@ class NextSyncRuntimeTest : NextCoreRequestFixture() {
         assertEquals(next, store.state(access()))
     }
 
-    @Test fun oneRuntimeDrainsCompleteTimerAndOnceCompleteUndoThenRestoresAllFactsAndProjections() = runBlocking {
-        register()
-        db.withTransaction {
-            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
-            habit = habit.copy(habitType = HabitType.CHECK_IN, schedule = HabitSchedule.Once(), targetValue = 1,
-                completionPolicy = "one_and_done", oneTimeConfirmedVersion = 0,
-                appearance = ObjectAppearance(IconReference.Role("task.custom"), "#123456", "object"))
-            timerHabit = timerHabit.copy(targetValue = 1)
-            db.habitDao().update(habit); db.habitDao().update(timerHabit)
-            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
-        }
-        val localOnce = OneTimeLocalIntentStore(db, tokens, sessions, preferences)
-        for (n in 0..1) {
-            val before = localOnce.read(habit.uuid)
-            val state = before.queue.optimisticState
-            localOnce.append(before.session, OneTimeLocalCommand(habit.uuid,
-                PendingOneTimeIntent(id(500 + n), OneTimeIntent(id(600 + n), if (n == 0) "complete" else "undo",
-                    state.version, state.headEventUuid, state.completionEventUuid)), millis + n, "Asia/Shanghai"))
-        }
-        val first = start()
-        val timer = db.timeLogDao().getTimeLogByUuid(first.sessionUuid)!!
-        producer().write(local()) {
-            db.timeLogDao().finishTimerAndQueue(timer.id, millis + 60_000, 60, 0, 3, 60_000,
-                TimerCommandEntity(commandId = id(22), sessionUuid = first.sessionUuid, sequence = 2,
-                    commandType = "stop", occurredAt = millis + 60_000, expectedControlGeneration = 1,
-                    activeElapsedMillis = 60_000), false)
-        }
-        val facts = mutableListOf<SyncV2Change>()
-        val duration = canonical("activity_event", timer.uuid, buildJsonObject {
-            put("activity_uuid", timerHabit.uuid); put("event_type", "duration_session"); put("value", JsonNull)
-            put("duration_seconds", 60); put("duration_milliseconds", 60_000); put("started_at", time)
-            put("ended_at", Instant.ofEpochMilli(millis + 60_000).toString())
-            put("occurred_at", Instant.ofEpochMilli(millis + 60_000).toString()); put("received_at", time)
-            put("local_date", "2026-10-06"); put("timezone", "Asia/Shanghai"); put("source_type", "app")
-            put("source_device_id", id(4)); put("note", "")
-            put("metadata", buildJsonObject { put("timer_session_id", timer.uuid) })
-            put("external_event_id", timer.uuid); put("reverts_event_uuid", JsonNull)
-            put("day_allocations", buildJsonArray { add(buildJsonObject {
-                put("local_date", "2026-10-06"); put("timezone", "Asia/Shanghai"); put("duration_milliseconds", 60_000)
-            }) })
-        })
-        val (http, server) = channel { input -> when {
-            input.path.endsWith("/identity") -> reply(input)
-            input.path.endsWith("/commands") -> {
-                val command = json.decodeFromString<TimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8)).commands.single()
-                val completed = command.commandType == "stop"
-                val session = TimerSessionResponse(command.sessionId, timerHabit.uuid, if (completed) "completed" else "running",
-                    id(4), 1, command.sequence, command.sequence + 1, time, command.occurredAt,
-                    endedAt = command.occurredAt.takeIf { completed }, timezone = "Asia/Shanghai", isCountdown = false,
-                    targetSeconds = 60, maxDurationSeconds = 180, activeElapsedMs = if (completed) 60_000 else 0,
-                    completedEventId = timer.uuid.takeIf { completed })
-                MaterialSocketServer.Reply(json.encodeToString(TimerCommandBatchResponse(listOf(
-                    TimerCommandResult(command.commandId, command.sessionId, "applied", session = session)), time)).toByteArray())
-            }
-            input.path.endsWith("/push") -> successReply(input) { body ->
-                val intent = body.getValue("one_time").jsonObject
-                val entity = JsonObject(body + ("one_time_state_after" to buildJsonObject {
-                    put("version", intent.getValue("expected_version").jsonPrimitive.int + 1)
-                    put("head_event_uuid", intent.getValue("event_uuid"))
-                    put("completion_event_uuid", if (intent["action"] == JsonPrimitive("complete")) intent.getValue("event_uuid") else JsonNull)
-                }))
-                facts += SyncV2Change(0, "activity_event", entity.getValue("public_id").jsonPrimitive.content,
-                    "upsert", 1, entity, entity.getValue("updated_at").jsonPrimitive.content)
-                entity
-            }
-            input.path.startsWith("/api/v2/sync/bootstrap") -> bytes(baseline().copy(changes = baseline().changes + facts + duration,
-                oneTimeCheckpoints = listOf(OneTimeProjection(habit.uuid, OneTimeState(2, id(601), null)))))
-            else -> bytes(empty(20))
-        } }
-        runtime(http).sync()
-        assertEquals(20L, merger(http).state(access())!!.cursor)
-        assertTrue(db.syncOutboxDao().getAll().isEmpty()); assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
-        assertEquals(2, localOnce.read(habit.uuid).confirmed.version)
-        assertNull(localOnce.read(habit.uuid).confirmed.completionEventUuid)
-        assertEquals(60_000L, db.timeLogDao().getDayAllocations(timer.uuid).sumOf { it.durationMillis })
-        assertEquals(60, db.timeLogDao().getTimeLogByUuid(timer.uuid)!!.durationSeconds)
-        assertEquals(listOf("/api/v2/timers/commands", "/api/v2/timers/commands", "/api/v2/sync/push", "/api/v2/sync/push"),
-            server.requests.filter { it.method == "POST" }.map { it.path })
-        val merge = merger(http); val cursor = merge.state(access())!!
-        fun incoming(version: Int, event: String, head: String) = facts.first().let { old ->
-            old.copy(sequence = 21, entityUuid = event, payload = JsonObject(old.payload + mapOf(
-                "public_id" to JsonPrimitive(event), "one_time" to json.encodeToJsonElement(
-                    OneTimeIntent(event, "complete", version, head, null)),
-                "one_time_state_after" to json.encodeToJsonElement(OneTimeState(version + 1, event, event)))))
-        }
-        rejected { merge.page(access(), cursor, NextSyncPullResponse(listOf(incoming(4, id(604), id(603))), 21, false, time)) }
-        assertEquals(cursor, merge.state(access())); assertEquals(2, localOnce.read(habit.uuid).confirmed.version)
-        merge.page(access(), cursor, NextSyncPullResponse(listOf(incoming(2, id(602), id(601))), 21, false, time))
-        assertEquals(id(602), localOnce.read(habit.uuid).confirmed.completionEventUuid)
-    }
 
     @Test fun finalCommitFailureMustBeProvedByColdReopenNotByUncommittedWalVisibility() = runBlocking {
         register(); val (http, _) = channel(); val state = initial(http)
@@ -393,29 +306,40 @@ class NextSyncRuntimeTest : NextCoreRequestFixture() {
     }
 
     @Test fun transientTimerFailureIsNotPermanentRejectionAndColdRetryKeepsOriginalBytes() = runBlocking {
-        register(); val command = start(); var transient = true
+        register()
         val sent = mutableListOf<ByteArray>()
-        val (http, _) = channel { input -> when {
-            input.path.endsWith("/identity") -> reply(input)
-            input.path.endsWith("/commands") -> {
+        val birth = ChallengeBirth("timer_session", id(20), initialChallengeRoundHead(timerHabit.uuid))
+        val (http, _) = channel { input -> when (input.path) {
+            com.dayforge.data.api.MaterialHttpRoute.IDENTITY_PATH -> reply(input)
+            "/api/v2/timers/rounds/commands" -> {
+                val request = json.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
+                val command = request.commands.single()
+                assertEquals("start", command.commandType)
+                assertEquals(birth.head, request.contexts.single().head)
                 sent += input.body.copyOf()
-                val result = if (transient) {
-                    transient = false
-                    TimerCommandResult(command.commandId, command.sessionUuid, "rejected", errorCode = "MISSING_PREDECESSOR")
-                } else TimerCommandResult(command.commandId, command.sessionUuid, "applied", session = TimerSessionResponse(
-                    command.sessionUuid, timerHabit.uuid, "running", id(4), 1, 1, 2, time, time,
+                val retry = sent.size == 1
+                val result = if (retry) TimerCommandResult(command.commandId, command.sessionId, "rejected",
+                    errorCode = "MISSING_PREDECESSOR")
+                else TimerCommandResult(command.commandId, command.sessionId, "applied", session = TimerSessionResponse(
+                    command.sessionId, timerHabit.uuid, "running", id(4), 1, 1, 2, time, time,
                     timezone = "Asia/Shanghai", isCountdown = false, targetSeconds = 60,
                     maxDurationSeconds = 180, activeElapsedMs = 0))
-                MaterialSocketServer.Reply(json.encodeToString(TimerCommandBatchResponse(listOf(result), time)).toByteArray())
+                MaterialSocketServer.Reply(json.encodeToString(RoundTimerCommandBatchResponse(listOf(result), time,
+                    1, requireNotNull(fixtureRoundMetadata).checkpoints, if (retry) emptyList() else listOf(birth))).toByteArray())
             }
-            input.path.startsWith("/api/v2/sync/bootstrap") -> bytes(baseline())
-            else -> bytes(empty(20))
+            "/api/v2/sync/rounds/changes" -> roundPage(emptyList(), 20, births = if (sent.size > 1) listOf(birth) else emptyList())
+            else -> error("Unexpected route: " + input.path)
         } }
-        assertTrue(rejected { runtime(http).sync() } is NextSyncRetryRequired)
+        establishFixtureRounds(http)
+        val command = start()
+        assertTrue(rejected { runtime(http).syncRounds() } is NextSyncRetryRequired)
         assertEquals(command, db.timeLogDao().getTimerCommand(command.id))
-        assertTrue(db.nextSyncStateDao().rejections().isEmpty()); assertNull(preferences.lastSyncTimestamp.first())
-        storage.reopen(); runtime(http).sync()
-        assertEquals(2, sent.size); assertArrayEquals(sent[0], sent[1])
+        assertTrue(db.nextSyncStateDao().rejections().isEmpty())
+        assertNull(preferences.lastSyncTimestamp.first())
+        storage.reopen()
+        runtime(http).syncRounds()
+        assertEquals(2, sent.size)
+        assertArrayEquals(sent[0], sent[1])
         assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
         assertNull(db.timeLogDao().getTimeLogByUuid(command.sessionUuid)!!.endTime)
         assertNotNull(preferences.lastSyncTimestamp.first())

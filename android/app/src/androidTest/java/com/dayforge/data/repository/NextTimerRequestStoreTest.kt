@@ -21,6 +21,8 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class NextTimerRequestStoreTest : NextCoreRequestFixture() {
+    private lateinit var round: ChallengeMetadata
+    private var initialShadows = 0
     private val nativeFault = NextTimerRequestNativeFault()
     init { storage.isolatedBuilder = { context -> buildDiagnosticFaultDatabase(context, nativeFault, storage.queryCallback) } }
     private fun installFaultOnFreshConnection() {
@@ -45,12 +47,20 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
             db.habitDao().update(timerHabit)
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         }
+        register()
+        val (http, _) = channel()
+        round = establishFixtureRounds(http)
+        initialShadows = count("sync_entity_state")
     }
 
     private fun timerReply(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
         if (input.path.endsWith("/identity")) return reply(input)
-        if (input.path.endsWith("/push")) return successReply(input)
-        val command = codec.decodeFromString<TimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8)).commands.single()
+        if (input.path.endsWith("/push")) return fixtureRoundSuccessReply(input)
+        assertEquals("/api/v2/timers/rounds/commands", input.path)
+        val request = codec.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
+        val command = request.commands.single()
+        val head = requireNotNull(request.contexts.single().head)
+        assertEquals(timerHabit.uuid, head.activityUuid)
         val kind = command.commandType
         val state = when (kind) { "pause" -> "paused"; "stop" -> "completed"; "cancel" -> "cancelled"; else -> "running" }
         val elapsed = when (kind) { "start" -> 0L; "resume" -> 30_000L; else -> command.activeElapsedMs ?: 0L }
@@ -60,24 +70,27 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
             timezone = "Asia/Shanghai", isCountdown = false, targetSeconds = 60, maxDurationSeconds = 180,
             activeElapsedMs = elapsed, lastHeartbeatAt = "2026-10-06T01:00:00.123456Z",
             completedEventId = command.sessionId.takeIf { state == "completed" })
-        return MaterialSocketServer.Reply(codec.encodeToString(TimerCommandBatchResponse(listOf(
-            TimerCommandResult(command.commandId, command.sessionId, "applied", session = timer)), time)).toByteArray())
+        val births = listOf(ChallengeBirth("timer_session", command.sessionId, head)) +
+            listOfNotNull(timer.completedEventId?.let { ChallengeBirth("activity_event", it, head) })
+        return MaterialSocketServer.Reply(codec.encodeToString(RoundTimerCommandBatchResponse(listOf(
+            TimerCommandResult(command.commandId, command.sessionId, "applied", session = timer)), time, 1,
+            round.checkpoints, births)).toByteArray())
     }
 
     private suspend fun offlineChain(): List<TimerCommandEntity> {
         val first = start(); val dao = db.timeLogDao(); val log = dao.getTimeLogByUuid(first.sessionUuid)!!
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             dao.updatePauseAndQueue(log.id, true, millis + 30_000, 0, 3, millis + 30_000, 30_000, null, null,
                 TimerCommandEntity(commandId = id(22), sessionUuid = first.sessionUuid, sequence = 2, commandType = "pause",
                     occurredAt = millis + 30_000, expectedControlGeneration = 1, activeElapsedMillis = 30_000))
         }
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             dao.updatePauseAndQueue(log.id, false, null, 10_000, 4, millis + 40_000, 30_000, null, null,
                 TimerCommandEntity(commandId = id(23), sessionUuid = first.sessionUuid, sequence = 3, commandType = "resume",
                     occurredAt = millis + 40_000, expectedControlGeneration = 1),
                 TimerSegmentEntity(sessionUuid = first.sessionUuid, sequence = 2, startedAt = millis + 40_000))
         }
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             dao.finishTimerAndQueue(log.id, millis + 70_000, 60, 10_000, 5, 60_000,
                 TimerCommandEntity(commandId = id(24), sessionUuid = first.sessionUuid, sequence = 4, commandType = "stop",
                     occurredAt = millis + 70_000, expectedControlGeneration = 1, activeElapsedMillis = 60_000), false)
@@ -100,7 +113,7 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(commands.drop(1), db.timeLogDao().getPendingTimerCommands())
         assertEquals(3, store.pushPending(access())); assertEquals(0, count("timer_command_outbox"))
         assertEquals(local, db.timeLogDao().getTimeLogByUuid(local.uuid)); assertEquals(segments, db.timeLogDao().getTimerSegments(local.uuid))
-        assertEquals(0, count("sync_entity_state")); assertEquals(0, count("completions"))
+        assertEquals(initialShadows, count("sync_entity_state")); assertEquals(0, count("completions"))
         val sent = server.requests.filter { it.path.endsWith("/commands") }.map { it.body.copyOf() }
         assertEquals(4, sent.size); assertEquals(4, count("next_acceptances"))
         storage.reopen(); val requests = server.requests.size
@@ -111,7 +124,7 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
 
     @Test fun offlineCancelAcknowledgementsNeverRecreateRemovedSessionOrConsumeUnrelatedWork() = runBlocking<Unit> {
         val first = start(); val log = db.timeLogDao().getTimeLogByUuid(first.sessionUuid)!!
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             db.timeLogDao().deleteTimerAndQueue(log, TimerCommandEntity(commandId = id(25), sessionUuid = first.sessionUuid,
                 sequence = 2, commandType = "cancel", occurredAt = millis + 10_000, expectedControlGeneration = 1,
                 activeElapsedMillis = 10_000))
@@ -126,7 +139,7 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(unrelated.copy(id = otherId), db.timeLogDao().getTimerCommand(otherId))
         storage.reopen(); val requests = server.requests.size
         own.forEach { assertEquals(NextOperationAcceptance.REPLAYED, timers(http).sendAndAccept(access(), it.commandId)) }
-        assertEquals(requests, server.requests.size); assertEquals(2, count("next_acceptances")); assertEquals(0, count("sync_entity_state"))
+        assertEquals(requests, server.requests.size); assertEquals(2, count("next_acceptances")); assertEquals(initialShadows, count("sync_entity_state"))
     }
 
     @Test fun firstSendAndLateAcceptanceCannotJumpPendingOrRejectedSameSessionPredecessor() = runBlocking<Unit> {
@@ -158,7 +171,7 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
             good.copy(completedEventId = first.sessionUuid), good.copy(timezone = "invalid")).map { result.copy(session = it) }
         for (broken in bad) {
             assertNotNull(rejected { store.accept(delivered.copy(result = delivered.result.copy(results = listOf(broken)))) })
-            unaccepted(first); assertEquals(0, count("sync_entity_state"))
+            unaccepted(first); assertEquals(initialShadows, count("sync_entity_state"))
         }
         assertEquals(NextOperationAcceptance.COMMITTED, store.accept(delivered))
         val receipt = db.nextRequestDao().acceptance(NEXT_TIMER, first.commandId)!!
@@ -256,32 +269,34 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         // original late receipt mutation, not a schema change between preparation and use.
         installFaultOnFreshConnection()
         register(); val (http, server) = channel(::timerReply)
-        producer().write(local()) { habits().updateHabit(timerHabit.copy(description = "Published")) }
+        producer().writeRounds(producer().captureRounds()) { habits().updateHabit(timerHabit.copy(description = "Published")) }
         val planIntent = db.syncOutboxDao().getAll().single()
         sender(http).sendAndAcceptOperation(access(), planIntent.operationId)
         val commands = offlineChain(); assertEquals(4, timers(http).pushPending(access()))
-        val planShadow = db.syncOutboxDao().getState("plan_node", timerHabit.uuid)!!
-        val plan = SyncV2Change(0, "plan_node", timerHabit.uuid, "upsert", planShadow.revision,
-            Json.parseToJsonElement(planShadow.payloadJson!!).jsonObject, time)
-        fun restoreStore() = OneTimeAcceptedEventStore(db, tokens, sessions,
-            OneTimeLocalIntentStore(db, tokens, sessions, preferences), timerRequests = timers(http))
-        val context = restoreStore().context(); val stage = restoreStore().beginRecovery(context, null)
-        val snapshot = NextSyncBootstrapResponse(listOf(plan, duration(commands.first().sessionUuid)), 17, time, emptyList())
+        fun merge() = NextSyncMergeStore(db, tokens, sessions, OneTimeAcceptedEventStore(db, tokens, sessions,
+            OneTimeLocalIntentStore(db, tokens, sessions, preferences), timerRequests = timers(http)), timers(http))
+        val stage = requireNotNull(merge().state(access(), true))
+        val meta = requireNotNull(merge().challengeMetadata(access()))
+        val sequence = stage.cursor + 1
+        fun page(elapsed: Long) = RoundSyncPullResponse(
+            listOf(duration(commands.first().sessionUuid, elapsed).copy(sequence = sequence)), sequence, false, time, 1,
+            meta.checkpoints, meta.births)
         val local = db.timeLogDao().getTimeLogByUuid(commands.first().sessionUuid)
-        val broken = snapshot.copy(changes = listOf(plan, duration(commands.first().sessionUuid, 60_001)))
-        assertNotNull(rejected { restoreStore().acceptRecovery(context, stage, broken) })
-        assertEquals(local, db.timeLogDao().getTimeLogByUuid(commands.first().sessionUuid)); assertEquals(stage, restoreStore().recoveryState(context))
+        val snapshot = page(60_000)
+        assertNotNull(rejected { merge().page(access(), stage, page(60_001)) })
+        assertEquals(local, db.timeLogDao().getTimeLogByUuid(commands.first().sessionUuid))
+        assertEquals(stage, merge().state(access(), true))
         assertNull(db.syncOutboxDao().getState("activity_event", commands.first().sessionUuid))
         val stopId = commands.last().commandId
         val receipt = db.nextRequestDao().acceptance(NEXT_TIMER, stopId)!!
         val before = mainImage()
         nativeFault.arm(Kind.LATE_RECOVERY_RECEIPT, Targets(stopId, commands.first().sessionUuid))
-        val failure = rejected { restoreStore().acceptRecovery(context, stage, snapshot) }
+        val failure = rejected { merge().page(access(), stage, snapshot) }
         assertNotNull(failure); nativeFault.requireTriggered(failure)
         assertEquals("Late actual shadow trigger must roll back every main row and schema", before, mainImage())
         assertEquals(receipt, db.nextRequestDao().acceptance(NEXT_TIMER, stopId)); assertEquals(local, db.timeLogDao().getTimeLogByUuid(commands.first().sessionUuid))
-        assertEquals(stage, restoreStore().recoveryState(context)); assertEquals(0L, tokens.syncCursor.first())
-        assertEquals(NextRecoveryStateEntity.ACCEPTED_DATA, restoreStore().acceptRecovery(context, stage, snapshot).phase)
+        assertEquals(stage, merge().state(access(), true)); assertEquals(0L, tokens.syncCursor.first())
+        assertEquals(sequence, merge().page(access(), stage, snapshot).cursor)
         val accepted = mainImage(); val requests = server.requests.size
         reopenWithoutFault()
         val completed = db.timeLogDao().getTimeLogByUuid(commands.first().sessionUuid)!!
@@ -289,7 +304,7 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(local!!.startTime, completed.startTime); assertEquals(local.endTime, completed.endTime)
         assertEquals(60_000L, db.timeLogDao().getDayAllocations(completed.uuid).sumOf { it.durationMillis })
         assertEquals(2, db.timeLogDao().getTimerSegments(completed.uuid).size); assertEquals(0, count("timer_command_outbox"))
-        assertEquals(0L, tokens.syncCursor.first()) // Candidate accepted; runtime activation is a later joint step.
+        assertEquals(sequence, requireNotNull(merge().state(access(), true)).cursor)
         commands.forEach { assertEquals(NextOperationAcceptance.REPLAYED, timers(http).sendAndAccept(access(), it.commandId)) }
         assertEquals(requests, server.requests.size); assertEquals(accepted, mainImage())
     }
@@ -300,7 +315,7 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         assertNull(db.withTransaction { timers(http).completionProofInTransaction(captured, fact) })
         assertEquals(NextOperationAcceptance.COMMITTED, timers(http).sendAndAccept(access(), commands.first().commandId))
         assertNull(db.withTransaction { timers(http).completionProofInTransaction(captured, fact) })
-        assertEquals(commands.drop(1), db.timeLogDao().getPendingTimerCommands()); assertEquals(0, count("sync_entity_state"))
+        assertEquals(commands.drop(1), db.timeLogDao().getPendingTimerCommands()); assertEquals(initialShadows, count("sync_entity_state"))
     }
 
     @Test fun knownPredecessorProtectsColdStopElapsedAndGenerationAndPausedStopUsesActualAcceptedPause() = runBlocking<Unit> {

@@ -19,7 +19,7 @@ data class ChallengeSourceContext(
     init {
         require(isContractUuid(sourceUuid) && affectedHeads.size <= 1000)
         require(affectedHeads.map { it.activityUuid }.distinct().size == affectedHeads.size)
-        require(!legacyInitial || (head == null || head.generation == 0) && affectedHeads.all { it.generation == 0 })
+        require(!legacyInitial) { "SYNC_ORIGINAL_SOURCE_REQUIRED" }
     }
 }
 

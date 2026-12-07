@@ -12,7 +12,8 @@ from tests.asset_file_fixtures import SVG, blob, intents, directory
 from tests.test_asset_declarations import ASSET
 from tests.test_asset_transfers import availability, barrier
 from tests.test_asset_transfers import transfers as transfers
-from tests.test_sync_contract_matrix import fixture, with_device
+from tests.round_http_fixtures import journey_batch
+from tests.runtime_auth_fixtures import scoped_headers
 
 
 @pytest.fixture
@@ -208,13 +209,13 @@ async def test_bad_inventory_does_not_block_real_fact_and_timer_http(
         await runtime.recover()
     assert not runtime.ready
     for name, endpoint, count in [
-        ("push-all-entities.json", "/api/v2/sync/push", 7),
-        ("timer-commands.json", "/api/v2/timers/commands", 4),
+        ("push", "/api/v2/sync/rounds/push", 7),
+        ("timer", "/api/v2/timers/rounds/commands", 4),
     ]:
         response = await runtime_client.post(
             endpoint,
-            headers={"Authorization": headers[1]},
-            json=with_device(fixture("client/" + name), contexts[1].device_id),
+            headers=scoped_headers(headers[1].removeprefix("Bearer ")),
+            json=journey_batch(name, contexts[1].device_id),
         )
         assert response.status_code == 200, response.text
         assert [item["status"] for item in response.json()["results"]] == [

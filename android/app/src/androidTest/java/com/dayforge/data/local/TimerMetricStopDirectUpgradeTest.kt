@@ -75,8 +75,8 @@ class TimerMetricStopDirectUpgradeTest : CountCommandMigrationFixture() {
         val recovered = openCurrent()
         recovered.withTransaction {
             val sql = recovered.openHelper.writableDatabase
-            assertEquals(21, sql.version)
-            TimerMetricStopV21Schema.requireInitialState(sql)
+            assertEquals(CURRENT_HABIT_VERSION, sql.version)
+            TimerMetricStopV21Schema.requireInitialState(sql, CURRENT_HABIT_VERSION)
             CountCommandStorageInitialization.verifyMandatory(sql)
             assertEquals(signed, CountTrustSeal.read(sql))
             val previous = requireNotNull(projectCountFixtureToV19(NextReplicaStorageProof(recovered).readInTransaction()))

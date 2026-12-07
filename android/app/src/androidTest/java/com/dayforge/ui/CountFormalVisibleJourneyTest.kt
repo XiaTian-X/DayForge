@@ -356,11 +356,11 @@ class CountFormalVisibleJourneyTest {
         check(Build.VERSION.SDK_INT >= 29)
         val setupStarted = now(); stage("bootstrap")
         val evidence = beginEvidence(child) // Before the click clocks; still inside the original150s method.
-        hilt.inject(); epochs.connect(); epochs.login()
+        hilt.inject(); epochs.connect()
         val server = FormalCountJourneyServer(child).also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
+        epochs.loginAt(server)
         preferences.setFilterMode("all")
-        sync.sync().getOrThrow() // Genuine production discovery/registration/rounds bootstrap.
+        epochs.confirmPeer(sync) // Genuine production discovery/registration/rounds bootstrap.
         lateinit var bootstrapFacts: List<CompletionEntity>
         lateinit var bootstrapNativeFacts: List<JsonObject>
         epochs.current { graph ->

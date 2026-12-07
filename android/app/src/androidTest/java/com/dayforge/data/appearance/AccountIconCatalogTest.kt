@@ -1,5 +1,6 @@
 package com.dayforge.data.appearance
 
+import com.dayforge.data.api.pinTestServer
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.Room
 import androidx.room.withTransaction
@@ -63,7 +64,7 @@ class AccountIconCatalogTest {
     private fun rawPage(text: String) = MaterialSocketServer.Reply(text.toByteArray())
     private val wireJson = Json { encodeDefaults = true }
     private fun encoded(page: AppearanceCatalogPage) = wireJson.encodeToString(page)
-    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read"],"server_time":"2026-10-05T00:00:00Z"}"""
+    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read","dayforge_first_release_v1"],"server_time":"2026-10-05T00:00:00Z"}"""
     private suspend fun login(owner: String = id(1), server: String = id(2), epoch: String = id(3), device: String = id(4),
         editing: Boolean = false, revision: Int = 1) {
         tokens.saveLoginSession("synthetic-access","synthetic-refresh","member",owner,false)
@@ -94,7 +95,7 @@ class AccountIconCatalogTest {
         throw AssertionError("Must reject")
     }
     private suspend fun http(reply: (MaterialSocketServer.Input, java.net.Socket) -> MaterialSocketServer.Reply?): Pair<AccountIconHttp,MaterialSocketServer> {
-        val server = MaterialSocketServer { input, socket ->
+        val server = MaterialSocketServer(tls = true) { input, socket ->
             assertEquals("GET",input.method); assertEquals("5",input.headers["x-dayforge-protocol"])
             assertEquals("identity",input.headers["accept-encoding"]); assertTrue(input.body.isEmpty())
             if (input.path.endsWith("/identity")) assertNull(input.headers["authorization"])
@@ -105,7 +106,7 @@ class AccountIconCatalogTest {
             }
             reply(input,socket)
         }
-        servers.add(server); preferences.setServerUrl(server.origin.toString())
+        servers.add(server); preferences.pinTestServer(server.origin, id(2))
         return AccountIconHttp(client,tokens,server.origin) to server
     }
     @Before fun setup() = runBlocking<Unit> {

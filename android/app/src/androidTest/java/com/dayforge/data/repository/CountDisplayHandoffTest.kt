@@ -62,7 +62,7 @@ class CountDisplayHandoffTest : NextCoreRequestFixture() {
             val current = requireNotNull(CountTrustSeal.read(sql))
             val rows = owner.schemaSnapshot()
             assertTrue(CountTrustSeal().matches(current, current.binding, CountCommandPrimarySchema.fullHash(rows)))
-            val former = CountCommandPrimarySchema.fullHash(TimerMetricStopV21Schema.previousSchema(rows))
+            val former = CountCommandPrimarySchema.fullHash(TimerMetricStopV21Schema.commandSchema(sql.version, rows))
             assertNotEquals(current.schemaHash, former)
             val signed = CountTrustSeal().prepareWithExistingKey(current.binding, former, current.root,
                 current.revision, current.generation, current.validator)
