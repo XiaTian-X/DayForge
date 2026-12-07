@@ -1,4 +1,4 @@
-"""Run the approved three covered Mi 6 shards and the ordered real-Worker class.
+"""Run three covered physical-device shards and the ordered real-Worker class.
 
 Each session has its own original discoveries, raw results, APKs and terminal
 report. --resume reopens that session under the same exclusive device lock.
@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import uuid
 from pathlib import Path
 
 from tools.android_joint_backend import backend_for_cases
-from tools.companion_full_shards import BUDGETS
+from tools.companion_full_shards import BUDGETS, MI6_SERIAL, is_k60_serial, session_seconds, shard_budgets
 from tools.run_android_tests import (
     COMPONENT,
     COVERAGE_INPUT,
@@ -41,7 +42,7 @@ BUILD_TASKS = [
     "assembleDeviceTestAndroidTest",
 ]
 # Both builds, discoveries, C25, coverage, backend startup and cleanup are additional to shard time.
-SESSION_SECONDS = sum(SHARD_SECONDS) + 2 * 3600 + 2700 + 1800
+SESSION_SECONDS = session_seconds(MI6_SERIAL)
 
 
 def git(repo, *args):
@@ -85,8 +86,8 @@ def read_json(path):
     return json.loads(path.read_text())
 
 
-def planned_partitions(repo, reference):
-    require(re.fullmatch(r"[0-9a-f]{32}", reference), "Invalid Mi 6 planning reference")
+def planned_partitions(repo, reference, serial=MI6_SERIAL):
+    require(re.fullmatch(r"[0-9a-f]{32}", reference), "Invalid physical planning reference")
     base = repo / "android/app/build/reports/dayforge-device" / reference
     identity = base / "identities.json"
     meta = read_json(base / "discovery-only.json")
@@ -100,6 +101,18 @@ def planned_partitions(repo, reference):
         == digest(identity),
         "Planning inventory has no matching physical discovery",
     )
+    if is_k60_serial(serial):
+        hashes = meta.get("apk_sha256")
+        require(isinstance(hashes, list) and len(hashes) == 2
+                and all(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin) for pin in hashes)
+                and hashes == estimate.get("apk_sha256"),
+                "K60 inventory and cost report must identify the same APKs")
+        require(meta.get("serial") == estimate.get("serial") == serial
+                and meta.get("model") == "23078RKD5C" and str(meta.get("api")) == "36"
+                and meta.get("log_only") is True and meta.get("run") == reference,
+                "K60 capacity requires its own physical discovery and timing evidence")
+        for filename in ("discovery.log", *(f"partition-{i}.log" for i in range(3))):
+            require(digest(base / filename) == meta["hashes"][filename], "Planning discovery log differs")
     data = read_json(identity)
     whole = {tuple(item) for item in data["whole_suite"]}
     shards = {
@@ -113,7 +126,11 @@ def planned_partitions(repo, reference):
         and sum(map(len, shards.values())) == len(whole),
         "Invalid planning partition",
     )
-    for i, capacity in enumerate(SHARD_SECONDS):
+    if is_k60_serial(serial):
+        require(discover((base / "discovery.log").read_text()) == whole and all(
+            discover((base / f"partition-{i}.log").read_text()) == shards[i] for i in range(3)
+        ), "K60 planning identities differ from the native discovery events")
+    for i, capacity in enumerate(shard_budgets(serial)):
         forecast = estimate["shards"][str(i)]["documented_and_recent"]
         seconds = forecast.get("seconds_ceil")
         minutes = forecast.get("minutes_ceil")
@@ -131,13 +148,15 @@ def planned_partitions(repo, reference):
             "run": reference,
             "identities_sha256": digest(identity),
             "budget_sha256": digest(base / "shard-planning.json"),
+            **({"discovery_meta_sha256": digest(base / "discovery-only.json"),
+                "apk_sha256": hashes} if is_k60_serial(serial) else {}),
         },
     )
 
 
 def device(gate):
     requested = os.environ.get("ANDROID_SERIAL", "")
-    require(requested, "An explicit authorized Mi 6 serial is required")
+    shard_budgets(requested)  # Only the explicitly requested, approved device may be opened.
     output = gate.execute(
         "physical-" + uuid.uuid4().hex,
         [sys.executable, "-B", str(gate.repo / "tools/check_android_device.py")],
@@ -148,18 +167,44 @@ def device(gate):
         gate.serial == requested,
         "The requested serial must match the authorized physical device",
     )
+    identity = [("ro.product.model", "MI 6")]
+    if is_k60_serial(requested):
+        identity = [("ro.product.model", "23078RKD5C"), ("ro.product.device", "corot"),
+                    ("ro.build.version.sdk", "36")]
+    gate.physical_identity = {}
     for prop, allowed in [
-        ("ro.product.model", "MI 6"),
+        *identity,
         ("ro.kernel.qemu", None),
         ("ro.boot.qemu", None),
     ]:
         log = gate.adb_command("device-" + uuid.uuid4().hex, "shell", "getprop", prop)
         value = log.read_text().strip()
+        if is_k60_serial(requested) and (prop, allowed) in identity:
+            gate.physical_identity[prop] = {"log": log.name, "sha256": digest(log)}
         require(
             value == allowed if allowed is not None else value != "1",
-            "A physical Mi 6 is required",
+            "Physical device properties differ from the approved session",
         )
     gate.owned_device = True
+
+
+def check_k60_space(gate, worker, resuming):
+    # A cold checkout produced 2.3 GiB of build outputs; retained ordinary runs
+    # have exceeded 420 MiB. Reserve 3 GiB per cold profile on its real filesystem.
+    gib = 1024**3
+    ordinary = gib // 2 if resuming else 3 * gib
+    real_worker = 0 if resuming and (worker.run / "c25.json").is_file() else 3 * gib
+    volumes = {}
+    for root, needed in ((gate.run, ordinary), (worker.run, real_worker)):
+        volume = root.stat().st_dev
+        free = shutil.disk_usage(root).free
+        entry = volumes.setdefault(volume, {"required": 0, "free": free})
+        entry["required"] += needed
+        entry["free"] = min(entry["free"], free)
+    save(gate.run / ("disk-preflight-" + uuid.uuid4().hex + ".json"), list(volumes.values()))
+    for entry in volumes.values():
+        require(entry["free"] >= entry["required"],
+                f"Insufficient space for the declared full run: {entry['required']} bytes required, {entry['free']} available")
 
 
 def clean(gate, prefix):
@@ -176,7 +221,7 @@ def clean(gate, prefix):
 def preflight(gate, worker, reference, trees):
     from tools.companion_full_shards import archive_ordinary_apks, discover_ordinary
 
-    wanted, prior_shards, ref = planned_partitions(gate.repo, reference)
+    wanted, prior_shards, ref = planned_partitions(gate.repo, reference, gate.serial)
     session = str(uuid.uuid4())
     plan = {
         "format": 1,
@@ -185,13 +230,14 @@ def preflight(gate, worker, reference, trees):
         "source_trees": trees,
         "android_tree": trees["android"],
         "serial": gate.serial,
-        "shard_seconds": SHARD_SECONDS,
+        **({"physical_identity": gate.physical_identity} if is_k60_serial(gate.serial) else {}),
+        "shard_seconds": list(shard_budgets(gate.serial)),
         "ordinary_method_ms": 150000,
         "worker_run_id": worker.run.name,
         "worker_checkout": str(worker.repo),
         "budget_reference": ref,
-        "session_seconds": SESSION_SECONDS,
-        "started_unix": time.time(),
+        "session_seconds": session_seconds(gate.serial),
+        "started_unix": gate.session_started if is_k60_serial(gate.serial) else time.time(),
     }
     save(gate.run / "session.json", plan)
     print("Building and sealing both ordinary supply APKs", flush=True)
@@ -201,6 +247,8 @@ def preflight(gate, worker, reference, trees):
     gate.check_warnings()
     plan["ordinary_build_log_sha256"] = digest(gate.run / "build.log")
     pins = archive_ordinary_apks(gate)
+    if is_k60_serial(gate.serial):
+        require(pins == ref["apk_sha256"], "Built APKs differ from the K60 planning installation")
     plan["ordinary_apk_sha256"] = pins
     for path, label in (
         (RESULTS, "results"),
@@ -255,16 +303,27 @@ def preflight(gate, worker, reference, trees):
 
 def reopen(gate, worker, trees, reference):
     plan = read_json(gate.run / "special-plan.json")
-    wanted, planned, ref = planned_partitions(gate.repo, reference)
+    wanted, planned, ref = planned_partitions(gate.repo, reference, gate.serial)
     require(
         plan["source_trees"] == trees
         and plan["serial"] == gate.serial
         and plan["budget_reference"] == ref
         and plan["worker_run_id"] == worker.run.name
         and plan["worker_checkout"] == str(worker.repo)
-        and plan["shard_seconds"] == SHARD_SECONDS,
+        and plan["shard_seconds"] == list(shard_budgets(gate.serial))
+        and plan["session_seconds"] == session_seconds(gate.serial),
         "Cannot resume a different source, device, budget or profile",
     )
+    if is_k60_serial(gate.serial):
+        require(set(plan["physical_identity"]) == set(gate.physical_identity),
+                "Missing original physical device identity")
+        for prop, saved in plan["physical_identity"].items():
+            name = saved["log"]
+            old = gate.run / name
+            current = gate.run / gate.physical_identity[prop]["log"]
+            require(Path(name).name == name and digest(old) == saved["sha256"]
+                    and old.read_bytes() == current.read_bytes(),
+                    "Physical identity changed since the session started")
     for name, pin in {
         **plan["discovery_sha256"],
         **plan["ordinary_discovery_sha256"],
@@ -330,6 +389,7 @@ def run_shards(gate, plan, ordinary):
         verify_sealed_shard_backend,
     )
     from tools.companion_full_shards import run_ordinary_shard
+    from tools.companion_k60_permission import prepare_new_shard
 
     receipts = []
     for index in range(3):
@@ -338,7 +398,7 @@ def run_shards(gate, plan, ordinary):
             "ordinary-shard",
             index=index,
             cases=len(ordinary[index][0]),
-            seconds=SHARD_SECONDS[index],
+            seconds=plan["shard_seconds"][index],
         )
         pins = plan["ordinary_apk_sha256"]
         if has_receipt(gate, index):
@@ -353,6 +413,8 @@ def run_shards(gate, plan, ordinary):
             # instrumentation must be settled before moving the shared device.
             receipts.append(recover_unsealed_shard(gate, index))
             continue
+        if is_k60_serial(gate.serial):
+            prepare_new_shard(gate, index, plan)
         fixture.run.mkdir(exist_ok=False)
         fixture.logs, fixture.evidence = [], {}
         try:
@@ -410,6 +472,8 @@ def perform(gate, worker, trees, reference, resuming):
         "android_tree": trees["android"],
         "partitions": {i: p[0] for i, p in parts.items()},
     }
+    if is_k60_serial(gate.serial):
+        args["expected_serial"] = gate.serial
     state(gate, "real-worker", directory=worker.run.name)
     replaying_partial_worker = (
         resuming
@@ -502,7 +566,7 @@ def main(argv=None):
             worker_repo, existing_run_id=prior["worker_run_id"] if prior else None
         )
         print(
-            f"Special full Mi 6 run: {gate.run}\nReal Worker run: {worker.run}",
+            f"Physical full run: {gate.run}\nReal Worker run: {worker.run}",
             flush=True,
         )
 
@@ -510,12 +574,19 @@ def main(argv=None):
             raise KeyboardInterrupt(f"Physical session interrupted by signal {signum}")
 
         start = time.time() if prior is None else prior["started_unix"]
-        remaining = int(start + SESSION_SECONDS - time.time())
+        gate.session_started = start
+        outer_seconds = session_seconds(gate.serial)
+        if prior is not None:
+            require(prior["serial"] == gate.serial and prior["session_seconds"] == outer_seconds,
+                    "Cannot resume with another device or outer deadline")
+        remaining = int(start + outer_seconds - time.time())
         require(remaining > 0, "Predeclared complete session time has expired")
         for number in (signal.SIGTERM, signal.SIGALRM):
             signal.signal(number, interrupt)
         signal.alarm(remaining)
         try:
+            if is_k60_serial(gate.serial):
+                check_k60_space(gate, worker, prior is not None)
             device(gate)
             worker.serial = gate.serial
             passed = perform(

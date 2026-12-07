@@ -80,7 +80,7 @@ def _device_idle(gate, fixture):
                              ("recovery-reverse-restored", "recovery-backend", "restored_url")):
         if (fixture / (label + ".log")).exists():
             ready = _read(fixture / name / "ready.json")
-            match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})", ready[key])
+            match = re.fullmatch(r"https?://127\.0\.0\.1:([1-9][0-9]{3,4})", ready[key])
             _require(match and 1024 <= int(match[1]) <= 65535, "Unknown previously owned reverse port")
             ports.add("tcp:" + match[1])
     if ports:

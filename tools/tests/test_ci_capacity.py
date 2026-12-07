@@ -232,18 +232,21 @@ class CiCapacityTest(unittest.TestCase):
                          tuple(map(int, targeted.groups())))
         self.assertEqual(1, gradle.count('gradleProperty("dayforge.targetedTimeoutSeconds")'))
         # The explicitly authorized companion path must match its complete bounded contract.
-        companion_scope = '''"companion-full" -> {
+        companion_scope = '''"companion-full", "k60-full" -> {
             val prefix = "android.testInstrumentationRunnerArguments."
             require(calibrationMode.get() == "none" && !deviceTestCoverageCalibration.get())
             require(providers.gradleProperty(prefix + "notClass").orNull == "com.dayforge.widget.RealWidgetRefreshLifecycleTest")
             require(providers.gradleProperty(prefix + "numShards").orNull == "3")
             require(providers.gradleProperty(prefix + "log").orNull == "false")
             require(providers.gradleProperty(prefix + "timeout_msec").orNull == "150000")
-            when (providers.gradleProperty(prefix + "shardIndex").orNull) {
+            val shard = providers.gradleProperty(prefix + "shardIndex").orNull
+            require(shard in setOf("0", "1", "2")) { "Full verification requires a fixed shard index from 0 to 2" }
+            if (scope == "k60-full") {
+                if (shard == "1") 36000L else 32400L
+            } else when (shard) {
                 "0" -> 51300L
                 "1" -> 57000L
-                "2" -> 47100L
-                else -> error("Companion full verification requires a fixed shard index from 0 to 2")
+                else -> 47100L
             }
         }'''
         capacity = re.search(
@@ -292,7 +295,9 @@ class CiCapacityTest(unittest.TestCase):
             ),
             gradle.replace("timeout.set(physicalDeviceTestTimeoutSeconds.map { Duration.ofSeconds(it) })", ""),
             gradle.replace('= "150000"', '= "180000"'),
-            gradle.replace('"companion-full" ->', '"all-runs" ->'),
+            gradle.replace('"companion-full", "k60-full" ->', '"all-runs" ->'),
+            gradle.replace('if (shard == "1") 36000L else 32400L', '57000L'),
+            gradle.replace('require(shard in setOf("0", "1", "2"))', 'require(shard != null)'),
             gradle.replace("51300L", "90000L"),
             gradle.replace('== "150000"', '== "300000"'),
             gradle + "\ntimeout.set(Duration.ofSeconds(900))\n",

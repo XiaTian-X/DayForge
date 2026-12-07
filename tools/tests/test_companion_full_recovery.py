@@ -94,6 +94,28 @@ class InterruptedShardTest(unittest.TestCase):
         self.host.text.return_value = "UsbFfs tcp:23456 tcp:23456"
         self.assertEqual(["tcp:23785"], recover.recover_unsealed_shard(self.gate, 1)["released_reverse_ports"])
 
+    def test_tls_joint_and_recovery_ports_still_require_original_process_and_mapping_exit(self):
+        self.ended()
+        for directory in ("joint-backend", "recovery-backend"):
+            (self.fixture / directory).mkdir()
+        for name in ("joint-reverse", "recovery-reverse-source", "recovery-reverse-restored"):
+            (self.fixture / (name + ".log")).touch()
+        self.put(self.fixture / "joint-backend/ready.json", {"url": "https://127.0.0.1:23785"})
+        recovery = self.fixture / "recovery-backend/ready.json"
+        for value in ("https://127.0.0.2:24001", "https://127.0.0.1:1023", "https://127.0.0.1:65536",
+                      "https://127.0.0.1:24001/health", "https://example.invalid:24001"):
+            with self.subTest(value=value):
+                self.put(recovery, {"source_url": "https://127.0.0.1:24000", "restored_url": value})
+                with self.assertRaisesRegex(recover.RecoveryUnsafe, "Unknown previously owned reverse port"):
+                    recover.recover_unsealed_shard(self.gate, 1)
+        self.put(recovery, {"source_url": "https://127.0.0.1:24000", "restored_url": "https://127.0.0.1:24001"})
+        self.host.text.return_value = "UsbFfs tcp:24000 tcp:24000"
+        with self.assertRaisesRegex(recover.RecoveryUnsafe, "reverse port"):
+            recover.recover_unsealed_shard(self.gate, 1)
+        self.host.text.return_value = "UsbFfs tcp:25001 tcp:25001"
+        self.assertEqual(["tcp:23785", "tcp:24000", "tcp:24001"],
+                         recover.recover_unsealed_shard(self.gate, 1)["released_reverse_ports"])
+
     def test_native_command_owner_is_opt_in(self):
         for active in (False, True):
             log = self.gate.run / ("test-with-owner.log" if active else "test-without-owner.log")

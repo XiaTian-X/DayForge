@@ -1,4 +1,4 @@
-"""The authorized Mi 6 full-run C25 unit. Caller owns verification_lock and allocates a fresh Gate."""
+"""The authorized physical-device full-run C25 unit. Caller owns verification_lock and allocates a fresh Gate."""
 import concurrent.futures
 import hashlib
 import json
@@ -12,6 +12,8 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
+from tools.companion_full_shards import is_k60_serial
+from tools.run_dual_physical_acceptance import suite_device
 from tools.check_android_profile_ledger import decode_json, require, xml_outcomes
 from tools.run_android_tests import (
     COVERAGE_INPUT, RESULTS, TARGET, TEST_PACKAGE, check_global_arguments, command, digest, discover,
@@ -215,18 +217,32 @@ def _cleanup(gate):
         _save(gate.run / "cleanup.json", {"owned_device": gate.owned_device, "cleanup_completed": completed})
 
 
-def run_worker(gate, *, session_id, android_tree, partitions):
+def _device_model(run, expected_serial):
+    model = (run / "model.log").read_text().strip()
+    if expected_serial == SERIAL:
+        require(model.replace(" ", "").lower() == "mi6", "Wrong C25 device model")
+    else:
+        require(is_k60_serial(expected_serial), "Unapproved C25 serial")
+        require(model == "23078RKD5C" and (run / "product-device.log").read_text().strip() == "corot"
+                and (run / "sdk.log").read_text().strip() == "36", "Wrong C25 K60 device profile")
+    return model
+
+
+def run_worker(gate, *, session_id, android_tree, partitions, expected_serial=SERIAL):
     """One whole-class attempt. A fully witnessed JUnit failure returns passed=False; no retry."""
     run = gate.run
     binding = _binding(run, session_id, android_tree, partitions)
     if any(run.iterdir()):
         if (run / "c25.json").exists():
-            return validate_worker(run, session_id=session_id, android_tree=android_tree, partitions=partitions)
+            return validate_worker(run, session_id=session_id, android_tree=android_tree, partitions=partitions,
+                                   expected_serial=expected_serial)
         # A killed host may have already completed the trial and cleanup. Only replay complete originals.
-        record = _record(run, binding, partitions)
+        record = _record(run, binding, partitions, expected_serial)
         _save(run / "c25.json", record)
         return record
-    require(gate.serial == SERIAL and os.environ.get("ANDROID_SERIAL") == SERIAL, "C25 requires the selected Mi 6")
+    require((expected_serial == SERIAL or is_k60_serial(expected_serial))
+            and gate.serial == expected_serial == os.environ.get("ANDROID_SERIAL"),
+            "C25 requires the ordinary session's authorized device")
     check_global_arguments(gate.repo)
     source = _source(gate.repo, android_tree)
     commands = _commands(session_id + "." + run.name, gate.targeted_timeout_seconds)
@@ -236,8 +252,11 @@ def run_worker(gate, *, session_id, android_tree, partitions):
                                 "connected_seconds": gate.targeted_timeout_seconds, "method_ms": 150000})
     _save(run / "source-before.json", source)
     try:
-        model = gate.adb_command("model", "shell", "getprop", "ro.product.model").read_text().strip()
-        require(model.replace(" ", "").lower() == "mi6", "Wrong C25 device model")
+        gate.adb_command("model", "shell", "getprop", "ro.product.model")
+        if expected_serial != SERIAL:
+            gate.adb_command("product-device", "shell", "getprop", "ro.product.device")
+            gate.adb_command("sdk", "shell", "getprop", "ro.build.version.sdk")
+        _device_model(run, expected_serial)
         gate.execute("build", commands["build"], gate.build_timeout_seconds)
         apks = gate.apks()
         sdk = os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"]
@@ -272,7 +291,7 @@ def run_worker(gate, *, session_id, android_tree, partitions):
         _save(run / "source-after.json", _source(gate.repo, android_tree))
     finally:
         _cleanup(gate)
-    record = _record(run, binding, partitions)
+    record = _record(run, binding, partitions, expected_serial)
     _save(run / "c25.json", record)
     return record
 
@@ -296,7 +315,7 @@ def _utp(path, args):
     require(actual == args, "Actual C25 runner arguments differ from this session, attempt or profile")
 
 
-def _record(run, binding, partitions):
+def _record(run, binding, partitions, expected_serial=SERIAL):
     require(not run.is_symlink() and _load(run / "binding.json") == binding, "C25 full-run binding mismatch")
     before = _load(run / "source-before.json")
     require(before == _load(run / "source-after.json") and re.fullmatch(r"[0-9a-f]{40}", before["commit"])
@@ -309,8 +328,7 @@ def _record(run, binding, partitions):
             and budgets["method_ms"] == 150000, "C25 timeout configuration changed")
     commands = _commands(binding["session_id"] + "." + binding["run_id"], seconds)
     require(commands == _load(run / "commands.json"), "C25 command profile changed")
-    model = (run / "model.log").read_text().strip()
-    require(model.replace(" ", "").lower() == "mi6", "Wrong C25 execution model")
+    model = _device_model(run, expected_serial)
     hashes = _check_profile(run)
     expected = {p: [h] for p, h in hashes.items()}
     live = _load(run / "execution-installed.json")
@@ -343,8 +361,24 @@ def _record(run, binding, partitions):
     utp = _only(root, "utp.0.log")
     _utp(utp, commands["args"])
     proto = _only(root, "test-result.textproto")
-    require(re.search(r'test_suite_meta_data\s*\{\s*scheduled_test_case_count: 3\s+device\s*\{\s*id: "'
-                      + SERIAL + r'"', proto.read_text()), "Missing original Mi 6 serial in C25 test results")
+    core = proto.read_text()
+    suite_devices = re.findall(r'(?m)^test_suite_meta_data\s*\{\s*scheduled_test_case_count: 3\s+device\s*\{\s*id: "([^"]+)"', core)
+    require(suite_devices == [expected_serial] and core.count("test_suite_meta_data {") == 1,
+            "Missing or ambiguous ordinary device serial in original C25 suite")
+    device_artifacts = []
+    if expected_serial != SERIAL:
+        info = _only(root, "device-info.pb")
+        require(info.parent == proto.parent == utp.parent == root / device[0].get("value")
+                and not info.is_symlink(), "Unbound C25 UTP device info")
+        require(suite_device(info.read_bytes()) == (expected_serial, "36")
+                and device[0].get("value") == model + " - 16", "Wrong C25 UTP device profile")
+        case_blocks = re.findall(r"(?ms)^test_result \{\n(.*?)^\}", core)
+        require(len(case_blocks) == len(METHODS)
+                and all(re.findall(r'\bdevice\s*\{\s*id: "([^"]+)"', block) == [expected_serial]
+                        and re.findall(r'(?m)^\s*test_(?:class|package|method): "([^"]+)"$', block)
+                        == [SUITE.split(".")[-1], SUITE.rsplit(".", 1)[0], method]
+                        for block, method in zip(case_blocks, METHODS, strict=True)), "Wrong C25 UTP case device or method")
+        device_artifacts = ["product-device.log", "sdk.log", str(info.relative_to(run))]
     sequence = _events((run / "live-events.log").read_text().splitlines())
     require([(e[4], e[3]) for e in sequence] == [(n, k) for n in METHODS for k in ("started", "finished")],
             "C25 live ordered a/b/c start/finish evidence missing")
@@ -370,9 +404,10 @@ def _record(run, binding, partitions):
                  "discovery-installed.json", "execution-installed.json", "cleanup.json", "connected-exit.json",
                  "whole-suite-comparison.json", "build.log", "connected.log", "registered-runners.log", "live-events.log", "model.log",
                  str(utp.relative_to(run)), str(proto.relative_to(run))]
+    artifacts.extend(device_artifacts)
     for package in PACKAGES:
         artifacts += [package + "-badging.log", package + "-manifest.log"]
-    return {**binding, "serial": SERIAL, "model": model, "source": before, "apk_sha256": hashes,
+    return {**binding, "serial": expected_serial, "model": model, "source": before, "apk_sha256": hashes,
             "xml": pin["path"], "xml_sha256": pin["sha256"], "discovery_sha256": digest(run / "discovery.log"),
             "artifacts_sha256": {p: digest(run / p) for p in artifacts}, "cases": rows, "process_ids": [pid],
             "worker_whole_discovery_sha256": digest(run / "worker-whole-discovery.log"),
@@ -380,9 +415,9 @@ def _record(run, binding, partitions):
             "passed": code == 0 and all(r["state"] == "PASS" for r in rows)}
 
 
-def validate_worker(run: Path, *, session_id, android_tree, partitions):
+def validate_worker(run: Path, *, session_id, android_tree, partitions, expected_serial=SERIAL):
     """Replay this specific unit's original evidence, without performing any device/Gradle operations."""
     binding = _binding(run, session_id, android_tree, partitions)
-    evidence = _record(run, binding, partitions)
+    evidence = _record(run, binding, partitions, expected_serial)
     require(_load(run / "c25.json") == evidence, "Sealed C25 result differs from original raw evidence")
     return evidence

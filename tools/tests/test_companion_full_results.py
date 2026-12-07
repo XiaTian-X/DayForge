@@ -1,5 +1,6 @@
 """Host-only synthetic artifacts exercise evidence accounting; no Android or Gradle execution."""
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -8,6 +9,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
+from tools import companion_full_shards as shards
 from tools import companion_full_results as audit
 from tools import companion_full_warnings as warnings
 from tools.android_joint_backend import CONFIG_PHASE_CASES, DIRECT_SENDER_PHASE_CASES, JOINT_CLASS, config_phase_shard
@@ -117,6 +119,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "-qm",
             "frozen rules",
         )
+        self.enterContext(patch.object(shards, "MI6_SERIAL", "phone"))
         self.gate = FakeGate(repo)
         self.root = self.gate.run
         worktree = repo / "worker"
@@ -141,6 +144,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "serial": self.gate.serial,
             "shard_seconds": [51300, 57000, 47100],
             "ordinary_method_ms": 150000,
+            "session_seconds": sum([51300, 57000, 47100]) + 11700,
             "worker_checkout": str(worktree),
             "worker_run_id": self.worker.name,
         }
@@ -246,9 +250,11 @@ class CompanionFullResultsTest(unittest.TestCase):
         for i in self.parts:
             self.shard(i)
 
-    def shard(self, i, *, fail=False):
+    def shard(self, i, *, fail=False, recorded_scope=None, recorded_device=None):
         root = self.root
         prefix = f"shard-{i}"
+        k60 = shards.is_k60_serial(self.gate.serial)
+        device = recorded_device or ("23078RKD5C - 16" if k60 else "MI 6 - 15")
         expected = self.parts[i] - audit.C25_METHODS
         ids = [list(x) for x in sorted(expected)]
         name = prefix + "-results"
@@ -258,7 +264,7 @@ class CompanionFullResultsTest(unittest.TestCase):
         write(ec, f"original EC {i}")
         write(
             root / (prefix + ".log"),
-            f"MI 6 Tests 1/2 completed.\nFinished 2 tests on MI 6 - 15\nBUILD {'FAILED' if fail else 'SUCCESSFUL'} in 1m\n",
+            f"{device} Tests 1/2 completed.\nFinished 2 tests on {device}\nBUILD {'FAILED' if fail else 'SUCCESSFUL'} in 1m\n",
         )
         flags = {
             "numShards": "3",
@@ -271,7 +277,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "./gradlew",
             "--no-daemon",
             "connectedDeviceTestAndroidTest",
-            "-Pdayforge.deviceTestScope=companion-full",
+            "-Pdayforge.deviceTestScope=" + (recorded_scope or ("k60-full" if k60 else "companion-full")),
             *[
                 f"-Pandroid.testInstrumentationRunnerArguments.{k}={v}"
                 for k, v in flags.items()
@@ -309,8 +315,11 @@ class CompanionFullResultsTest(unittest.TestCase):
         ]
         utp.extend(f'args_map {{ key: "{k}" value: "{v}" }}' for k, v in args.items())
         write(root / name / "phone/utp.0.log", "\n".join(utp))
-        write(root / name / "phone/test-result.textproto", '  id: "phone"\n')
-        sample = {"progress": "MI 6 Tests 1/2 completed.", "pid": "102", "packages": {}}
+        write(root / name / "phone/test-result.textproto", f'device {{\n  id: "{self.gate.serial}"\n}}\n')
+        if k60:
+            serial = self.gate.serial.encode()
+            (root / name / "phone/device-info.pb").write_bytes(b"\x0a" + bytes([len(serial)]) + serial + b"\x12\x0236")
+        sample = {"progress": f"{device} Tests 1/2 completed.", "pid": "102", "packages": {}}
         for pkg, h in zip((TARGET, TEST_PACKAGE), self.hashes):
             path = f"/data/app/{pkg}/base.apk"
             sample["packages"][pkg] = {"path": path, "sha256": h}
@@ -469,6 +478,75 @@ class CompanionFullResultsTest(unittest.TestCase):
         self.assertFalse((self.root / "complete.json").exists())
         self.assertFalse(report["is_p1_admission"])
         self.assertEqual(self.run_audit(), report)
+
+    def activate_k60_fixture(self):
+        serial = "synthetic-android-k60"
+        self.enterContext(patch.object(shards, "K60_SERIAL_SHA256", hashlib.sha256(serial.encode()).hexdigest()))
+        self.gate.serial = serial
+        properties = {}
+        for key, value in (("ro.product.model", "23078RKD5C"), ("ro.product.device", "corot"),
+                           ("ro.build.version.sdk", "36")):
+            log = self.root / ("device-" + key + ".log")
+            write(log, value + "\n")
+            properties[key] = {"log": log.name, "sha256": digest(log)}
+        self.plan.update(serial=serial, shard_seconds=list(shards.shard_budgets(serial)),
+                         session_seconds=shards.session_seconds(serial), physical_identity=properties)
+        for filename in ("session.json", "special-plan.json"):
+            write(self.root / filename, self.plan)
+        for i in self.parts:
+            self.shard(i)
+
+    def test_k60_coverage_worker_and_certificate_belong_to_same_device(self):
+        self.activate_k60_fixture()
+        report = self.run_audit()
+        self.assertTrue(report["passed"], [report["issues"], [u["issues"] for u in report["units"]]])
+        self.assertEqual(report["status"], "k60_full_passed")
+        self.assertEqual(report["scope"], "k60_full_three_shards_and_worker")
+        self.assertFalse(report["ordinary_full"])
+        self.assertEqual(self.worker_validator.call_args.kwargs["expected_serial"], self.gate.serial)
+        self.assertEqual(set(report["physical_identity"]), set(self.plan["physical_identity"]))
+
+    def test_k60_wrong_total_and_mi6_device_info_never_issue_a_certificate(self):
+        self.activate_k60_fixture()
+        self.plan["session_seconds"] += 1
+        write(self.root / "special-plan.json", self.plan)
+        info = self.root / "shard-1-results/phone/device-info.pb"
+        info.write_bytes(b"\x0a\x05phone\x12\x0235")
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("budgets" in m for m in report["issues"]))
+        self.assertTrue(any("K60 shard UTP" in m for m in report["units"][1]["issues"]))
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_refuses_mi6_command_mi6_terminal_and_mixed_utp_identities(self):
+        self.activate_k60_fixture()
+        self.shard(0, recorded_scope="companion-full")
+        self.shard(1, recorded_device="MI 6 - 15")
+        proto = self.root / "shard-2-results/phone/test-result.textproto"
+        with proto.open("a") as out:
+            out.write('device {\n  id: "synthetic-other-phone"\n}\n')
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        for i, reason in enumerate(("entry point", "finish the full shard", "K60 shard UTP")):
+            self.assertTrue(any(reason in m for m in report["units"][i]["issues"]))
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_ec_rejects_a_foreign_serial_even_when_recorded_bytes_match(self):
+        self.activate_k60_fixture()
+        path = self.root / "shard-0-capture.json"
+        capture = json.loads(path.read_text())
+        capture["serial"] = "synthetic-other-phone"
+        write(path, capture)
+        with self.assertRaisesRegex(ValueError, "EC session/source/device"):
+            audit.ordinary_ec(self.root, 0, self.hashes)
+
+    def test_k60_wrong_device_property_rejected_even_when_all_rows_pass(self):
+        self.activate_k60_fixture()
+        prop = self.plan["physical_identity"]["ro.product.device"]
+        write(self.root / prop["log"], "sagit\n")
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("physical model" in m for m in report["issues"]))
 
     def test_original_red_is_retained_and_all_three_original_ec_still_calibrate(self):
         self.shard(1, fail=True)
