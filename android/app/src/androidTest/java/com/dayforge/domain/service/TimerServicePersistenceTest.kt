@@ -558,13 +558,9 @@ class TimerServicePersistenceTest {
             creationAuthority = creator.capture())
     }
 
-    /** Complete an original START/STOP chain at a fixed business date through the real writer. */
-    private suspend fun completeTypedStop(habit: HabitEntity, day: java.time.LocalDate, seconds: Int): TimerActionAuthority {
-        val zone = java.time.ZoneId.systemDefault()
-        val elapsedMillis = seconds * 1_000L
-        val began = day.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
-        val session = UUID.randomUUID().toString()
-        val logId = timerWriter.write(habitId, timerWriter.capture(habitId)) {
+    private suspend fun startTypedLog(habit: HabitEntity, began: Long, session: String, zone: java.time.ZoneId): Long {
+        val day = java.time.Instant.ofEpochMilli(began).atZone(zone).toLocalDate()
+        return timerWriter.write(habitId, timerWriter.capture(habitId)) {
             timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Start(
                 com.dayforge.data.local.entity.TimeLogEntity(habitId = habitId, uuid = session, startTime = began,
                     date = day.atStartOfDay(zone).toInstant().toEpochMilli(), endTime = null, durationSeconds = 0,
@@ -574,6 +570,15 @@ class TimerServicePersistenceTest {
                     occurredAt = began, expectedControlGeneration = 0, activityUuid = habit.uuid, timezone = zone.id),
                 com.dayforge.data.local.entity.TimerSegmentEntity(sessionUuid = session, sequence = 1, startedAt = began)))
         }
+    }
+
+    /** Complete an original START/STOP chain at a fixed business date through the real writer. */
+    private suspend fun completeTypedStop(habit: HabitEntity, day: java.time.LocalDate, seconds: Int): TimerActionAuthority {
+        val zone = java.time.ZoneId.systemDefault()
+        val elapsedMillis = seconds * 1_000L
+        val began = day.atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val session = UUID.randomUUID().toString()
+        val logId = startTypedLog(habit, began, session, zone)
         val source = requireNotNull(timerWriter.capture(habitId))
         timerWriter.write(habitId, source) {
             timerWriter.applyTransition(com.dayforge.data.repository.TimerTransition.Stop(logId, began + elapsedMillis, seconds, 0, 3, elapsedMillis,
@@ -581,6 +586,94 @@ class TimerServicePersistenceTest {
                     occurredAt = began + elapsedMillis, expectedControlGeneration = 1, activeElapsedMillis = elapsedMillis), false))
         }
         return source
+    }
+
+    @Test fun runningPresentationClosesOnlyAfterIndependentTerminalCommit() = runBlocking<Unit> {
+        independentTerminalCommit(paused = false)
+    }
+
+    @Test fun pausedPresentationClosesOnlyAfterIndependentTerminalCommit() = runBlocking<Unit> {
+        independentTerminalCommit(paused = true)
+    }
+
+    /** RemoteTimerRoundPullTest covers the peer's signed mixed page. Here the real writer
+     * changes the same Room activity predicate independently of the live service. */
+    private suspend fun independentTerminalCommit(paused: Boolean) {
+        typed(false)
+        val dao = database.timeLogDao()
+        val habit = requireNotNull(database.habitDao().getHabitById(habitId))
+        val session = UUID.randomUUID().toString()
+        val oldEmpty = epochs.host.observe { it.timeLogDao.getActiveTimeLogFlow() }.first()
+        assertNull(oldEmpty.value)
+        val began = System.currentTimeMillis() - 65_000
+        val logId = startTypedLog(habit, began, session, java.time.ZoneId.systemDefault())
+        val manager = context.getSystemService(NotificationManager::class.java)
+        fun foreground() = manager.activeNotifications.singleOrNull { it.id == TimerService.NOTIFICATION_ID }?.notification
+        suspend fun awaitBoundNotification(isPaused: Boolean): TimerActionAuthority {
+            val authority = requireNotNull(timerWriter.capture(habitId))
+            assertEquals(session, authority.sessionUuid)
+            val expected = TimerNotificationFactory(context).createTimerNotification(0, isPaused, 1, false, habitId, authority)
+            awaitState { foreground()?.actions?.firstOrNull()?.actionIntent == expected.actions.first().actionIntent }
+            return authority
+        }
+
+        send(null)
+        val running = awaitBoundNotification(false)
+        if (paused) {
+            send(TimerService.ACTION_PAUSE, authority = running)
+            awaitCommands(2)
+        }
+        val authority = if (paused) awaitBoundNotification(true) else running
+        val visibleAction = requireNotNull(foreground()).actions.first().actionIntent
+        val frame = epochs.host.snapshot { it.timeLogDao.getActiveTimeLog() }
+        val active = requireNotNull(frame.value)
+        // Deliver the actual earlier Room signal after this session has started.
+        assertTrue(oldEmpty.publication.isCurrentInMemory())
+        assertFalse(epochs.host.confirmTimerDisplayEmpty(oldEmpty, frame.publication))
+        assertEquals(logId, active.id)
+        assertEquals(paused, active.isPaused)
+        val before = dao.getPendingTimerCommands()
+        val at = maxOf(System.currentTimeMillis(), requireNotNull(active.timerLastCommandAt) + 1)
+        val elapsed = if (paused) active.timerActiveElapsedMillis else at - began
+        val stop = com.dayforge.data.local.entity.TimerCommandEntity(sessionUuid = session,
+            sequence = active.timerNextCommandSequence, commandType = "stop", occurredAt = at,
+            expectedControlGeneration = active.timerControlGeneration, activeElapsedMillis = elapsed)
+        val terminal = com.dayforge.data.repository.TimerTransition.Stop(logId, at, (elapsed / 1_000).toInt(),
+            active.accumulatedPauseMillis, stop.sequence + 1, elapsed, stop, paused)
+        class Rollback : RuntimeException()
+        val rollback = Rollback()
+        try {
+            timerWriter.write<Unit>(habitId, authority) {
+                timerWriter.applyTransition(terminal)
+                assertNull(dao.getActiveTimeLog())
+                throw rollback
+            }
+            fail("Expected a rolled-back terminal")
+        } catch (failure: Rollback) {
+            assertSame(rollback, failure)
+        }
+        assertEquals(active, dao.getActiveTimeLog())
+        assertEquals(before, dao.getPendingTimerCommands())
+        assertEquals(visibleAction, requireNotNull(foreground()).actions.first().actionIntent)
+
+        timerWriter.write(habitId, authority) { timerWriter.applyTransition(terminal) }
+        awaitServiceStopped()
+        awaitState { foreground() == null }
+        assertNull(dao.getActiveTimeLog())
+        assertEquals(at, requireNotNull(dao.getById(logId)).endTime)
+        assertEquals(elapsed, dao.getDayAllocations(session).sumOf { it.durationMillis })
+        val commands = dao.getPendingTimerCommands()
+        assertEquals(before + stop.copy(id = commands.last().id), commands)
+        assertNotNull(database.nextRequestDao().origin(NEXT_TIMER, stop.commandId))
+        assertTrue(epochs.host.confirmTimerDisplayEmpty(oldEmpty, frame.publication))
+        sessions.exclusive {
+            tokens.saveLoginSession("synthetic-relogin", "synthetic-refresh", "member", authority.accountId, false)
+        }
+        val freshEmpty = epochs.host.observe { it.timeLogDao.getActiveTimeLogFlow() }.first()
+        assertNull(freshEmpty.value)
+        assertTrue(epochs.host.confirmTimerDisplayEmpty(freshEmpty, freshEmpty.publication))
+        assertFalse(epochs.host.confirmTimerDisplayEmpty(oldEmpty, freshEmpty.publication))
+        assertFalse(epochs.host.confirmTimerDisplayEmpty(freshEmpty, frame.publication))
     }
 
     @Test(timeout = 150_000) fun typedManagerAndServiceKeepSeparateWarmStartGuardsAndRecoveryStillWins() = runBlocking<Unit> {

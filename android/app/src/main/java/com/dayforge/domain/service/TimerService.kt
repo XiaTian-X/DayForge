@@ -9,6 +9,9 @@ import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
+import com.dayforge.data.local.DatabaseEpochPublication
+import com.dayforge.data.local.DatabaseEpochValue
+import com.dayforge.data.local.DatabaseRuntimeHost
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.repository.renewTimerLease
@@ -32,16 +35,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.ZoneId
 import java.util.UUID
 import javax.inject.Inject
+
+/** The Room hint and the displayed timer must both belong to the current graph and
+ * login. A delayed empty hint cannot dismiss a replacement timer in the same graph. */
+internal suspend fun DatabaseRuntimeHost.confirmTimerDisplayEmpty(
+    observed: DatabaseEpochValue<TimeLogEntity?>, displayed: DatabaseEpochPublication
+): Boolean {
+    if (observed.value != null || !observed.publication.belongsTo(this) ||
+        !observed.publication.isCurrentInMemory() || !displayed.isCurrentInMemory()) return false
+    return withSourceGraph(displayed) { it.timeLogDao.getActiveTimeLog() == null }
+}
 
 /**
  * Foreground service for reliable background timer execution.
@@ -217,6 +233,7 @@ class TimerService : Service() {
         notificationFactory = TimerNotificationFactory(this)
         notificationFactory.createChannel(notificationManager)
         sourceRegistration = databaseHost.observeMemory(sourceListener)
+        serviceScope.launch { observeActiveTimer() }
         serviceScope.launch {
             databaseHost.sessionPreparation.collect { preparation ->
                 if (preparation is com.dayforge.data.local.SessionPreparationState.Satisfied) commandMutex.withLock {
@@ -235,6 +252,32 @@ class TimerService : Service() {
                 }
             }
         }
+    }
+
+    /** Another device's committed terminal can end our timer without changing the account
+     * or graph. An empty Room emission may also be delayed across a local timer switch.
+     * Recheck the current presentation under the command lock. Never send a Stop or
+     * interpret a heartbeat failure as a terminal. */
+    private suspend fun observeActiveTimer() {
+        databaseHost.observe { it.timeLogDao.getActiveTimeLogFlow() }
+            .onEach { observed ->
+                if (observed.value != null) return@onEach
+                commandMutex.withLock {
+                    val view = presentation ?: return@withLock
+                    if (!databaseHost.confirmTimerDisplayEmpty(observed, view.source)) return@withLock
+                    if (presentation !== view || !view.source.publish(::clearState)) return@withLock
+                    // Let an in-flight notification update finish before removing the foreground entry.
+                    tickerJob?.cancelAndJoin()
+                    stopServiceAndClearNotification()
+                    notifyWidgetUpdate(view.habitId)
+                }
+            }
+            .retryWhen { error, _ ->
+                if (error is CancellationException || error !is Exception) return@retryWhen false
+                Log.w(TAG, "Could not recheck the active timer display: ${error.javaClass.simpleName}")
+                delay(5_000)
+                true
+            }.collect()
     }
 
     override fun onStartCommand(received: Intent?, flags: Int, startId: Int): Int {
@@ -347,7 +390,6 @@ class TimerService : Service() {
 
                         if (remainingSeconds <= 0) {
                             // Per TIMER-05: countdown auto-completes at zero and records TimeLogEntity
-                            showCountdownCompleteNotification()
                             launchTerminalStop(view)
                             return@launch  // Exit ticker loop
                         }
@@ -374,14 +416,11 @@ class TimerService : Service() {
                             val elapsedMinutes = elapsedSeconds / 60
 
                             if (elapsedMinutes >= thresholdMinutes || view.maximumDurationSeconds?.let { elapsedSeconds >= it } == true) {
-                                // Auto-stop: show notification and stop timer
-                                showThresholdReachedNotification()
                                 launchTerminalStop(view)
                                 return@launch  // Exit ticker loop
                             }
                         }
                         if (view.targetMinutes == 0 && view.maximumDurationSeconds?.let { elapsedSeconds(view) >= it } == true) {
-                            showThresholdReachedNotification()
                             launchTerminalStop(view)
                             return@launch
                         }
@@ -392,20 +431,35 @@ class TimerService : Service() {
         }
     }
 
-    private fun launchTerminalStop(view: TimerPresentation) {
+    private suspend fun launchTerminalStop(view: TimerPresentation) {
+        val finishingTicker = kotlinx.coroutines.currentCoroutineContext()[Job]
         val capturedAuthority = view.authority
         val capturedLegacy = view.legacy
         val capturedHabitId = view.habitId
         serviceScope.launch {
             commandMutex.withLock {
-                withTimerGraph {
-                actionAuthority = capturedAuthority
-                actionLegacyWidget = capturedLegacy
-                runCatching {
-                    timerWriter.requireAction(capturedHabitId, capturedAuthority, capturedLegacy)
-                    handleStop(capturedHabitId.takeIf { it > 0 }, com.dayforge.domain.model.TimerStopOrigin.AUTOMATIC)
+                if (presentation !== view || !view.source.isCurrentInMemory()) {
+                    // Pause/resume can republish on the same ticker while this tick waits.
+                    // Leave any replacement ticker alone and never run an old stop on its graph.
+                    if (tickerJob === finishingTicker && presentation?.source?.isCurrentInMemory() == true) startTicker()
+                    return@withLock
                 }
-                    .onFailure { if (it is CancellationException) throw it; Log.e(TAG, "Automatic timer stop failed", it); stopServiceAndClearNotification() }
+                withTimerGraph {
+                    actionAuthority = capturedAuthority
+                    actionLegacyWidget = capturedLegacy
+                    runCatching {
+                        timerWriter.requireAction(capturedHabitId, capturedAuthority, capturedLegacy)
+                        // A peer may have ended this session before Room delivered the empty hint.
+                        if (presentation === view && view.source.isCurrentInMemory()) {
+                            if (view.isCountdown) showCountdownCompleteNotification() else showThresholdReachedNotification()
+                        }
+                        handleStop(capturedHabitId.takeIf { it > 0 }, com.dayforge.domain.model.TimerStopOrigin.AUTOMATIC)
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        Log.e(TAG, "Automatic timer stop failed", it)
+                        // A queued tick can outlive its presentation and a newer Android start ID.
+                        if (presentation === view) stopServiceAndClearNotification()
+                    }
                 }
             }
         }
