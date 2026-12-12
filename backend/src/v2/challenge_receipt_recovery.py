@@ -28,7 +28,8 @@ def require_snapshot_receipt_origins(read_rows, owner_user_id):
           AND event.owner_user_id=s.owner_user_id AND event.public_id=s.entity_uuid
         WHERE (s.entity_type='activity_event' OR s.origin_device_id IS NOT NULL
                OR s.origin_operation_id IS NOT NULL) {owner}
-          AND CASE WHEN s.entity_type='activity_event' AND event.id IS NULL THEN 1
+          AND CASE WHEN s.entity_type='activity_event'
+              AND (event.id IS NULL OR s.operation<>'upsert' OR s.revision<>event.revision) THEN 1
           WHEN event.event_type='duration_session' THEN NOT EXISTS (
             SELECT 1 FROM timer_commands AS cmd WHERE cmd.user_id=s.owner_user_id
             AND cmd.device_id=s.origin_device_id AND cmd.command_id=s.origin_operation_id
@@ -81,9 +82,19 @@ def validate_challenge_receipts(
             "SELECT * FROM activity_challenge_rounds" + suffix, parameters
         )
     }
+    # Use the event read itself for the reverse check. A removed snapshot cannot
+    # be detected by iterating the remaining snapshots, even with a valid receipt.
+    event_query = "SELECT * FROM activity_events" + suffix
+    if require_complete:
+        event_query = """
+            SELECT e.*, s.id AS snapshot_id FROM activity_events AS e
+            LEFT JOIN entity_revision_snapshots AS s
+              ON s.owner_user_id=e.owner_user_id AND s.entity_type='activity_event'
+              AND s.entity_uuid=e.public_id AND s.revision=e.revision
+        """ + ("" if owner_user_id is None else " WHERE e.owner_user_id=:owner")
     events = {
         (row["owner_user_id"], row["public_id"]): row
-        for row in read_rows("SELECT * FROM activity_events" + suffix, parameters)
+        for row in read_rows(event_query, parameters)
     }
     timers = {
         (row["owner_user_id"], row["public_id"]): row
@@ -122,6 +133,8 @@ def validate_challenge_receipts(
         if require_complete:
             require_snapshot_receipt_origins(read_rows, owner_user_id)
             for event in events.values():
+                if event["snapshot_id"] is None:
+                    raise ValueError("activity event has no revision snapshot")
                 if (
                     details[event["activity_node_id"]]["completion_policy"]
                     == "recurring"

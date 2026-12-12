@@ -1075,7 +1075,10 @@ async def test_damaged_receipt_or_birth_blocks_reads_without_advancing_cursor(
     assert not inspect_database(Path(engine.url.database)).valid
 
 
-@pytest.mark.parametrize("damage", ["other-fact", "missing-both", "start-not-stop"])
+@pytest.mark.parametrize(
+    "damage",
+    ["other-fact", "missing-both", "start-not-stop", "timer-delete", "no-snapshot"],
+)
 async def test_formal_event_snapshot_requires_its_own_terminal_receipt(
     production_v5, damage
 ):
@@ -1083,7 +1086,7 @@ async def test_formal_event_snapshot_requires_its_own_terminal_receipt(
     from src.v2.errors import DomainError
 
     client, engine, headers, device = production_v5
-    if damage == "start-not-stop":
+    if damage in {"start-not-stop", "timer-delete"}:
         activity, _, head = await seed(production_v5, "duration")
         entity = str(uuid4())
         when = datetime.now(UTC) - timedelta(minutes=3)
@@ -1123,12 +1126,19 @@ async def test_formal_event_snapshot_requires_its_own_terminal_receipt(
         await connection.run_sync(
             read_connection_challenge_receipts, require_complete=True
         )
-        change = await connection.execute(
-            text(
+        by_event = " WHERE entity_type='activity_event' AND entity_uuid=:entity"
+        if damage == "no-snapshot":
+            statement = "DELETE FROM entity_revision_snapshots"
+        elif damage == "timer-delete":
+            statement = "UPDATE entity_revision_snapshots SET operation='delete'"
+        else:
+            statement = (
                 "UPDATE entity_revision_snapshots "
                 "SET origin_device_id=CASE WHEN :source IS NULL THEN NULL ELSE origin_device_id END, "
-                "origin_operation_id=:source WHERE entity_type='activity_event' AND entity_uuid=:entity"
-            ),
+                "origin_operation_id=:source"
+            )
+        change = await connection.execute(
+            text(statement + by_event),
             {"source": None if damage == "missing-both" else wrong, "entity": entity},
         )
         assert change.rowcount == 1
