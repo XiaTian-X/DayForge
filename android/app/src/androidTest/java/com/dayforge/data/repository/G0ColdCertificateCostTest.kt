@@ -24,7 +24,7 @@ class G0ColdCertificateCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(history) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase()

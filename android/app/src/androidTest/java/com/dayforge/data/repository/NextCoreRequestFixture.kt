@@ -20,6 +20,7 @@ import com.dayforge.domain.model.IconReference
 import com.dayforge.domain.model.ObjectAppearance
 import com.dayforge.domain.service.AccountIconController
 import com.dayforge.domain.service.AccountSessionCoordinator
+import com.dayforge.domain.service.SyncManager
 import java.io.File
 import java.nio.file.Files
 import java.time.Instant
@@ -63,6 +64,12 @@ abstract class NextCoreRequestFixture internal constructor(
     internal suspend fun local() = requireNotNull(tokens.localCoreWriteAccess()).session
 
     internal suspend fun access() = requireNotNull(tokens.localSyncAccess())
+
+    /** Explicit confirmation for the signed-in account and the HTTPS peer pinned by channel(). */
+    internal suspend fun confirmFixtureRegistration(manager: SyncManager): kotlin.Result<Unit> = manager.confirmDeviceAndSync(
+        requireNotNull(tokens.authenticationSnapshot()).session, id(2), id(3), tokens.getOrCreateInstallationId(),
+        preferences.trustedActiveOrigin(id(2)).toString()
+    )
 
     internal suspend fun register(device: String = id(4), permissions: Set<String> = caps, revision: Int = 1) {
         tokens.getOrCreateInstallationId()
@@ -160,7 +167,9 @@ abstract class NextCoreRequestFixture internal constructor(
         servers.add(server)
         preferences.pinTestServer(server.origin, id(2))
         val http = NextSyncHttp(client, tokens, server.origin)
-        G0HistoricalPush.register(http, server)
+        if (this is G0DomainFixture || this is G0SealedDomainFixture) {
+            G0HistoricalPush.register(http, server, client.eventListenerFactory, tokens)
+        }
         return http to server
     }
 
@@ -304,13 +313,15 @@ abstract class NextCoreRequestFixture internal constructor(
         }
     }
 
-    internal suspend fun completion(type: HabitType = HabitType.COUNTING, countdown: Boolean = false): SyncOutboxEntity {
+    internal suspend fun completion(type: HabitType = HabitType.COUNTING, countdown: Boolean = false,
+        bootstrapRounds: Boolean = false): SyncOutboxEntity {
         if (type != habit.habitType || countdown != habit.isCountdown) db.withTransaction {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
             habit = habit.copy(habitType = type, isCountdown = countdown, targetValue = if (type == HabitType.CHECK_IN) 1 else 10)
             db.habitDao().update(habit)
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         }
+        if (bootstrapRounds) startFixtureRounds()
         writeFixtureSource {
             val fact = CompletionEntity(habitId = habit.id, habitUuid = habit.uuid, uuid = id(210),
                 value = if (type == HabitType.CHECK_IN) 1 else 3, date = millis, actualCompletedAt = millis,

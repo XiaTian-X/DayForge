@@ -16,7 +16,7 @@ class G0IndexAttributionTest:G0IndexFixture() {
         val b=measure("home_profile_80") {readHome()}
         assertEquals(a.value.counts,b.value.counts);assertEquals(a.value.habits,b.value.habits);assertEquals(before,pageNativeState())
         val command=measure("command_profile_80") {seedFact()}
-        val (http,_)=channel {successReply(it)};val requests=sender(http)
+        val (http,_)=channel {successReply(it)};val requests=historicalReference(http)
         val row=db.syncOutboxDao().getEntityIntents("completion",command.value.uuid).single()
         val sent=measure("send_profile_80") {requireNotNull(requests.sendOperation(access(),row.operationId))}
         // Both real operations are ready together. No synthetic account lock or separate DB.

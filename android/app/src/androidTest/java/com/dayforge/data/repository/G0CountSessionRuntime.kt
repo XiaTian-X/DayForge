@@ -63,6 +63,7 @@ internal class G0CountSessionRuntime(
     val knownPending:Set<String> get()=synchronized(guard) {pending.toSet()}
     val workerAttempts:List<G0ShortCountSyncWorker.Attempt> get()=workers.flatMap {it.attempts.toList()}
     var beforePublicationForTest:suspend ()->Unit={}
+    var beforeSyncSelectionForTest:suspend ()->Unit={}
     var beforeSyncBatchForTest:suspend (List<String>)->Unit={}
     var beforeSendForTest:suspend (G0ShortCountSyncWorker.Attempt)->Unit={}
     var beforeAcceptForTest:suspend (G0ShortCountSyncWorker.Attempt)->Unit={}
@@ -242,8 +243,11 @@ internal class G0CountSessionRuntime(
                 for(ignored in wake) {
                     while(true) {
                         currentCoroutineContext().ensureActive();authority.checkLease(requireNotNull(lease))
+                        beforeSyncSelectionForTest()
                         val batch=synchronized(guard) {
-                            check(!closed)
+                            // Shutdown can win between the wake and batch admission.
+                            // No worker owns these hints yet. Leave the durable outbox intact.
+                            if(closed)return@launch
                             pending.take(8).also {if(it.isNotEmpty()) {batchInProgress=true;syncChanged()}}
                         }
                         if(batch.isEmpty())break

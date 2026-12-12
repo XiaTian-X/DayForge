@@ -27,7 +27,7 @@ class G0WaitWarmCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(8) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase()
@@ -109,7 +109,7 @@ class G0WaitWarmCostTest : G0SealedDomainFixture() {
             val next=requireNotNull(store.send(http,current,second.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,store.acknowledge(next))
         }
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(28,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
         assertEquals(10,commits.size);assertEquals(30,holds.size)
         if(batched) {

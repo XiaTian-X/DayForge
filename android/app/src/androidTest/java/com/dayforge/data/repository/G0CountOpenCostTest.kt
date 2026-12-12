@@ -28,16 +28,16 @@ class G0CountOpenCostTest:G0CountJourneyScreenFixture() {
     private suspend fun measure(history:Int)=coroutineScope {
         configureAction(target=1_000_000);val (http,_)=channel {successReply(it)};val seed=actions()
         repeat(history) {
-            increment(seed);val request=sender(http)
+            increment(seed);val request=historicalReference(http)
             val delivery=requireNotNull(request.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,request.acceptOperation(delivery))
         }
         increment(seed)
-        val predecessor=requireNotNull(sender(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
+        val predecessor=requireNotNull(historicalReference(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val image=storage.snapshotClosedDatabase();val failures=mutableListOf<String>();var completed=0
         for(afterContent in listOf(false,true)) repeat(4) { pair ->
             for(candidate in if(pair%2==0) listOf(false,true) else listOf(true,false)) {
-                restoreForJourney(image);val requests=sender(http)
+                restoreForJourney(image);val requests=historicalReference(http)
                 val flow=journey(afterResult=true,loadOnOpen=true,shareInitialPure=candidate)
                 val initialTrace=G0PhaseTrace(driverTiming=false);val commandTrace=G0PhaseTrace(driverTiming=false);val ackTrace=G0PhaseTrace(driverTiming=false)
                 flow.initialTraceForTest=initialTrace;flow.traceForTest=commandTrace

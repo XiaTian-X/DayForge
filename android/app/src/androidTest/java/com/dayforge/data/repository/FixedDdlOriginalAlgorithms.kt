@@ -5,6 +5,7 @@ import com.dayforge.data.local.ReplicaSchemaSql
 import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dayforge.data.local.CountTrustSchema
+import com.dayforge.data.local.CountCommandControlSchema
 import com.dayforge.data.local.NextReplicaFenceSql
 import java.util.Collections
 import kotlinx.serialization.json.*
@@ -28,7 +29,13 @@ internal object FixedDdlCountOriginal {
 
     /** Exact owned DDL and a strict, bounded control-row check; never reads all business data. */
     fun validate(db: SupportSQLiteDatabase) {
-        val expected = tableSql + indexSql + dirtyTriggers
+        val expected = buildMap {
+            putAll(tableSql)
+            putAll(indexSql)
+            putAll(dirtyTriggers)
+            if (db.version in 20..22) put(CountCommandControlSchema.TABLE, CountCommandControlSchema.declaredTable)
+            if (db.version == 22) putAll(CountTrustSchema.terminalDirtyTriggers)
+        }
         val placeholders = expected.keys.joinToString(",") { "?" }
         val args: Array<Any> = (expected.keys.toList() + listOf(DIRTY_PREFIX.length, DIRTY_PREFIX)).toTypedArray()
         db.query("SELECT type,CASE WHEN length(CAST(name AS BLOB))<=256 THEN name ELSE NULL END," +
@@ -45,7 +52,8 @@ internal object FixedDdlCountOriginal {
                     else -> "trigger"
                 }
                 check(seen.add(name) && name in expected && cursor.getString(0) == type &&
-                    normalized(cursor.getString(2)) == normalized(expected.getValue(name))) { "COUNT_TRUST_SCHEMA_INVALID" }
+                    (if (name in CountTrustSchema.terminalDirtyTriggers) cursor.getString(2) == expected.getValue(name)
+                     else normalized(cursor.getString(2)) == normalized(expected.getValue(name)))) { "COUNT_TRUST_SCHEMA_INVALID" }
             }
             check(seen == expected.keys) { "COUNT_TRUST_SCHEMA_INVALID" }
         }

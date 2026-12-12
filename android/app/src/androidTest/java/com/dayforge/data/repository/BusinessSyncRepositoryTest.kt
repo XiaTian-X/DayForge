@@ -53,12 +53,8 @@ class BusinessSyncRepositoryTest : NextObjectEditorFixture() {
             NextSyncRuntime(db, tokens, sessions, http, preferences, materials))
     }
 
-    private suspend fun consent(manager: SyncManager): kotlin.Result<Unit> = manager.confirmDeviceAndSync(
-        requireNotNull(tokens.authenticationSnapshot()).session, id(2), id(3), tokens.getOrCreateInstallationId(),
-        preferences.trustedActiveOrigin(id(2)).toString()
-    )
-
-    private suspend fun enroll(service: BusinessSyncRepository) = consent(SyncManager(legacy, service)).getOrThrow()
+    private suspend fun enroll(service: BusinessSyncRepository) =
+        confirmFixtureRegistration(SyncManager(legacy, service)).getOrThrow()
 
     private fun response(input: MaterialSocketServer.Input, revision: Int = 1): MaterialSocketServer.Reply {
         if (input.path.endsWith("/identity")) return reply(input)
@@ -338,7 +334,7 @@ class BusinessSyncRepositoryTest : NextObjectEditorFixture() {
                 else response(input)
             }
             val manager = SyncManager(legacy, driver(http))
-            assertTrue(consent(manager).isFailure)
+            assertTrue(confirmFixtureRegistration(manager).isFailure)
             assertFalse((manager.syncProgress.first() as com.dayforge.data.model.SyncProgress.Error).isNetworkFailure)
             assertNull(tokens.syncDeviceId.first()); assertTrue(db.nextSyncStateDao().rows().isEmpty())
         }
@@ -461,7 +457,8 @@ class BusinessSyncRepositoryTest : NextObjectEditorFixture() {
             assertEquals(1, original.requests.count { it.path.endsWith("/register") })
 
             val (otherHttp, other) = channel { response(it) }
-            assertEquals("SYNC_REGISTRATION_TARGET_CHANGED", consent(SyncManager(legacy, driver(otherHttp))).exceptionOrNull()?.message)
+            val wrongOrigin = confirmFixtureRegistration(SyncManager(legacy, driver(otherHttp)))
+            assertEquals("SYNC_REGISTRATION_TARGET_CHANGED", wrongOrigin.exceptionOrNull()?.message)
             assertFalse(other.requests.any { it.path.endsWith("/register") })
             assertEquals(witness, tokens.pendingRegistration(id(1)))
             preferences.pinTestServer(original.origin, id(2))
@@ -536,7 +533,7 @@ class BusinessSyncRepositoryTest : NextObjectEditorFixture() {
         assertEquals("SYNC_INSTALLATION_CHANGED",
             manager.confirmDeviceAndSync(auth, id(2), id(3), id(99), server.origin.toString()).exceptionOrNull()?.message)
         assertTrue(server.requests.none { it.path.endsWith("/register") })
-        consent(manager).getOrThrow()
+        confirmFixtureRegistration(manager).getOrThrow()
         assertEquals(1, db.nextSyncStateDao().rows().single().challengeContract)
         assertNotNull(preferences.lastSyncTimestamp.first())
         assertEquals(1, server.requests.count { it.path.endsWith("/bootstrap") })

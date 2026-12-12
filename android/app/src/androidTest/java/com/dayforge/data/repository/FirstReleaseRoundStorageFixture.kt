@@ -18,24 +18,34 @@ import com.dayforge.data.api.dto.RoundSyncBootstrapResponse
 import com.dayforge.data.api.dto.SyncV2Change
 import com.dayforge.domain.model.OneTimeState
 import com.dayforge.domain.model.initialChallengeRoundHead
+import com.dayforge.domain.model.isContractUuid
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+
+/** ACK tests freeze their first source only after the registered replica has an active round. */
+internal suspend fun NextCoreRequestFixture.startFixtureRounds() {
+    register()
+    establishFixtureRounds(channel().first, cursor = 0)
+}
 
 /** Formal empty-history baseline for the actual fixture objects. Setup uses the real Room merger. */
 internal suspend fun NextCoreRequestFixture.establishFixtureRounds(
-    http: NextSyncHttp, cursor: Long = 20, revision: Long = 1, links: List<HabitMetricLinkEntity> = emptyList()
+    http: NextSyncHttp, cursor: Long = 20, revision: Long = 1, links: List<HabitMetricLinkEntity> = emptyList(),
+    planTime: String = time
 ): ChallengeMetadata {
     val plans = db.habitDao().getVisibleHabitsOnce()
     val checkpoints = plans.filter { it.completionPolicy == "recurring" }.map {
         val head = initialChallengeRoundHead(it.uuid)
         ChallengeCheckpoint(head, listOf(ChallengeRoundRecord(head, null, null, null)))
     }
-    fun change(kind: String, id: String, payload: JsonObject) = SyncV2Change(0, kind, id, "upsert", revision,
+    fun change(kind: String, id: String, payload: JsonObject, at: String = time) = SyncV2Change(0, kind, id, "upsert", revision,
         JsonObject(payload + mapOf("public_id" to JsonPrimitive(id), "revision" to JsonPrimitive(revision),
-            "created_at" to JsonPrimitive(time), "updated_at" to JsonPrimitive(time), "deleted_at" to JsonNull)), time)
+            "created_at" to JsonPrimitive(at), "updated_at" to JsonPrimitive(at), "deleted_at" to JsonNull)), at)
     val once = OneTimeLocalIntentStore(db, tokens, sessions, preferences)
     val timers = NextTimerRequestStore(db, tokens, sessions, sender(http))
     val merge = NextSyncMergeStore(db, tokens, sessions, OneTimeAcceptedEventStore(db, tokens, sessions, once), timers)
     merge.bootstrap(access(), null, RoundSyncBootstrapResponse(plans.map {
-        change("plan_node", it.uuid, NextStructureMapper.writePlan(it))
+        change("plan_node", it.uuid, NextStructureMapper.writePlan(it), planTime)
     } + change("metric", metric.uuid, NextStructureMapper.writeMetric(metric)) +
         links.map { change("activity_metric_link", it.uuid, SyncV2Mapper.link(it)) }, cursor, time,
         plans.filter { it.completionPolicy == "one_and_done" }.map { OneTimeProjection(it.uuid, OneTimeState(0, null, null)) },
@@ -99,4 +109,40 @@ internal fun NextCoreRequestFixture.fixtureRoundTimerReply(input: MaterialSocket
     val result = com.dayforge.data.api.dto.TimerCommandBatchResponse(
         listOf(TimerCommandResult(command.commandId, command.sessionId, "already_applied", session = session)), command.occurredAt)
     return withFixtureRoundMetadata(MaterialSocketServer.Reply(Json.encodeToString(result).toByteArray()), births)
+}
+
+internal fun assertReplayMarkerOnly(before: JsonObject, after: JsonObject, header: CountTrustSeal.Header?) {
+    val tables = before.getValue("tables").jsonObject
+    val row = tables.getValue("count_trust_control").jsonArray.single().jsonObject
+    fun integer(name: String): Long {
+        val value = row.getValue(name).jsonObject
+        assertEquals(android.database.Cursor.FIELD_TYPE_INTEGER, value.getValue("sqlite_type").jsonPrimitive.int)
+        return value.getValue("value").jsonPrimitive.long
+    }
+    assertEquals(1L, integer("id")); assertTrue(integer("dirty") in 0L..1L)
+    val storage = row.getValue("storageId").jsonObject
+    assertEquals(android.database.Cursor.FIELD_TYPE_STRING, storage.getValue("sqlite_type").jsonPrimitive.int)
+    assertTrue(isContractUuid(storage.getValue("value").jsonPrimitive.content))
+    fun updated(name: String, value: Long) = JsonObject(row.getValue(name).jsonObject + ("value" to JsonPrimitive(value)))
+    val expectedRow = JsonObject(row + mapOf("generation" to updated("generation", Math.addExact(integer("generation"), 1L)),
+        "dirty" to updated("dirty", if (header == null) 1L else 0L)))
+    // Actual formal replay still executes one same-value challenge marker UPDATE.
+    // Preserve every other typed control member, all schema/rows and all four other local tables.
+    val expectedTables = tables.toMutableMap()
+    expectedTables["count_trust_control"] = JsonArray(listOf(expectedRow))
+    if (header != null) {
+        // The same semantic directory is retained; only the exact committed generation,
+        // revision and corresponding MAC may advance. No arbitrary root/node changes.
+        val expectedHeader = CountTrustSeal().prepareWithExistingKey(header.binding, header.schemaHash, header.root,
+            Math.addExact(header.revision, 1L), Math.addExact(header.generation, 1L), header.validator)
+        val oldRoot = tables.getValue("count_trust_root").jsonArray.single().jsonObject
+        fun changed(name: String, value: JsonPrimitive) = JsonObject(oldRoot.getValue(name).jsonObject + ("value" to value))
+        val root = JsonObject(oldRoot + mapOf(
+            "generation" to changed("generation", JsonPrimitive(expectedHeader.generation)),
+            "revision" to changed("revision", JsonPrimitive(expectedHeader.revision)),
+            "mac" to changed("mac", JsonPrimitive(expectedHeader.mac().joinToString("") { "%02x".format(it.toInt() and 255) }))))
+        expectedTables["count_trust_root"] = JsonArray(listOf(root))
+    }
+    val expected = JsonObject(before + ("tables" to JsonObject(expectedTables)))
+    assertEquals(expected, after)
 }

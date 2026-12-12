@@ -11,7 +11,7 @@ import org.junit.runner.RunWith
 open class G0CountDashboardScreenSafetyTest:G0CountDashboardFixture() {
     @Test fun bothActualRegionsShowTheSameCommittedFactWhileOriginalAckCompetes()=runBlocking<Unit> {
         configureAction();increment(actions())
-        val (http,_)=channel {successReply(it)};val requests=sender(http)
+        val (http,_)=channel {successReply(it)};val requests=historicalReference(http)
         val prior=requireNotNull(requests.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val flow=journey(afterResult=true,loadOnOpen=true,shareInitialPure=true,prioritizeDashboard=true);val home=dashboard()
         val a=G0ScreenObservation();val b=G0ScreenObservation();installBoth(flow,home,a,b);both(flow,home,a,b)

@@ -14,7 +14,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Plain fixture is used ONLY as a business-merger differential oracle.
+/** The round response supplies the input for a business-merger differential oracle.
  * It cannot establish formal production wrapper, real prompt submission, retained qualification,
  * fresh-auth counts or latency. The required formal journey is specified in README.md.
  */
@@ -23,6 +23,7 @@ class CountTrustMetricAckTest : NextCoreRequestFixture() {
     private data class Request(val queue: SyncOutboxEntity, val operation: SyncV2Operation,
         val change: SyncV2Change, val device: String)
     private suspend fun request(): Request {
+        startFixtureRounds()
         val row = observation()
         val (_, delivery) = success(row)
         val operation = decodeNextOperationIntent(originalIntent(row).intentJson)
@@ -107,7 +108,7 @@ class CountTrustMetricAckTest : NextCoreRequestFixture() {
     }
     @Test fun lateAckAfterDeleteDoesNotResurrectObservation() = runBlocking<Unit> {
         val request = request()
-        producer().write(local()) {
+        writeFixtureSource {
             db.metricLogDao().delete(requireNotNull(db.metricLogDao().getLogByUuid(request.change.entityUuid)))
         }
         compare(request)

@@ -77,7 +77,7 @@ class CheckTrustKernelTest : NextObjectEditorFixture() {
         val fact = CompletionEntity(habitId = habit.id, habitUuid = habit.uuid, uuid = id(93_000 + number),
             date = millis, actualCompletedAt = millis, createdAt = millis, value = 1,
             recordedTimezone = "Etc/UTC", recordedLocalDate = today.toString())
-        producer().write(local()) { db.completionDao().insertForSync(fact) }
+        writeFixtureSource { db.completionDao().insertForSync(fact) }
         return requireNotNull(db.completionDao().getCompletionByUuid(fact.uuid))
     }
     private suspend fun original(): CheckHistory {
@@ -152,7 +152,8 @@ class CheckTrustKernelTest : NextObjectEditorFixture() {
 
     @Test(timeout = 150_000) fun multipleFactsKeepMaxIdAndNormalAckUsesCurrentCheckRootAndOriginalMerger() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[Job]))
-        configure(); val first = append(1); val second = append(2)
+        configure(); establishFixtureRounds(channel().first)
+        val first = append(1); val second = append(2)
         val baseline = original(); val beforeRead = business()
         assertOriginal(baseline, projected()); assertEquals(beforeRead, business())
         val issued = cleanRoot(); assertEquals(CountTrustSeal.VALIDATOR, issued.validator)
@@ -160,7 +161,7 @@ class CheckTrustKernelTest : NextObjectEditorFixture() {
         val third = append(3)
         assertEquals(issued.revision + 1, cleanRoot().revision)
         val afterAdd = projected(); assertEquals(3L, afterAdd.todayQuantity); assertEquals(third.id, afterAdd.todayLatestCompletionId)
-        producer().write(local()) { db.completionDao().delete(third) }
+        writeFixtureSource { db.completionDao().delete(third) }
         val afterUndo = projected(); assertEquals(2L, afterUndo.todayQuantity); assertEquals(second.id, afterUndo.todayLatestCompletionId)
         assertEquals(0, completeReads.get())
         val row = queue(first); val (store, delivery) = success(row)
@@ -174,16 +175,20 @@ class CheckTrustKernelTest : NextObjectEditorFixture() {
         assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId)); assertNull(db.syncOutboxDao().getById(row.id))
         val beforeReplay = business(); val replayRoot = cleanRoot()
         assertEquals(NextOperationAcceptance.REPLAYED, store.acceptOperation(delivery))
-        assertEquals(beforeReplay, business()); assertEquals(replayRoot, cleanRoot())
+        assertEquals(beforeReplay, business())
+        // Formal ACK replay writes the same challenge marker once. The signed contents stay identical.
+        assertEquals(CountTrustSeal().prepareWithExistingKey(replayRoot.binding, replayRoot.schemaHash, replayRoot.root,
+            Math.addExact(replayRoot.revision, 1L), Math.addExact(replayRoot.generation, 1L), replayRoot.validator), cleanRoot())
         projected(); assertEquals("No new full CHECK audit is needed for supported writer/ACK/read", 0, completeReads.get())
         assertOriginal(original(), projected())
     }
 
     @Test(timeout = 150_000) fun lateCheckAckCannotResurrectUndoAndRevertKeepsOriginalFullFallback() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[Job]))
-        configure(); val fact = append(4); projected(); val row = queue(fact)
+        configure(); establishFixtureRounds(channel().first)
+        val fact = append(4); projected(); val row = queue(fact)
         val (store, delivery) = success(row)
-        producer().write(local()) { db.completionDao().delete(fact) }
+        writeFixtureSource { db.completionDao().delete(fact) }
         assertFalse(projected().completedToday); val beforeAck = cleanRoot(); completeReads.set(0)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         assertNull(db.completionDao().getCompletionByUuid(fact.uuid)); assertEquals(beforeAck.revision + 1, cleanRoot().revision)

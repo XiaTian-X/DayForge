@@ -36,7 +36,7 @@ class G0ShortCountCostTest:G0ShortCountFixture() {
             val label="h${historySize}_p${pair}_c$candidate"
             val entryStart=now()
             val store=if(candidate)timed(label+"_cold") {openCount()}.value else null
-            val (http,_)=channel {successReply(it)};val requests=sender(http)
+            val (http,_)=channel {successReply(it)};val requests=historicalReference(http)
             val repo=if(candidate)null else actions().repository
             val resultReader=if(candidate)null else resultReader()
             var captured:CompletionActionSnapshot?=null

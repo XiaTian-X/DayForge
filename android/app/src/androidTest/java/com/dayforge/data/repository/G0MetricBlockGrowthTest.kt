@@ -32,7 +32,7 @@ class G0MetricBlockGrowthTest : G0DomainFixture() {
         }
         repeat(history) { index ->
             val row = editMetric("Seed $index")
-            val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+            val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
         }
         assertEquals(history, count("next_acceptances")); assertEquals(0, count("sync_outbox"))
@@ -85,7 +85,7 @@ class G0MetricBlockGrowthTest : G0DomainFixture() {
                 measured("WRITE") { if (candidate) blockRuntime.write(session, body) else reference.write(session, body) }
                 val row = db.syncOutboxDao().getAll().single()
                 val networkStart = SystemClock.elapsedRealtimeNanos()
-                val delivery = requireNotNull(sender(http).sendOperation(currentAccess, row.operationId))
+                val delivery = requireNotNull(historicalReference(http).sendOperation(currentAccess, row.operationId))
                 val sendNs = SystemClock.elapsedRealtimeNanos() - networkStart
                 measured("ACK") {
                     assertEquals(NextOperationAcceptance.COMMITTED,

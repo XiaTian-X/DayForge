@@ -31,7 +31,7 @@ class G0AckCredentialLatencyTest : G0DomainFixture() {
             }
             report("WRITE", index, writeTrace)
             val row = db.syncOutboxDao().getAll().single()
-            val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+            val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
             val image = storage.snapshotClosedDatabase()
             for (split in if (index % 2 == 0) listOf(false, true) else listOf(true, false)) {
                 storage.restoreClosedDatabase(image); storage.reopen()

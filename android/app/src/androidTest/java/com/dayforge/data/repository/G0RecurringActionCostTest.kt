@@ -13,10 +13,12 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class G0RecurringActionCostTest:G0RecurringActionFixture() {
+    init { installCommandOwner() }
     private fun spans(trace:G0PhaseTrace)=synchronized(trace.spans) { trace.spans.toList() }
     private fun transactionMax(trace:G0PhaseTrace):Long {
         val all=spans(trace);val starts=all.filter { it.phase=="tx_begin_outer" }
         val ends=all.filter { it.phase=="tx_end_outer" }
+        assertTrue("Expected a measured Room transaction",starts.isNotEmpty())
         assertEquals(starts.size,ends.size)
         return starts.zip(ends).maxOfOrNull { (start,end)->
             assertTrue(end.end>=start.start);end.end-start.start
@@ -26,8 +28,8 @@ class G0RecurringActionCostTest:G0RecurringActionFixture() {
     @Test(timeout=900_000) fun eightAcceptedFactsThenTwentyOriginalIncrements()=runBlocking<Unit> { measure(8) }
     @Test(timeout=900_000) fun eightyAcceptedFactsThenTwentyOriginalIncrements()=runBlocking<Unit> { measure(80) }
     private suspend fun measure(history:Int) {
-        configureAction(target=1_000_000);val actions=actions()
-        val (http,_)=channel { successReply(it) };val requests=sender(http)
+        configureAction(target=1_000_000)
+        val http=startCommandRounds();val actions=actions();val requests=sender(http)
         suspend fun accept(trace:G0PhaseTrace?=null):List<Long> {
             val row=db.syncOutboxDao().getAll().single()
             assertEquals("completion",row.recordType)
@@ -44,13 +46,13 @@ class G0RecurringActionCostTest:G0RecurringActionFixture() {
             assertTrue(db.syncOutboxDao().getAll().isEmpty())
             return listOf(sent-sendAt,elapsed,replayNanos)
         }
-        repeat(history) { increment(actions);accept() }
+        repeat(history) { commandIncrement(actions);accept() }
         assertEquals(history,count("completions"));assertEquals(history,count("next_acceptances"))
         val actionTimes=mutableListOf<Long>();val ackTimes=mutableListOf<Long>();val holds=mutableListOf<Long>()
         repeat(20) { sample ->
             val action=G0PhaseTrace(driverTiming=false);val ack=G0PhaseTrace(driverTiming=false)
             val started=android.os.SystemClock.elapsedRealtimeNanos()
-            val result=action.run { increment(actions) }
+            val result=action.run { commandIncrement(actions) }
             val returned=android.os.SystemClock.elapsedRealtimeNanos()
             assertTrue(result.recorded);assertFalse(result.completed);assertFalse(result.goalReached)
             val fact=db.completionDao().getByHabitOnce(habit.id).maxBy { it.id }

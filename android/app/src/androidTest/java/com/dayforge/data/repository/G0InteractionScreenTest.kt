@@ -58,7 +58,7 @@ class G0InteractionScreenTest : G0InteractionFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(8) { i ->
             val row=editMetric("History $i")
-            val sent=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val sent=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(sent))
         }
         val setupAt=android.os.SystemClock.elapsedRealtimeNanos()

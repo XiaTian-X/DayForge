@@ -35,9 +35,9 @@ class G0PreparationRetryTest : G0SealedDomainFixture() {
         assertEquals(id(1202),requireNotNull(result.getOrThrow()).operationId)
         assertEquals(2,attempts)
         val view=store.read(access());assertEquals("Second",view.name);assertEquals(1,view.pending)
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(1,count("next_acceptances"));assertEquals(1,count("sync_outbox"));assertEquals(2,count("next_request_origins"))
-        val next=requireNotNull(sender(http).sendOperation(access(),id(1202)))
+        val next=requireNotNull(historicalReference(http).sendOperation(access(),id(1202)))
         assertEquals(id(1202),next.requestId)
     }
     @Test fun backgroundAckRepreparesAndPreservesNewerForegroundDefinition() = runBlocking<Unit> {
@@ -57,7 +57,7 @@ class G0PreparationRetryTest : G0SealedDomainFixture() {
         assertTrue("ACK must reprepare instead of poisoning owner: ${result.exceptionOrNull()}",result.isSuccess)
         assertEquals(NextOperationAcceptance.COMMITTED,result.getOrThrow());assertEquals(2,attempts)
         val view=store.read(access());assertEquals("Second",view.name);assertEquals(1,view.pending)
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(second,db.syncOutboxDao().getById(second.id))
         assertEquals(NextOperationAcceptance.REPLAYED,sender(http).acceptOperation(delivery))
     }
@@ -75,7 +75,7 @@ class G0PreparationRetryTest : G0SealedDomainFixture() {
         val view=store.read(access());assertEquals("Other 3",view.name);assertEquals(3,view.pending)
         store.afterPrepareForTest={}
         assertNotNull(store.edit("Still usable","",id(1230),millis+4))
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(4,count("next_request_origins"));assertEquals(4,count("sync_outbox"))
         assertEquals(1,db.syncOutboxDao().getAll().count { it.operationId==id(1230) })
     }
@@ -89,7 +89,7 @@ class G0PreparationRetryTest : G0SealedDomainFixture() {
         } }
         val result=withContext(CoroutineName("contended")) { runCatching { store.edit("Denied","",id(1240),millis+1) } }
         assertTrue(result.isFailure);assertEquals(2,attempts);failDecrypt=false
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals("Other",db.metricDao().getMetricById(metric.id)!!.name)
         assertEquals(1,count("next_request_origins"));assertEquals(id(1241),db.syncOutboxDao().getAll().single().operationId)
     }
@@ -103,7 +103,7 @@ class G0PreparationRetryTest : G0SealedDomainFixture() {
         val pending=launch(CoroutineName("contended")) { store.edit("Cancelled","",id(1250),millis+1) }
         second.await();pending.cancelAndJoin();assertEquals(2,attempts)
         val view=store.read(access());assertEquals("Other",view.name);assertEquals(1,view.pending)
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(1,count("next_request_origins"));assertEquals(id(1251),db.syncOutboxDao().getAll().single().operationId)
     }
     @Test fun unknownCommitAfterReprepareIsNeverRetried() = runBlocking<Unit> {
@@ -116,7 +116,7 @@ class G0PreparationRetryTest : G0SealedDomainFixture() {
         val result=withContext(CoroutineName("contended")) { runCatching { store.edit("Committed","",id(1260),millis+1) } }
         assertEquals("G0_COMMIT_RESULT_LOST",result.exceptionOrNull()?.message);assertEquals(2,attempts)
         assertNotNull(runCatching { store.read(access()) }.exceptionOrNull())
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals("Committed",db.metricDao().getMetricById(metric.id)!!.name)
         assertEquals(2,count("next_request_origins"));assertEquals(2,count("sync_outbox"))
         assertEquals(1,db.syncOutboxDao().getAll().count { it.operationId==id(1260) })

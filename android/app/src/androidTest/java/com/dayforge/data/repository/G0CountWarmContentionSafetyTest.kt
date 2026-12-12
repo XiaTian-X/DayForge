@@ -23,7 +23,7 @@ open class G0CountWarmContentionSafetyTest:G0CountJourneyFixture() {
     @Test fun predecessorAckAtBothSnapshotBoundariesKeepsExactSourceAndFreshAuthority()=runBlocking<Unit> {
         configureAction(target=1000);val flow=journey();assertTrue(flow.increment());saved(flow,1)
         repeat(4) { index ->
-            val (http,_)=channel { successReply(it) };val requests=sender(http)
+            val (http,_)=channel { successReply(it) };val requests=historicalReference(http)
             val row=db.syncOutboxDao().getAll().single()
             val delivery=requireNotNull(requests.sendOperation(access(),row.operationId))
             suspend fun ack() {
@@ -45,7 +45,7 @@ open class G0CountWarmContentionSafetyTest:G0CountJourneyFixture() {
     @Test fun simultaneousOriginalAckAndCountHaveOneFactPerCommandAndReplayIsReadOnly()=runBlocking<Unit> {
         configureAction(target=1000);val flow=journey();assertTrue(flow.increment());saved(flow,1)
         repeat(4) { index ->
-            val (http,_)=channel { successReply(it) };val requests=sender(http)
+            val (http,_)=channel { successReply(it) };val requests=historicalReference(http)
             val delivery=requireNotNull(requests.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
             val started=CompletableDeferred<Unit>();val ackTrace=G0PhaseTrace(driverTiming=false)
             val ack=async(Dispatchers.IO) { ackTrace.run { started.complete(Unit);requests.acceptOperation(delivery) } }
@@ -82,7 +82,7 @@ open class G0CountWarmContentionSafetyTest:G0CountJourneyFixture() {
     }
     @Test fun unknownAckReturnDoesNotRequireRepeatingTheFactOrReuseAnUnverifiedView()=runBlocking<Unit> {
         configureAction();val flow=journey();assertTrue(flow.increment());saved(flow,1)
-        val (http,_)=channel { successReply(it) };val requests=sender(http)
+        val (http,_)=channel { successReply(it) };val requests=historicalReference(http)
         val delivery=requireNotNull(requests.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val trace=G0PhaseTrace(driverTiming=false);endFaults.failAfterNextEndIn(trace)
         val failure=try { trace.run { requests.acceptOperation(delivery) };null } catch(error:Exception) {error}

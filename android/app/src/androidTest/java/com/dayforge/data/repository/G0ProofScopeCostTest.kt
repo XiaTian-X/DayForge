@@ -22,7 +22,7 @@ class G0ProofScopeCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(history) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase()
@@ -45,7 +45,7 @@ class G0ProofScopeCostTest : G0SealedDomainFixture() {
                 assertEquals("Seed ${history-1}",view.name);assertEquals(0,view.pending)
                 assertEquals(2,trace.count("decrypt_access"))
                 assertEquals(history,trace.count("cold_origin_proof"))
-                assertEquals(expected.count { it[0]=="main" && it[1]=="trigger" },trace.count("schema_callback_trigger"))
+                trace.assertExistingDomainOpen(expected)
                 assertEquals(1,trace.count("schema_callback_control"))
                 assertEquals(1,trace.count("schema_callback_begin"))
                 assertEquals((history+15)/16,trace.count("cold_evidence_block"))

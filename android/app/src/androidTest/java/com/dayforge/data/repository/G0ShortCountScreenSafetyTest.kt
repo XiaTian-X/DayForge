@@ -11,7 +11,10 @@ import org.junit.runner.RunWith
 
 abstract class G0ShortCountScreenFixture:G0ShortCountFixture() {
     internal fun install(page:G0ShortCountPage,seen:G0ScreenObservation) {
-        activity.scenario.onActivity {it.setContent {G0ShortCountScreen(page,seen)}}
+        activity.scenario.onActivity {it.setContent {
+            G0VisibleTestWindow()
+            G0ShortCountScreen(page,seen)
+        }}
     }
     internal suspend fun phase(page:G0ShortCountPage,value:G0ShortCountPage.Phase)=withTimeout(20_000) {page.state.first {it.phase==value}}
 }

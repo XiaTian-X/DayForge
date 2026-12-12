@@ -13,7 +13,7 @@ class G0ShortSuccessorTest : G0SealedDomainFixture() {
         register()
         return G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid).also { it.initialize(access(),trustedDomainSchema()) }
     }
-    private fun original() { storage.isolatedBuilder=null;storage.reopen() }
+    private fun original() { reopenG0Reference() }
     private suspend fun cold():G0ShortMetricStore {
         freshGateForColdOpen()
         storage.isolatedBuilder={ context -> androidx.room.Room.databaseBuilder(context,com.dayforge.data.local.HabitDatabase::class.java,"habit_database")
@@ -62,7 +62,7 @@ class G0ShortSuccessorTest : G0SealedDomainFixture() {
         val failure=runCatching { store.send(http,access(),b.operationId) }.exceptionOrNull()
         assertTrue(failure is NextStructuralCausalConflict)
         original();assertEquals(b,db.syncOutboxDao().getById(b.id));assertEquals(0,count("next_structural_supersessions"))
-        assertTrue(runCatching { sender(http).sendOperation(access(),b.operationId) }.exceptionOrNull() is NextStructuralCausalConflict)
+        assertTrue(runCatching { historicalReference(http).sendOperation(access(),b.operationId) }.exceptionOrNull() is NextStructuralCausalConflict)
     }
     @Test fun lostSupersessionCommitRecoversOneDurableReplacementWithoutBlindReplay() = runBlocking<Unit> {
         var store=owner();val (http,_)=channel { input -> successReply(input, revision=(if(input.path.endsWith("/identity")) 0 else wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }

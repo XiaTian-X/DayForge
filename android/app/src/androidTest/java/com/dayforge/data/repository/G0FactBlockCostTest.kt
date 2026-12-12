@@ -9,7 +9,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Same persistent image, alternating order. Measures complete read to DTO, NOT a screen,
- * writer, commit result or closed SQL admission. Real original commands/ACKs seed history. */
+ * writer, commit result or closed SQL admission. Repository facts and reference ACKs seed history. */
 @RunWith(AndroidJUnit4::class)
 class G0FactBlockCostTest:G0RecurringActionFixture() {
     @Test(timeout=900_000) fun eightAcceptedFactsPairedFullReads()=runBlocking<Unit> { measure(8) }
@@ -24,7 +24,7 @@ class G0FactBlockCostTest:G0RecurringActionFixture() {
     }
     private suspend fun measure(history:Int) {
         configureAction(target=1_000_000);val actions=actions()
-        val (http,_)=channel { successReply(it) };val requests=sender(http)
+        val (http,_)=channel { successReply(it) };val requests=historicalReference(http)
         repeat(history) {
             increment(actions)
             val row=db.syncOutboxDao().getAll().single()

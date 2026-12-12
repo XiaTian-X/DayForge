@@ -37,7 +37,7 @@ class G0ShortMetricGrowthTest : G0SealedDomainFixture() {
         }
         repeat(history) { sample ->
             val row = editMetric("Seed $sample")
-            val delivery = requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery = requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         assertEquals(history,count("next_acceptances"))
@@ -99,7 +99,7 @@ class G0ShortMetricGrowthTest : G0SealedDomainFixture() {
                     }
                 }
                 val row = written ?: db.syncOutboxDao().getAll().single()
-                val delivery=measured("SEND") { requireNotNull(if(candidate) store.send(http,currentAccess,row.operationId) else sender(http).sendOperation(currentAccess,row.operationId)) }
+                val delivery=measured("SEND") { requireNotNull(if(candidate) store.send(http,currentAccess,row.operationId) else historicalReference(http).sendOperation(currentAccess,row.operationId)) }
                 measured("ACK") {
                     assertEquals(NextOperationAcceptance.COMMITTED,if(candidate) store.acknowledge(delivery) else reference.acknowledge(http,delivery))
                 }

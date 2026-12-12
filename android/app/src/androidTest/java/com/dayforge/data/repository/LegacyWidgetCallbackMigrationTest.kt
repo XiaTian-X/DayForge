@@ -46,16 +46,29 @@ class LegacyWidgetCallbackMigrationTest : NextObjectEditorFixture() {
         // constructor and no claim that a physical launcher widget is installed here.
         val glanceId = requireNotNull(GlanceAppWidgetManager(app).getGlanceIdBy(android.content.Intent()
             .putExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 73)))
-        val event = automation.executeAndWaitForEvent({ runBlocking {
-            CheckInActionCallback().onAction(app, glanceId, parameters)
-        } }, { it.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED && it.text.any { part -> part.toString() == expected } }, 5_000)
-        try { assertTrue(event.text.any { it.toString() == expected }) } finally { releaseEvent(event) }
+        // A suppressed system Toast must fail visibility without preventing the independent
+        // no-write and duplicate-dispatch checks. A callback that did not return still fails now.
+        var returned = false
+        val visibilityFailure = try {
+            val event = automation.executeAndWaitForEvent({ runBlocking {
+                CheckInActionCallback().onAction(app, glanceId, parameters)
+                returned = true
+            } }, { it.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+                it.packageName?.toString() == app.packageName && it.className?.toString() == "android.widget.Toast" &&
+                it.text.any { part -> part.toString() == expected } }, 5_000)
+            try { assertTrue(event.text.any { it.toString() == expected }) } finally { releaseEvent(event) }
+            null
+        } catch (timeout: java.util.concurrent.TimeoutException) {
+            if (!returned) throw timeout
+            timeout
+        }
         assertEquals(before, image()); assertEquals(requested + 1, widgetRefresh.requestCount)
         // The exact old params remain reusable, but a second dispatch cannot mint a new ID.
         CheckInActionCallback().onAction(app, glanceId, parameters)
         assertEquals(before, image()); assertEquals(requested + 2, widgetRefresh.requestCount)
         assertTrue(db.completionDao().getAllCompletionsOnce().isEmpty())
         assertEquals(0, db.syncOutboxDao().getAll().count { it.recordType == "completion" })
+        visibilityFailure?.let { throw it }
     }
     @Suppress("DEPRECATION") // API26-32 event pooling; SDK33+ retains this compatibility method.
     private fun releaseEvent(event: AccessibilityEvent) { event.recycle() }

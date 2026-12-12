@@ -28,7 +28,7 @@ class G0CountJourneyCostTest:G0CountJourneyScreenFixture() {
         val (http,_)=channel { successReply(it) }
         val seed=actions()
         repeat(history) {
-            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=sender(http)
+            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http)
             val delivery=requireNotNull(requests.sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery))
         }
@@ -51,7 +51,7 @@ class G0CountJourneyCostTest:G0CountJourneyScreenFixture() {
                 val drawn=seen.draws.filter { it.version in versions(setOf("state_SAVING","state_SAVED_REFRESHING","state_RESULT")) }.minOf { it.at }
                 assertTrue(drawn>=start);assertTrue(known.observed>=committed);assertTrue(rendered.observed>=known.observed)
                 val resource=hold(trace,candidate);assertEquals(0,trace.count("decrypt_refresh"));assertEquals(if(candidate) 6 else 8,trace.count("decrypt_access"))
-                val row=db.syncOutboxDao().getAll().single();val requests=sender(http)
+                val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http)
                 val sendAt=now();val delivery=requireNotNull(requests.sendOperation(access(),row.operationId));val ackAt=now()
                 assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery));val ack=now()-ackAt
                 val replayAt=now();assertEquals(NextOperationAcceptance.REPLAYED,requests.acceptOperation(delivery));val terminal=now()

@@ -156,7 +156,7 @@ internal fun G0ShortCountScreen(page:G0ShortCountPage,seen:G0ScreenObservation,d
     key(page) {
         val state=page.state.collectAsState().value
         DisposableEffect(page,detachOnDispose) {onDispose {if(detachOnDispose)page.detach() else page.close()}}
-        MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.padding(24.dp)) {
+        MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.safeDrawingPadding().padding(24.dp)) {
             Box(Modifier.fillMaxWidth().height(12.dp).onGloballyPositioned {seen.placed(it.boundsInWindow())}.drawWithContent {
                 if(state.phase==G0ShortCountPage.Phase.CLOSED || page.live() && (state.view==null || state.view.valid())) {
                     seen.drawn(state.version);val width=size.width/26

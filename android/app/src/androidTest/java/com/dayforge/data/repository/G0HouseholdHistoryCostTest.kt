@@ -33,7 +33,7 @@ class G0HouseholdHistoryCostTest:G0HouseholdHistoryFixture() {
             val beforeRequests=server.requests.count {it.path.endsWith("/push")}
             val started=now()
             if(strategy=="original") {
-                val original=sender(http)
+                val original=historicalReference(http)
                 for(entry in seed.entries) {
                     val delivery=requireNotNull(original.sendOperation(access(),entry.queue.operationId))
                     assertEquals(NextOperationAcceptance.COMMITTED,original.acceptOperation(delivery))

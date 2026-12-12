@@ -225,7 +225,11 @@ abstract class G0HouseholdHistoryFixture:G0HouseholdCountPageFixture() {
             assertEquals(histories.getValue(row.uuid),home.counts.getValue(row.id))
             assertEquals(histories.getValue(row.uuid),reader.read(row,seed.today))
             val followUp=widget.read(row)
-            assertEquals(histories.getValue(row.uuid),followUp.count)
+            assertEquals(histories.getValue(row.uuid).summary,followUp.count)
+            assertEquals(row.uuid,followUp.claim.habitUuid)
+            assertEquals(row.id,followUp.claim.habitId)
+            assertEquals(db.withTransaction { com.dayforge.data.local.LocalReplicaIdentity.readInTransaction(db) },
+                followUp.claim.storageId)
             assertNull(followUp.claim.completionUuid)
         }
         assertEquals(histories.values.flatMap {it.completions}.toSet(),home.completions.toSet())

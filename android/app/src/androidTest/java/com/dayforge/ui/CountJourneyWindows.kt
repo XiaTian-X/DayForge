@@ -123,6 +123,11 @@ internal class CountJourneyWindows(private val directory: File, private val insp
         insets.isVisible(WindowInsetsCompat.Type.ime()) to insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
     }
     private data class ImeObservation(val window: Int, val visible: Boolean, val bottom: Int, val observedAt: Long)
+    // On the K60 a focused editor requested the keyboard while two successive reads still
+    // reported hidden. Its show animation completed about 0.9 s after the request. Keep
+    // sampling the actual window during this interval, including after a physical BACK.
+    private val imeHiddenWindowNs = 1_000_000_000L
+
     /** One real BACK pair when the original focused app window first reports an IME,
      * including a later visible observation after an initially hidden sample. No
      * dialog-dismiss callback, forced hide API, business callback or repeat injection.
@@ -140,7 +145,7 @@ internal class CountJourneyWindows(private val directory: File, private val insp
         var began: Long? = null; var downRequested: Long? = null; var upRequested: Long? = null
         var downReturned: Long? = null; var upReturned: Long? = null
         var downAccepted: Boolean? = null; var upAccepted: Boolean? = null
-        var hiddenObserved: Long? = null; var phase = "started"
+        var hiddenObserved: Long? = null; var hiddenSince: Long? = null; var phase = "started"
         var failedPhase: String? = null; var failureClass: String? = null
         fun observe(next: String): JsonObject {
             phase = next
@@ -168,6 +173,8 @@ internal class CountJourneyWindows(private val directory: File, private val insp
                 put("visible_after", after?.visible?.let(::JsonPrimitive) ?: JsonNull)
                 put("bottom_after", after?.bottom?.let(::JsonPrimitive) ?: JsonNull)
                 put("after_observed_ns", after?.observedAt?.let(::JsonPrimitive) ?: JsonNull)
+                put("hidden_since_ns", hiddenSince?.let(::JsonPrimitive) ?: JsonNull)
+                put("hidden_window_ns", imeHiddenWindowNs)
                 put("hidden_observed_ns", hiddenObserved?.let(::JsonPrimitive) ?: JsonNull)
                 put("hidden_condition_checked", hiddenObserved != null)
                 put("visibility_pass_claim", false)
@@ -196,16 +203,22 @@ internal class CountJourneyWindows(private val directory: File, private val insp
             }
             backIfVisible(initial)
             var current = currentIme(); after = current; observe("waiting_hidden")
-            while (current.visible || current.bottom != 0) {
-                backIfVisible(current)
+            while (true) {
+                check(current.window == initial.window) { "IME back must preserve the original prompt window" }
+                if (current.visible || current.bottom != 0) {
+                    hiddenSince = null
+                    backIfVisible(current)
+                } else {
+                    val started = hiddenSince ?: current.observedAt.also { hiddenSince = it }
+                    if (current.observedAt - started >= imeHiddenWindowNs) break
+                }
                 delay(16)
                 val next = currentIme()
                 val changed = next.window != current.window || next.visible != current.visible || next.bottom != current.bottom
                 current = next; after = current
                 if (changed) observe("waiting_hidden") // Latest value only; no per-frame history or logging.
             }
-            check(current.window == initial.window) { "IME back must preserve the original prompt window" }
-            hiddenObserved = SystemClock.elapsedRealtimeNanos()
+            hiddenObserved = current.observedAt
             observe("hidden_observed")
         } catch (error: Throwable) {
             failedPhase = phase; failureClass = error.javaClass.name

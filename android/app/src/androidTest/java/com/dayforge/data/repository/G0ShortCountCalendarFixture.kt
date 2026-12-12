@@ -52,7 +52,7 @@ abstract class G0ShortCountCalendarFixture : G0ShortCountScreenFixture() {
         assertEquals(0, count("sync_outbox"))
 
         val (http, _) = channel { successReply(it) }
-        val requests = sender(http)
+        val requests = historicalReference(http)
         val facts = mutableListOf<Long>()
         val requestIds = mutableListOf<String>()
         for (date in dates) {

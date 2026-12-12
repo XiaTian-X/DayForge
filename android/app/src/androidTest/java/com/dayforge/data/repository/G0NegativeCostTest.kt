@@ -23,7 +23,7 @@ class G0NegativeCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(history) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase()
@@ -48,14 +48,12 @@ class G0NegativeCostTest : G0SealedDomainFixture() {
                 assertEquals(2,trace.count("decrypt_access"))
                 assertEquals(history,trace.count("cold_origin_proof"))
                 run { assertEquals(history,trace.count("cold_proof_lineage")); assertEquals(history,trace.count("cold_proof_wire")); assertEquals(history,trace.count("cold_proof_source_absence")) }
-                assertEquals(expected.count { it[0]=="main" && it[1]=="trigger" },trace.count("schema_callback_trigger"))
+                trace.assertExistingDomainOpen(expected)
                 assertEquals(1,trace.count("schema_callback_control"))
                 assertEquals(1,trace.count("schema_callback_begin"))
                 assertEquals((history+15)/16,trace.count("cold_evidence_block"))
                 run { assertEquals(history,trace.count("cold_proof_dependency_binding"));assertEquals(0,trace.count("cold_proof_lineage_fallback"));assertEquals(history-(history+15)/16,trace.count("cold_normalize_appearance_reuse")) }
                 run { assertEquals(history*3,trace.count("cold_codec_syntax"));assertEquals(0,trace.count("cold_proof_restart")) }
-                assertEquals(G0DomainSqlCatalog.columns.size*3,trace.count("journal_trigger_ddl"))
-                assertEquals(1,trace.count("journal_payload_ddl"))
                 assertEquals(((history+15)/16)*3,trace.count("cold_rows_table"))
                 assertEquals(if(batched) ((history+15)/16)*5 else 0,trace.count("cold_negative_query"))
                 assertEquals(if(batched) history*5 else 0,trace.count("cold_negative_hit"))

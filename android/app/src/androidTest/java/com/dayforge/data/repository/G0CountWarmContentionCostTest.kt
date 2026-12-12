@@ -33,7 +33,7 @@ open class G0CountWarmContentionCostTest:G0CountJourneyScreenFixture() {
     private suspend fun measure(history:Int)=coroutineScope {
         configureAction(target=1_000_000);val (http,_)=channel { successReply(it) };val seed=actions()
         repeat(history) {
-            increment(seed);val requests=sender(http)
+            increment(seed);val requests=historicalReference(http)
             val delivery=requireNotNull(requests.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery))
         }
@@ -42,7 +42,7 @@ open class G0CountWarmContentionCostTest:G0CountJourneyScreenFixture() {
             for(candidate in if(window==0) listOf(false,true) else listOf(true,false)) {
                 restoreForJourney(image);val flow=if(candidate) candidateJourney() else journey(prepareBlocks=false);val seen=G0ScreenObservation()
                 install(flow,seen);seen.await(0)
-                val requests=sender(http);var lastClick=0L
+                val requests=historicalReference(http);var lastClick=0L
                 // The first command establishes the page's actual cache; it is logged, never
                 // silently removed from a cold-start claim. No background ACK exists yet.
                 suspend fun command(step:Int,ackStarted:Long=0L,ackWork:Deferred<Pair<Long,Long>>?=null,

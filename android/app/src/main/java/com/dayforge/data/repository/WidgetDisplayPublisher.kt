@@ -51,7 +51,13 @@ class WidgetDisplayPublisher private constructor(
         }
         fun ownsFrame(preferences: Preferences): Boolean = frameOwner != null && preferences[FRAME_OWNER_KEY] == frameOwner
         fun isCurrentInMemory(): Boolean = memoryCurrent()
-        suspend operator fun invoke(display: suspend () -> Unit): Boolean = guardedPublish(display)
+        suspend operator fun invoke(display: suspend () -> Unit): Boolean {
+            currentCoroutineContext().ensureActive()
+            // An account change can expire the original Host lease during the source read.
+            // Discard that frame before re-entry. A live stamp still needs every locked check.
+            if (!memoryCurrent()) return false
+            return guardedPublish(display)
+        }
         suspend fun renderPrepared(onReadFailure: suspend (Exception) -> Unit,
             prepare: suspend () -> (suspend () -> Unit)): Boolean = withReadGraph {
             val display = try { prepare() } catch (error: Exception) {

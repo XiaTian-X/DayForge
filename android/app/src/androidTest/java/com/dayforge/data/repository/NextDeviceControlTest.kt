@@ -77,7 +77,10 @@ class NextDeviceControlTest : NextObjectEditorFixture() {
 
     private suspend fun active(http: NextSyncHttp): BusinessSyncRepository {
         db.clearAllData()
-        return driver(http).also { it.sync() }
+        val business = driver(http)
+        confirmFixtureRegistration(SyncManager(legacy, business)).getOrThrow()
+        assertEquals(installation, tokens.registeredInstallationId())
+        return business
     }
 
     @Test fun settingsServicePromotesReadOnlyDeviceAndRealCreationUsesPublishedPermissionsAcrossColdReopen() = runBlocking<Unit> {

@@ -16,6 +16,28 @@ internal object G0ProductionWitnessColumns {
         setOf(TimerMetricStopMigration.TABLE, RemoteTimerTerminalMigration.TABLE))
     private val historical by lazy { CountTrustSchema.ownedDefinitions() }
 
+    // This exact query exposes no row contents. Both cold capture and warm checkpoint refresh must
+    // reject production state before they compute the historical business-row digest.
+    val presenceSql = tableNames.sorted().joinToString(" OR ", prefix = "SELECT ") {
+        "EXISTS(SELECT 1 FROM main.`$it`)"
+    }
+
+    fun matchesInventory(schema: List<List<String?>>, catalog: Set<String>, witnesses: Set<String>): Boolean {
+        if (witnesses != tableNames || witnesses.any { it in catalog }) return false
+        val tables = schema.filter { it[1] == "table" }.map { it[2] }
+        return tables.size == catalog.size + witnesses.size && tables.toSet() == catalog + witnesses
+    }
+
+    fun requireEmptyWitnesses(sql: SupportSQLiteDatabase, schema: List<List<String?>>, catalog: Set<String>): Set<String> {
+        check(sql.inTransaction())
+        check(matchesInventory(schema, catalog, tableNames)) { "G0_CHECKPOINT_TABLES" }
+        sql.query(presenceSql).use { cursor ->
+            check(cursor.moveToFirst() && cursor.getType(0) == android.database.Cursor.FIELD_TYPE_INTEGER &&
+                cursor.getLong(0) == 0L && !cursor.moveToNext()) { "G0_DOMAIN_PRODUCTION_STATE_REQUIRES_VALIDATOR" }
+        }
+        return tableNames
+    }
+
     fun rejectChanges(changes: List<G0DomainJournal.Change>) {
         check(changes.none { it.table in tableNames }) { "G0_DOMAIN_PRODUCTION_STATE_CHANGED" }
     }

@@ -35,6 +35,35 @@ abstract class G0SealedDomainFixture : NextCoreRequestFixture() {
                 .addCallback(domainOpeningCallback()).openHelperFactory(domainGate.factory).build()
         }
     }
+    /**
+     * Reopen the existing laboratory image with an independent Room connection.
+     * Its production witness tables must stay empty. A production provider would
+     * correctly reject this unenrolled image before any of the oracle reads.
+     */
+    internal fun reopenG0Reference() {
+        check(app.packageName == "com.dayforge.testbed")
+        check(app.getDatabasePath("habit_database").isFile)
+        val prior = db
+        storage.isolatedBuilder = { context ->
+            Room.databaseBuilder(context, HabitDatabase::class.java, "habit_database")
+                .addCallback(object : androidx.room.RoomDatabase.Callback() {
+                    override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) =
+                        error("Missing G0 reference image")
+
+                    override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                        check(db.version == com.dayforge.data.local.CURRENT_HABIT_VERSION)
+                        db.query(G0ProductionWitnessColumns.presenceSql).use {
+                            check(it.moveToFirst() && it.getLong(0) == 0L && !it.moveToNext()) {
+                                "G0_DOMAIN_PRODUCTION_STATE_REQUIRES_VALIDATOR"
+                            }
+                        }
+                    }
+                }).build()
+        }
+        storage.reopen()
+        check(!prior.isOpen && prior !== db)
+    }
+
     internal var failDecrypt = false
     internal val decryptCount = java.util.concurrent.atomic.AtomicInteger()
     override fun tokenCipher(): TokenCipher {

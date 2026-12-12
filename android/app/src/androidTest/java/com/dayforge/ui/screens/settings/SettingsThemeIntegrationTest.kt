@@ -10,7 +10,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.test.*
@@ -393,14 +395,23 @@ class SettingsThemeIntegrationTest {
         }
         input("theme-edit-name").performTextReplacement("Personal complete palette")
         input("theme-edit-color-light.material.primary").performTextReplacement("#112233")
-        fun tapEditorAction(label: Int) {
-            val button = hasTestTag("theme-edit-save") and hasText(text(label)) and hasClickAction() and isEnabled()
-            compose.onNode(button).assertIsDisplayed().performTouchInput { click(center) }
-        }
-        tapEditorAction(R.string.theme_editor_preview)
+        fun editorAction(label: Int) = compose.onNode(
+            hasTestTag("theme-edit-save") and hasText(text(label)) and hasClickAction() and isEnabled())
+        editorAction(R.string.theme_editor_preview).assertIsDisplayed().performTouchInput { click(center) }
+        val previewDeadline = SystemClock.elapsedRealtime() + 5_000
         val candidate = checkNotNull(awaitEditor("preview") { it.preview != null && !it.busy }.preview)
+        // The preview can publish before the dialog finishes relayout after text input.
+        // The actual enabled Save button must also appear within the same five seconds.
+        val remaining = previewDeadline - SystemClock.elapsedRealtime()
+        assertTrue("Preview consumed the editor deadline", remaining > 0)
+        try {
+            compose.waitUntil(remaining) { editorAction(R.string.theme_editor_save).isDisplayed() }
+        } catch (timeout: ComposeTimeoutException) {
+            throw AssertionError("Save was not displayed within 5 s. Observed after timeout (${editorSaveDiagnostics()})", timeout)
+        }
+        assertTrue("Save was not displayed within 5 s", SystemClock.elapsedRealtime() <= previewDeadline)
         assertEquals(selected, runBlocking { controller.current().saved })
-        tapEditorAction(R.string.theme_editor_save)
+        editorAction(R.string.theme_editor_save).assertIsDisplayed().performTouchInput { click(center) }
         assertEquals(imported, awaitEditor("save") { it.saved != null }.saved)
         val exported = runBlocking { controller.export(checkNotNull(imported)) }
         assertEquals(candidate.definition, exported.definition)
@@ -411,6 +422,30 @@ class SettingsThemeIntegrationTest {
         assertEquals(0, widgets.requestCount)
         click(R.string.common_ok)
         compose.waitUntil(5000) { model.themeChoices.value.any { it.ref == imported && it.available } }
+    }
+
+    /** Inspect only the tagged action after the deadline. Never print editor fields or the semantics tree. */
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun editorSaveDiagnostics(): String {
+        val state = model.themeEditorState.value
+        val expected = hasText(text(R.string.theme_editor_save))
+        fun tagged(unmerged: Boolean): List<String> {
+            val nodes = compose.onAllNodesWithTag("theme-edit-save", useUnmergedTree = unmerged)
+                .fetchSemanticsNodes(atLeastOneRootRequired = false)
+            return compose.runOnUiThread {
+                nodes.map { node ->
+                    val view = (node.root as? ViewRootForTest)?.view
+                    val visible = android.graphics.Rect().takeIf { view?.getGlobalVisibleRect(it) == true }
+                    val placed = generateSequence(node.layoutInfo) { it.parentInfo }.all { it.isPlaced }
+                    "expectedText=${expected.matches(node)}, childTextMatches=${hasAnyDescendant(expected).matches(node)}, " +
+                        "enabled=${isEnabled().matches(node)}, clickable=${hasClickAction().matches(node)}, " +
+                        "placed=$placed, shown=${view?.isShown}, rootBounds=${node.boundsInRoot}, " +
+                        "windowBounds=${node.boundsInWindow}, visibleBounds=$visible"
+                }
+            }
+        }
+        return "theme-edit-save preview=${state.preview != null}, busy=${state.busy}, valid=${state.draft?.valid}, " +
+            "merged=${tagged(false)}, unmerged=${tagged(true)}"
     }
 
     @Test fun sameNameVersionsSelectAndPersistExactReferencesAndDisplayCurrentVersion() {

@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun G0CountSessionScreen(runtime:G0CountSessionRuntime,seen:G0ScreenObservation,
     pageSeen:(G0ShortCountPage)->G0ScreenObservation) {
+    G0VisibleTestWindow()
     val state=runtime.state.collectAsState().value
     val page=state.page
     val pageState=page?.let {key(it) {it.state.collectAsState().value}}
@@ -29,7 +30,7 @@ internal fun G0CountSessionScreen(runtime:G0CountSessionRuntime,seen:G0ScreenObs
         page.state.value.version==pageState.version && changes?.value==observedChange &&
         runtime.renderable()
     DisposableEffect(runtime) {onDispose {runtime.leavePage()}}
-    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.padding(16.dp)) {
+    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.safeDrawingPadding().padding(16.dp)) {
         Box(Modifier.fillMaxWidth().height(12.dp).onGloballyPositioned {seen.placed(it.boundsInWindow())}.drawWithContent {
             if(state.phase!=G0CountSessionRuntime.Phase.OPEN || currentFrame()) {
                 seen.drawn(state.version);val width=size.width/26

@@ -131,6 +131,7 @@ internal fun G0HouseholdCountRuntimeScreen(runtime:G0HouseholdCountRuntime,seen:
     countAction:((G0HouseholdCountPage,String,Boolean)->Boolean)?=null) {
     val state=runtime.state.collectAsState().value
     val page=state.page
+    G0VisibleTestWindow()
     val pageState=page?.let {key(it) {it.state.collectAsState().value}}
     val changes=page?.let {runtime.displayChanges()}
     val observedChange=changes?.let {key(page) {it.collectAsState().value}}
@@ -143,7 +144,8 @@ internal fun G0HouseholdCountRuntimeScreen(runtime:G0HouseholdCountRuntime,seen:
         runtime.state.value.version==state.version && runtime.state.value.page===page &&
         page.state.value.version==pageState.version && changes?.value==observedChange && runtime.renderable()
     DisposableEffect(runtime) {onDispose {runtime.leavePage()}}
-    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.padding(16.dp)) {
+    // In edge-to-edge windows the first visible frame marker must clear system bars and the cutout.
+    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.safeDrawingPadding().padding(16.dp)) {
         HouseholdMarker(seen,state.version) {state.phase!=G0HouseholdCountRuntime.Phase.OPEN || currentFrame()}
         when(state.phase) {
             G0HouseholdCountRuntime.Phase.NEW,G0HouseholdCountRuntime.Phase.BUSY->{

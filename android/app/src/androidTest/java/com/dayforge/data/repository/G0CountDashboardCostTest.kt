@@ -27,14 +27,14 @@ open class G0CountDashboardCostTest:G0CountDashboardFixture() {
     private suspend fun measure(history:Int)=coroutineScope {
         configureAction(target=1_000_000);val (http,_)=channel {successReply(it)};val seed=actions()
         repeat(history) {
-            increment(seed);val request=sender(http)
+            increment(seed);val request=historicalReference(http)
             val sent=requireNotNull(request.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,request.acceptOperation(sent))
         }
-        increment(seed);val predecessor=requireNotNull(sender(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
+        increment(seed);val predecessor=requireNotNull(historicalReference(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val image=storage.snapshotClosedDatabase();val failures=mutableListOf<String>();var completed=0
         repeat(4) {pair -> for(candidate in if(pair%2==0) listOf(false,true) else listOf(true,false)) {
-            restoreForJourney(image);val requests=sender(http)
+            restoreForJourney(image);val requests=historicalReference(http)
             val flow=journey(afterResult=true,loadOnOpen=true,shareInitialPure=compareAdmission || candidate,prioritizeDashboard=true)
             val home=dashboard(coalesce=compareAdmission && candidate)
             val initial=G0PhaseTrace(driverTiming=false);val command=G0PhaseTrace(driverTiming=false)

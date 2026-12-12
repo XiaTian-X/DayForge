@@ -31,7 +31,7 @@ class G0CountEntryCostTest:G0CountJourneyScreenFixture() {
     private suspend fun measure(history:Int) {
         configureAction(target=1_000_000);val (http,_)=channel { successReply(it) };val seed=actions()
         repeat(history) {
-            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=sender(http)
+            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http)
             val delivery=requireNotNull(requests.sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery))
         }
@@ -55,7 +55,7 @@ class G0CountEntryCostTest:G0CountJourneyScreenFixture() {
                 val hold=resource(trace)
                 assertEquals(6,trace.count("decrypt_access"));assertEquals(0,trace.count("decrypt_refresh"))
                 assertEquals(1,trace.count("schema_callback_total")+openTrace.count("schema_callback_total"))
-                val row=db.syncOutboxDao().getAll().single();val requests=sender(http);val sendStart=now()
+                val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http);val sendStart=now()
                 val delivery=requireNotNull(requests.sendOperation(access(),row.operationId));val ackStart=now()
                 assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery));val ack=now()-ackStart
                 assertEquals(NextOperationAcceptance.REPLAYED,requests.acceptOperation(delivery));val terminal=now()

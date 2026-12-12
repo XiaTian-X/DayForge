@@ -28,6 +28,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.FutureTask
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 
@@ -137,25 +138,32 @@ internal class G0ScreenObservation {
         finally { a.recycle();b.recycle() }
         return start
     }
+    private fun markerState() = "rect=$marker last_drawn=${draws.lastOrNull()?.version}"
     suspend fun await(version:Long):Seen = awaitAny { listOf(version) }
     // A brief intermediate state need not reach a frame; accept a later verified saved result as well.
     suspend fun awaitAny(versions:()->List<Long>):Seen = withTimeout(15_000) {
         var attempts=0
-        while(true) {
-            val rect=marker
-            if(rect!=null) {
-                val start=SystemClock.elapsedRealtimeNanos()
-                val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-                val end=SystemClock.elapsedRealtimeNanos();attempts++
-                if(bitmap!=null) {
-                    val version=try { versions().firstOrNull { matches(bitmap,rect,it) } } finally { bitmap.recycle() }
-                    if(version!=null) {
-                        Log.i("G0ScreenSeen","{\"version\":$version,\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
-                        return@withTimeout Seen(version,start,end,attempts)
+        var requested:List<Long>?=null
+        try {
+            while(true) {
+                val rect=marker
+                if(rect!=null) {
+                    val start=SystemClock.elapsedRealtimeNanos()
+                    val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                    val end=SystemClock.elapsedRealtimeNanos();attempts++
+                    if(bitmap!=null) {
+                        val version=try { versions().also { requested=it }.firstOrNull { matches(bitmap,rect,it) } } finally { bitmap.recycle() }
+                        if(version!=null) {
+                            Log.i("G0ScreenSeen","{\"version\":$version,\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
+                            return@withTimeout Seen(version,start,end,attempts)
+                        }
                     }
                 }
+                delay(16)
             }
-            delay(16)
+        } catch (failure:TimeoutCancellationException) {
+            Log.e("G0PixelTimeout", "single attempts=$attempts requested=$requested ${markerState()}")
+            throw failure
         }
         @Suppress("UNREACHABLE_CODE") error("unreachable")
     }
@@ -169,19 +177,25 @@ internal class G0ScreenObservation {
                 }==true }
         suspend fun awaitTogether(targets:()->List<Target>?):Seen=withTimeout(15_000) {
             var attempts=0
-            while(true) {
-                val expected=targets()
-                if(expected!=null) {
-                    val start=SystemClock.elapsedRealtimeNanos()
-                    val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-                    val end=SystemClock.elapsedRealtimeNanos();attempts++
-                    val matched=bitmap?.let { try { matchesTogether(it,expected) } finally { it.recycle() } } ?: false
-                    if(matched) {
-                        Log.i("G0FrameSeen","{\"versions\":${expected.map { it.version }},\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
-                        return@withTimeout Seen(expected.first().version,start,end,attempts)
+            var lastTargets:List<Target>?=null
+            try {
+                while(true) {
+                    val expected=targets()?.also { lastTargets=it }
+                    if(expected!=null) {
+                        val start=SystemClock.elapsedRealtimeNanos()
+                        val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                        val end=SystemClock.elapsedRealtimeNanos();attempts++
+                        val matched=bitmap?.let { try { matchesTogether(it,expected) } finally { it.recycle() } } ?: false
+                        if(matched) {
+                            Log.i("G0FrameSeen","{\"versions\":${expected.map { it.version }},\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
+                            return@withTimeout Seen(expected.first().version,start,end,attempts)
+                        }
                     }
+                    delay(16)
                 }
-                delay(16)
+            } catch (failure:TimeoutCancellationException) {
+                Log.e("G0PixelTimeout", "joint attempts=$attempts last_targets=${lastTargets?.map { it.version to it.observation.markerState() }}")
+                throw failure
             }
             @Suppress("UNREACHABLE_CODE") error("unreachable")
         }
@@ -197,9 +211,21 @@ internal class G0ScreenObservation {
     }
 }
 
+/** Prevent the system from consuming the first real DOWN to wake a dimmed test window. */
+@Composable
+internal fun G0VisibleTestWindow() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val original = view.keepScreenOn
+        view.keepScreenOn = true
+        onDispose { view.keepScreenOn = original }
+    }
+}
+
 @Composable
 internal fun G0InteractionScreen(session:G0InteractionSession, observation:G0ScreenObservation, stableFields:Boolean=false,
     originWindow: Window? = null, onConfirmDecision:((Boolean)->Unit)?=null) {
+    G0VisibleTestWindow()
     if (originWindow != null) {
         val view = LocalView.current
         DisposableEffect(originWindow, view, observation) {
@@ -210,7 +236,8 @@ internal fun G0InteractionScreen(session:G0InteractionSession, observation:G0Scr
     val renderable=state.renderable()
     MaterialTheme {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().padding(20.dp).drawWithContent {
+            // Compose consumes the insets here only when a mixed-screen parent has not already applied them.
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(20.dp).drawWithContent {
                 // Recheck at DRAW as well as composition; stale authority cannot borrow a queued frame.
                 if(state.renderable()) drawContent() else drawRect(Color.Black)
             }) {

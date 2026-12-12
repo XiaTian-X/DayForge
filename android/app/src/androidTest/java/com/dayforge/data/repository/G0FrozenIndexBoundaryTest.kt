@@ -27,6 +27,14 @@ class G0FrozenIndexBoundaryTest:G0SealedDomainFixture() {
             val captured=G0FrozenDomainInputs.capture(db,domainGate,schema)
             val stage=G0DomainProofIndex.stageFrozen(captured)
             assertSame(captured,stage.input)
+            assertEquals(11, captured.emptyWitnessTables.size)
+            assertEquals(G0ProductionWitnessColumns.tableNames, captured.emptyWitnessTables)
+            assertEquals(captured.tables.keys + captured.emptyWitnessTables,
+                captured.schema.filter { it[1] == "table" }.map { it[2] }.toSet())
+            for (name in captured.emptyWitnessTables) {
+                assertFalse(name in stage.tableCounts)
+                assertThrows(NoSuchElementException::class.java) { stage.members(name) }
+            }
             val original=G0DomainProofIndex.captureVerifiedBaseline(sql)
             for((table,columns) in G0PersistentCheckpoint.columns) {
                 val keys=linkedSetOf<G0DomainProofIndex.Key>()
@@ -59,6 +67,34 @@ class G0FrozenIndexBoundaryTest:G0SealedDomainFixture() {
             assertNull(stage.row(G0DomainProofIndex.Key("metrics",
                 listOf(G0DomainJournal.Cell(Cursor.FIELD_TYPE_INTEGER,Long.MAX_VALUE)))))
         }}
+    }
+
+    @Test fun populatedWitnessOrSameSizeReplacementCannotReachTheFrozenIndex() = runBlocking<Unit> {
+        val schema = trustedDomainSchema()
+        val sql = db.openHelper.writableDatabase
+        val populated = rejected {
+            db.withTransaction {
+                sql.execSQL("INSERT INTO remote_timer_terminals(sessionUuid,part,habitUuid,parts,totalBytes,evidenceHash,payload) " +
+                    "VALUES(?,0,?,1,1,?,X'01')", arrayOf(id(501), habit.uuid, "a".repeat(64)))
+                assertEquals(1, count("remote_timer_terminals"))
+                domainGate.coldRead(db) { G0FrozenDomainInputs.capture(db, domainGate, schema) }
+            }
+        }
+        assertEquals("G0_DOMAIN_PRODUCTION_STATE_REQUIRES_VALIDATOR", populated.message)
+        assertEquals(0, count("remote_timer_terminals"))
+        val replaced = rejected {
+            db.withTransaction {
+                sql.execSQL("ALTER TABLE count_command_nodes RENAME TO unapproved_nodes")
+                // Supply the actual changed schema to isolate the independent inventory check.
+                val altered = G0DomainJournal.trustedSchema(sql)
+                assertEquals(schema.count { it[1] == "table" }, altered.count { it[1] == "table" })
+                domainGate.coldRead(db) { G0FrozenDomainInputs.capture(db, domainGate, altered) }
+            }
+        }
+        assertEquals("G0_CHECKPOINT_TABLES", replaced.message)
+        val restored = G0DomainProofIndex.stageFrozen(snapshot(schema))
+        assertEquals(G0PersistentCheckpoint.columns.keys, restored.tableCounts.keys)
+        assertEquals(1, restored.members("metrics").size)
     }
 
     @Test fun textUsesTheSameCursorStringObservationWhileRawBytesRemainIndependentlyPreserved()=runBlocking<Unit> {
@@ -104,6 +140,7 @@ class G0FrozenIndexBoundaryTest:G0SealedDomainFixture() {
         val key=stage.members("metrics").single()
         val row=requireNotNull(stage.row(key))
         val unit=G0DomainSqlCatalog.columns.getValue("metrics").indexOf("unit")
+        assertThrows(UnsupportedOperationException::class.java) { (input.emptyWitnessTables as MutableSet<*>).clear() }
         assertTrue(runCatching {(stage.tableCounts as MutableMap).clear()}.exceptionOrNull() is UnsupportedOperationException)
         assertTrue(runCatching {(stage.members("metrics") as MutableList).clear()}.exceptionOrNull() is UnsupportedOperationException)
         assertTrue(runCatching {(key.values as MutableList).clear()}.exceptionOrNull() is UnsupportedOperationException)

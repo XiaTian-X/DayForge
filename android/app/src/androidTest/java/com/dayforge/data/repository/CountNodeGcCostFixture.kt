@@ -108,6 +108,8 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
                 }
             } }
             assertEquals(NextOperationAcceptance.REPLAYED, sender.acceptOperation(delivery))
+            assertEquals(seed.history + 1, count("next_challenge_births"))
+            assertEquals(seed.history + 1, count("next_acceptances"))
             return Chain(initialEnd - journeyStart, captured - start, serviceEnd - captured,
                 promptEnd - serviceEnd, homeEnd - promptEnd, syncResult.second, syncResult.third,
                 finished - start, finished - journeyStart, competingHomeNs)
@@ -131,9 +133,12 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
         finally { initial.icons.close() }
         repeat(64) { orphan(20_000 + it) }
         val image = storage.snapshotClosedDatabase()
+        val baselineMetadata = requireNotNull(fixtureRoundMetadata)
         val baseline = chain(seed)
         val baselineAfter = volume()
         storage.restoreClosedDatabase(image)
+        // Restore the peer too. Neither run may inherit the other run's extra birth.
+        fixtureRoundMetadata = baselineMetadata
         val before = volume()
         val competing = arrayListOf<CountTrustNodeCollector.Report>()
         val concurrent = coroutineScope {

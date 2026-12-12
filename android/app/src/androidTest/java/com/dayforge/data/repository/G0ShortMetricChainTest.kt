@@ -13,7 +13,7 @@ class G0ShortMetricChainTest : G0SealedDomainFixture() {
         register()
         return G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid).also { it.initialize(access(), trustedDomainSchema()) }
     }
-    private fun reopenOriginal() { storage.isolatedBuilder = null; storage.reopen() }
+    private fun reopenOriginal() { reopenG0Reference() }
     @Test fun actualShortEditSendAckAndReplayPreserveOriginalReceiptsAndFreshAuthentication() = runBlocking<Unit> {
         val store = store()
         val row = requireNotNull(store.edit("Short full chain", "Prepared once", id(950), millis))

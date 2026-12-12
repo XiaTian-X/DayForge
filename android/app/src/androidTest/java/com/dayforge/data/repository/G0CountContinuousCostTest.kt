@@ -25,14 +25,14 @@ class G0CountContinuousCostTest:G0CountDashboardFixture() {
     @Test(timeout=900_000) fun eightyHistoryThreeConsecutiveClicksWithPipelinedOriginalSync()=runBlocking<Unit> {
         configureAction(target=1000);val history=80;val (http,_)=channel {successReply(it)};val seed=actions()
         repeat(history) {
-            increment(seed);val r=sender(http)
+            increment(seed);val r=historicalReference(http)
             val sent=requireNotNull(r.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,r.acceptOperation(sent))
         }
-        increment(seed);val prior=requireNotNull(sender(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
+        increment(seed);val prior=requireNotNull(historicalReference(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val image=storage.snapshotClosedDatabase();val failures=mutableListOf<String>();var measured=0
         repeat(2) {pair -> for(candidate in if(pair==0) listOf(false,true) else listOf(true,false)) {
-            restoreForJourney(image);val requests=sender(http)
+            restoreForJourney(image);val requests=historicalReference(http)
             val flow=journey(afterResult=true,loadOnOpen=true,shareInitialPure=true,prioritizeDashboard=true)
             val home=dashboard(coalesce=candidate);val homeTrace=G0PhaseTrace(driverTiming=false);home.trace=homeTrace
             val a=G0ScreenObservation();val b=G0ScreenObservation();val entry=now();installBoth(flow,home,a,b)

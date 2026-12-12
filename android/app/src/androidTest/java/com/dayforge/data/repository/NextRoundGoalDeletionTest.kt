@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.MaterialSocketServer
+import com.dayforge.data.repository.RoundWorkflowNativeFault.Point
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.model.*
@@ -19,6 +20,9 @@ import org.junit.runner.RunWith
 /** Actual typed editor -> original child sources -> full HTTP ACKs -> retained parent deletion. */
 @RunWith(AndroidJUnit4::class)
 class NextRoundGoalDeletionTest : NextObjectEditorFixture() {
+    private val faults = RoundWorkflowNativeFault()
+    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, faults) } }
+
     private val json = Json { encodeDefaults = true }
     private lateinit var goal: HabitEntity
     private lateinit var task: HabitEntity
@@ -247,12 +251,10 @@ class NextRoundGoalDeletionTest : NextObjectEditorFixture() {
         val item = roundOperationIntent(originalIntent(parent).intentJson)!!.goalChildFrontier!!.first()
         val receipt = db.nextRequestDao().acceptance(NEXT_OPERATION, item.operationId)!!
         val delivery = sender(http).sendOperation(access(), parent.operationId)!!
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER child_receipt_fault AFTER INSERT ON next_acceptances WHEN NEW.requestId='${parent.operationId}' BEGIN UPDATE next_acceptances SET resultHash='bad' WHERE requestId='${item.operationId}'; END")
-        rejected { sender(http).acceptOperation(delivery) }
+        faults.expect(Point.CHILD_ACK, parent.operationId, item.operationId) { sender(http).acceptOperation(delivery) }
         assertEquals(receipt, db.nextRequestDao().acceptance(NEXT_OPERATION, item.operationId))
         assertNotNull(db.habitDao().getHabitByUuid(goal.uuid)); assertFalse(db.syncOutboxDao().getState("plan_node", goal.uuid)!!.deleted)
         assertUnaccepted(parent)
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER child_receipt_fault")
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
     }
 
@@ -268,11 +270,9 @@ class NextRoundGoalDeletionTest : NextObjectEditorFixture() {
         val encoded = com.dayforge.data.api.encodeSyncRequest(NextSyncOperationResult.serializer(), result).toString(Charsets.UTF_8)
         suspend fun record() = sender(http).recordRejection(access(), NEXT_OPERATION, delivery.requestId,
             delivery.transmissionProof, encoded, delivery.challengeMetadata)
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER rejected_child_receipt_fault AFTER INSERT ON next_rejections BEGIN UPDATE next_acceptances SET resultHash='bad' WHERE requestId='${item.operationId}'; END")
-        rejected { record() }
+        faults.expect(Point.CHILD_REJECTION, parent.operationId, item.operationId) { record() }
         assertEquals(receipt, db.nextRequestDao().acceptance(NEXT_OPERATION, item.operationId))
         assertEquals(0, count("next_rejections")); assertEquals(original, originalIntent(parent)); assertUnaccepted(parent)
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER rejected_child_receipt_fault")
         storage.reopen(); record()
         assertEquals(1, count("next_rejections")); assertEquals(parent, db.syncOutboxDao().getById(parent.id))
         assertEquals(receipt, db.nextRequestDao().acceptance(NEXT_OPERATION, item.operationId))
@@ -281,8 +281,7 @@ class NextRoundGoalDeletionTest : NextObjectEditorFixture() {
 
     @Test fun lateChildOriginFaultRollsBackOriginalBatchAndPreservesEveryVisibleObject() = runBlocking<Unit> {
         initialize()
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER child_origin_fault AFTER INSERT ON next_request_origins WHEN NEW.intentJson LIKE '%\"child_policy\"%' BEGIN UPDATE next_request_origins SET accountId='${id(9)}' WHERE requestId != NEW.requestId; END")
-        rejected { stage("detach_children") }
+        faults.expect(Point.CHILD_ORIGINS, goal.uuid, id(9)) { stage("detach_children") }
         assertEquals(goal.name, db.habitDao().getHabitByUuid(goal.uuid)!!.name)
         assertEquals(goal.uuid, db.habitDao().getHabitByUuid(habit.uuid)!!.parentHabitId)
         assertEquals(goal.uuid, db.habitDao().getHabitByUuid(timerHabit.uuid)!!.parentHabitId)

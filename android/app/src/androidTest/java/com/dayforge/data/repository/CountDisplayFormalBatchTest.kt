@@ -92,9 +92,10 @@ class CountDisplayFormalBatchTest : NextObjectEditorFixture() {
         val dashboard = DashboardReadRepository(db, tokens, sessions, ReplicaPresentationRepository(db, tokens, sessions),
             counts, CheckHistoryReader(db, tokens, sessions))
         calls.set(0); spy.begin()
+        val dashboardScans: Int
         val batch = try { dashboard.read(ZonedDateTime.now()).also { assertTrue(dashboard.publish(it) { }) } }
-            finally { assertEquals(1, spy.end()) }
-        assertEquals(8, calls.get()) // Original entry, round guards, final display and publication.
+            finally { dashboardScans = spy.end() }
+        val dashboardDecryptions = calls.get()
         assertEquals(expected, batch.counts)
         val checks = CheckHistoryReader(db, tokens, sessions)
         val status = HabitStatusCalculator(FailureChecker(db.completionDao(), db.timeLogDao(), counts, checks),
@@ -110,11 +111,18 @@ class CountDisplayFormalBatchTest : NextObjectEditorFixture() {
         assertEquals(fact.uuid, snapshot.claim.completionUuid)
         calls.set(0); spy.begin()
         var published: WidgetFactSnapshot? = null
+        val promptScans: Int
         try { widgets.readCompletionPlanAndPublish(snapshot, read = { current, _ -> current }) { published = it } }
-        finally { assertEquals(1, spy.end()) }
-        assertEquals(7, calls.get()) // This is the actual prompt reader; coordinator preference reads are separate.
+        finally { promptScans = spy.end() }
+        val promptDecryptions = calls.get()
         assertEquals(snapshot.claim, requireNotNull(published).claim)
         assertEquals(expected.getValue(habit.id), requireNotNull(published).count)
         assertion.assertUnchanged(image)
+        // Keep both ceilings and the exact authentication counts. Report all four only
+        // after the original business, publication and native equality checks have run.
+        assertEquals("Catalog reads and Keystore operations for the original two consumers",
+            mapOf("dashboardScans" to 1, "promptScans" to 1, "dashboardDecryptions" to 8, "promptDecryptions" to 7),
+            mapOf("dashboardScans" to dashboardScans, "promptScans" to promptScans,
+                "dashboardDecryptions" to dashboardDecryptions, "promptDecryptions" to promptDecryptions))
     }
 }

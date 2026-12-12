@@ -664,12 +664,17 @@ class NextReplicaArchiveTest : NextCoreRequestFixture() {
         unchanged { inspect { input, access ->
             expired = access
             assertFalse(input.activationAuthorized); assertFalse(input.hasReview); assertTrue(input.missingAssets.isEmpty())
-            assertEquals(3, input.business.records.size); assertEquals(36, input.storage.contents.getValue("tables").jsonObject.keys
-                .count { !it.startsWith("sqlite_") && it !in setOf("android_metadata", "room_master_table") &&
-                    it !in com.dayforge.data.local.CountCommandV20Schema.currentLocalTables })
-            assertEquals(NextReplicaRecoveryReader.TABLES, input.storage.contents.getValue("tables").jsonObject.keys
+            assertEquals(3, input.business.records.size)
+            val tables = input.storage.contents.getValue("tables").jsonObject
+            val business = tables.keys.filterNot { it.startsWith("sqlite_") || it in setOf("android_metadata", "room_master_table") ||
+                it in com.dayforge.data.local.CountCommandV20Schema.currentLocalTables }.toSet()
+            assertEquals(36, NextReplicaRecoveryReader.BUSINESS_TABLES.size)
+            assertEquals(NextReplicaRecoveryReader.BUSINESS_TABLES + setOf("timer_metric_stops", "remote_timer_terminals"), business)
+            assertTrue(tables.getValue("timer_metric_stops").jsonArray.isEmpty())
+            assertTrue(tables.getValue("remote_timer_terminals").jsonArray.isEmpty())
+            assertEquals(NextReplicaRecoveryReader.TABLES, tables.keys
                 .filterNot { it.startsWith("sqlite_") || it in setOf("android_metadata", "room_master_table") }.toSet())
-            assertTrue(input.storage.contents.getValue("tables").jsonObject.keys.containsAll(com.dayforge.data.local.CountTrustSchema.LOCAL_TABLES))
+            assertTrue(tables.keys.containsAll(com.dayforge.data.local.CountTrustSchema.LOCAL_TABLES))
             assertEquals(9, input.icons.contents.getValue("tables").jsonObject.size); assertTrue(input.iconFiles.files.isEmpty())
             assertNull(input.themes.preferences.selectionRaw); assertNull(input.themes.preferences.catalogRaw); assertTrue(input.themes.files.isEmpty())
             assertEquals(setOf("current", "authority"), input.uses.map { it.source }.toSet())

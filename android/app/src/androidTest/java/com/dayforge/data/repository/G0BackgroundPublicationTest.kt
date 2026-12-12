@@ -20,7 +20,7 @@ class G0BackgroundPublicationTest : G0InteractionFixture() {
         register();val pending=editMetric("Pending history")
         val (http,_)=channel { input -> successReply(input,revision=(if(input.path.endsWith("/identity")) 0L else
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
-        val delivery=requireNotNull(sender(http).sendOperation(access(),pending.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),pending.operationId))
         setupInteraction();openReady()
         return delivery
     }

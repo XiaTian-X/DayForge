@@ -65,6 +65,7 @@ internal class G0HouseholdRecovery(
     @Volatile var drained=false;private set
     @Volatile var error:Throwable?=null;private set
     var beforeRequestForTest:suspend (String)->Unit={}
+    var beforeAcceptForTest:suspend (String)->Unit={}
     var beforeOuterSuccessForTest:()->Unit={}
     var beforeOuterEndForTest:()->Unit={}
     var beforeInvalidationQueryForTest:()->Unit={}
@@ -126,6 +127,7 @@ internal class G0HouseholdRecovery(
             }
             opened=true
             val original=NextCoreRequestStore(db,tokens,sessions,http)
+            val reference = G0StorageReference(db, tokens, sessions, http)
             val before=manifest(db,original,core,access,lease)
             require(requestIdHint==null || before.entries.any {it.origin.requestId==requestIdHint}) {"G0_RECOVERY_HINT_UNKNOWN"}
             val selected=before.entries.filter {!it.accepted || it.origin.requestId==requestIdHint}
@@ -136,7 +138,7 @@ internal class G0HouseholdRecovery(
                 authenticate(core,access,lease)
                 // The original path obtains current credentials and validates live source,
                 // frozen wire, or persisted receipt. HTTP is OUTSIDE every final permit.
-                val outcome=requireNotNull(original.sendAndAcceptOperation(access,entry.origin.requestId))
+                val outcome=requireNotNull(reference.sendAndAcceptOperation(access,entry.origin.requestId,beforeAcceptForTest))
                 authenticate(core,access,lease)
                 results+=Result(entry.origin.requestId,outcome)
             }

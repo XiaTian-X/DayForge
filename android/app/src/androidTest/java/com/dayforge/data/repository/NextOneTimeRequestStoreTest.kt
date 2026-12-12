@@ -177,10 +177,26 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(NextRequestException.Reason.OLD_INTENT,
             (rejected { store(http).sendAndAccept(access(), row.operationId) } as NextRequestException).reason)
         pending(row); db.nextRequestDao().insertOrigin(origin)
-        accepted().prepare(habit.uuid)
+        val legacy = accepted()
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", rejected { legacy.prepare(habit.uuid) }.message)
+        pending(row)
+        assertNull(db.completionFollowUpDao().transmission(row.operationId))
+        // Reproduce an old non-journalled attempt with the original participant. The public
+        // plain writer above must never be able to create this state on a rounds replica.
+        val context = legacy.context()
+        val prepared = sessions.exclusive { db.withTransaction {
+            requireNotNull(legacy.prepareInTransaction(context, habit.uuid, journalled = false))
+        } }
+        assertEquals(row.operationId, prepared.operation.operationId)
         val attempted = requireNotNull(db.syncOutboxDao().getById(row.id))
-        assertNotNull(rejected { store(http).sendAndAccept(access(), row.operationId) })
-        assertEquals(attempted, db.syncOutboxDao().getById(row.id)); assertEquals(0, count("next_transmissions"))
+        assertNotNull(attempted.attemptedAt)
+        assertEquals(1, attempted.attemptCount)
+        val binding = requireNotNull(db.completionFollowUpDao().transmission(row.operationId))
+        assertEquals(NextRequestException.Reason.OLD_INTENT,
+            (rejected { store(http).sendAndAccept(access(), row.operationId) } as NextRequestException).reason)
+        assertEquals(binding, db.completionFollowUpDao().transmission(row.operationId))
+        assertEquals(origin, originalIntent(row))
+        pending(attempted); assertEquals(0, count("next_transmissions"))
         assertTrue(server.requests.all { it.path.endsWith("/identity") })
     }
 
@@ -311,8 +327,36 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
     @Test fun boundParentDeleteAllowsShadowOnlyAcceptanceAndColdReplayNeverRecreatesParent() = runBlocking<Unit> {
         val row = appendOnce(200); val (http, server) = channel { onceReply(it) }
         val delivery = requireNotNull(store(http).send(access(), row.operationId))
-        // Exercise the foundation's already-physical parent deletion, not the formal retained-delete UI.
-        producer().writeRounds(producer().captureRounds()) { db.habitDao().delete(requireNotNull(db.habitDao().getHabitByUuid(habit.uuid))) }
+        // Cascading a physical delete also emits an ordinary completion undo. A one-time
+        // activity cannot supply a recurring head for that event. Preserve the rejection.
+        val parent = requireNotNull(db.habitDao().getHabitByUuid(habit.uuid))
+        val fact = requireNotNull(db.completionDao().getCompletionByUuid(row.entityUuid))
+        val before = db.syncOutboxDao().getAll()
+        val binding = originalIntent(row)
+        val journal = requireNotNull(db.nextRequestDao().transmission(NEXT_OPERATION, row.operationId))
+        assertEquals("SYNC_CHALLENGE_HEAD_REQUIRED", rejected {
+            producer().writeRounds(producer().captureRounds()) { db.habitDao().delete(parent) }
+        }.message)
+        assertEquals(parent, db.habitDao().getHabitByUuid(habit.uuid))
+        assertEquals(fact, db.completionDao().getCompletionByUuid(row.entityUuid))
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertEquals(binding, originalIntent(row))
+        assertArrayEquals(journal.wireBytes, requireNotNull(db.nextRequestDao()
+            .transmission(NEXT_OPERATION, row.operationId)).wireBytes)
+        // Recreate the foundation's physical absence and only the bound parent intent
+        // in one transaction. The normal UI retains the parent until its delete is accepted.
+        producer().writeRounds(producer().captureRounds()) {
+            val sql = db.openHelper.writableDatabase
+            NextRequestSql.requireOutboxEnabled(sql)
+            sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
+            db.habitDao().delete(parent)
+            sql.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
+            db.syncOutboxDao().insert(SyncOutboxEntity(operationId = id(904), recordType = "habit",
+                entityUuid = habit.uuid, wireEntityUuid = habit.uuid, action = "delete"))
+        }
+        assertEquals(before.size + 1, count("sync_outbox"))
+        assertNull(db.habitDao().getHabitByUuid(habit.uuid))
+        assertNull(db.completionDao().getCompletionByUuid(row.entityUuid))
         val deleted = db.syncOutboxDao().getAll().single { it.recordType == "habit" && it.action == "delete" }
         val original = originalIntent(deleted)
         faults.arm(OnceExistingFixtureFault.Kind.RECEIPT_PARENT,

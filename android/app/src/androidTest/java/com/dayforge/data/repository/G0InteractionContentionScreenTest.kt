@@ -116,7 +116,7 @@ open class G0InteractionContentionScreenTest : G0InteractionFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(seedHistory) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(seedHttp).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(seedHttp).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(seedHttp).acceptOperation(delivery))
         }
         beforeSetupClock()

@@ -296,9 +296,14 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
             }
         } } }
         assertEquals(native, businessRows())
-        val replay = measure(history, "ack_replay") { requests.acceptOperation(send.value) }
+        val accepted = requireNotNull(root)
+        val replay = measure(history, "ack_replay", mutation = true) { requests.acceptOperation(send.value) }
         assertEquals(NextOperationAcceptance.REPLAYED, replay.value)
         assertEquals(native, businessRows())
+        // Replaying a formal ACK performs the single same-value challenge marker UPDATE.
+        assertEquals(accepted.copy(revision = Math.addExact(requireNotNull(accepted.revision), 1L),
+            generation = Math.addExact(accepted.generation, 1L)), root)
+        assertEquals(history + 1, count("next_challenge_births"))
         assertEquals(seed.today, LocalDate.now(seed.zone)); assertEquals(seed.zone, ZoneId.systemDefault())
 
         val saved = savedMillis(serviceStartMs, serviceEndMs)

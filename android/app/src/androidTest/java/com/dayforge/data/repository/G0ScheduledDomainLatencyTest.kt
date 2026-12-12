@@ -45,7 +45,7 @@ class G0ScheduledDomainLatencyTest : G0DomainFixture() {
                 }
             }
             val row = db.syncOutboxDao().getAll().single()
-            val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+            val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
             measure(G0CommitScheduler.Kind.ACK, index) {
                 assertEquals(NextOperationAcceptance.COMMITTED, runtime.acknowledge(http, delivery))
             }

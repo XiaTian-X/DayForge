@@ -1,9 +1,6 @@
 package com.dayforge.data.repository
 
-import android.os.Bundle
 import android.util.Log
-import android.view.accessibility.AccessibilityNodeInfo
-import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -13,22 +10,6 @@ import org.junit.Test
 /** Controlled order: a real first Count/Check proof starts after the metric is editable,
  * then a real save arrives while that proof is still running. No delay holds a SQL resource. */
 class G0EarlyMixedEntryCostTest:G0MixedRecoveryTest() {
-    private suspend fun typeName(old:String,new:String) {
-        fun find(node:AccessibilityNodeInfo):AccessibilityNodeInfo? {
-            if(node.isVisibleToUser && node.isEditable && node.text?.toString()==old) return node
-            for(i in 0 until node.childCount) node.getChild(i)?.let { find(it)?.let { value->return value } }
-            return null
-        }
-        val node=withTimeout(5_000) {
-            var value:AccessibilityNodeInfo?=null
-            while(value==null) { value=InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow?.let(::find);if(value==null) delay(16) }
-            requireNotNull(value)
-        }
-        assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,new)
-        }))
-        val p=page();withTimeout(5_000) { p.metric.state.first { it.name==new } };metricSeen.await(p.metric.state.value.version)
-    }
     private fun spans(t:G0PhaseTrace)=synchronized(t.spans) { t.spans.toList() }
     private fun resource(t:G0PhaseTrace):Long {
         val all=spans(t);val starts=all.filter { it.phase=="tx_begin_outer" };val ends=all.filter { it.phase=="tx_end_outer" }
@@ -97,7 +78,7 @@ class G0EarlyMixedEntryCostTest:G0MixedRecoveryTest() {
         }
         val after=pageNativeState()
         for(table in listOf("habits","completions","count_days","sync_outbox")) assertEquals(table,before[table],after[table])
-        lifecycle.shutdown();storage.isolatedBuilder=null;storage.reopen()
+        lifecycle.shutdown();reopenG0Reference()
         assertEquals(102,count("next_request_origins"));assertEquals(20,count("next_acceptances"));assertEquals(82,count("sync_outbox"))
         Log.i("G0EarlyMixedDurable","{\"samples\":20,\"origins\":102,\"acceptances\":20,\"foreign_outbox\":82}")
         val failures=buildList {
