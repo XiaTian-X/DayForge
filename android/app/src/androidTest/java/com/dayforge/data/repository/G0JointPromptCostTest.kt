@@ -40,7 +40,10 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
             val h=harness(seed,commandFeedback=true);retained=h
             stage="open";val opened=h.open();origin=opened.first;val current=opened.second;page=current
             h.store.tracePreparationAttemptsForTest = true
-            activity.scenario.onActivity {host->unbind=h.seen(current).bindInteractionWindow(host.window.decorView,host.window)}
+            lateinit var windowHost:androidx.activity.ComponentActivity
+            activity.scenario.onActivity {host->
+                windowHost=host;unbind=h.seen(current).bindInteractionWindow(host.window.decorView,host.window)
+            }
             val session=h.prompt(current);assertEquals(G0CompletionPromptSession.WindowMode.RECREATE,session.windowMode)
             val promptTrace=G0PhaseTrace(driverTiming=false);val refreshTrace=G0PhaseTrace(driverTiming=false)
             session.traceForTest=promptTrace;current.refreshTrace=refreshTrace
@@ -101,19 +104,23 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
             }
             // Capture all the markers in the already required stable page
             // screenshot. A simultaneous poll can miss that exact state.
-            suspend fun resultPixels():G0ScreenObservation.Seen {
-                val captured=h.commandFeedback(current).awaitResult(h.runtime,current,h.seen(current),requireNotice=true)
-                val state=current.events.single {it.version==captured.version}
+            fun resultFrame(state:G0HouseholdCountPage.State,start:Long,end:Long,source:String) {
                 val identity=requireNotNull(state.intent)
                 val notice=requireNotNull(state.commitNotice)
-                frames+=Frame("page",captured.version,captured.captureStarted,captured.observed,
+                frames+=Frame("page",state.version,start,end,
                     identity.command.requestId,identity.firstStateVersion)
-                frames+=Frame("notice",captured.version,captured.captureStarted,captured.observed,
+                frames+=Frame("notice",state.version,start,end,
                     notice.command.requestId,notice.firstStateVersion)
                 state.attemptReceipt?.let {receipt->
-                    frames+=Frame("attempt",captured.version,captured.captureStarted,captured.observed,
+                    frames+=Frame("attempt",state.version,start,end,
                         receipt.command.requestId,receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
                 }
+                log(history,"result_capture") {put("source",source);put("version",state.version)
+                    put("start_ns",start-origin);put("end_ns",end-origin);put("command_version",identity.firstStateVersion)}
+            }
+            suspend fun resultPixels():G0ScreenObservation.Seen {
+                val captured=h.commandFeedback(current).awaitResult(h.runtime,current,h.seen(current),requireNotice=true)
+                resultFrame(current.events.single {it.version==captured.version},captured.captureStarted,captured.observed,"screen")
                 return captured
             }
             suspend fun completedPage() {
@@ -124,11 +131,22 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                 resultPixels()
             }
             stage="burst"
-            inject(1)
-            val secondDue=inputs.first().start+100_000_000
-            while(now()<secondDue)delay(maxOf(1L,(secondDue-now()+999_999)/1_000_000))
-            inject(1,secondDue)
-            completedPage();session.settled();checkErrors()
+            // Only the B/B burst needs supplemental window sampling. No window
+            // copy is allowed to stand in for the prompt or its removal.
+            coroutineScope {
+                val burst=launch(start=CoroutineStart.UNDISPATCHED) {
+                    h.commandFeedback(current).watchResults(windowHost,h.runtime,current,h.seen(current),true) {state,start,end->
+                        resultFrame(state,start,end,"focused_window")
+                    }
+                }
+                try {
+                    inject(1)
+                    val secondDue=inputs.first().start+100_000_000
+                    while(now()<secondDue)delay(maxOf(1L,(secondDue-now()+999_999)/1_000_000))
+                    inject(1,secondDue)
+                    completedPage();session.settled();checkErrors()
+                } finally {burst.cancelAndJoin()}
+            }
             assertEquals(G0CompletionPromptSession.Phase.SUPPRESSED,session.state.value.phase)
             assertTrue(current.commandRecords.isNotEmpty())
             stage="linked_input";inject(0)

@@ -20,6 +20,12 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class LegacyWidgetCallbackMigrationTest : NextObjectEditorFixture() {
+    private companion object {
+        // Two background Toasts per case. Android 16 allows three within 20 seconds.
+        // Isolate the cases before dispatch, never extend either event's observation window.
+        val lastPairAt = java.util.concurrent.atomic.AtomicLong(-1)
+    }
+
     private suspend fun oldInput(countdown: Boolean): LegacyWidgetFactClaim = db.withTransaction {
         val sql = db.openHelper.writableDatabase
         sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
@@ -36,6 +42,11 @@ class LegacyWidgetCallbackMigrationTest : NextObjectEditorFixture() {
     }
     private suspend fun image() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
     private suspend fun runCase(countdown: Boolean) {
+        val previous = lastPairAt.get()
+        if (android.os.Build.VERSION.SDK_INT >= 31 && previous >= 0) {
+            val remaining = 20_100L - (android.os.SystemClock.elapsedRealtime() - previous)
+            if (remaining > 0) kotlinx.coroutines.delay(remaining)
+        }
         val input = oldInput(countdown)
         val before = image(); val requested = widgetRefresh.requestCount
         val parameters = actionParametersOf(ActionParameters.Key<Long>("habitId") to habit.id,
@@ -77,6 +88,8 @@ class LegacyWidgetCallbackMigrationTest : NextObjectEditorFixture() {
             } catch (timeout: java.util.concurrent.TimeoutException) {
                 if (!returned) throw timeout
                 errors.add(timeout)
+            } finally {
+                lastPairAt.set(android.os.SystemClock.elapsedRealtime())
             }
             assertEquals(before, image())
             assertEquals(requested + index + 1, widgetRefresh.requestCount)

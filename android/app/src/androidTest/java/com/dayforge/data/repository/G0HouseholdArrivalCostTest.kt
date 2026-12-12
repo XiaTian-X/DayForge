@@ -83,7 +83,7 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
         val latencyMisses=mutableListOf<String>()
         var captures=0;var captureNanos=0L;var captureMax=0L
         var pictureJob:Job?=null;var queueJob:Job?=null;var origin=0L;var stage="install";var primary:Throwable?=null
-        var unbind:(()->Unit)?=null
+        var unbind:(()->Unit)?=null;var windowJob:Job?=null
         try {
             activity.scenario.onActivity {it.setContent {
                 G0HouseholdCountRuntimeScreen(runtime,outer,::screen,::feedback,::diagnostic,
@@ -94,25 +94,51 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
             val page=withTimeout(180_000) {requireNotNull(runtime.state.first {
                 runtime.error?.let {error->throw error};it.phase==G0HouseholdCountRuntime.Phase.OPEN}.page)}
             val observed=householdPixels(runtime,page,screen(page))
-            activity.scenario.onActivity {host->unbind=screen(page).bindInteractionWindow(host.window.decorView,host.window)}
+            lateinit var windowHost:androidx.activity.ComponentActivity
+            activity.scenario.onActivity {host->
+                windowHost=host;unbind=screen(page).bindInteractionWindow(host.window.decorView,host.window)
+            }
             assertTrue(page.state.value.view!!.cards.values.all {it.history.todayQuantity==0L})
             log {put("kind","open");put("history",history);put("ready_ns",observed.observed-opened)
                 put("cold_resource_ns",transactionHold(cold));put("profile",profile.name)}
             if(observed.observed-opened>2_000_000_000L)latencyMisses+="cold ready >2s"
 
-            // Independent observers. No input waits for either observer or a business state.
+            // These markers are always verified together on one real capture.
+            fun resultFrame(state:G0HouseholdCountPage.State,start:Long,end:Long,source:String) {
+                frames+=Frame("personal",state.version,start,end)
+                if(candidate)frames+=Frame("commit_notice",state.version,start,end,
+                    requireNotNull(state.commitNotice).firstStateVersion)
+                state.attemptReceipt?.let {receipt->
+                    frames+=Frame("attempt_receipt",state.version,start,end,
+                        receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
+                }
+                log {put("kind","result_capture");put("source",source);put("version",state.version)
+                    put("start_ns",start-origin);put("end_ns",end-origin)
+                    put("command_version",requireNotNull(state.intent).firstStateVersion)
+                    state.attemptReceipt?.let {put("last_attempt",it.sequence)}}
+            }
+            // Independent observers. No input waits for an observer or business state.
+            windowJob=launch(start=CoroutineStart.UNDISPATCHED) {
+                commandFeedback(page).watchResults(windowHost,runtime,page,screen(page),candidate) {state,start,end->
+                    resultFrame(state,start,end,"focused_window")
+                }
+            }
             pictureJob=launch(Dispatchers.IO) {
                 val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
                 while(isActive) {
                     check(frames.size<4096) {"G0_ARRIVAL_FRAME_OVERFLOW"}
-                    val outside=runtime.state.value;val state=page.state.value;val timing=page.commandTiming
+                    val outside=runtime.state.value;val before=page.state.value
                     val start=now();val bitmap=automation.takeScreenshot();val end=now()
                     captures++;captureNanos+=end-start;captureMax=maxOf(captureMax,end-start)
                     if(bitmap!=null)try {
+                        // A newer version can be drawn inside takeScreenshot().
+                        // Match its actual pixels only while that revision is current.
+                        val state=page.state.value;val timing=page.commandTiming
                         val personal=G0ScreenObservation.Target(screen(page),state.version) {
                             runtime.state.value===outside && outside.page===page && page.state.value===state && runtime.renderable()
                         }
-                        if(G0ScreenObservation.matchesTogether(bitmap,listOf(personal)))frames+=Frame("personal",state.version,start,end)
+                        val matched=G0ScreenObservation.matchesTogether(bitmap,listOf(personal))
+                        if(matched)frames+=Frame("personal",state.version,start,end)
                         if(timing!=null) {
                             val busy=G0ScreenObservation.Target(feedback(page).pixels,state.version) {
                                 runtime.feedbackRenderable(outside,state,timing)
@@ -120,7 +146,7 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                             if(G0ScreenObservation.matchesTogether(bitmap,listOf(busy)))frames+=Frame("busy",state.version,start,end)
                         }
                         val seen=commandFeedback(page)
-                        if(candidate) {
+                        if(candidate && timing!=null && timing.knownCommitAt in 1L..start) {
                             seen.noticeTarget(runtime,outside,state)?.let {target->
                                 if(G0ScreenObservation.matchesTogether(bitmap,listOf(target)))frames+=Frame(
                                     "commit_notice",state.version,start,end,requireNotNull(state.commitNotice).firstStateVersion)
@@ -131,6 +157,9 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                             if(G0ScreenObservation.matchesTogether(bitmap,listOf(target)))frames+=Frame(
                                 "attempt_receipt",state.version,start,end,receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
                         }
+                        if(before!==state || state.phase==G0HouseholdCountPage.Phase.RESULT && start-origin>=6_000_000_000L)
+                            log {put("kind","poll");put("before",before.version);put("after",state.version)
+                                put("start_ns",start-origin);put("end_ns",end-origin);put("page_marker",matched)}
                     } finally {bitmap.recycle()}
                     delay(16)
                 }
@@ -163,18 +192,10 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
             val terminalPixels=commandFeedback(page).awaitResult(runtime,page,screen(page),requireNotice=candidate)
             val terminalState=page.events.single {it.version==terminalPixels.version}
             val view=requireNotNull(terminalState.view)
-            pictureJob.cancelAndJoin();queueJob.cancelAndJoin();samples+=snapshot(runtime)
+            pictureJob.cancelAndJoin();windowJob.cancelAndJoin();queueJob.cancelAndJoin();samples+=snapshot(runtime)
             // The terminal capture runs independently of the sampler. Keep the
             // pixels it actually checked even if the sampler was cancelled first.
-            with(terminalPixels) {
-                frames+=Frame("personal",version,captureStarted,this.observed)
-                if(candidate)frames+=Frame("commit_notice",version,captureStarted,this.observed,
-                    requireNotNull(terminalState.commitNotice).firstStateVersion)
-                terminalState.attemptReceipt?.let {receipt->
-                    frames+=Frame("attempt_receipt",version,captureStarted,this.observed,
-                        receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
-                }
-            }
+            resultFrame(terminalState,terminalPixels.captureStarted,terminalPixels.observed,"terminal_screen")
             check(!page.diagnosticsOverflow && !diagnostic(page).overflow)
             val records=page.commandRecords;val admissions=page.admissions
             assertEquals(6,arrivals.size);assertEquals(6,screen(page).inputs.size)
@@ -341,7 +362,7 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
         } finally {
             unbind?.invoke()
             val cleanup=runCatching {withContext(NonCancellable) {
-                pictureJob?.cancelAndJoin();queueJob?.cancelAndJoin();runtime.shutdown()
+                pictureJob?.cancelAndJoin();windowJob?.cancelAndJoin();queueJob?.cancelAndJoin();runtime.shutdown()
             }}.exceptionOrNull()
             if(cleanup!=null)primary?.addSuppressed(cleanup) ?: throw cleanup
         }
