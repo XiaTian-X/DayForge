@@ -9,10 +9,14 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
+import android.view.FrameMetrics
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.Window
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,11 +26,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.findViewTreeLifecycleOwner
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -102,13 +110,16 @@ internal class G0HouseholdCommandFeedbackObservation {
         val commits=Channel<Long>(Channel.CONFLATED)
         var focusEpoch=0L
         val focus=ViewTreeObserver.OnWindowFocusChangeListener {focusEpoch++}
-        val draw=ViewTreeObserver.OnDrawListener {
+        // ViewRoot takes the frame-commit callbacks before dispatching onDraw.
+        // Register during pre-draw so an isolated single frame is enough.
+        val draw=ViewTreeObserver.OnPreDrawListener {
             val state=page.state.value
             if(state.phase==G0HouseholdCountPage.Phase.RESULT && decor.hasWindowFocus()) {
                 val signal=Runnable {commits.trySend(state.version)}
                 if(Build.VERSION.SDK_INT>=29 && decor.isHardwareAccelerated)tree.registerFrameCommitCallback(signal)
-                else decor.postOnAnimation(signal)
+                else decor.post(signal)
             }
+            true
         }
         fun visible():Boolean {
             if(host.lifecycle.currentState!=Lifecycle.State.RESUMED || host.window!==window ||
@@ -125,7 +136,7 @@ internal class G0HouseholdCommandFeedbackObservation {
             return viewport.contains(location[0]+marker.left.toInt(),location[1]+marker.top.toInt(),
                 location[0]+home.right.toInt(),location[1]+home.bottom.toInt())
         }
-        tree.addOnWindowFocusChangeListener(focus);tree.addOnDrawListener(draw)
+        tree.addOnWindowFocusChangeListener(focus);tree.addOnPreDrawListener(draw)
         var matchedVersion=-1L
         try {
             for(version in commits) {
@@ -166,7 +177,7 @@ internal class G0HouseholdCommandFeedbackObservation {
                 }
             }
         } finally {
-            if(tree.isAlive) {tree.removeOnDrawListener(draw);tree.removeOnWindowFocusChangeListener(focus)}
+            if(tree.isAlive) {tree.removeOnPreDrawListener(draw);tree.removeOnWindowFocusChangeListener(focus)}
             commits.close()
         }
     }
@@ -182,6 +193,63 @@ internal class G0HouseholdCommandFeedbackObservation {
     }
 }
 
+private class ResultFrame {
+    var traversal:Long?=null
+    var drawn:Long?=null
+    var delivered=false
+}
+
+/** Draw records which traversal included this result. Only a subsequent
+ * window frame commit can free the slot. The sampler has no role here. */
+@Composable
+private fun resultFrame(page:G0HouseholdCountPage,state:G0HouseholdCountPage.State,
+    inputAllowed:()->Boolean):ResultFrame {
+    val view=LocalView.current
+    val frame=remember(view,page,state.version) {ResultFrame()}
+    val allowed by rememberUpdatedState(inputAllowed)
+    DisposableEffect(frame) {
+        val tree=view.viewTreeObserver
+        var active=true
+        fun delivered(traversal:Long) {
+            // The required metric dialog may take focus during this frame. A committed
+            // page remains committed behind it. Focus is checked for input and sampling,
+            // and a frame callback alone never proves visibility.
+            if(!active || frame.delivered || frame.drawn!=traversal || !view.isAttachedToWindow ||
+                !view.isShown || view.display?.state!=Display.STATE_ON ||
+                page.state.value!==state || state.view?.valid()!=true || !allowed())return
+            page.resultFrameCommitted(state)
+            frame.delivered=true
+            Log.i("G0HouseholdFrame","version=${state.version} committed_ns=${SystemClock.elapsedRealtimeNanos()}")
+        }
+        val listener=ViewTreeObserver.OnPreDrawListener {
+            if(!frame.delivered) {
+                val traversal=System.nanoTime()
+                frame.traversal=traversal
+                if(Build.VERSION.SDK_INT>=29 && view.isHardwareAccelerated)
+                    tree.registerFrameCommitCallback {delivered(traversal)}
+            }
+            true
+        }
+        // API 26–28 report completed hardware frames via the original window.
+        val legacy=if(Build.VERSION.SDK_INT<29) (view.findViewTreeLifecycleOwner() as ComponentActivity).window else null
+        val metrics=Window.OnFrameMetricsAvailableListener {_,data,_->
+            val started=data.getMetric(FrameMetrics.VSYNC_TIMESTAMP)
+            val duration=data.getMetric(FrameMetrics.TOTAL_DURATION)
+            frame.drawn?.let {at->if(started>0 && duration>0 && at in started..(started+duration))delivered(at)}
+        }
+        legacy?.addOnFrameMetricsAvailableListener(metrics,Handler(Looper.getMainLooper()))
+        tree.addOnPreDrawListener(listener)
+        onDispose {
+            active=false
+            if(tree.isAlive)tree.removeOnPreDrawListener(listener)
+            legacy?.removeOnFrameMetricsAvailableListener(metrics)
+        }
+    }
+    return frame
+}
+
+private class CountPress {var downUptimeMs:Long?=null}
+
 /** Explicit G0 household view: two cards and the home summary share one verified
  * version. Generic progress has a fixed slot; it never claims a successful save. */
 @Composable
@@ -190,7 +258,10 @@ internal fun G0HouseholdCountScreen(page:G0HouseholdCountPage,seen:G0ScreenObser
     reportBusy:Boolean=commandFeedback,
     inputAllowed:()->Boolean={false},countAction:((String,Boolean)->Boolean)?=null) {
     key(page) {
+        val hostView=LocalView.current
         val state=page.state.collectAsState().value
+        val frame=if(reportBusy && state.phase==G0HouseholdCountPage.Phase.RESULT)
+            resultFrame(page,state,inputAllowed) else null
         DisposableEffect(page) {onDispose {page.detach()}}
         fun current()=page.live() && page.state.value.version==state.version &&
             (state.view==null || state.view.valid())
@@ -210,13 +281,24 @@ internal fun G0HouseholdCountScreen(page:G0HouseholdCountPage,seen:G0ScreenObser
                     G0HouseholdCountPage.Phase.SAVED)
                 val enabled=page.live() && (state.phase in setOf(G0HouseholdCountPage.Phase.READY,G0HouseholdCountPage.Phase.RESULT) ||
                     (reportBusy && state.phase in busyPhases))
+                val press=remember(page,id) {CountPress()}
                 Button(onClick={
                     seen.clicked("increment:$id")
-                    if(!reportBusy || inputAllowed()) {
+                    if(!reportBusy || (hostView.hasWindowFocus() && inputAllowed())) {
+                        val down=press.downUptimeMs
+                        if(reportBusy && down!=null && page.refuseEarlierPress(id,down))return@Button
                         if(countAction==null)page.increment(id,reportBusy=reportBusy) else countAction(id,reportBusy)
                     }
                 },enabled=enabled,
-                    modifier=Modifier.onGloballyPositioned {
+                    modifier=Modifier.then(if(!reportBusy)Modifier else Modifier.pointerInput(press) {
+                        awaitEachGesture {
+                            val down=awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
+                            press.downUptimeMs=down.uptimeMillis
+                            try {
+                                while(awaitPointerEvent(PointerEventPass.Final).changes.any {it.pressed}) { /* observe only */ }
+                            } finally {press.downUptimeMs=null}
+                        }
+                    }).onGloballyPositioned {
                         seen.bounds["increment:$id"]=it.boundsInWindow()
                         seen.bounds["viewport:increment:$id"]=Rect(it.positionInWindow(),Size(it.size.width.toFloat(),it.size.height.toFloat()))
                     }
@@ -232,7 +314,7 @@ internal fun G0HouseholdCountScreen(page:G0HouseholdCountPage,seen:G0ScreenObser
                 }
                 .drawWithContent {if(current()) {
                     drawContent()
-                    if(reportBusy && state.phase==G0HouseholdCountPage.Phase.RESULT && current())page.resultDrawn(state)
+                    if(frame!=null && current())frame.drawn=frame.traversal
                 }}) {
                 Text(view?.let {v->"首页："+state.members.joinToString("，") {id->
                     v.cards.getValue(id).let {"${it.habit.name}=${it.history.todayQuantity}"}

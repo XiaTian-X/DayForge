@@ -267,7 +267,13 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
                 assertEquals(saved.factUuid,shown.cards.getValue(uuid).followUp.claim.completionUuid)
                 // The earlier pixel endpoint remains unchanged. AX is a distinct
                 // observation: ACK may invalidate that version before this traversal.
-                val pageText=householdResultText(h,page,command,saved,counts)
+                stage="page_ax:$index"
+                val retries=mutableMapOf<PageTextRetry,Int>()
+                val pageText=householdResultText(h,page,command,saved,counts) {reason->
+                    retries[reason]=(retries[reason] ?: 0)+1
+                    stage="page_ax:$index:last=$reason:version=${page.state.value.version}:retries=$retries"
+                }
+                stage="page_trace:$index"
                 assertTrue(tx(trace).isNotEmpty())
                 steps+=Step(index,input,admission,command,saved,record.knownCommitAt,pageSeen,observed,order,
                     backAt,closedVersion,removedAt,trace,closure,closedViewIdentity,closedWindowIdentity,pageText)

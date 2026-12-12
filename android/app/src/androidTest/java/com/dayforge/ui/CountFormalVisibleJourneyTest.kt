@@ -63,7 +63,7 @@ import org.junit.runner.RunWith
 @SdkSuppress(minSdkVersion = 29)
 @RunWith(AndroidJUnit4::class)
 class CountFormalVisibleJourneyTest {
-    private val native = CountJourneyNativeTrace()
+    private val native = CountJourneyNativeTrace(queuePriorAcknowledgments = true)
     @get:Rule(order = 0) val widgets = CountJourneyWidgetRule()
     @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also {
         it.nativeFactory = native
@@ -272,7 +272,8 @@ class CountFormalVisibleJourneyTest {
         return value.getValue("value").jsonPrimitive
     }
     /** A previous, independently committed value on an unlinked metric. Its real loopback
-     * response is ready before the input. Only local acceptance waits for the new native END.
+     * response is ready before the input. Queue local acceptance during the foreground
+     * transaction so it competes for the next lock acquisition with ordinary readers.
      * Neither the UI nor the command producer waits for the competing ACK. */
     private data class PriorAck(val log: MetricLogEntity, val delivery: NextCoreDelivery<NextSyncPushResponse>,
         val publication: DatabaseEpochPublication, val savedAt: Long, val readyAt: Long)
@@ -300,14 +301,16 @@ class CountFormalVisibleJourneyTest {
         PriorAck(log, delivery, epochs.host.currentPublication(), savedAt, now())
     }
 
-    private fun CoroutineScope.compete(prior: PriorAck, committed: Deferred<CountJourneyNativeTrace.End>) =
+    private data class PriorRequest(val trigger: CountJourneyNativeTrace.InFlight, val requestedAt: Long)
+
+    private fun CoroutineScope.compete(prior: PriorAck, inFlight: Deferred<CountJourneyNativeTrace.InFlight>) =
         async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
             epochs.host.withSourceGraph(prior.publication) { graph ->
                 val requests = NextCoreRequestStore(graph.database, epochs.tokens, epochs.sessions, http)
-                committed.await()
+                val trigger = inFlight.await()
                 val requestedAt = now()
                 assertEquals(NextOperationAcceptance.COMMITTED, requests.acceptOperation(prior.delivery))
-                requestedAt
+                PriorRequest(trigger, requestedAt)
             }
         }
 
@@ -432,7 +435,7 @@ class CountFormalVisibleJourneyTest {
         val button = requireNotNull(ready.snapshot.button(label, habit.name))
         stage("count_input")
         native.arm()
-        val countCompetition = compete(priorCount, native.countCommitted)
+        val countCompetition = compete(priorCount, native.countInFlight)
         val countSync = async(Dispatchers.Default) { originalSync(countSyncAttempt, native.countCommitted) }
         val metricSync = async(Dispatchers.Default) { originalSync(metricSyncAttempt, native.metricsCommitted) }
         val acceptedModel = async(Dispatchers.Main.immediate) {
@@ -492,7 +495,7 @@ class CountFormalVisibleJourneyTest {
         val countRequestedAt = countCompetition.await()
         val countAck = countSync.await()
         val priorMetric = priorAck(server, daysAgo = 1)
-        val metricCompetition = compete(priorMetric, native.metricsCommitted)
+        val metricCompetition = compete(priorMetric, native.metricsInFlight)
         val priors = listOf(priorCount, priorMetric)
         val priorRequests = priors.associate { it.delivery.requestId to it.log.uuid }
         assertEquals(2, priorRequests.size); assertEquals(2, priorRequests.values.toSet().size)
@@ -567,6 +570,8 @@ class CountFormalVisibleJourneyTest {
         Log.i("CountVisibleJourneyInput", "second_touch=$secondClassification actual_events=${secondDispatch.size}")
         val childReceipt = requireNotNull(prompt.submittedCommand)
         assertNotEquals(parentId, childReceipt.commandId)
+        assertEquals(parentId, nativeCount.outcomeCommandId)
+        assertEquals(childReceipt.commandId, childEnd.outcomeCommandId)
         stage("terminal_oracle")
         val parentRef = reference(parentId); val childRef = reference(childReceipt.commandId)
         epochs.current { graph ->
@@ -704,17 +709,22 @@ class CountFormalVisibleJourneyTest {
         val metricOverlap = metricAckEnds.any { it.beginAt < deliveryEnd.endAt && it.endAt > childEnd.endAt }
         // The original same-request intervals remain separate observations. Only actual
         // receipt transactions for the two designated earlier requests prove contention.
-        fun competition(prior: PriorAck, input: Long, requested: Long, t1: CountJourneyNativeTrace.End,
+        fun competition(prior: PriorAck, input: Long, request: PriorRequest, t1: CountJourneyNativeTrace.End,
             windowEnd: Long): JsonObject {
             val ack = byRequest.getValue(prior.delivery.requestId)
             assertTrue(prior.savedAt <= prior.readyAt && prior.readyAt <= input && input < t1.endAt)
-            assertTrue(t1.endAt <= requested && requested <= ack.beginAt)
+            assertEquals(t1.sequence, request.trigger.sequence)
+            assertTrue(input <= t1.acquiredAt && request.trigger.at in t1.acquiredAt..t1.endAt)
+            assertTrue(request.requestedAt in request.trigger.at..ack.beginAt)
+            assertTrue(t1.endAt <= ack.beginAt)
             assertTrue(ack.beginAt <= ack.acquiredAt && ack.acquiredAt < ack.endAt)
             return buildJsonObject {
                 put("previous_save_returned_ns", prior.savedAt); put("previous_response_ready_ns", prior.readyAt)
                 put("input_ns", input); put("trigger_sequence", t1.sequence)
                 put("window_start_ns", t1.endAt); put("window_end_ns", windowEnd)
-                put("native_ack_sequence", ack.sequence); put("ack_requested_ns", requested)
+                put("native_ack_sequence", ack.sequence); put("ack_requested_ns", request.requestedAt)
+                put("foreground_outcome_insert_ns", request.trigger.at)
+                put("requested_before_foreground_end", request.requestedAt <= t1.endAt)
                 put("ack_begin_ns", ack.beginAt); put("ack_acquired_ns", ack.acquiredAt); put("ack_end_ns", ack.endAt)
                 put("overlap", ack.acquiredAt < windowEnd && ack.endAt > t1.endAt)
             }
@@ -771,7 +781,7 @@ class CountFormalVisibleJourneyTest {
             } }))
             put("actual_native_count_ack_postcommit_overlap", overlap); put("actual_native_metric_ack_delivery_overlap", metricOverlap)
             put("original_requests_replayed", 3)
-            put("controlled_competition", "previous_unlinked_metric_response_accepted_at_foreground_T1")
+            put("controlled_competition", "previous_unlinked_metric_ack_triggered_by_foreground_outcome_insert")
             put("between_input_preparation_ms", ms(typingStarted, betweenInputs))
             put("count_competition", countWindow); put("metric_competition", metricWindow)
             put("foreground_count_ack_sequence", countAckEnd.sequence)
