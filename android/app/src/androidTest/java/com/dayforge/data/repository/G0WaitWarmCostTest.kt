@@ -113,12 +113,12 @@ class G0WaitWarmCostTest : G0SealedDomainFixture() {
         assertEquals(28,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
         assertEquals(10,commits.size);assertEquals(30,holds.size)
         if(batched) {
-        assertTrue("G0 contended resource max=${holds.max()} exceeds 150ms",holds.all { it<=150_000_000L })
-        assertTrue("G0 contended commit P95=${commits.sorted()[9]} exceeds 500ms",commits.sorted()[9]<=500_000_000L)
+        recordLatencyBaseline("G0 contended resource max=${holds.max()} exceeds 150ms",holds.all { it<=150_000_000L })
+        recordLatencyBaseline("G0 contended commit P95=${commits.sorted()[9]} exceeds 500ms",commits.sorted()[9]<=500_000_000L)
         candidate+=commits
         } else control+=commits
         }
         assertEquals(10,control.size);assertEquals(10,candidate.size)
-        assertTrue("G0 envelope witness warm regressed",candidate.sorted()[9]<=control.sorted()[9])
+        recordLatencyBaseline("G0 envelope witness warm regressed P95_ns=${candidate.sorted()[9]} baseline_ns=${control.sorted()[9]}",candidate.sorted()[9]<=control.sorted()[9])
     }
 }

@@ -71,7 +71,8 @@ class G0StablePromptCostTest:G0CompletionPromptCostFixture() {
                 compare(history,mode.name,order,"arm_complete") {
                     put("image_hash",imageHash);put("operations",3);put("syncs",3)
                     put("owner_drained",true);put("original_verified",true);put("replayed",true)
-                    put("budget_failures",JsonArray(result.failures.map(::JsonPrimitive)))
+                    put("budget_failures",JsonArray(result.latencyMisses.map(::JsonPrimitive)))
+                    put("observation_failures",JsonArray(result.failures.map(::JsonPrimitive)))
                 }
             }
             stage="comparison";activeStrategy="PAIR"
@@ -128,19 +129,21 @@ class G0StablePromptCostTest:G0CompletionPromptCostFixture() {
                 put("back_removal_scope","Both paired arms include actual current Dialog View detach; legacy standalone wrapper does not.")
             }
             val failures=results.flatMap {(mode,result)->result.failures.map {"${mode.name}:$it"}}
-            // A budget failure in the first arm never suppresses the second arm.
-            // Only the preserved budgets and already-declared observation targets fail here.
-            stage="pair_budget"
+            // Check both arms for missing observations after collecting their latency baselines.
+            stage="pair_observations"
             try {
-                assertTrue("Preserved paired operation budgets and prompt observation targets: $failures",failures.isEmpty())
+                assertTrue("Missing observed feedback in paired operations: $failures",failures.isEmpty())
             } catch(problem:Throwable) {
-                failure(history,stage,problem,"PAIR",6,6,6,failures);throw problem
+                failure(history,stage,problem,"PAIR",6,6,6,failures,
+                    results.flatMap {(mode,result)->result.latencyMisses.map {"${mode.name}:$it"}})
+                throw problem
             }
         } catch(problem:Throwable) {
             // The probe records its own exact functional boundary; do not duplicate it.
-            if(!probeRunning && stage!="pair_budget")
+            if(!probeRunning && stage!="pair_observations")
                 failure(history,stage,problem,activeStrategy,results.size*3,results.size*3,results.size*3,
-                    results.flatMap {(mode,result)->result.failures.map {"${mode.name}:$it"}})
+                    results.flatMap {(mode,result)->result.failures.map {"${mode.name}:$it"}},
+                    results.flatMap {(mode,result)->result.latencyMisses.map {"${mode.name}:$it"}})
             throw problem
         }
     }

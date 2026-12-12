@@ -89,7 +89,7 @@ class NextBusinessWorkflowTest : NextObjectEditorFixture() {
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
         assertEquals(origin, db.nextRequestDao().origin(NEXT_OPERATION, queued.operationId))
         assertEquals(0, db.syncOutboxDao().count())
-        detailWindows.assertBudgetsAfterFunctionalTail("count_undo_acks_and_cold_reopen=complete")
+        detailWindows.verifyFunctionalTailAndRecordLatency("count_undo_acks_and_cold_reopen=complete")
     }
 
     @Test fun actualMetricDetailRecordsChangesAggregationAndLinksThroughTypedAuthority() = runBlocking<Unit> {

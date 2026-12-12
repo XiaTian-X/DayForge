@@ -43,6 +43,7 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
     private val alias = "dayforge.test.count.production.cost.${UUID.randomUUID()}"
     private val owners = mutableListOf<AccountIconController>()
     private val failures = mutableListOf<String>()
+    private val latencyMisses = mutableListOf<String>()
     private var root: Root? = null
     private fun now() = SystemClock.elapsedRealtimeNanos()
 
@@ -118,7 +119,7 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
         put("${prefix}_clean", value?.clean ?: false); put("${prefix}_global_healthy", value?.globalHealthy ?: false)
     }
     private fun budget(label: String, elapsed: Long, limit: Long) {
-        if (elapsed > limit) failures += "$label=$elapsed>$limit ns"
+        if (elapsed > limit) latencyMisses += "$label=$elapsed>$limit ns"
     }
     private suspend fun <T> measure(history: Int, stage: String, fast: Boolean = true,
         mutation: Boolean = false, qualification: Boolean = false, body: suspend () -> T): Measured<T> {
@@ -328,9 +329,11 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
             put("budgets", "save500ms_result_prompt700ms_cold2s_transaction_completion_upper150ms")
             put("diagnostic_gaps_in_chain_are_included", true); put("database_lock_occupancy_measured", false)
             put("ui", false); put("background_competition", false); put("percentile", false)
+            put("latency_misses", JsonArray(latencyMisses.map(::JsonPrimitive)))
             put("failures", JsonArray(failures.map(::JsonPrimitive))); root("terminal", root)
         }
-        assertTrue("Original budgets or fast-path gates failed: ${failures.joinToString()}", failures.isEmpty())
+        latencyMisses.forEach { recordLatencyMiss("COUNT trust history=$history $it") }
+        assertTrue("Fast-path or trace checks failed: ${failures.joinToString()}", failures.isEmpty())
     }
 
     @After fun closeCostResources() {

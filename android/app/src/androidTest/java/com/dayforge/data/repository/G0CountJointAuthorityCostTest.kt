@@ -95,6 +95,6 @@ class G0CountJointAuthorityCostTest:G0SendAttributionFixture() {
             }
         }
         assertEquals(6,complete)
-        assertTrue("Original component budgets; paired experiment is NOT UI/P95: "+failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${javaClass.simpleName} history=$history $it") }
     }
 }

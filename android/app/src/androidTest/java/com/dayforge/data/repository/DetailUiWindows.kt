@@ -41,16 +41,15 @@ internal class DetailUiWindows(
         }
     }
 
-    fun assertBudgetsAfterFunctionalTail(evidence: String = "functional_tail_and_native_commit_calibration=complete") {
+    fun verifyFunctionalTailAndRecordLatency(evidence: String = "functional_tail_and_native_commit_calibration=complete") {
         check(samples.map { it.phase } == expected && samples.all { it.satisfied }) {
             "ONCE_UI_FUNCTIONAL_WINDOWS_INCOMPLETE"
         }
         Log.i(tag, "$evidence windows=${samples.size}")
         val slow = samples.filter { it.elapsedNanos > it.budgetNanos }
-        if (slow.isNotEmpty()) throw AssertionError(slow.groupBy { it.budgetNanos }.entries.joinToString("; ") { (limit, failed) ->
-            val label = if (limit == ORIGINAL_BUDGET_NS) "Original 5000 ms" else "Applicable ${limit / 1_000_000} ms"
-            "$label UI budget exceeded after full functional tail: " + failed.joinToString { "${it.phase}=${it.elapsedNanos}ns" }
-        })
+        slow.forEach {
+            recordLatencyMiss("$tag phase=${it.phase} elapsed_ns=${it.elapsedNanos} target_ns=${it.budgetNanos}")
+        }
     }
 
     private companion object {

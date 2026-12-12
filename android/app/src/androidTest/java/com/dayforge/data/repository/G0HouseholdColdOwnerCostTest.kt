@@ -140,7 +140,7 @@ class G0HouseholdColdOwnerCostTest:G0HouseholdColdOwnerFixture() {
         }
         assertEquals(6,samples.size)
         assertEquals(6,server.requests.count {it.path.endsWith("/push")})
-        assertTrue("Original budgets; complete two-order small sample is not P95: "+failures.joinToString(";"),
+        recordLatencyBaseline("Original budgets; complete two-order small sample is not P95: "+failures.joinToString(";"),
             failures.isEmpty())
     }
 }

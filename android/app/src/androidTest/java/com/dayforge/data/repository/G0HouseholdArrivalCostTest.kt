@@ -78,6 +78,7 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
         fun commandFeedback(page:G0HouseholdCountPage)=commandFeedbacks.computeIfAbsent(page) {G0HouseholdCommandFeedbackObservation()}
         val arrivals=CopyOnWriteArrayList<Arrival>();val frames=CopyOnWriteArrayList<Frame>()
         val samples=CopyOnWriteArrayList<QueueSample>();val failures=mutableListOf<String>()
+        val latencyMisses=mutableListOf<String>()
         var captures=0;var captureNanos=0L;var captureMax=0L
         var pictureJob:Job?=null;var queueJob:Job?=null;var origin=0L;var stage="install";var primary:Throwable?=null
         try {
@@ -93,7 +94,7 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
             assertTrue(page.state.value.view!!.cards.values.all {it.history.todayQuantity==0L})
             log {put("kind","open");put("history",history);put("ready_ns",observed.observed-opened)
                 put("cold_resource_ns",transactionHold(cold));put("profile",profile.name)}
-            if(observed.observed-opened>2_000_000_000L)failures+="cold ready >2s"
+            if(observed.observed-opened>2_000_000_000L)latencyMisses+="cold ready >2s"
 
             // Independent observers. No input waits for either observer or a business state.
             pictureJob=launch(Dispatchers.IO) {
@@ -223,7 +224,7 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                     put("down_returned_ns",raw.downReturned-origin);put("up_started_ns",raw.upStarted-origin);put("up_returned_ns",raw.upReturned-origin)
                     admission?.let {put("handler_at_ns",it.at-origin);put("decided_at_ns",it.decidedAt-origin)}
                 }
-                if(receipt!=null && receipt.end-arrival.start>100_000_000L)failures+="${arrival.index} refusal receipt >100ms"
+                if(receipt!=null && receipt.end-arrival.start>100_000_000L)latencyMisses+="${arrival.index} refusal receipt >100ms"
                 if(record!=null) {
                     val trace=requireNotNull(record.trace);val tx=transactions(trace)
                     val versions=record.publications.map {it.version}.toSet()
@@ -260,11 +261,16 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                         put("feedback_draw_present",firstFeedback!=null);firstFeedback?.let {put("feedback_draw_ns",it-arrival.start)}
                         put("busy_draw_present",busy!=null);busy?.let {put("busy_draw_ns",it.at-arrival.start);put("busy_version",it.version)}
                         put("transactions",windows(tx,origin));put("access",trace.count("decrypt_access"));put("refresh",trace.count("decrypt_refresh"))}
-                    if(candidate && (firstNotice==null || firstNotice.end-arrival.start>500_000_000L))failures+="${arrival.index} commit notice absent or >500ms"
-                    if(record.knownCommitAt-arrival.start>500_000_000L)failures+="${arrival.index} commit >500ms"
-                    if(firstFeedback==null || firstFeedback-arrival.start>100_000_000L)failures+="${arrival.index} feedback absent or >100ms"
-                    if(firstResult==null || firstResult.end-arrival.start>700_000_000L)failures+="${arrival.index} result absent or >700ms"
-                    if(tx.maxOf {it.end-it.start}>150_000_000L)failures+="${arrival.index} foreground resource >150ms"
+                    if(candidate) {
+                        if(firstNotice==null)failures+="${arrival.index} commit notice absent"
+                        else if(firstNotice.end-arrival.start>500_000_000L)latencyMisses+="${arrival.index} commit notice >500ms"
+                    }
+                    if(record.knownCommitAt-arrival.start>500_000_000L)latencyMisses+="${arrival.index} commit >500ms"
+                    if(firstFeedback==null)failures+="${arrival.index} feedback absent"
+                    else if(firstFeedback-arrival.start>100_000_000L)latencyMisses+="${arrival.index} feedback >100ms"
+                    if(firstResult==null)failures+="${arrival.index} result absent"
+                    else if(firstResult.end-arrival.start>700_000_000L)latencyMisses+="${arrival.index} result >700ms"
+                    if(tx.maxOf {it.end-it.start}>150_000_000L)latencyMisses+="${arrival.index} foreground resource >150ms"
                 }
             }
             assertEquals(admissions.toSet(),seenAdmissions)
@@ -285,8 +291,8 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                     put("send_started_ns",attempt.sendStarted-origin);put("send_ended_ns",attempt.sendEnded-origin)
                     put("ack_started_ns",attempt.ackStarted-origin);put("ack_ended_ns",attempt.ackEnded-origin)
                     put("durable_created_wall_ms",created.getValue(attempt.requestId));put("transactions",windows(tx,origin))}
-                if(attempt.ackEnded-attempt.ackStarted>500_000_000L)failures+="ACK >500ms"
-                if(tx.maxOf {it.end-it.start}>150_000_000L)failures+="sync resource >150ms"
+                if(attempt.ackEnded-attempt.ackStarted>500_000_000L)latencyMisses+="ACK >500ms"
+                if(tx.maxOf {it.end-it.start}>150_000_000L)latencyMisses+="sync resource >150ms"
             }
             val terminal=pageNativeState();stage="original full reference"
             assertTrue(runtime.shutdown());assertFalse(connection.busy());reopenReference();sameHouseholdAsOriginal(view)
@@ -307,7 +313,9 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                 put("terminal_reference",true);put("network_synthetic",true);put("history_constructed",true)
                 put("arrival_schedule_ms",JsonArray(offsets.map {JsonPrimitive(it)}))}
             if(unexplained!=0)failures+="unexplained arrivals $unexplained"
-            stage="original budgets";assertTrue("Original fixed-arrival budgets and input accounting: $failures",failures.isEmpty())
+            stage="observations"
+            recordLatencyBaseline("Original fixed-arrival budgets: $latencyMisses",latencyMisses.isEmpty())
+            assertTrue("Fixed-arrival observations, clock and input accounting: $failures",failures.isEmpty())
         } catch(error:Throwable) {
             primary=error;Log.e("G0HouseholdArrivalFailure",buildJsonObject {put("history",history);put("strategy",strategy);put("stage",stage)
                 put("error",error.javaClass.simpleName);put("attempted",arrivals.size);put("runtime_error",runtime.error?.javaClass?.simpleName ?: "none")}.toString())

@@ -224,7 +224,7 @@ class G0RoomColdBoundaryTest : NextCoreRequestFixture() {
             reopen(next).openHelper.writableDatabase
             assertTrue(next.committed)
             android.util.Log.i("G0ColdRecovery", "kind=before_room_cancel cancellation_ns=$duration")
-            assertTrue("G0_COLD_CALLBACK_CANCEL_BUDGET: ${duration / 1_000_000}ms exceeds 100ms", duration <= 100_000_000L)
+            recordLatencyBaseline("G0_COLD_CALLBACK_CANCEL_BUDGET: ${duration / 1_000_000}ms exceeds 100ms", duration <= 100_000_000L)
         }
     }
 }

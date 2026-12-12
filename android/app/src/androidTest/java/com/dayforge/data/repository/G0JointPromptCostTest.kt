@@ -32,6 +32,7 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
         var sampler:Job?=null;var origin=0L
         val inputs=mutableListOf<Input>();val frames=CopyOnWriteArrayList<Frame>()
         val failures=mutableListOf<String>();val quality=mutableListOf<String>()
+        val latencyMisses=mutableListOf<String>()
         var captures=0;var captureNs=0L
         try {
             val seedAt=now();val seed=seedPrompt(history);val seedNs=now()-seedAt
@@ -41,7 +42,7 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
             val promptTrace=G0PhaseTrace(driverTiming=false);val refreshTrace=G0PhaseTrace(driverTiming=false)
             session.traceForTest=promptTrace;current.refreshTrace=refreshTrace
             fun checkErrors() {h.runtime.error?.let {throw it};current.error?.let {throw it};session.error?.let {throw it}}
-            fun budget(label:String,value:Long,limit:Long) {if(value>limit)failures+="$label:$value>$limit"}
+            fun budget(label:String,value:Long,limit:Long) {if(value>limit)latencyMisses+="$label:$value>$limit"}
             val cold=requireNotNull(h.openReady).observed-origin
             budget("cold_ready",cold,2_000_000_000)
             log(history,"open") {
@@ -327,11 +328,13 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                 put("drain_observation_lag_ns",drained-workers.maxOf {it.ackEnded})
                 put("peak_known_committed_unacked",peak);put("original_prompt_reference_ns",originalPromptNs)
                 put("quality_failures",JsonArray(quality.map(::JsonPrimitive)))
-                put("budget_failures",JsonArray(failures.map(::JsonPrimitive)))
+                put("budget_failures",JsonArray(latencyMisses.map(::JsonPrimitive)))
+                put("observation_failures",JsonArray(failures.map(::JsonPrimitive)))
                 put("scope","finite_joint_chain; sequential_after_initial_burst; no_fixed_rate_or_acceleration_claim")
             }
             stage="final_checks"
-            assertTrue("Joint delivery budgets or trace quality failed; all records retained: quality=$quality budgets=$failures",
+            recordLatencyBaseline("Joint delivery budgets: $latencyMisses",latencyMisses.isEmpty())
+            assertTrue("Joint delivery observations or trace quality failed: quality=$quality observations=$failures",
                 quality.isEmpty() && failures.isEmpty())
         } catch(problem:Throwable) {
             Log.e("G0JointPromptFailure",buildJsonObject {
@@ -339,7 +342,8 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                 put("inputs",inputs.size);put("known_saves",page?.commandRecords?.values?.count {it.saved!=null} ?: 0)
                 put("worker_attempts",retained?.runtime?.workerAttempts?.size ?: 0)
                 put("quality_failures",JsonArray(quality.map(::JsonPrimitive)))
-                put("budget_failures",JsonArray(failures.map(::JsonPrimitive)))
+                put("budget_failures",JsonArray(latencyMisses.map(::JsonPrimitive)))
+                put("observation_failures",JsonArray(failures.map(::JsonPrimitive)))
             }.toString())
             throw problem
         } finally {

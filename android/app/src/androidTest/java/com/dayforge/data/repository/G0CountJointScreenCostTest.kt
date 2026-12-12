@@ -6,7 +6,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /** One same-image baseline/candidate pair for EACH concurrency condition. Existing
- * six taps/seven syncs and all terminal/pixel/budget assertions remain in the fixture.
+ * six taps/seven syncs, terminal and pixel assertions, and timing observations remain in the fixture.
  * These bounded windows are not P95, sustained arrivals or multi-habit certification. */
 @RunWith(AndroidJUnit4::class)
 class G0CountJointScreenCostTest:G0ShortCountBacklogCostFixture() {

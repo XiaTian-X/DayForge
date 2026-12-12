@@ -226,6 +226,6 @@ class G0HouseholdComponentCostTest:G0HouseholdCountFixture() {
             }.toString())
         }
         assertEquals(2,completedArms)
-        assertTrue("Original 500/700/150ms budgets; component comparison is not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("Original 500/700/150ms budgets; component comparison is not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
     }
 }

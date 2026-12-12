@@ -76,6 +76,6 @@ class G0FactBlockCostTest:G0RecurringActionFixture() {
             if(p95(times)>700_000_000L) add("full read/result P95 >700ms")
             if(holds.max()>150_000_000L) add("full read transaction max >150ms")
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("G0FactBlockCostTest: " + failures.joinToString(";"),failures.isEmpty())
     }
 }

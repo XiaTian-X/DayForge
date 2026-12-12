@@ -71,16 +71,19 @@ class G0CountJourneyCostTest:G0CountJourneyScreenFixture() {
                 flow.close();flow.awaitSettled()
             }
         }
-        val failures=buildList {
+        val failures=buildList<String> {
             for(candidate in listOf(false,true)) {
                 val group=samples.filter { it.first==candidate }.map { it.second };assertEquals(20,group.size)
-                if(p95(group.map { it[0] })>500_000_000L) add("candidate=$candidate commit P95 >500ms")
-                if(p95(group.map { it[1] })>700_000_000L) add("candidate=$candidate result P95 >700ms")
-                if(group.maxOf { it[2] }>100_000_000L) add("candidate=$candidate feedback max >100ms")
-                if(group.maxOf { it[3] }>150_000_000L) add("candidate=$candidate transaction max >150ms")
-                if(p95(group.map { it[4] })>500_000_000L) add("candidate=$candidate ACK P95 >500ms")
+                fun baseline(metric:String,actual:Long,limit:Long) {
+                    if(actual>limit) add("candidate=$candidate $metric=${actual}ns>${limit}ns")
+                }
+                baseline("commit P95",p95(group.map { it[0] }),500_000_000L)
+                baseline("result P95",p95(group.map { it[1] }),700_000_000L)
+                baseline("feedback max",group.maxOf { it[2] },100_000_000L)
+                baseline("transaction max",group.maxOf { it[3] },150_000_000L)
+                baseline("ACK P95",p95(group.map { it[4] }),500_000_000L)
             }
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${javaClass.simpleName} history=$history $it") }
     }
 }

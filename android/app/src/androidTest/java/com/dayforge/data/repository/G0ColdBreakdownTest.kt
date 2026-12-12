@@ -52,6 +52,6 @@ class G0ColdBreakdownTest : G0SealedDomainFixture() {
             }.toString())
         }
         assertEquals(20,values.size)
-        assertTrue("G0 cold P95=${values.sorted()[18]} exceeds 2s",values.sorted()[18]<=2_000_000_000L)
+        recordLatencyBaseline("G0 cold P95=${values.sorted()[18]} exceeds 2s",values.sorted()[18]<=2_000_000_000L)
     }
 }

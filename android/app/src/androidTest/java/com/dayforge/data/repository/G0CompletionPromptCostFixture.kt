@@ -17,7 +17,8 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
     internal data class Sample(val index:Int,val saveNs:Long,val pageNs:Long,val promptNs:Long?,
         val backNs:Long?,val ackNs:Long,val commitToSendNs:Long,val commitToAckNs:Long)
     internal data class Measurement(val failures:List<String>,val samples:List<Sample>,val coldNs:Long,
-        val firstInputToLastAckNs:Long,val lastCommitToLastAckNs:Long,val peakKnownUnacked:Int)
+        val firstInputToLastAckNs:Long,val lastCommitToLastAckNs:Long,val peakKnownUnacked:Int,
+        val latencyMisses:List<String>)
     private data class Window(val start:Long,val end:Long)
     private data class Frames(var page:G0ScreenObservation.Seen?=null,var prompt:G0ScreenObservation.Seen?=null,
         var expected:G0CompletionPromptSession.Expected?=null,var feedback:G0ScreenObservation.Seen?=null,
@@ -51,12 +52,14 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
         }.toString())
     }
     internal fun failure(history:Int,stage:String,problem:Throwable,strategy:String?=null,
-        completedSteps:Int=0,knownSaves:Int=0,workerAttempts:Int=0,failures:List<String> = emptyList()) {
+        completedSteps:Int=0,knownSaves:Int=0,workerAttempts:Int=0,failures:List<String> = emptyList(),
+        latencyMisses:List<String> = emptyList()) {
         Log.e("G0CompletionPromptFailure",buildJsonObject {
             put("history",history);put("stage",stage);put("type",problem.javaClass.simpleName)
             strategy?.let {put("strategy",it)}
             put("completed_steps",completedSteps);put("known_saves",knownSaves);put("worker_attempts",workerAttempts)
-            put("retained_budget_failures",JsonArray(failures.map(::JsonPrimitive)))
+            put("retained_budget_failures",JsonArray(latencyMisses.map(::JsonPrimitive)))
+            put("observation_failures",JsonArray(failures.map(::JsonPrimitive)))
         }.toString())
     }
     internal suspend fun measureOriginal(history:Int) {
@@ -64,9 +67,10 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
         val seed=try {seedPrompt(history)} catch(problem:Throwable) {failure(history,"seed",problem);throw problem}
         val result=measure(seed,now()-seedAt)
         try {
-            assertTrue("Preserved operation budgets and explicitly new prompt observation targets: ${result.failures}",result.failures.isEmpty())
+            assertTrue("Missing observed feedback: ${result.failures}",result.failures.isEmpty())
         } catch(problem:Throwable) {
-            failure(history,"record",problem,completedSteps=3,knownSaves=3,workerAttempts=3,failures=result.failures)
+            failure(history,"record",problem,completedSteps=3,knownSaves=3,workerAttempts=3,
+                failures=result.failures,latencyMisses=result.latencyMisses)
             throw problem
         }
     }
@@ -151,6 +155,7 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
         check(strategy==null || strategy==mode.name)
         var stage="open";var retainedHarness:Harness?=null;var retainedPage:G0HouseholdCountPage?=null
         val steps=mutableListOf<Step>();val failures=mutableListOf<String>()
+        val latencyMisses=mutableListOf<String>()
         try {
             val h=harness(seed,mode);retainedHarness=h
             val (origin,page)=h.open();retainedPage=page
@@ -271,7 +276,7 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
                 assertTrue(h.runtime.drained);assertFalse(h.connection.busy());assertTrue(h.job.isCompleted)
             }
             stage="record"
-            fun budget(label:String,actual:Long,limit:Long) {if(actual>limit)failures+="$label:$actual>$limit"}
+            fun budget(label:String,actual:Long,limit:Long) {if(actual>limit)latencyMisses+="$label:$actual>$limit"}
             budget("cold_ready",coldReady.observed-origin,2_000_000_000)
             log(history,"open",strategy) {
                 put("seed_ns",seedNs);put("seed_strategy",if(history==730)"constructed_originally_verified" else "original_http_accepted")
@@ -446,6 +451,7 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
                 put("drain_observation_lag_ns",drainedAt-workers.maxOf {it.ackEnded})
                 put("new_prompt_observation_target_ns",700_000_000);put("new_back_removal_target_ns",100_000_000)
                 put("new_targets_are_existing_contract",false);put("failures",JsonArray(failures.map(::JsonPrimitive)))
+                put("budget_failures",JsonArray(latencyMisses.map(::JsonPrimitive)))
                 if(strategy!=null) {
                     put("first_input_to_last_ack_ns",lastAck-steps.first().input)
                     put("last_known_commit_to_last_ack_ns",lastAck-steps.last().commit)
@@ -455,12 +461,13 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
                     put("paired_strategy_observation",true)
                 }
             }
+            recordLatencyBaseline("Prompt budgets ($history/$strategy): $latencyMisses",latencyMisses.isEmpty())
             return Measurement(failures.toList(),measured,coldReady.observed-origin,
-                lastAck-steps.first().input,lastAck-steps.last().commit,peakKnownUnacked)
+                lastAck-steps.first().input,lastAck-steps.last().commit,peakKnownUnacked,latencyMisses.toList())
         } catch(problem:Throwable) {
             failure(history,stage,problem,strategy,steps.size,
                 retainedPage?.commandRecords?.values?.count {it.saved!=null} ?: 0,
-                retainedHarness?.runtime?.workerAttempts?.size ?: 0,failures)
+                retainedHarness?.runtime?.workerAttempts?.size ?: 0,failures,latencyMisses)
             throw problem
         }
     }

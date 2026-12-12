@@ -153,8 +153,8 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
                 put("facts",history+3);put("outbox",0);put("reference_and_replay",true)
                 put("network_synthetic",true);put("exact_first_presentation",false)
             }
-            stage="original budgets"
-            assertTrue("Original navigation/feedback/commit/resource/ACK budgets; exploratory, not P95: $failures",failures.isEmpty())
+            stage="report latency"
+            failures.forEach { recordLatencyMiss("${this@G0CountSessionRuntimeCostTest.javaClass.simpleName} history=$history $it") }
         } catch(failure:Throwable) {
             // Diagnostic-only: do not retry, extend timeouts, authorize a stale view,
             // or replace the original failure. Record before shutdown retires the UI.

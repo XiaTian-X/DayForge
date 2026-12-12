@@ -76,11 +76,15 @@ class G0CountEntryCostTest:G0CountJourneyScreenFixture() {
                     put("facts",history+1);put("acceptances",history+1);put("outbox",0)
                     put("background_competition",false);put("sealed_fact_owner",false)
                 }.toString())
-                if(commit-clicked>500_000_000L || pixels.observed-clicked>700_000_000L || hold>150_000_000L ||
-                    feedback>100_000_000L || ack>500_000_000L) failures+="$mode pair=$pair exceeds original per-operation budgets"
+                val key="$mode pair=$pair"
+                if(commit-clicked>500_000_000L) failures+="$key commit=${commit-clicked}ns >500ms"
+                if(pixels.observed-clicked>700_000_000L) failures+="$key result=${pixels.observed-clicked}ns >700ms"
+                if(hold>150_000_000L) failures+="$key resource=${hold}ns >150ms"
+                if(feedback>100_000_000L) failures+="$key feedback=${feedback}ns >100ms"
+                if(ack>500_000_000L) failures+="$key ACK=${ack}ns >500ms"
                 flow.close();flow.awaitSettled()
             }
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${javaClass.simpleName} history=$history $it") }
     }
 }

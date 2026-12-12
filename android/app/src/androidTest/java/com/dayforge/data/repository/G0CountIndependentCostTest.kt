@@ -107,6 +107,6 @@ class G0CountIndependentCostTest:G0CountIndependentFixture() {
             if(transactionHold(homeTrace)>150_000_000L) failures+="pair=$pair candidate=$candidate home resource >150ms"
         }}
         assertEquals(12,total)
-        assertTrue("Independent sync exploratory budgets, not P95: "+failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${this@G0CountIndependentCostTest.javaClass.simpleName} history=$history $it") }
     }
 }

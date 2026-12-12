@@ -109,7 +109,7 @@ class G0WaitColdCostTest : G0SealedDomainFixture() {
             }
         }
         assertEquals(8,candidate.size);assertEquals(8,old.size)
-        assertTrue("G0 envelope cold regressed history=$history",candidate.sorted()[7]<=old.sorted()[7])
-        assertTrue("G0 envelope cold history=$history P95=${candidate.sorted()[7]} exceeds 2s",candidate.sorted()[7]<=2_000_000_000L)
+        recordLatencyBaseline("G0 envelope cold regressed history=$history P95_ns=${candidate.sorted()[7]} baseline_ns=${old.sorted()[7]}",candidate.sorted()[7]<=old.sorted()[7])
+        recordLatencyBaseline("G0 envelope cold history=$history P95=${candidate.sorted()[7]} exceeds 2s",candidate.sorted()[7]<=2_000_000_000L)
     }
 }

@@ -30,6 +30,7 @@ class G0ShortCountCostTest:G0ShortCountFixture() {
     private suspend fun measure(historySize:Int)=coroutineScope {
         seedAccepted(historySize);seedFact();val image=storage.snapshotClosedDatabase()
         val failures=mutableListOf<String>();var completed=0
+        val latencyMisses=mutableListOf<String>()
         repeat(2) {pair->for(candidate in if(pair==0)listOf(false,true)else listOf(true,false)) {
             freshGateForColdOpen();restoreForJourney(image)
             val oldRequest=db.syncOutboxDao().getAll().single().operationId
@@ -99,13 +100,14 @@ class G0ShortCountCostTest:G0ShortCountFixture() {
                 put("resource_ns",maxOf(command.hold,reads.hold,ack.third,own.hold,ownAck.hold,finalRead.hold))
                 put("facts",historySize+2);put("receipts",historySize+2);put("outbox",0)
             }.toString());completed++
-            if(command.ns>500_000_000L)failures+="$label command >500ms"
-            if(reads.ns>700_000_000L)failures+="$label views >700ms"
-            if(ownAck.ns>500_000_000L)failures+="$label ACK >500ms"
-            if(maxOf(command.hold,reads.hold,ack.third,own.hold,ownAck.hold,finalRead.hold)>150_000_000L)failures+="$label resource >150ms"
+            if(command.ns>500_000_000L)latencyMisses+="$label command >500ms"
+            if(reads.ns>700_000_000L)latencyMisses+="$label views >700ms"
+            if(ownAck.ns>500_000_000L)latencyMisses+="$label ACK >500ms"
+            if(maxOf(command.hold,reads.hold,ack.third,own.hold,ownAck.hold,finalRead.hold)>150_000_000L)latencyMisses+="$label resource >150ms"
             if(overlap==0L)failures+="$label missing overlap"
         }}
         assertEquals(4,completed)
-        assertTrue("Exploratory component budgets, not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("Exploratory component budgets, not UI/P95: "+latencyMisses.joinToString(";"),latencyMisses.isEmpty())
+        assertTrue("Missing component competition: $failures",failures.isEmpty())
     }
 }

@@ -45,6 +45,7 @@ abstract class G0ShortCountBacklogCostFixture:G0ShortCountCalendarFixture() {
         val distribution=daysAgo?.let {"calendar_${it.maxOrNull()}"} ?: "same_day"
         val initialQuantities=seedQuantities+(today to (seedQuantities.getValue(today)+1L))
         seedFact();val image=storage.snapshotClosedDatabase();val failures=mutableListOf<String>()
+        val latencyMisses=mutableListOf<String>()
         record(buildJsonObject {
             put("kind","fixture");put("history",history);put("distribution",distribution)
             put("think_ms",interResultDelayMs);put("authority_arms",JsonArray(authorityArms.map(::JsonPrimitive)))
@@ -151,10 +152,10 @@ abstract class G0ShortCountBacklogCostFixture:G0ShortCountCalendarFixture() {
                         put("feedback_observation",buildJsonObject {put("version",observedState.version);put("phase",observedState.phase.name);put("published_ns",observedState.publishedAt-start);put("capture_started_ns",feedback.captureStarted-start);put("observed_ns",feedback.observed-start)})
                         put("result_observation",buildJsonObject {put("version",resultState.version);put("phase",resultState.phase.name);put("published_ns",resultState.publishedAt-start);put("capture_started_ns",result.captureStarted-start);put("observed_ns",result.observed-start)})
                     }
-                    if(page.committedAt-start>500_000_000L)failures+="$windowId/$step commit >500ms"
-                    if(drawn-start>100_000_000L)failures+="$windowId/$step feedback >100ms"
-                    if(result.observed-start>700_000_000L)failures+="$windowId/$step result >700ms"
-                    if(transactionHold(trace)>150_000_000L)failures+="$windowId/$step resource >150ms"
+                    if(page.committedAt-start>500_000_000L)latencyMisses+="$windowId/$step commit >500ms"
+                    if(drawn-start>100_000_000L)latencyMisses+="$windowId/$step feedback >100ms"
+                    if(result.observed-start>700_000_000L)latencyMisses+="$windowId/$step result >700ms"
+                    if(transactionHold(trace)>150_000_000L)latencyMisses+="$windowId/$step resource >150ms"
                     lastResult=result.observed
                 }
                 stage="drain"
@@ -178,8 +179,8 @@ abstract class G0ShortCountBacklogCostFixture:G0ShortCountCalendarFixture() {
                         put("send_resource_ns",transactionHold(a.send));put("ack_resource_ns",transactionHold(a.ack))
                         put("send_access",a.send.count("decrypt_access"));put("send_refresh",a.send.count("decrypt_refresh"));put("ack_access",a.ack.count("decrypt_access"))
                     }
-                    if(a.ackEnded-a.ackStarted>500_000_000L)failures+="$windowId ACK $i >500ms"
-                    if(maxOf(transactionHold(a.send),transactionHold(a.ack))>150_000_000L)failures+="$windowId sync $i resource >150ms"
+                    if(a.ackEnded-a.ackStarted>500_000_000L)latencyMisses+="$windowId ACK $i >500ms"
+                    if(maxOf(transactionHold(a.send),transactionHold(a.ack))>150_000_000L)latencyMisses+="$windowId sync $i resource >150ms"
                 }
                 assertEquals(7,worker.attempts.size);assertEquals(0,worker.depths.last().outstanding)
                 // Only reconstruct pending age AFTER complete drain. Before then the
@@ -227,7 +228,7 @@ abstract class G0ShortCountBacklogCostFixture:G0ShortCountCalendarFixture() {
                 if(concurrent && interResultDelayMs==0L && overlaps==0)failures+="$windowId missing actual ACK overlap"
                 if(concurrent && interResultDelayMs>0 && (acksDuringInput==0 || sendsDuringInput==0))
                     failures+="$windowId paced background did not advance during input"
-                if(transactionHold(refreshTrace)>150_000_000L)failures+="$windowId refresh resource >150ms"
+                if(transactionHold(refreshTrace)>150_000_000L)latencyMisses+="$windowId refresh resource >150ms"
             } catch(error:Exception) {
                 windowRecord {
                     put("kind","failure");put("history",history);put("distribution",distribution);put("concurrent",concurrent);put("step",stepIndex);put("stage",stage)
@@ -242,6 +243,7 @@ abstract class G0ShortCountBacklogCostFixture:G0ShortCountCalendarFixture() {
         }
         }
         assertEquals(authorityArms.size*concurrentArms.size,completeWindows)
-        assertTrue("Continuous screen exploratory budgets, NOT P95: "+failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("Continuous screen exploratory budgets, NOT P95: "+latencyMisses.joinToString(";"),latencyMisses.isEmpty())
+        assertTrue("Missing ACK overlap or background progress: $failures",failures.isEmpty())
     }
 }

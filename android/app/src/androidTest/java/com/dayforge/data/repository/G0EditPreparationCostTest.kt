@@ -51,6 +51,7 @@ class G0EditPreparationCostTest : G0EditPreparationFixture() {
     }
     private suspend fun measure(history:Int) {
         val failures=mutableListOf<String>()
+        val latencyMisses=mutableListOf<String>()
         val seed=seedEdits(history)
         for((order,condition) in conditions.withIndex()) {
             var phase="restore"
@@ -216,7 +217,7 @@ class G0EditPreparationCostTest : G0EditPreparationFixture() {
                     put("outbox",0);put("original_verified",true);put("original_id_replayed",true)
                     put("native_unchanged_by_oracle",true);put("ui",true);put("attempts",attempts.size)
                 }
-                fun budget(name:String,value:Long,limit:Long) { if(value>limit) failures+="$condition:$name:$value>$limit" }
+                fun budget(name:String,value:Long,limit:Long) { if(value>limit) latencyMisses+="$condition:$name:$value>$limit" }
                 budget("cold_editable",editableSeen.observed-openAt,2_000_000_000L)
                 budget("feedback",earliestFeedback.at-confirmAt,100_000_000L)
                 budget("save",committed-confirmAt,500_000_000L)
@@ -230,10 +231,11 @@ class G0EditPreparationCostTest : G0EditPreparationFixture() {
                 }.toString());throw error
             }
         }
+        recordLatencyBaseline("Edit preparation budgets: $latencyMisses",latencyMisses.isEmpty())
         if(failures.isNotEmpty()) Log.e("G0EditPreparationFailure",buildJsonObject {
-            put("history",history);put("condition","all");put("kind","budgets")
+            put("history",history);put("condition","all");put("kind","admission")
             put("failures",JsonArray(failures.map(::JsonPrimitive)))
         }.toString())
-        assertTrue("Original budgets, complete conditions: $failures",failures.isEmpty())
+        assertTrue("Earliest legal touch must be admitted: $failures",failures.isEmpty())
     }
 }

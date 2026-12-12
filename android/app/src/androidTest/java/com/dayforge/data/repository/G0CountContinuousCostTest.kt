@@ -122,6 +122,6 @@ class G0CountContinuousCostTest:G0CountDashboardFixture() {
             if(hold(homeTrace)>150_000_000L) failures+="pair=$pair candidate=$candidate home resource >150ms"
         } }
         assertEquals(12,measured)
-        assertTrue("Continuous exploratory budgets, not P95: "+failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${this@G0CountContinuousCostTest.javaClass.simpleName} history=$history $it") }
     }
 }

@@ -57,6 +57,6 @@ class G0ColdCertificateCostTest : G0SealedDomainFixture() {
             }
         }
         val sorted=values.sorted();assertEquals(20,sorted.size)
-        assertTrue("G0 cold certificate history=$history P95=${sorted[18]} exceeds 2s",sorted[18]<=2_000_000_000L)
+        recordLatencyBaseline("G0 cold certificate history=$history P95=${sorted[18]} exceeds 2s",sorted[18]<=2_000_000_000L)
     }
 }

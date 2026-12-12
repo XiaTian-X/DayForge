@@ -201,7 +201,7 @@ class WidgetFactEntryTest {
         assertNotNull(habits.getHabitById(task))
         onceUiProbe.emit(OnceUiCommitProbe.Stage.ORIGINAL_TAIL_REACHED)
         onceUiProbe.requireOriginalTailObserved()
-        originalWindows.assertBudgetsAfterFunctionalTail()
+        originalWindows.verifyFunctionalTailAndRecordLatency()
         } finally { onceUiProbe.emit(OnceUiCommitProbe.Stage.TEST_BODY_EXIT) }
     }
 

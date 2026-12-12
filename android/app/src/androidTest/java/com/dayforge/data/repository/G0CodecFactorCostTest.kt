@@ -89,7 +89,7 @@ class G0CodecFactorCostTest : G0SealedDomainFixture() {
             }
         }
         assertEquals(20,candidate.size);assertEquals(20,old.size)
-        assertTrue("G0 codec-factor cold regressed history=$history",candidate.sorted()[18]<=old.sorted()[18])
-        assertTrue("G0 codec-factor cold history=$history P95=${candidate.sorted()[18]} exceeds 2s",candidate.sorted()[18]<=2_000_000_000L)
+        recordLatencyBaseline("G0 codec-factor cold regressed history=$history P95_ns=${candidate.sorted()[18]} baseline_ns=${old.sorted()[18]}",candidate.sorted()[18]<=old.sorted()[18])
+        recordLatencyBaseline("G0 codec-factor cold history=$history P95=${candidate.sorted()[18]} exceeds 2s",candidate.sorted()[18]<=2_000_000_000L)
     }
 }

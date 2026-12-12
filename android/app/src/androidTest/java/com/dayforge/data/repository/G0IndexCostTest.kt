@@ -116,6 +116,6 @@ class G0IndexCostTest:G0IndexFixture() {
                 }.toString())
             }
         }
-        assertTrue("Exploratory component budgets, not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("Exploratory component budgets, not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
     }
 }

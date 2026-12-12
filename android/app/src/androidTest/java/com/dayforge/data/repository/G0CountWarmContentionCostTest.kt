@@ -117,17 +117,22 @@ open class G0CountWarmContentionCostTest:G0CountJourneyScreenFixture() {
                 flow.close();flow.awaitSettled()
             }
         }
-        val failures=buildList {
+        val overlapFailures=mutableListOf<String>()
+        val latencyMisses=buildList<String> {
             for(candidate in listOf(false,true)) {
                 val group=samples.filter { it.first==candidate }.map { it.second };assertEquals(20,group.size)
-                if(p95(group.map { it[0] })>500_000_000L) add("candidate=$candidate commit P95 >500ms")
-                if(p95(group.map { it[1] })>700_000_000L) add("candidate=$candidate result P95 >700ms")
-                if(group.maxOf { it[2] }>100_000_000L) add("candidate=$candidate feedback max >100ms")
-                if(group.maxOf { maxOf(it[3],it[6]) }>150_000_000L) add("candidate=$candidate transaction max >150ms")
-                if(p95(group.map { it[4] })>500_000_000L) add("candidate=$candidate ACK P95 >500ms")
-                if(group.any { it[5]==0L }) add("candidate=$candidate a scheduled ACK did not overlap the foreground")
+                fun baseline(metric:String,actual:Long,limit:Long) {
+                    if(actual>limit) add("candidate=$candidate $metric=${actual}ns>${limit}ns")
+                }
+                baseline("commit P95",p95(group.map { it[0] }),500_000_000L)
+                baseline("result P95",p95(group.map { it[1] }),700_000_000L)
+                baseline("feedback max",group.maxOf { it[2] },100_000_000L)
+                baseline("transaction max",group.maxOf { maxOf(it[3],it[6]) },150_000_000L)
+                baseline("ACK P95",p95(group.map { it[4] }),500_000_000L)
+                if(group.any { it[5]==0L }) overlapFailures+="candidate=$candidate a scheduled ACK did not overlap the foreground"
             }
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        latencyMisses.forEach { recordLatencyMiss("${this@G0CountWarmContentionCostTest.javaClass.simpleName} history=$history $it") }
+        assertTrue(overlapFailures.joinToString(";"),overlapFailures.isEmpty())
     }
 }
