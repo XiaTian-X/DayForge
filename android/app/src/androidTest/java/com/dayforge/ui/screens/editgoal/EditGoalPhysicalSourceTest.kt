@@ -170,9 +170,15 @@ class EditGoalPhysicalSourceTest {
     @Test fun oldSaveCannotConsumeNewDraftInTheSameSourceAndFreshSaveUsesExactCurrentDraft() {
         val row = seed(goal()); val source = selection(); val model = editor(); var saved = 0
         show { EditGoalScreen(51L, model, { saved++ }, {}, {}, sourceSelection = source) }; awaitEditor(model, source)
-        name("Draft A"); lazyNode(saveMatcher()).assertIsEnabled()
+        name("Draft A")
+        compose.onNode(hasText(label(R.string.edit_habit_name_label))).assertIsFocused()
+        val (firstId, firstSize) = lazyNode(saveMatcher()).assertIsEnabled().fetchSemanticsNode().let { it.id to it.size }
+        assertEquals("Draft A", model.uiState.value.name)
         val oldSave = retainedClick(saveMatcher())
-        name("Draft B"); lazyNode(saveMatcher()).assertIsEnabled()
+        name("Draft B")
+        compose.onNode(hasText(label(R.string.edit_habit_name_label))).assertIsFocused()
+        val (secondId, secondSize) = lazyNode(saveMatcher()).assertIsEnabled().fetchSemanticsNode().let { it.id to it.size }
+        assertEquals("Draft B", model.uiState.value.name)
         assertTrue(source.publication.isCurrentInMemory())
         val before = proof(); val requests = widgets.requestCount
         invokeAndJoinNewChildren(model, immediately = {
@@ -181,6 +187,8 @@ class EditGoalPhysicalSourceTest {
         }) { assertTrue(oldSave()) }
         assertEquals(before, proof()); assertEquals(requests, widgets.requestCount); assertEquals(0, saved)
         assertEquals("Draft B", model.uiState.value.name)
+        assertNotEquals(firstId, secondId)
+        assertEquals(firstSize, secondSize)
         save(); compose.waitUntil(10_000) { saved == 1 && !model.uiState.value.isSaving }
         expectSaved(row, "Draft B"); assertEquals(requests + 1, widgets.requestCount)
     }
