@@ -1075,6 +1075,79 @@ async def test_damaged_receipt_or_birth_blocks_reads_without_advancing_cursor(
     assert not inspect_database(Path(engine.url.database)).valid
 
 
+@pytest.mark.parametrize("damage", ["other-fact", "missing-both", "start-not-stop"])
+async def test_formal_event_snapshot_requires_its_own_terminal_receipt(
+    production_v5, damage
+):
+    from src.v2.challenge_receipt_recovery import read_connection_challenge_receipts
+    from src.v2.errors import DomainError
+
+    client, engine, headers, device = production_v5
+    if damage == "start-not-stop":
+        activity, _, head = await seed(production_v5, "duration")
+        entity = str(uuid4())
+        when = datetime.now(UTC) - timedelta(minutes=3)
+        start = timer_command("start", entity, 1, when, activity_id=activity)
+        start["start_policy"] = dict(
+            target_seconds=60, is_countdown=False, max_duration_seconds=180
+        )
+        stop = timer_command(
+            "stop",
+            entity,
+            2,
+            when + timedelta(seconds=60),
+            revision=1,
+            active_elapsed_ms=60_000,
+        )
+        for command in (start, stop):
+            response = await client.post(
+                COMMANDS, headers=headers, json=timer_batch(device, [command], head)
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["results"][0]["status"] == "applied"
+        wrong = start["command_id"]
+    else:
+        activity, _, head = await seed(production_v5, "count")
+        first, second = [
+            fact(activity, mode="count_delta", value="1") for _ in range(2)
+        ]
+        for item in (first, second):
+            result = await call_push(
+                client, headers, batch(device, [item], {item["operation_id"]: head})
+            )
+            assert result["results"][0]["status"] == "applied"
+        entity, wrong = second["entity_uuid"], first["operation_id"]
+
+    await snapshot(client, headers, device)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            read_connection_challenge_receipts, require_complete=True
+        )
+        change = await connection.execute(
+            text(
+                "UPDATE entity_revision_snapshots "
+                "SET origin_device_id=CASE WHEN :source IS NULL THEN NULL ELSE origin_device_id END, "
+                "origin_operation_id=:source WHERE entity_type='activity_event' AND entity_uuid=:entity"
+            ),
+            {"source": None if damage == "missing-both" else wrong, "entity": entity},
+        )
+        assert change.rowcount == 1
+    before = await database_state(engine)
+    for path in (BOOT, PULL):
+        response = await client.get(
+            path, headers=headers, params=dict(device_id=device, challenge_contract="1")
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["detail"]["code"] == "CHALLENGE_RECEIPT_INVALID"
+    async with engine.connect() as connection:
+        with pytest.raises(DomainError) as denied:
+            await connection.run_sync(
+                read_connection_challenge_receipts, require_complete=True
+            )
+        assert denied.value.code == "CHALLENGE_RECEIPT_INVALID"
+    assert await database_state(engine) == before
+
+
 @pytest.mark.parametrize("change", ["missing", "duplicate", "foreign", "unknown-field"])
 async def test_context_source_set_is_strict_before_receipt_reservation(
     production_v5, change

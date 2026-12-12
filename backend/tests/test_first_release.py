@@ -14,6 +14,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from src import database
+from src.auth.models import User
+from src.auth.service import account_token_claims, create_access_token
+from src.storage.asset_files import AssetFiles
+from src.storage.asset_io import AssetIoPool
+from src.storage.database_lease import LOCK_DIRECTORY
 from src.storage import first_release
 from src.storage.database_adapter import build_database_adapter
 from src.storage.errors import StorageValidationError
@@ -28,7 +33,14 @@ from src.storage.release_marker import (
     create_restore_asset_root,
     instance_lease,
 )
-from src.storage.sqlite_maintenance import create_backup, restore_backup
+from src.storage.sqlite_maintenance import (
+    create_backup,
+    inspect_database,
+    restore_backup,
+)
+from src.v2.asset_transfers import AssetTransfers
+from tests.asset_file_fixtures import SVG, blob, directory
+from tests.test_asset_declarations import ASSET, asset, setup, write_asset
 from tests.test_logical_archive import migrate
 
 
@@ -37,6 +49,78 @@ def release(tmp_path):
     root = tmp_path.resolve()
     db, assets = root / "one.sqlite", root / "material"
     return db, assets, initialize_instance(db, assets)
+
+
+def _verify_cli(db: Path, root: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "src.storage.cli",
+            "sqlite-verify",
+            "--database",
+            str(db),
+            *(["--asset-root", str(root)] if root is not None else []),
+        ],
+        cwd=db.parent,
+        env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1])),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_verify_cli_requires_exact_pair_without_ready_assets(release):
+    db, assets, identity = release
+    foreign, alternate = db.with_name("foreign"), db.with_name("alternate")
+    create_restore_asset_root(foreign, str(uuid4()))
+    create_restore_asset_root(alternate, identity.server_instance_id)
+    paths = [db, db.parent / LOCK_DIRECTORY / db.name]
+    paths.extend(root / MATERIAL_MARKER for root in (assets, foreign, alternate))
+    before = {path: path.read_bytes() for path in paths}
+    # Standalone snapshot inspection is also used before restore publishes its target.
+    inspection = inspect_database(db)
+    assert inspection.valid and inspection.row_counts["account_icon_blobs"] == 0
+    for root, reason in (
+        (None, "--asset-root"),
+        (foreign, "different instance"),
+        (alternate, "not paired"),
+    ):
+        result = _verify_cli(db, root)
+        assert result.returncode != 0 and reason in result.stderr
+        assert not result.stdout
+    accepted = _verify_cli(db, assets)
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.strip() == str(inspection)
+    assert {path: path.read_bytes() for path in paths} == before
+
+
+async def test_verify_cli_checks_ready_bytes_even_with_the_paired_root(
+    runtime_engine, tmp_path
+):
+    db, assets = tmp_path / "runtime.sqlite", tmp_path / "runtime-material"
+    sessions, contexts = await setup(runtime_engine)
+    await write_asset(sessions, asset(contexts[1], light=blob(), dark=blob()))
+    async with sessions.begin() as session:
+        user = await session.get(User, 1)
+        assert user is not None
+        owner = user.public_id
+        header = "Bearer " + create_access_token(
+            await account_token_claims(user, session)
+        )
+    async with AssetIoPool(1) as pool:
+        service = AssetTransfers(sessions, AssetFiles(assets), pool)
+        await service.install(header, contexts[1], ASSET, "light", SVG)
+    ready = directory(assets, owner) / blob().sha256
+    assert ready.read_bytes() == SVG
+    accepted = _verify_cli(db, assets)
+    assert accepted.returncode == 0, accepted.stderr
+    damaged = SVG.replace(b"<rect ", b"<rect\t")
+    assert damaged != SVG and len(damaged) == len(SVG)
+    ready.write_bytes(damaged)
+    result = _verify_cli(db, assets)
+    assert result.returncode != 0 and "appearance bytes" in result.stderr
+    assert ready.read_bytes() == damaged
 
 
 @pytest.mark.parametrize(
@@ -65,6 +149,9 @@ def test_existing_test_v5_cannot_be_promoted_by_changing_protocol(tmp_path):
         instance, epoch = conn.execute(
             "SELECT instance_uuid,sync_epoch FROM server_instances"
         ).fetchone()
+    # A v5 protocol field alone does not make a legacy database a paired target.
+    verified = _verify_cli(db)
+    assert verified.returncode == 0, verified.stderr
     create_restore_asset_root(assets, instance)
     with pytest.raises(StorageValidationError, match="binding"):
         verify_startup(db, assets, instance, epoch)

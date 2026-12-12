@@ -17,6 +17,8 @@ from src.storage.sqlite_maintenance import (
     restore_backup,
 )
 from src.storage.logical_archive import export_archive, import_archive
+from src.storage.physical_backup import _formal
+from src.storage.release_marker import public_uuid
 from src.storage.v5_preflight import preflight_v5
 
 
@@ -66,7 +68,11 @@ def _parser() -> argparse.ArgumentParser:
 
     verify = commands.add_parser("sqlite-verify", help="verify a live SQLite database")
     verify.add_argument("--database", type=Path, required=True)
-    verify.add_argument("--asset-root", type=Path)
+    verify.add_argument(
+        "--asset-root",
+        type=Path,
+        help="paired material root, required for first-release databases",
+    )
 
     preflight = commands.add_parser(
         "sqlite-v5-preflight",
@@ -193,6 +199,20 @@ def main() -> int:
             inspection = inspect_database(args.database, asset_root=args.asset_root)
             if not inspection.valid:
                 raise StorageValidationError(str(inspection))
+            # Only a live target has a persistent binding. Restore snapshots do not.
+            if _formal(args.database.absolute()):
+                from src.storage.first_release import verify_startup
+
+                if args.asset_root is None:
+                    raise StorageValidationError(
+                        "first-release verification requires --asset-root"
+                    )
+                verify_startup(
+                    args.database.absolute(),
+                    args.asset_root,
+                    public_uuid(inspection.server_instance_id),
+                    public_uuid(inspection.sync_epoch),
+                )
             print(inspection)
         elif args.command == "snapshot-backfill":
             print(f"inserted={backfill_revision_snapshots(args.database)}")

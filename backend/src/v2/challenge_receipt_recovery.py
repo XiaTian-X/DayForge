@@ -16,8 +16,9 @@ from src.v2.schemas import SyncOperationRequest, TimerCommandResult, TimerComman
 
 
 def require_snapshot_receipt_origins(read_rows, owner_user_id):
-    # Cascades can describe another entity from the same accepted operation.
-    # Timer completion snapshots instead identify the originating timer command.
+    # Structural cascades can describe another entity from the same operation.
+    # Activity facts never do: each has an originating operation, or the actual
+    # stop command of its duration session. Initial round markers may be sourceless.
     owner = " AND s.owner_user_id=:owner" if owner_user_id is not None else ""
     parameters = {"owner": owner_user_id} if owner_user_id is not None else {}
     missing = read_rows(
@@ -25,14 +26,18 @@ def require_snapshot_receipt_origins(read_rows, owner_user_id):
         SELECT s.id FROM entity_revision_snapshots AS s
         LEFT JOIN activity_events AS event ON s.entity_type='activity_event'
           AND event.owner_user_id=s.owner_user_id AND event.public_id=s.entity_uuid
-        WHERE (s.origin_device_id IS NOT NULL OR s.origin_operation_id IS NOT NULL) {owner}
-          AND CASE WHEN event.event_type='duration_session' THEN NOT EXISTS (
+        WHERE (s.entity_type='activity_event' OR s.origin_device_id IS NOT NULL
+               OR s.origin_operation_id IS NOT NULL) {owner}
+          AND CASE WHEN s.entity_type='activity_event' AND event.id IS NULL THEN 1
+          WHEN event.event_type='duration_session' THEN NOT EXISTS (
             SELECT 1 FROM timer_commands AS cmd WHERE cmd.user_id=s.owner_user_id
             AND cmd.device_id=s.origin_device_id AND cmd.command_id=s.origin_operation_id
-            AND cmd.session_public_id=s.entity_uuid AND cmd.status='applied'
+            AND cmd.session_public_id=s.entity_uuid AND cmd.command_type='stop' AND cmd.status='applied'
           ) ELSE NOT EXISTS (
             SELECT 1 FROM sync_operations AS op WHERE op.user_id=s.owner_user_id
             AND op.device_id=s.origin_device_id AND op.operation_id=s.origin_operation_id AND op.status='applied'
+            AND (s.entity_type<>'activity_event' OR
+                 (op.entity_type=s.entity_type AND op.entity_uuid=s.entity_uuid AND op.action=s.operation))
           ) END LIMIT 1
     """,
         parameters,
