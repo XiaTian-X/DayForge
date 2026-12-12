@@ -116,6 +116,22 @@ abstract class NextCoreRequestFixture internal constructor(
     }
 
     @After fun cleanup() = runBlocking<Unit> {
+        val rejectedPeers = mutableListOf<AssertionError>()
+        try {
+            cleanupOwnedResources(rejectedPeers)
+        } catch (error: Throwable) {
+            rejectedPeers.forEach { error.addSuppressed(it) }
+            throw error
+        }
+        // A rejected handshake is a failed test, even if all expected HTTP requests
+        // succeeded. Report it outside the resource fence only after verified drain.
+        rejectedPeers.firstOrNull()?.let { first ->
+            rejectedPeers.drop(1).forEach { first.addSuppressed(it) }
+            throw first
+        }
+    }
+
+    private suspend fun cleanupOwnedResources(rejectedPeers: MutableList<AssertionError>) {
         storage.recoveryCleanup {
             var failure: Throwable? = null
             suspend fun finish(block: suspend () -> Unit) {
@@ -123,7 +139,7 @@ abstract class NextCoreRequestFixture internal constructor(
                     if (failure == null) failure = error else if (failure !== error) failure!!.addSuppressed(error)
                 }
             }
-            servers.forEach { finish { it.close() } }
+            servers.forEach { server -> finish { server.closeAndCheckDrain()?.let { rejectedPeers.add(it) } } }
             finish { if (::client.isInitialized) { client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown() } }
             finish {
                 if (::scope.isInitialized) {

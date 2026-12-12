@@ -44,6 +44,8 @@ internal class G0HouseholdCountPage(private val store:G0HouseholdCountStore,toke
     private var currentIntent:CommandIdentity?=null
     private var currentNotice:CommitNotice?=null
     private var currentAttempt:AttemptReceipt?=null
+    private var drawnResult:CommandIdentity?=null
+    private var drawnAttempt:AttemptReceipt?=null
     private var attemptSequence=0L
     @Volatile var diagnosticsOverflow=false;private set
     val admissions:List<Admission> get()=synchronized(monitor) {java.util.Collections.unmodifiableList(admissionLog.toList())}
@@ -85,7 +87,7 @@ internal class G0HouseholdCountPage(private val store:G0HouseholdCountStore,toke
     }
     private fun emit(phase:Phase,view:G0HouseholdCountStore.View?=null,recordPublication:Boolean=true)=synchronized(monitor) {
         if(!closed) {
-            if(phase==Phase.RECOVERY) {currentIntent=null;currentNotice=null;currentAttempt=null}
+            if(phase==Phase.RECOVERY) {currentIntent=null;currentNotice=null;currentAttempt=null;drawnResult=null;drawnAttempt=null}
             val next=State(mutable.value.version+1,phase,view,view?.cards?.keys?.toList() ?: mutable.value.members,
                 intent=currentIntent,commitNotice=currentNotice,attemptReceipt=currentAttempt)
             if(recordPublication && phase in setOf(Phase.SAVED,Phase.RESULT))command?.let {intent->
@@ -104,13 +106,24 @@ internal class G0HouseholdCountPage(private val store:G0HouseholdCountStore,toke
     suspend fun open() {
         try {store.readAndPublish {publishReady(Phase.READY,it)}} catch(e:Exception) {error=e;emit(Phase.RECOVERY)}
     }
+    /** A result cannot be replaced by a burst before the screen has drawn it and
+     * its latest refusal. This releases only the input slot, never a display or write
+     * permission. No screenshot, timing sample or test observer participates. */
+    fun resultDrawn(state:State)=synchronized(monitor) {
+        if(!closed && state===mutable.value && state.phase==Phase.RESULT && state.intent===currentIntent) {
+            drawnResult=state.intent
+            drawnAttempt=state.attemptReceipt
+        }
+    }
     fun increment(habitUuid:String,reportBusy:Boolean=false):Boolean {
       val requestedAt=diagnosticTime()
       return synchronized(monitor) {
         val before=mutable.value
         if(closed) {recordAdmission(requestedAt,habitUuid,before,AdmissionOutcome.CLOSED);return@synchronized false}
-        if(before.phase !in setOf(Phase.READY,Phase.RESULT)) {
-            val outcome=if(before.phase in setOf(Phase.VERIFYING,Phase.SAVING,Phase.SAVED))AdmissionOutcome.BUSY else AdmissionOutcome.NOT_READY
+        val awaitingDraw=reportBusy && before.phase==Phase.RESULT && currentIntent!=null &&
+            (drawnResult!==currentIntent || drawnAttempt!==currentAttempt)
+        if(awaitingDraw || before.phase !in setOf(Phase.READY,Phase.RESULT)) {
+            val outcome=if(awaitingDraw || before.phase in setOf(Phase.VERIFYING,Phase.SAVING,Phase.SAVED))AdmissionOutcome.BUSY else AdmissionOutcome.NOT_READY
             var rejectedSequence:Long?=null
             val active=currentIntent
             if(reportBusy && outcome==AdmissionOutcome.BUSY && habitUuid in before.members && active!=null) {
@@ -118,7 +131,7 @@ internal class G0HouseholdCountPage(private val store:G0HouseholdCountStore,toke
                 val prior=currentAttempt
                 currentAttempt=AttemptReceipt(active.command,active.firstStateVersion,habitUuid,before.version+1,
                     prior?.firstSequence ?: attemptSequence,attemptSequence,Math.addExact(prior?.count ?: 0L,1L))
-                emit(before.phase,before.view,recordPublication=false)
+                emit(before.phase,before.view,recordPublication=awaitingDraw)
             }
             recordAdmission(requestedAt,habitUuid,before,outcome,command,active?.firstStateVersion ?: commandTiming?.firstStateVersion,rejectedSequence)
             return@synchronized false
@@ -128,7 +141,7 @@ internal class G0HouseholdCountPage(private val store:G0HouseholdCountStore,toke
         }
         nextCommands=emptyMap();command=intent
         val identity=CommandIdentity(intent,before.version+1)
-        currentIntent=identity;currentNotice=null;currentAttempt=null
+        currentIntent=identity;currentNotice=null;currentAttempt=null;drawnResult=null;drawnAttempt=null
         val needsRead=mutable.value.view?.valid()!=true
         // One bounded input slot; accepting intent never authorizes stale data or a write.
         emit(if(needsRead)Phase.VERIFYING else Phase.SAVING)
@@ -238,6 +251,7 @@ internal class G0HouseholdCountPage(private val store:G0HouseholdCountStore,toke
      * runtime retains ownership until settled; revocation/shutdown still calls close. */
     fun detach()=synchronized(monitor) {
         if(!closed) {closed=true;nextCommands=emptyMap();currentIntent=null;currentNotice=null;currentAttempt=null
+            drawnResult=null;drawnAttempt=null
             observerStop.value=true;mutable.value=State(mutable.value.version+1,Phase.CLOSED,null)}
     }
     fun close()=synchronized(monitor) {

@@ -42,33 +42,48 @@ class LegacyWidgetCallbackMigrationTest : NextObjectEditorFixture() {
             ActionParameters.Key<String>("action") to requireNotNull(input.action), CheckInActionCallback.LEGACY_PROOF to input.encode())
         val expected = app.getString(com.dayforge.R.string.widget_count_action_refresh_required)
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        // The callback runs in the background. Android can suppress its Toast when
+        // notifications are disabled. Establish the same testbed precondition as the
+        // other background delivery journeys, still requiring the actual system event.
+        check(app.packageName == "com.dayforge.testbed")
+        val notificationFailure = try {
+            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                app.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                automation.grantRuntimePermission(app.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (requireNotNull(app.getSystemService(android.app.NotificationManager::class.java)).areNotificationsEnabled())
+                null else AssertionError("Notifications disabled for the isolated test package")
+        } catch (failure: SecurityException) { failure }
         // Public library factory creates the Glance locator; no restricted AppWidgetId
         // constructor and no claim that a physical launcher widget is installed here.
         val glanceId = requireNotNull(GlanceAppWidgetManager(app).getGlanceIdBy(android.content.Intent()
             .putExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 73)))
         // A suppressed system Toast must fail visibility without preventing the independent
         // no-write and duplicate-dispatch checks. A callback that did not return still fails now.
-        var returned = false
-        val visibilityFailure = try {
-            val event = automation.executeAndWaitForEvent({ runBlocking {
-                CheckInActionCallback().onAction(app, glanceId, parameters)
-                returned = true
-            } }, { it.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
-                it.packageName?.toString() == app.packageName && it.className?.toString() == "android.widget.Toast" &&
-                it.text.any { part -> part.toString() == expected } }, 5_000)
-            try { assertTrue(event.text.any { it.toString() == expected }) } finally { releaseEvent(event) }
-            null
-        } catch (timeout: java.util.concurrent.TimeoutException) {
-            if (!returned) throw timeout
-            timeout
+        val errors = mutableListOf<Throwable>()
+        notificationFailure?.let { errors.add(it) }
+        // Observe each dispatch separately. A queued repeat must not satisfy the next test.
+        repeat(2) { index ->
+            var returned = false
+            try {
+                val event = automation.executeAndWaitForEvent({ runBlocking {
+                    CheckInActionCallback().onAction(app, glanceId, parameters)
+                    returned = true
+                } }, { it.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+                    it.packageName?.toString() == app.packageName && it.className?.toString() == "android.widget.Toast" &&
+                    it.text.any { part -> part.toString() == expected } }, 5_000)
+                try { assertTrue(event.text.any { it.toString() == expected }) } finally { releaseEvent(event) }
+            } catch (timeout: java.util.concurrent.TimeoutException) {
+                if (!returned) throw timeout
+                errors.add(timeout)
+            }
+            assertEquals(before, image())
+            assertEquals(requested + index + 1, widgetRefresh.requestCount)
         }
-        assertEquals(before, image()); assertEquals(requested + 1, widgetRefresh.requestCount)
-        // The exact old params remain reusable, but a second dispatch cannot mint a new ID.
-        CheckInActionCallback().onAction(app, glanceId, parameters)
-        assertEquals(before, image()); assertEquals(requested + 2, widgetRefresh.requestCount)
         assertTrue(db.completionDao().getAllCompletionsOnce().isEmpty())
         assertEquals(0, db.syncOutboxDao().getAll().count { it.recordType == "completion" })
-        visibilityFailure?.let { throw it }
+        org.junit.runners.model.MultipleFailureException.assertEmpty(errors)
     }
     @Suppress("DEPRECATION") // API26-32 event pooling; SDK33+ retains this compatibility method.
     private fun releaseEvent(event: AccessibilityEvent) { event.recycle() }

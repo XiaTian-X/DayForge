@@ -40,11 +40,20 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
         check(windows.zipWithNext().all {(a,b)->a.end<=b.start})
         return windows
     }
-    private fun maxResource(t:G0PhaseTrace):Long {
-        val values=tx(t).map {it.end-it.start}+spans(t).filter {it.phase in setOf("count_account_hold","domain_sql_hold")}.map {
-            check(it.ok && it.end>it.start);it.end-it.start
+    internal fun maxResource(t: G0PhaseTrace, committing: Boolean = false): Long {
+        val windows = tx(t)
+        val all = spans(t)
+        val holds = all.filter { it.phase == "count_account_hold" || it.phase == "domain_sql_hold" }
+        holds.forEach { check(it.end > it.start) { "Invalid resource interval: $it" } }
+        val discarded = if (committing || all.any { it.phase == "count_preparation_attempt" }) verifyPromptPreparationAttempts(all)
+            else emptyList()
+        val failed = holds.filterNot { it.ok }
+        check(failed.size == discarded.size && failed.zip(discarded).all { (a,b) -> a === b }) {
+            "Unexplained failed resource holds: $failed"
         }
-        return values.maxOrNull() ?: 0L
+        // Charge every real hold, including all discarded attempts. A failed business
+        // attempt never becomes a successful hold or an extra SQL commit.
+        return maxOf(windows.maxOfOrNull { it.end - it.start } ?: 0L, holds.maxOfOrNull { it.end - it.start } ?: 0L)
     }
     private fun log(history:Int,kind:String,strategy:String?,body:JsonObjectBuilder.()->Unit) {
         Log.i("G0CompletionPromptMeasure",buildJsonObject {
@@ -159,6 +168,7 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
         try {
             val h=harness(seed,mode);retainedHarness=h
             val (origin,page)=h.open();retainedPage=page
+            h.store.tracePreparationAttemptsForTest = true
             val coldReady=requireNotNull(h.openReady)
             val session=h.prompt(page);val promptTrace=G0PhaseTrace(driverTiming=false)
             val refreshTrace=G0PhaseTrace(driverTiming=false)
@@ -277,6 +287,18 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
             }
             stage="record"
             fun budget(label:String,actual:Long,limit:Long) {if(actual>limit)latencyMisses+="$label:$actual>$limit"}
+            fun commandResource(name: String, trace: G0PhaseTrace): Long {
+                // Emit the original rejected hold before validation; a broken sample
+                // cannot otherwise reach the complete trace log below.
+                spans(trace).forEachIndexed { index, span ->
+                    if (span.phase in setOf("count_account_hold", "domain_sql_hold", "count_preparation_attempt") &&
+                        (!span.ok || span.end <= span.start)) log(history, "resource_interval", strategy) {
+                        put("trace", name); put("index", index); put("phase", span.phase); put("ok", span.ok)
+                        put("start_ns", span.start - origin); put("end_ns", span.end - origin)
+                    }
+                }
+                return maxResource(trace, committing = true)
+            }
             budget("cold_ready",coldReady.observed-origin,2_000_000_000)
             log(history,"open",strategy) {
                 put("seed_ns",seedNs);put("seed_strategy",if(history==730)"constructed_originally_verified" else "original_http_accepted")
@@ -301,7 +323,7 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
                 if(firstDraw==null)failures+="${step.index}:feedback_missing" else budget("${step.index}:feedback",firstDraw-step.input,100_000_000)
                 budget("${step.index}:save",step.commit-step.input,500_000_000)
                 budget("${step.index}:result",step.pageSeen.observed-step.input,700_000_000)
-                budget("${step.index}:foreground_resource",maxResource(step.trace),150_000_000)
+                budget("${step.index}:foreground_resource",commandResource("foreground_${step.index}",step.trace),150_000_000)
                 step.frames.prompt?.let {budget("${step.index}:new_prompt_observation_target",it.observed-step.input,700_000_000)}
                 if(step.back!=null && step.removal!=null)budget("${step.index}:new_back_removal_target",step.removal-step.back,100_000_000)
                 log(history,"operation",strategy) {
@@ -395,8 +417,8 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
                 val index=steps.single {it.saved.requestId==worker.requestId}.index
                 assertTrue(tx(worker.send).isNotEmpty());assertTrue(tx(worker.ack).isNotEmpty())
                 traces+="send_$index" to worker.send;traces+="ack_$index" to worker.ack
-                budget("$index:send_resource",maxResource(worker.send),150_000_000)
-                budget("$index:ack_resource",maxResource(worker.ack),150_000_000)
+                budget("$index:send_resource",commandResource("send_$index",worker.send),150_000_000)
+                budget("$index:ack_resource",commandResource("ack_$index",worker.ack),150_000_000)
                 budget("$index:ack",worker.ackEnded-worker.ackStarted,500_000_000)
                 log(history,"sync",strategy) {
                     put("index",index);put("request_id",worker.requestId);put("enqueue_ns",worker.enqueued-origin)
@@ -417,6 +439,10 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
                 val all=spans(trace);val windows=tx(trace)
                 log(history,"trace",strategy) {
                     put("trace",name);put("transactions",JsonArray(windows.map {w->buildJsonObject {put("start_ns",w.start-origin);put("end_ns",w.end-origin)}}))
+                    put("preparation_attempts",JsonArray(all.filter { it.phase == "count_preparation_attempt" }.map { s -> buildJsonObject {
+                        put("start_ns",s.start-origin);put("end_ns",s.end-origin);put("ok",s.ok)
+                        put("outcome",if (s.ok) "returned" else "pre_transaction_conflict")
+                    }}))
                     put("account_windows",JsonArray(all.filter {it.phase in setOf("count_account_wait","count_account_hold","domain_sql_wait","domain_sql_hold")}.map {s->buildJsonObject {
                         put("phase",s.phase);put("start_ns",s.start-origin);put("end_ns",s.end-origin);put("ok",s.ok)
                     }}))
@@ -471,4 +497,46 @@ abstract class G0CompletionPromptCostFixture:G0CompletionPromptScreenFixture() {
             throw problem
         }
     }
+}
+
+/** Only a typed pre-transaction conflict can leave a failed account hold inside a
+ * completed command. Every attempt must release its lock before the next fresh entry.
+ * An absent, forged or incomplete retry sequence is a broken sample. */
+internal fun verifyPromptPreparationAttempts(all: List<G0PhaseTrace.Span>): List<G0PhaseTrace.Span> {
+    val attempts = all.filter { it.phase == "count_preparation_attempt" }
+    val operation = all.single { it.phase == "operation" }
+    check(operation.ok && attempts.size in 1..3 && attempts.last().ok && attempts.dropLast(1).none { it.ok })
+    check(attempts.zipWithNext().all { (a, b) -> a.end <= b.start })
+    fun G0PhaseTrace.Span.contains(span: G0PhaseTrace.Span) = start <= span.start && span.end <= end
+    fun fresh(guard: G0PhaseTrace.Span, rows: List<G0PhaseTrace.Span>) {
+        val proof = rows.filter { guard.contains(it) && (it.phase == "datastore_read" || it.phase.startsWith("decrypt_")) }
+        check(guard.ok && proof.map { it.phase } == listOf("datastore_read", "decrypt_access") &&
+            proof.all { it.ok } && proof.first().end <= proof.last().start) { "Missing fresh prompt command authority" }
+    }
+    val discarded = mutableListOf<G0PhaseTrace.Span>()
+    for (attempt in attempts) {
+        check(operation.contains(attempt) && attempt.start < attempt.end)
+        val rows = all.filter { attempt.contains(it) && it !== attempt }
+        val holds = rows.filter { it.phase == "count_account_hold" }
+        check(holds.size == 2 && holds.first().end <= holds.last().start)
+        fresh(holds.first(), rows)
+        val commit = holds.last()
+        if (!attempt.ok) {
+            check(!commit.ok && rows.none { it.phase == "domain_sql_wait" || it.phase == "domain_sql_hold" ||
+                it.phase == "tx_begin_outer" || it.phase == "tx_end_outer" || it.phase == "domain_final_auth" })
+            check(rows.single { !it.ok } === commit) { "Unexpected failure during preparation conflict" }
+            discarded += commit
+        } else {
+            val sql = rows.single { it.phase == "domain_sql_hold" }
+            val begin = rows.single { it.phase == "tx_begin_outer" }
+            val end = rows.single { it.phase == "tx_end_outer" }
+            val final = rows.single { it.phase == "domain_final_auth" }
+            val promoted = rows.single { it.phase == "domain_post_commit" }
+            check(rows.all { it.ok } && commit.contains(sql) && sql.contains(begin) &&
+                begin.end <= final.start && final.end <= end.start && end.end <= promoted.start &&
+                sql.contains(promoted)) { "Prompt command must finish its authenticated transaction and promotion" }
+            fresh(final, rows)
+        }
+    }
+    return discarded
 }

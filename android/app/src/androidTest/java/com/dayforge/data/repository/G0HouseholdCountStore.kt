@@ -80,6 +80,7 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
     private var completionPromptProof:G0CompletionPromptProof?=null
     private data class CommandContext(val session:LocalDataSession,val members:Set<String>)
     @Volatile private var commandContext:CommandContext?=null
+    @Volatile var tracePreparationAttemptsForTest = false
     var afterPrepareForTest:suspend ()->Unit={}
     var afterSendPrepareForTest:suspend ()->Unit={}
     var beforeFinalForTest:suspend ()->Unit={}
@@ -857,8 +858,19 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
     // Only this typed PRE-TRANSACTION conflict is retried. SQL, auth, cancellation and
     // unknown COMMIT exceptions are never retried. Every attempt authenticates anew.
     private suspend fun <T> reprepare(body:suspend ()->T):T {
+        val trace = if (tracePreparationAttemptsForTest) G0PhaseTrace.current.get() else null
         repeat(3) { attempt ->
-            try {return body()} catch(error:PreparationChanged) {if(attempt==2)throw error}
+            val started = trace?.now()
+            try {
+                val result = body()
+                if (started != null) trace.record("count_preparation_attempt", started, true)
+                return result
+            } catch (error: PreparationChanged) {
+                // The private witness conflict has unwound the account lock. Retain both
+                // the failed hold and this exact attempt, including an exhausted retry.
+                if (started != null) trace.record("count_preparation_attempt", started, false)
+                if (attempt == 2) throw error
+            }
         }
         error("G0_COUNT_UNREACHABLE")
     }

@@ -24,6 +24,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
 import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.api.dto.NextSyncPushResponse
+import com.dayforge.data.local.entity.MetricLogEntity
 import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.local.entity.CompletionEntity
@@ -269,6 +271,46 @@ class CountFormalVisibleJourneyTest {
         assertEquals(JsonPrimitive(type), value.getValue("sqlite_type"))
         return value.getValue("value").jsonPrimitive
     }
+    /** A previous, independently committed value on an unlinked metric. Its real loopback
+     * response is ready before the input. Only local acceptance waits for the new native END.
+     * Neither the UI nor the command producer waits for the competing ACK. */
+    private data class PriorAck(val log: MetricLogEntity, val delivery: NextCoreDelivery<NextSyncPushResponse>,
+        val publication: DatabaseEpochPublication, val savedAt: Long, val readyAt: Long)
+    private suspend fun priorAck(server: FormalCountJourneyServer, daysAgo: Long): PriorAck = epochs.host.withGraph { graph ->
+        val metric = requireNotNull(graph.metricDao.getMetricByUuid(requireNotNull(server.backgroundMetric).uuid))
+        assertTrue(graph.habitMetricLinkDao.getAllLinksForMetric(metric.id).isEmpty())
+        assertTrue(graph.syncOutboxDao.getAll().isEmpty())
+        val edit = graph.metricRepository.getMetricForEditing(metric.id)
+        assertEquals(metric, edit.value)
+        val date = server.today.minusDays(daysAgo).atTime(12, 0).atZone(server.zone).toInstant().toEpochMilli()
+        val id = graph.metricRepository.recordValue(metric.id, 10.125 + daysAgo, "previous observation",
+            date, requireNotNull(edit.authority), metric.uuid)
+        val savedAt = now()
+        val log = requireNotNull(graph.metricLogDao.getById(id))
+        assertEquals(metric.id, log.metricId); assertEquals(date, log.date)
+        assertEquals(10.125 + daysAgo, log.value, 0.0); assertEquals(metric.unit, log.unit)
+        val row = graph.syncOutboxDao.getAll().single()
+        assertEquals("metric_log", row.recordType); assertEquals(log.uuid, row.entityUuid)
+        val requests = NextCoreRequestStore(graph.database, epochs.tokens, epochs.sessions, http)
+        val delivery = requireNotNull(requests.sendOperation(requireNotNull(epochs.tokens.localSyncAccess()), row.operationId))
+        assertEquals(row.operationId, delivery.requestId)
+        assertEquals(log.uuid, delivery.result.results.single().entityUuid)
+        assertEquals(row, graph.syncOutboxDao.getAll().single())
+        assertNull(graph.database.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
+        PriorAck(log, delivery, epochs.host.currentPublication(), savedAt, now())
+    }
+
+    private fun CoroutineScope.compete(prior: PriorAck, committed: Deferred<CountJourneyNativeTrace.End>) =
+        async(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            epochs.host.withSourceGraph(prior.publication) { graph ->
+                val requests = NextCoreRequestStore(graph.database, epochs.tokens, epochs.sessions, http)
+                committed.await()
+                val requestedAt = now()
+                assertEquals(NextOperationAcceptance.COMMITTED, requests.acceptOperation(prior.delivery))
+                requestedAt
+            }
+        }
+
     private data class SyncInterval(val start: Long, val end: Long, val retry: NextSyncRetryRequired?)
     private data class SyncTerminal(val at: Long, val outcome: String, val failure: Throwable?)
     private data class SyncWakeup(val observedAt: Long, val nativeEnd: Long, val sequence: Long)
@@ -357,7 +399,7 @@ class CountFormalVisibleJourneyTest {
         val setupStarted = now(); stage("bootstrap")
         val evidence = beginEvidence(child) // Before the click clocks; still inside the original150s method.
         hilt.inject(); epochs.connect()
-        val server = FormalCountJourneyServer(child).also { peer = it }
+        val server = FormalCountJourneyServer(child, includeBackgroundMetric = true).also { peer = it }
         epochs.loginAt(server)
         preferences.setFilterMode("all")
         epochs.confirmPeer(sync) // Genuine production discovery/registration/rounds bootstrap.
@@ -376,6 +418,8 @@ class CountFormalVisibleJourneyTest {
             preferences.setNeverAskAgain(requireNotNull(epochs.tokens.localCoreWriteAccess()).session, habit.uuid, false)
         }
         if (child) preferences.setExpandedParentUuids(setOf(server.goal.uuid))
+        stage("prepare_prior_ack_for_count")
+        val priorCount = priorAck(server, daysAgo = 2)
         val observed = CountJourneyWindows(evidence).also { observer = it }
         stage("screen_open")
         val opened = now(); screen(child)
@@ -388,6 +432,7 @@ class CountFormalVisibleJourneyTest {
         val button = requireNotNull(ready.snapshot.button(label, habit.name))
         stage("count_input")
         native.arm()
+        val countCompetition = compete(priorCount, native.countCommitted)
         val countSync = async(Dispatchers.Default) { originalSync(countSyncAttempt, native.countCommitted) }
         val metricSync = async(Dispatchers.Default) { originalSync(metricSyncAttempt, native.metricsCommitted) }
         val acceptedModel = async(Dispatchers.Main.immediate) {
@@ -440,6 +485,17 @@ class CountFormalVisibleJourneyTest {
         assertTrue(cardModelSource.publication.isCurrentInMemory())
         // This is a model correspondence only while the modal dialog covers the card.
         // We do not manufacture a visible overall-progress badge that Dashboard never renders.
+        // The first page and prompt are already delivered. Keep the first ordinary pass
+        // from consuming this next independent outbox row. No sleep or blocked UI producer.
+        stage("prepare_prior_ack_for_metric")
+        val betweenInputs = now()
+        val countRequestedAt = countCompetition.await()
+        val countAck = countSync.await()
+        val priorMetric = priorAck(server, daysAgo = 1)
+        val metricCompetition = compete(priorMetric, native.metricsCommitted)
+        val priors = listOf(priorCount, priorMetric)
+        val priorRequests = priors.associate { it.delivery.requestId to it.log.uuid }
+        assertEquals(2, priorRequests.size); assertEquals(2, priorRequests.values.toSet().size)
         stage("metric_input")
         val typingStarted = now()
         server.metrics.forEachIndexed { index, metric ->
@@ -486,9 +542,8 @@ class CountFormalVisibleJourneyTest {
             snapshot.button(label, habit.name)?.enabled == true && snapshot.text(app.getString(R.string.timer_countup_progress, 1L, 1))
         }
         assertTrue(finalSelection.publication.isCurrentInMemory())
-        stage("count_ack_wait")
-        val countAck = countSync.await()
         stage("metric_ack_wait")
+        val metricRequestedAt = metricCompetition.await()
         val metricAck = metricSync.await()
         val completedSyncAttempts = listOf(countAck, metricAck)
         assertTrue("At least one original direct sync pass must complete successfully",
@@ -547,15 +602,22 @@ class CountFormalVisibleJourneyTest {
                 val current = requireNotNull(graph.metricDao.getMetricByUuid(metric.uuid))
                 assertEquals(41.125 + index, requireNotNull(graph.metricLogDao.getLatestLog(current.id)).value, 0.0)
             }
-            epochs.sessions.exclusive { graph.database.withTransaction {
+            val (replayIds, terminalTables) = epochs.sessions.exclusive { graph.database.withTransaction {
                 val access = requireNotNull(epochs.tokens.localSyncAccess())
                 val requests = NextCoreRequestStore(graph.database, epochs.tokens, epochs.sessions, http)
                 val originalIds = graph.database.openHelper.writableDatabase.query(
                     "SELECT requestId FROM main.next_request_origins WHERE kind=? ORDER BY requestId", arrayOf(NEXT_OPERATION)).use { cursor ->
                     buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
                 }
-                assertEquals(3, originalIds.size)
-                for (id in originalIds) requests.recoveryAcceptedFactProof(access, id)
+                val proofs = originalIds.associateWith { requests.recoveryAcceptedFactProof(access, it).first }
+                assertEquals(5, originalIds.size)
+                assertEquals(5, proofs.size)
+                priorRequests.forEach { (id, uuid) -> assertEquals(uuid, proofs.getValue(id).entityUuid) }
+                val foreground = proofs - priorRequests.keys
+                assertEquals(3, foreground.size)
+                assertEquals(reservedCount, foreground.values.single { it.entityType == "activity_event" }.entityUuid)
+                assertEquals(metricInputs.map { CountCommandRecords.uuid(it, "reserved_fact_uuid") }.toSet(),
+                    foreground.values.filter { it.entityType == "metric_observation" }.map { it.entityUuid }.toSet())
                 val current = requireNotNull(graph.habitDao.getHabitByUuid(habit.uuid))
                 val history = RecurringCompletionEvidenceReader(graph.database, epochs.tokens, epochs.sessions).readInTransaction(current, server.today)
                 assertEquals(1L, history.completions.filter { it.businessDate == server.today }.sumOf { it.value.toLong() })
@@ -569,8 +631,21 @@ class CountFormalVisibleJourneyTest {
                 assertEquals(bootstrapNativeFacts, nativeFacts.filter {
                     nativeValue(it, "uuid", Cursor.FIELD_TYPE_STRING).content in originalFactIds
                 })
-                val metricRows = tables.getValue("metric_logs").jsonArray.map { it.jsonObject }
-                assertEquals(2, metricRows.size) // Whole table: no extra same-value observations.
+                val allMetrics = tables.getValue("metric_logs").jsonArray.map { it.jsonObject }
+                assertEquals(4, allMetrics.size)
+                priors.forEach { prior ->
+                    val log = prior.log
+                    val row = allMetrics.single { nativeValue(it, "uuid", Cursor.FIELD_TYPE_STRING).content == log.uuid }
+                    assertEquals(log.id, nativeValue(row, "id", Cursor.FIELD_TYPE_INTEGER).long)
+                    assertEquals(log.metricId, nativeValue(row, "metricId", Cursor.FIELD_TYPE_INTEGER).long)
+                    assertEquals(log.date, nativeValue(row, "date", Cursor.FIELD_TYPE_INTEGER).long)
+                    assertEquals(log.recordedTimezone, nativeValue(row, "recordedTimezone", Cursor.FIELD_TYPE_STRING).content)
+                    assertEquals(log.unit, nativeValue(row, "unit", Cursor.FIELD_TYPE_STRING).content)
+                    assertEquals(log.note, nativeValue(row, "note", Cursor.FIELD_TYPE_STRING).content)
+                    assertEquals(log.value.toRawBits().toString(16), nativeValue(row, "value", Cursor.FIELD_TYPE_FLOAT).content)
+                }
+                val metricRows = allMetrics.filterNot { nativeValue(it, "uuid", Cursor.FIELD_TYPE_STRING).content in priorRequests.values }
+                assertEquals(2, metricRows.size) // Only the two proven earlier observations were excluded.
                 assertEquals(metricInputs.map { CountCommandRecords.uuid(it, "reserved_fact_uuid") }.toSet(),
                     metricRows.map { nativeValue(it, "uuid", Cursor.FIELD_TYPE_STRING).content }.toSet())
                 server.metrics.forEachIndexed { index, metric ->
@@ -588,27 +663,64 @@ class CountFormalVisibleJourneyTest {
                 }
                 assertEquals(2, tables.getValue("count_command_intents").jsonArray.size)
                 assertEquals(2, tables.getValue("count_command_results").jsonArray.size)
-                assertEquals(3, tables.getValue("next_acceptances").jsonArray.size)
+                assertEquals(5, tables.getValue("next_acceptances").jsonArray.size)
                 assertEquals(9, tables.getValue("next_challenge_births").jsonArray.size)
+                foreground.keys.toList() to tables
             } }
+            // Exercise the original three receipts after both genuine sync passes. The production
+            // replay entry point must reuse the receipts, without another push or business effect.
+            stage("terminal_original_replay")
+            val requests = NextCoreRequestStore(graph.database, epochs.tokens, epochs.sessions, http)
+            for (id in replayIds) {
+                assertEquals(NextOperationAcceptance.REPLAYED,
+                    requests.sendAndAcceptOperation(requireNotNull(epochs.tokens.localSyncAccess()), id))
+            }
+            val replayed = epochs.exactMain().contents.getValue("tables").jsonObject
+            for (table in listOf("completions", "metric_logs", "sync_outbox", "next_request_origins", "next_transmissions",
+                    "next_acceptances", "next_challenge_births", "count_command_intents", "count_command_status", "count_command_results")) {
+                assertEquals(table, terminalTables.getValue(table), replayed.getValue(table))
+            }
         }
         assertTrue("Native observer failures: ${native.observationFailures}", native.observationFailures.isEmpty())
         assertEquals(1, native.ends.count { it.kind == CountJourneyNativeTrace.Kind.COUNT_T1 })
         assertEquals(1, native.ends.count { it.kind == CountJourneyNativeTrace.Kind.METRIC_T1 })
         assertEquals(1, native.ends.count { it.kind == CountJourneyNativeTrace.Kind.T2 })
         assertEquals(2, native.ends.count { it.kind == CountJourneyNativeTrace.Kind.T0 })
-        assertEquals(3, native.ends.sumOf { it.acceptances })
-        server.assertTerminal(); assertEquals(server.today, LocalDate.now(server.zone))
+        assertEquals(5, native.ends.sumOf { it.acceptances })
+        server.assertTerminal(priorRequests); assertEquals(server.today, LocalDate.now(server.zone))
         val kinds = server.acceptedKinds()
         val ackEnds = native.ends.filter { it.kind == CountJourneyNativeTrace.Kind.ACK }
         assertEquals(kinds.keys, ackEnds.flatMap { it.acceptedRequests }.toSet())
-        val countAckEnd = ackEnds.single { end -> end.acceptedRequests.any { kinds[it] == "activity_event" } }
-        val metricAckEnds = ackEnds.filter { end -> end.acceptedRequests.any { kinds[it] == "metric_observation" } }
+        assertEquals(5, ackEnds.size)
+        val byRequest = ackEnds.associateBy { it.acceptedRequests.single() }
+        val foregroundAcks = byRequest - priorRequests.keys
+        assertEquals(3, foregroundAcks.size)
+        val countAckEnd = foregroundAcks.filterKeys { kinds[it] == "activity_event" }.values.single()
+        val metricAckEnds = foregroundAcks.filterKeys { kinds[it] == "metric_observation" }.values
         assertEquals(2, metricAckEnds.size)
         assertEquals(1, native.ends.map { it.nativeIdentity }.toSet().size)
         val foregroundPostCommit = maxOf(modelAt, promptModelAt, cardModelAt)
         val overlap = countAckEnd.beginAt < foregroundPostCommit && countAckEnd.endAt > nativeCount.endAt
         val metricOverlap = metricAckEnds.any { it.beginAt < deliveryEnd.endAt && it.endAt > childEnd.endAt }
+        // The original same-request intervals remain separate observations. Only actual
+        // receipt transactions for the two designated earlier requests prove contention.
+        fun competition(prior: PriorAck, input: Long, requested: Long, t1: CountJourneyNativeTrace.End,
+            windowEnd: Long): JsonObject {
+            val ack = byRequest.getValue(prior.delivery.requestId)
+            assertTrue(prior.savedAt <= prior.readyAt && prior.readyAt <= input && input < t1.endAt)
+            assertTrue(t1.endAt <= requested && requested <= ack.beginAt)
+            assertTrue(ack.beginAt <= ack.acquiredAt && ack.acquiredAt < ack.endAt)
+            return buildJsonObject {
+                put("previous_save_returned_ns", prior.savedAt); put("previous_response_ready_ns", prior.readyAt)
+                put("input_ns", input); put("trigger_sequence", t1.sequence)
+                put("window_start_ns", t1.endAt); put("window_end_ns", windowEnd)
+                put("native_ack_sequence", ack.sequence); put("ack_requested_ns", requested)
+                put("ack_begin_ns", ack.beginAt); put("ack_acquired_ns", ack.acquiredAt); put("ack_end_ns", ack.endAt)
+                put("overlap", ack.acquiredAt < windowEnd && ack.endAt > t1.endAt)
+            }
+        }
+        val countWindow = competition(priorCount, click.started, countRequestedAt, nativeCount, foregroundPostCommit)
+        val metricWindow = competition(priorMetric, record.started, metricRequestedAt, childEnd, deliveryEnd.endAt)
         // Preserve the early candidates. This later real screenshot follows all existing
         // business/ACK/native oracles, without sleeping, forcing a frame or changing animation.
         // Only independent inspection of this PNG can qualify pixels at this later time;
@@ -658,6 +770,15 @@ class CountFormalVisibleJourneyTest {
                 }))
             } }))
             put("actual_native_count_ack_postcommit_overlap", overlap); put("actual_native_metric_ack_delivery_overlap", metricOverlap)
+            put("original_requests_replayed", 3)
+            put("controlled_competition", "previous_unlinked_metric_response_accepted_at_foreground_T1")
+            put("between_input_preparation_ms", ms(typingStarted, betweenInputs))
+            put("count_competition", countWindow); put("metric_competition", metricWindow)
+            put("foreground_count_ack_sequence", countAckEnd.sequence)
+            put("foreground_metric_acks", JsonArray(metricAckEnds.map { end -> buildJsonObject {
+                put("sequence", end.sequence); put("begin_ns", end.beginAt)
+                put("acquired_ns", end.acquiredAt); put("end_ns", end.endAt)
+            } }))
             put("native_count_ack_begin_ms", ms(countAckEnd.beginAt, click.started))
             put("native_count_ack_end_ms", ms(countAckEnd.endAt, click.started))
             put("native_count_ack_sqlite_wait_ms", ms(countAckEnd.acquiredAt, countAckEnd.beginAt))
@@ -699,8 +820,8 @@ class CountFormalVisibleJourneyTest {
             if (ms(visibleResult.observedAt, record.started) > 2000) add("metric result max2s")
         }
         violations.forEach { recordLatencyMiss("COUNT candidate-capture/native $it (pixel qualification separate)") }
-        assertTrue("No actual COUNT ACK/postcommit interval overlap; do not label this sample competing", overlap)
-        assertTrue("No actual metric ACK/delivery interval overlap; do not label this sample competing", metricOverlap)
+        assertTrue("Previous ACK did not overlap COUNT postcommit", countWindow.getValue("overlap").jsonPrimitive.boolean)
+        assertTrue("Previous ACK did not overlap metric delivery", metricWindow.getValue("overlap").jsonPrimitive.boolean)
     }
     /** Already published memory only: never issue a new read to make a failed selection true. */
     private suspend fun failureModel(): JsonObject = withContext(Dispatchers.Main.immediate) {

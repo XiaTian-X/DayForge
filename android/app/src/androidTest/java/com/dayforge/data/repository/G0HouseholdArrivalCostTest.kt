@@ -57,7 +57,9 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
     @Test(timeout=1_200_000) fun annualHistoryExplicitCommandFeedback()=runBlocking<Unit> {journey(730,true)}
 
     private suspend fun journey(history:Int,candidate:Boolean)=coroutineScope {
-        strategy=if(candidate)"candidate" else "baseline"
+        // Refusal feedback is mandatory in both arms. Only the separate success
+        // notice differs. Do not pool these with the original disabled-button runs.
+        strategy=if(candidate)"explicit_refusal_and_notice" else "explicit_refusal"
         val seed=seedPendingHouseholdHistory(history);val (http,server)=channel {successReply(it)}
         constructAcceptedHouseholdHistory(seed,http);verifyAcceptedHouseholdHistory(seed,http)
         assertEquals(0,server.requests.count {it.path.endsWith("/push")})
@@ -81,16 +83,18 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
         val latencyMisses=mutableListOf<String>()
         var captures=0;var captureNanos=0L;var captureMax=0L
         var pictureJob:Job?=null;var queueJob:Job?=null;var origin=0L;var stage="install";var primary:Throwable?=null
+        var unbind:(()->Unit)?=null
         try {
             activity.scenario.onActivity {it.setContent {
                 G0HouseholdCountRuntimeScreen(runtime,outer,::screen,::feedback,::diagnostic,
-                    commandFeedback=candidate,commandSeen=::commandFeedback)
+                    commandFeedback=candidate,commandSeen=::commandFeedback,reportBusy=true)
             }}
             outer.await(runtime.state.value.version);val opened=outer.tap("open")
             stage="cold page"
             val page=withTimeout(180_000) {requireNotNull(runtime.state.first {
                 runtime.error?.let {error->throw error};it.phase==G0HouseholdCountRuntime.Phase.OPEN}.page)}
             val observed=householdPixels(runtime,page,screen(page))
+            activity.scenario.onActivity {host->unbind=screen(page).bindInteractionWindow(host.window.decorView,host.window)}
             assertTrue(page.state.value.view!!.cards.values.all {it.history.todayQuantity==0L})
             log {put("kind","open");put("history",history);put("ready_ns",observed.observed-opened)
                 put("cold_resource_ns",transactionHold(cold));put("profile",profile.name)}
@@ -115,17 +119,17 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                             }
                             if(G0ScreenObservation.matchesTogether(bitmap,listOf(busy)))frames+=Frame("busy",state.version,start,end)
                         }
+                        val seen=commandFeedback(page)
                         if(candidate) {
-                            val seen=commandFeedback(page)
                             seen.noticeTarget(runtime,outside,state)?.let {target->
                                 if(G0ScreenObservation.matchesTogether(bitmap,listOf(target)))frames+=Frame(
                                     "commit_notice",state.version,start,end,requireNotNull(state.commitNotice).firstStateVersion)
                             }
-                            seen.attemptTarget(runtime,outside,state)?.let {target->
-                                val receipt=requireNotNull(state.attemptReceipt)
-                                if(G0ScreenObservation.matchesTogether(bitmap,listOf(target)))frames+=Frame(
-                                    "attempt_receipt",state.version,start,end,receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
-                            }
+                        }
+                        seen.attemptTarget(runtime,outside,state)?.let {target->
+                            val receipt=requireNotNull(state.attemptReceipt)
+                            if(G0ScreenObservation.matchesTogether(bitmap,listOf(target)))frames+=Frame(
+                                "attempt_receipt",state.version,start,end,receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
                         }
                     } finally {bitmap.recycle()}
                     delay(16)
@@ -156,12 +160,26 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
             val inputFinished=now();samples+=snapshot(runtime);stage="settle admitted commands"
             page.settled();runtime.error?.let {throw it};page.error?.let {throw it}
             stage="drain";withTimeout(60_000) {runtime.awaitSynced()};val drained=now()
-            val terminalPixels=householdPixels(runtime,page,screen(page))
-            val view=page.events.single {it.version==terminalPixels.version}.view!!
+            val terminalPixels=commandFeedback(page).awaitResult(runtime,page,screen(page),requireNotice=candidate)
+            val terminalState=page.events.single {it.version==terminalPixels.version}
+            val view=requireNotNull(terminalState.view)
             pictureJob.cancelAndJoin();queueJob.cancelAndJoin();samples+=snapshot(runtime)
+            // The terminal capture runs independently of the sampler. Keep the
+            // pixels it actually checked even if the sampler was cancelled first.
+            with(terminalPixels) {
+                frames+=Frame("personal",version,captureStarted,this.observed)
+                if(candidate)frames+=Frame("commit_notice",version,captureStarted,this.observed,
+                    requireNotNull(terminalState.commitNotice).firstStateVersion)
+                terminalState.attemptReceipt?.let {receipt->
+                    frames+=Frame("attempt_receipt",version,captureStarted,this.observed,
+                        receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
+                }
+            }
             check(!page.diagnosticsOverflow && !diagnostic(page).overflow)
             val records=page.commandRecords;val admissions=page.admissions
             assertEquals(6,arrivals.size);assertEquals(6,screen(page).inputs.size)
+            assertEquals(screen(page).inputs.map {it.key},screen(page).clicks.map {it.key})
+            assertEquals(arrivals.map {it.habit},admissions.map {it.requestedHabitUuid})
             val accepted=admissions.filter {it.outcome==G0HouseholdCountPage.AdmissionOutcome.ACCEPTED}
             assertEquals(accepted.map {it.requestId}.toSet(),records.keys)
             assertEquals(accepted.size,records.size)
@@ -321,6 +339,7 @@ class G0HouseholdArrivalCostTest:G0HouseholdHistoryFixture() {
                 put("error",error.javaClass.simpleName);put("attempted",arrivals.size);put("runtime_error",runtime.error?.javaClass?.simpleName ?: "none")}.toString())
             throw error
         } finally {
+            unbind?.invoke()
             val cleanup=runCatching {withContext(NonCancellable) {
                 pictureJob?.cancelAndJoin();queueJob?.cancelAndJoin();runtime.shutdown()
             }}.exceptionOrNull()

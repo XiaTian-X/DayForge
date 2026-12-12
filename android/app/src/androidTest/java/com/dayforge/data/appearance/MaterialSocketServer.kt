@@ -62,6 +62,9 @@ internal class MaterialSocketServer(
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
     private val workers = Executors.newFixedThreadPool(4)
     private val failure = AtomicReference<Throwable?>(null)
+    private val handshakeErrors = CopyOnWriteArrayList<javax.net.ssl.SSLException>()
+    private val firstHandshakeError = CompletableDeferred<javax.net.ssl.SSLException>()
+    internal val rejectedHandshake: Deferred<javax.net.ssl.SSLException> get() = firstHandshakeError
     @Volatile private var closing = false
     private data class EmptyTlsClose(val clientPort: Int, val observed: CompletableDeferred<Unit>)
     private val expectedEmptyClose = AtomicReference<EmptyTlsClose?>()
@@ -88,6 +91,18 @@ internal class MaterialSocketServer(
         try {
             socket.soTimeout = 5000
             socket.use {
+                // Identify failures before any HTTP byte or fixture callback. Resource
+                // closure is checked independently, including for a rejected peer.
+                if (socket is SSLSocket) {
+                    try {
+                        socket.startHandshake()
+                    } catch (error: javax.net.ssl.SSLException) {
+                        if (closing) throw error
+                        handshakeErrors.add(error)
+                        firstHandshakeError.complete(error)
+                        return
+                    }
+                }
                 val input = socket.getInputStream()
                 fun line(firstByte: Int? = null): String {
                     val out = java.io.ByteArrayOutputStream()
@@ -143,9 +158,31 @@ internal class MaterialSocketServer(
     }
 
     override fun close() {
-        closing = true; listener.close(); sockets.forEach(Socket::close)
-        acceptor.join(5000); check(!acceptor.isAlive)
-        workers.shutdownNow(); check(workers.awaitTermination(5, TimeUnit.SECONDS))
-        check(sockets.isEmpty()); failure.get()?.let { throw AssertionError("Real HTTP fixture failed", it) }
+        closeAndCheckDrain()?.let { throw it }
+    }
+
+    /** Consumers with a cleanup fence must propagate this result as a test failure.
+     * Any callback or shutdown failure still throws here and blocks database reuse. */
+    internal fun closeAndCheckDrain(): AssertionError? {
+        try {
+            closing = true
+            listener.close()
+            // No new socket can join the set after this barrier.
+            acceptor.join(5000)
+            check(!acceptor.isAlive && listener.isClosed)
+            sockets.forEach(Socket::close)
+            workers.shutdownNow()
+            check(workers.awaitTermination(5, TimeUnit.SECONDS))
+            check(sockets.isEmpty())
+            failure.get()?.let { throw AssertionError("Real HTTP fixture failed", it) }
+        } catch (error: Throwable) {
+            handshakeErrors.forEach { error.addSuppressed(it) }
+            throw error
+        }
+        return handshakeErrors.firstOrNull()?.let { first ->
+            AssertionError("Loopback TLS handshake failed before HTTP", first).also { error ->
+                handshakeErrors.drop(1).forEach { error.addSuppressed(it) }
+            }
+        }
     }
 }

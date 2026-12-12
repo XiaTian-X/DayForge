@@ -54,6 +54,22 @@ internal class G0HouseholdCommandFeedbackObservation {
             state.attemptReceipt===attempt && runtime.commandFeedbackRenderable(outer,state)
         }
     }
+    /** Strengthen the existing terminal pixel check. All required markers must
+     * come from the same actual screenshot and still-authorized page revision. */
+    suspend fun awaitResult(runtime:G0HouseholdCountRuntime,page:G0HouseholdCountPage,
+        seen:G0ScreenObservation,requireNotice:Boolean):G0ScreenObservation.Seen =
+        G0ScreenObservation.awaitTogether {
+            val outer=runtime.state.value;val state=page.state.value;val view=state.view
+            if(outer.page!==page || outer.phase!=G0HouseholdCountRuntime.Phase.OPEN ||
+                !page.live() || state.phase!=G0HouseholdCountPage.Phase.RESULT || view==null || !view.valid())
+                return@awaitTogether null
+            val targets=mutableListOf(G0ScreenObservation.Target(seen,state.version) {
+                runtime.state.value===outer && runtime.renderable() && page.live() && page.state.value===state && view.valid()
+            })
+            if(requireNotice)targets+=requireNotNull(noticeTarget(runtime,outer,state))
+            if(state.attemptReceipt!=null)targets+=requireNotNull(attemptTarget(runtime,outer,state))
+            targets
+        }
     internal fun drawn(kind:Kind,state:G0HouseholdCountPage.State) {
         if(draws.any {it.kind==kind && it.stateVersion==state.version})return
         val pixels=if(kind==Kind.NOTICE)noticePixels else attemptPixels
@@ -71,7 +87,8 @@ internal class G0HouseholdCommandFeedbackObservation {
 @Composable
 internal fun G0HouseholdCountScreen(page:G0HouseholdCountPage,seen:G0ScreenObservation,
     arrival:G0HouseholdArrivalObservation?=null,commandFeedback:Boolean=false,
-    busyAllowed:(G0HouseholdCountPage.State)->Boolean={false},countAction:((String,Boolean)->Boolean)?=null) {
+    reportBusy:Boolean=commandFeedback,
+    inputAllowed:()->Boolean={false},countAction:((String,Boolean)->Boolean)?=null) {
     key(page) {
         val state=page.state.collectAsState().value
         DisposableEffect(page) {onDispose {page.detach()}}
@@ -87,11 +104,18 @@ internal fun G0HouseholdCountScreen(page:G0HouseholdCountPage,seen:G0ScreenObser
                     Text(card?.let {"${it.habit.name}：${it.history.todayQuantity} / ${it.history.todayPolicy!!.targetValue}"}
                         ?: "计数${index+1}核验中")
                 }
+                // Keep the same click target across SAVING -> SAVED -> RESULT.
+                // A transient disabled recomposition can cancel a delivered DOWN.
+                val busyPhases=setOf(G0HouseholdCountPage.Phase.VERIFYING,G0HouseholdCountPage.Phase.SAVING,
+                    G0HouseholdCountPage.Phase.SAVED)
                 val enabled=page.live() && (state.phase in setOf(G0HouseholdCountPage.Phase.READY,G0HouseholdCountPage.Phase.RESULT) ||
-                    (commandFeedback && state.phase in setOf(G0HouseholdCountPage.Phase.VERIFYING,G0HouseholdCountPage.Phase.SAVING,
-                        G0HouseholdCountPage.Phase.SAVED) && busyAllowed(state)))
-                Button(onClick={seen.clicked("increment:$id");if(countAction==null)page.increment(id,reportBusy=commandFeedback)
-                    else countAction(id,commandFeedback)},enabled=enabled,
+                    (reportBusy && state.phase in busyPhases))
+                Button(onClick={
+                    seen.clicked("increment:$id")
+                    if(!reportBusy || inputAllowed()) {
+                        if(countAction==null)page.increment(id,reportBusy=reportBusy) else countAction(id,reportBusy)
+                    }
+                },enabled=enabled,
                     modifier=Modifier.onGloballyPositioned {
                         seen.bounds["increment:$id"]=it.boundsInWindow()
                         seen.bounds["viewport:increment:$id"]=Rect(it.positionInWindow(),Size(it.size.width.toFloat(),it.size.height.toFloat()))
@@ -106,7 +130,10 @@ internal fun G0HouseholdCountScreen(page:G0HouseholdCountPage,seen:G0ScreenObser
             Box(Modifier.fillMaxWidth().height(40.dp).onGloballyPositioned {
                     seen.bounds["viewport:home"]=Rect(it.positionInWindow(),Size(it.size.width.toFloat(),it.size.height.toFloat()))
                 }
-                .drawWithContent {if(current())drawContent()}) {
+                .drawWithContent {if(current()) {
+                    drawContent()
+                    if(reportBusy && state.phase==G0HouseholdCountPage.Phase.RESULT && current())page.resultDrawn(state)
+                }}) {
                 Text(view?.let {v->"首页："+state.members.joinToString("，") {id->
                     v.cards.getValue(id).let {"${it.habit.name}=${it.history.todayQuantity}"}
                 }} ?: "首页核验中")
@@ -128,7 +155,8 @@ internal fun G0HouseholdCountRuntimeScreen(runtime:G0HouseholdCountRuntime,seen:
     feedbackSeen:((G0HouseholdCountPage)->G0HouseholdFeedbackObservation)?=null,
     arrivalSeen:((G0HouseholdCountPage)->G0HouseholdArrivalObservation)?=null,
     commandFeedback:Boolean=false,commandSeen:((G0HouseholdCountPage)->G0HouseholdCommandFeedbackObservation)?=null,
-    countAction:((G0HouseholdCountPage,String,Boolean)->Boolean)?=null) {
+    countAction:((G0HouseholdCountPage,String,Boolean)->Boolean)?=null,
+    reportBusy:Boolean=commandFeedback) {
     val state=runtime.state.collectAsState().value
     val page=state.page
     G0VisibleTestWindow()
@@ -168,8 +196,8 @@ internal fun G0HouseholdCountRuntimeScreen(runtime:G0HouseholdCountRuntime,seen:
                     HouseholdCommandFeedback(runtime,state,pageState,commandObservation,commandFeedback,
                         G0HouseholdCommandFeedbackObservation.Kind.NOTICE)
                 }
-                // Both strategies reserve this space; baseline keeps it empty.
-                HouseholdCommandFeedback(runtime,state,pageState,commandObservation,commandFeedback,
+                // Refusal is independent from whether successful saves have a dedicated notice.
+                HouseholdCommandFeedback(runtime,state,pageState,commandObservation,reportBusy,
                     G0HouseholdCommandFeedbackObservation.Kind.ATTEMPT)
                 Box(Modifier.fillMaxWidth().height(24.dp)) {if(!currentFrame())Text("正在核验页面")}
                 page?.let {currentPage->
@@ -180,8 +208,8 @@ internal fun G0HouseholdCountRuntimeScreen(runtime:G0HouseholdCountRuntime,seen:
                         pageState?.let {arrival?.privateDrawn(state.version,it,currentPage.commandTiming?.firstStateVersion,allowed)}
                         if(allowed)drawContent()
                     }) {
-                        G0HouseholdCountScreen(currentPage,pageSeen(currentPage),arrival,commandFeedback,
-                            busyAllowed={runtime.commandFeedbackRenderable(state,it)},
+                        G0HouseholdCountScreen(currentPage,pageSeen(currentPage),arrival,commandFeedback,reportBusy,
+                            inputAllowed={runtime.acceptsInput(state,currentPage)},
                             countAction=countAction?.let {action->{id,reportBusy->action(currentPage,id,reportBusy)}})
                     }
                 }
