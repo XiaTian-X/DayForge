@@ -24,6 +24,7 @@ import com.dayforge.data.local.PhysicalDatabaseRule
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
+import com.dayforge.data.repository.CountReadQualificationFixtureAssertions
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.repository.NextObjectCreator
 import com.dayforge.data.repository.nextRestartDatabaseProof
@@ -202,15 +203,44 @@ class WidgetConfigurationEntryTest {
     }
 
     @Test fun closingConfigurationCancelsOwnedWorkAndRestoresPreviousBinding() = runBlocking<Unit> {
-        create(HabitType.TIMER); assertTrue(prefs(2).edit().putLong("habit_id_74303", 88).commit())
-        val before = proof(); val entered = CompletableDeferred<Unit>()
-        coEvery { anyConstructed<TimerWidget>().update(any(), any()) } coAnswers { entered.complete(Unit); awaitCancellation() }
+        val selected = create(HabitType.TIMER)
+        assertTrue(prefs(2).edit().putLong("habit_id_74303", 88).commit())
+        val previousBinding = prefs(2).all.toMap()
+        val qualification = CountReadQualificationFixtureAssertions(storage.database, tokens, sessions)
+        val initial = qualification.beginBeforeFirstRead()
+        val original = proof()
+        val widgetId = requireNotNull(ids[74303])
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        coEvery { anyConstructed<TimerWidget>().update(app, widgetId) } coAnswers {
+            assertTrue(entered.complete(Unit))
+            try { awaitCancellation() } catch (error: CancellationException) {
+                cancelled.complete(Unit)
+                throw error
+            }
+        }
         launch(2).use { scenario ->
             val text = "Entry configuration TIMER"; waitForText(text); compose.onNodeWithText(text).performClick()
             withTimeout(5000) { entered.await() }
+            // The actual typed timer source has finished. Only this first read
+            // may issue authenticated derived proof, never cancellation/rollback.
+            assertEquals(selected, prefs(2).getLong("habit_id_74303", -1))
+            val displayed = TimerWidget().getAppWidgetState<androidx.datastore.preferences.core.Preferences>(app, widgetId)
+            assertEquals(selected, displayed[TimerWidget.HABIT_ID_KEY])
+            assertEquals(text, displayed[TimerWidget.HABIT_NAME_KEY])
+            assertEquals(true, displayed[TimerWidget.DATA_LOADED_KEY])
+            assertEquals(false, displayed[TimerWidget.READ_FAILED_KEY])
+            val issued = qualification.verifyFirstRetry(initial)
+            val before = proof()
+            if (issued == initial) assertEquals(original, before)
             scenario.close()
             jobs.forEach { withTimeout(5000) { it.join() } }
-            assertEquals(88L, prefs(2).getLong("habit_id_74303", -1)); assertEquals(before, proof())
+            assertTrue("Closing must cancel the outstanding host submission", cancelled.isCompleted)
+            coVerify(exactly = 1) { anyConstructed<TimerWidget>().update(app, widgetId) }
+            assertEquals(88L, prefs(2).getLong("habit_id_74303", -1))
+            assertEquals(previousBinding, prefs(2).all)
+            qualification.assertUnchanged(issued)
+            assertEquals(before, proof())
         }
     }
 

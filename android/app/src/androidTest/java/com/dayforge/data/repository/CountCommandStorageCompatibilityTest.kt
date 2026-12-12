@@ -2,6 +2,7 @@ package com.dayforge.data.repository
 
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
 import com.dayforge.data.local.CountCommandV20Schema
 import com.dayforge.data.local.CountTrustRuntime
 import java.time.Instant
@@ -28,14 +29,22 @@ class CountCommandStorageCompatibilityTest : NextObjectEditorFixture() {
     private suspend fun proof() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction() }
     @Test(timeout = 150_000) fun enrolledPreparedIsRetainedInRawSourceAndNeverProjectsTo19Or18() = runBlocking<Unit> {
         val reference = prepared(); val before = proof()
-        assertEquals(46, NextReplicaRecoveryReader.TABLES.size)
-        assertTrue(before.contents.getValue("tables").jsonObject.keys.containsAll(CountCommandV20Schema.tables))
-        assertNull(projectCountFixtureToV19(before)); run {
-            val previous = NextReplicaCompatibilityViews.projected(before).single()
-            assertEquals(JsonPrimitive(20), previous.contents.getValue("user_version"))
-            for (table in com.dayforge.data.local.CountCommandV20Schema.tables)
-                assertEquals(before.contents.getValue("tables").jsonObject.getValue(table),
-                    previous.contents.getValue("tables").jsonObject.getValue(table))
+        assertEquals(JsonPrimitive(CURRENT_HABIT_VERSION), before.contents.getValue("user_version"))
+        assertEquals(47, NextReplicaRecoveryReader.TABLES.size)
+        val tables = before.contents.getValue("tables").jsonObject
+        assertTrue(tables.keys.containsAll(CountCommandV20Schema.tables))
+        assertTrue(tables.keys.containsAll(NextReplicaRecoveryReader.TABLES))
+        assertTrue(tables.getValue("remote_timer_terminals").jsonArray.isEmpty())
+        assertTrue(tables.getValue("timer_metric_stops").jsonArray.isEmpty())
+        assertNull(projectCountFixtureToV19(before))
+        val views = NextReplicaCompatibilityViews.projected(before)
+        assertEquals(listOf(JsonPrimitive(21), JsonPrimitive(20)), views.map { it.contents.getValue("user_version") })
+        for (view in views) {
+            val previous = view.contents.getValue("tables").jsonObject
+            assertFalse("remote_timer_terminals" in previous)
+            assertEquals(view.contents.getValue("user_version") == JsonPrimitive(21), "timer_metric_stops" in previous)
+            for (table in CountCommandV20Schema.tables)
+                assertEquals(tables.getValue(table), previous.getValue(table))
         }
         val count = db.withTransaction { CountCommandRecoveryInventory(db, tokens).pendingInTransaction(access()) }
         assertEquals(1L, count); assertEquals(before.contents, proof().contents)

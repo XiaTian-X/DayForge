@@ -133,8 +133,9 @@ class CountCommandMigrationTest : CountCommandMigrationFixture() {
         }
         sql.query("SELECT identity_hash FROM room_master_table WHERE id=42").use { assertTrue(it.moveToFirst()); assertEquals(currentHabitIdentity(), it.getString(0)); assertFalse(it.moveToNext()) }
         sql.query("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'replica_fence_%'").use {
-            assertTrue(it.moveToFirst()); assertEquals(138, it.getInt(0)); assertFalse(it.moveToNext())
+            assertTrue(it.moveToFirst()); assertEquals(141, it.getInt(0)); assertFalse(it.moveToNext())
         }
+        assertCurrentHabitSchema(sql)
         CountCommandStorageInitialization.verifyMandatory(sql); CountTrustSchema.validate(sql)
     }
 }

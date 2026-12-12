@@ -10,7 +10,10 @@ import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.appearance.ConfigBundleOutput
 import com.dayforge.data.appearance.ConfigFileFixture
+import com.dayforge.data.local.CountTrustRuntime
+import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.entity.*
+import com.dayforge.data.repository.NextRecoveryAuditNativeFault.Kind
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.IconReference
@@ -44,6 +47,19 @@ import io.mockk.mockk
 /** Real producers/refusals and SQLite; audits are created by the actual atomic transaction participant. */
 @RunWith(AndroidJUnit4::class)
 class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
+    private val faults = NextRecoveryAuditNativeFault()
+    init {
+        storage.isolatedBuilder = { HabitDatabaseProvider.build(it, storage.queryCallback, nativeFactory = faults) }
+    }
+
+    private suspend fun expectFault(kind: Kind, operation: suspend () -> Unit): Throwable {
+        faults.arm(kind)
+        val failure = rejected(operation)
+        faults.requireRejected(failure)
+        if (kind != Kind.DEFERRED_END) requireNotNull(CountTrustRuntime.forDatabase(db)).requireUsable()
+        return failure
+    }
+
     private val json = Json { encodeDefaults = true }
     private var failing = false
     private lateinit var recoveryHttp: NextSyncHttp
@@ -205,7 +221,11 @@ class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
         NextRequestSql.sources(sql, "sync_outbox") to NextRequestSql.sources(sql, "timer_command_outbox")
     }
     private suspend fun acceptedHistory() {
-        producer().writeRounds(producer().captureRounds()) { metrics().recordValue(metric.id, 21.125, "original observation", millis) }
+        val observationTicket = editor.metric(metric.id)
+        assertEquals(metric.uuid, requireNotNull(observationTicket.value).uuid)
+        val authority = requireNotNull(observationTicket.authority)
+        assertNotNull(authority.rounds)
+        editingMetrics().recordValue(metric.id, 21.125, "original observation", millis, authority, metric.uuid)
         val observation = db.syncOutboxDao().getAll().single()
         assertEquals(NextOperationAcceptance.COMMITTED, sender(recoveryHttp).sendAndAcceptOperation(access(), observation.operationId))
         producer().writeRounds(producer().captureRounds()) {
@@ -446,20 +466,18 @@ class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
         val a = edit("Later A"); edit("Later B")
         val ticket = prepare(preview(http, refuse(http, a.operationId)))
         val before = preservation(ticket.recoveryId); val pending = sourceProofs(); val calls = server.requests.size
-        for ((mutation, reason) in listOf(
-            "UPDATE timer_segments SET startedAt=startedAt+1" to "SYNC_RECOVERY_PROTECTED_STATE_CHANGED",
+        for ((kind, reason) in listOf(
+            Kind.TIMER to "SYNC_RECOVERY_PROTECTED_STATE_CHANGED",
             // The real completion trigger first adds outbox work, so the exact queue guard
             // rejects this mutation before the wider preserved-state comparison.
-            "UPDATE completions SET value=value+1" to "SYNC_RECOVERY_QUEUE_CHANGED",
-            "UPDATE completions SET createdAt=createdAt+1" to "SYNC_RECOVERY_PROTECTED_STATE_CHANGED")) {
-            sql.execSQL("CREATE TRIGGER recovery_protected_mixed AFTER INSERT ON next_abandoned_requests BEGIN $mutation; END")
-            assertEquals(reason, rejected { confirm(ticket) }.message)
+            Kind.ONCE_VALUE to "SYNC_RECOVERY_QUEUE_CHANGED",
+            Kind.ONCE_CREATED to "SYNC_RECOVERY_PROTECTED_STATE_CHANGED")) {
+            assertEquals(reason, expectFault(kind) { confirm(ticket) }.message)
             storage.reopen()
             assertEquals(before, preservation(ticket.recoveryId)); assertEquals(pending, sourceProofs())
             assertEquals(earlier.manifest, db.withTransaction { audit.read(access(), earlier.id).manifest })
             assertEquals(1, count("next_recovery_audits")); assertEquals(2, count("next_abandoned_requests"))
             assertEquals(0, count("next_acceptances")); assertEquals(calls, server.requests.size)
-            sql.execSQL("DROP TRIGGER recovery_protected_mixed")
         }
         assertEquals(ticket.recoveryId, confirm(ticket).recoveryId)
         assertEquals(before, preservation(ticket.recoveryId)); assertEquals(calls, server.requests.size)
@@ -808,9 +826,7 @@ class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
         val ticket = prepare(preview(http, refuse(http, a.operationId)))
         val rows = db.syncOutboxDao().getAll(); val before = db.metricDao().getMetricById(metric.id)
         val cursor = db.nextSyncStateDao().rows(); val calls = server.requests.size
-        sql.execSQL("CREATE TRIGGER recovery_cursor_fault AFTER INSERT ON next_abandoned_requests BEGIN UPDATE next_sync_state SET cursor=cursor+1; END")
-        assertEquals("SYNC_RECOVERY_PROTECTED_STATE_CHANGED", rejected { confirm(ticket) }.message)
-        sql.execSQL("DROP TRIGGER recovery_cursor_fault")
+        assertEquals("SYNC_RECOVERY_PROTECTED_STATE_CHANGED", expectFault(Kind.CHECKPOINT) { confirm(ticket) }.message)
         assertEquals(rows, db.syncOutboxDao().getAll()); assertEquals(before, db.metricDao().getMetricById(metric.id))
         assertEquals(cursor, db.nextSyncStateDao().rows()); assertEquals(0, count("next_recovery_audits"))
         assertEquals(0, count("next_abandoned_requests")); assertEquals(0, count("next_recovery_audit_payloads"))
@@ -823,11 +839,8 @@ class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
         val (http, _) = initialize(); val a = edit("A"); edit("B")
         val ticket = prepare(preview(http, refuse(http, a.operationId)))
         val rows = db.syncOutboxDao().getAll(); val before = db.metricDao().getMetricById(metric.id)
-        sql.execSQL("CREATE TABLE recovery_commit_parent(id INTEGER PRIMARY KEY)")
-        sql.execSQL("CREATE TABLE recovery_commit_guard(id INTEGER PRIMARY KEY,parent INTEGER,FOREIGN KEY(parent) REFERENCES recovery_commit_parent(id) DEFERRABLE INITIALLY DEFERRED)")
         var applied = false
-        val error = rejected { sessions.exclusive { db.withTransaction {
-            sql.execSQL("INSERT INTO recovery_commit_guard VALUES(1,99)")
+        val error = expectFault(Kind.DEFERRED_END) { sessions.exclusive { db.withTransaction {
             val result = confirmationStore().confirm(access(), ticket)
             assertEquals(ticket.recoveryId, result.recoveryId); applied = true
         } } }
@@ -1030,14 +1043,11 @@ class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
         val delivery = requireNotNull(sender(recoveryHttp).sendOperation(access(), later.operationId))
         val queue = db.syncOutboxDao().getAll(); val metricBefore = db.metricDao().getMetricById(metric.id)
         val cursor = db.nextSyncStateDao().rows()
-        sql.execSQL("CREATE TRIGGER recovery_late_accept AFTER INSERT ON next_acceptances BEGIN " +
-            "UPDATE next_recovery_audits SET selectedCount=1; END")
-        rejected { sender(recoveryHttp).acceptOperation(delivery) }
+        expectFault(Kind.ACK_HEADER) { sender(recoveryHttp).acceptOperation(delivery) }
         storage.reopen()
         assertEquals(queue, db.syncOutboxDao().getAll()); assertEquals(metricBefore, db.metricDao().getMetricById(metric.id))
         assertEquals(cursor, db.nextSyncStateDao().rows()); assertEquals(0, count("next_acceptances"))
         assertEquals(saved.manifest, db.withTransaction { audit.read(access(), saved.id).manifest })
-        sql.execSQL("DROP TRIGGER recovery_late_accept")
         assertEquals(NextOperationAcceptance.COMMITTED, sender(recoveryHttp).acceptOperation(delivery))
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         assertEquals(saved.manifest, db.withTransaction { audit.read(access(), saved.id).manifest })
@@ -1105,15 +1115,11 @@ class NextRecoveryAuditStoreTest : NextObjectEditorFixture() {
 
     @Test fun lateCursorTriggerCannotCommitDamagedAuditOrSuccessfulSync() = runBlocking<Unit> {
         val (saved, _) = saved(); val before = db.nextSyncStateDao().rows()
-        for (action in listOf("UPDATE next_recovery_audits SET selectedCount=1",
-            "UPDATE next_abandoned_requests SET sourceHash='${"a".repeat(64)}'",
-            "UPDATE next_recovery_audit_payloads SET bytes=X'00' WHERE part=0")) {
-            sql.execSQL("CREATE TRIGGER recovery_late_cursor AFTER UPDATE ON next_sync_state BEGIN $action; END")
-            rejected { NextSyncRuntime(db, tokens, sessions, recoveryHttp, preferences).syncRounds() }
+        for (kind in listOf(Kind.CURSOR_HEADER, Kind.CURSOR_HASH, Kind.CURSOR_PAYLOAD)) {
+            expectFault(kind) { NextSyncRuntime(db, tokens, sessions, recoveryHttp, preferences).syncRounds() }
             assertEquals(before, db.nextSyncStateDao().rows()); assertNull(preferences.lastSyncTimestamp.first())
             assertEquals(saved.manifest, db.withTransaction { audit.read(access(), saved.id).manifest })
             assertEquals(0, count("next_acceptances")); assertTrue(db.syncOutboxDao().getAll().isEmpty())
-            sql.execSQL("DROP TRIGGER recovery_late_cursor")
         }
     }
 

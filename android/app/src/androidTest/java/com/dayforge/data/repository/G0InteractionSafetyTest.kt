@@ -18,14 +18,37 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
         val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
         beforeInitialization={ entered.complete(Unit);release.await() }
         setupInteraction()
+        assertEquals("Initial outbox",0,count("sync_outbox"))
+        assertEquals("Initial origins",0,count("next_request_origins"))
         withContext(Dispatchers.Main) { interaction.open() }
-        entered.await()
-        compose.onNodeWithText(metric.name).assertDoesNotExist()
-        compose.onNodeWithText("正在验证，尚不可编辑").assertIsDisplayed()
-        assertFalse(interaction.confirm())
-        assertTrue(interaction.cancel());release.complete(Unit);interaction.awaitSettled()
+        try {
+            entered.await()
+            assertEquals(1,runtime.waitersForTest())
+            compose.onNodeWithText(metric.name).assertDoesNotExist()
+            compose.onNodeWithText("正在验证，尚不可编辑").assertIsDisplayed()
+            compose.onNodeWithText("保存").assertIsNotEnabled()
+            assertFalse(interaction.confirm())
+            assertTrue(interaction.cancel())
+        } finally {
+            // Preserve the K60 race. Release immediately after cancel, before
+            // waiting for the last caller or the shared owner to finish.
+            release.complete(Unit)
+        }
+        interaction.awaitSettled()
         assertEquals(G0InteractionSession.Phase.CANCELLED,interaction.state.value.phase)
-        assertEquals(0,builds);assertEquals(0,count("sync_outbox"));assertEquals(0,count("next_request_origins"))
+        assertNull(interaction.state.value.publication)
+        assertTrue(interaction.state.value.name.isEmpty() && interaction.state.value.description.isEmpty())
+        assertFalse(interaction.confirm())
+        assertTrue(interaction.events.none { it.kind in setOf("state_EDITING","confirm","committed") })
+        compose.onNodeWithText(metric.name).assertDoesNotExist()
+        assertEquals("Remaining cold subscribers",0,runtime.waitersForTest())
+        assertEquals("Cold builds admitted after cancellation",0,builds)
+        assertEquals("Outbox after cancellation",0,count("sync_outbox"))
+        assertEquals("Origins after cancellation",0,count("next_request_origins"))
+        closeForTerminalInspection()
+        assertEquals("Durable outbox",0,terminalCount("sync_outbox"))
+        assertEquals("Durable origins",0,terminalCount("next_request_origins"))
+        assertEquals(metric.name,terminalMetricName(metric.id))
     }
     @Test fun lateReadAfterCancelCannotPublishIntoReopenedSession()=runBlocking<Unit> {
         setupInteraction();openReady();val first=interaction.state.value

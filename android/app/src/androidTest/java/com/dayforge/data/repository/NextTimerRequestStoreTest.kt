@@ -36,6 +36,44 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         nativeFault.requireColdFaultAbsent()
     }
     private suspend fun mainImage() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
+
+    /** A successful round ACK writes the existing marker once even on local replay. In
+     * this unsealed fixture its dirty trigger must advance exactly one native integer.
+     * Derive the entire expected image from the pre-replay snapshot alone.
+     */
+    private fun expectedAfterReplay(before: JsonObject): JsonObject {
+        val tables = before.getValue("tables").jsonObject
+        assertTrue(tables.getValue("count_trust_root").jsonArray.isEmpty())
+        assertEquals(1, tables.getValue("next_challenge_state").jsonArray.size)
+        val control = tables.getValue("count_trust_control").jsonArray.single().jsonObject
+        fun integer(value: Long) = buildJsonObject {
+            put("sqlite_type", android.database.Cursor.FIELD_TYPE_INTEGER)
+            put("value", value)
+        }
+        assertEquals(integer(1L), control.getValue("id"))
+        assertEquals(integer(1L), control.getValue("dirty"))
+        val generation = control.getValue("generation").jsonObject.getValue("value").jsonPrimitive.long
+        assertTrue(generation >= 0L)
+        assertEquals(integer(generation), control.getValue("generation"))
+        val next = JsonObject(control + ("generation" to integer(Math.addExact(generation, 1L))))
+        return JsonObject(before + ("tables" to JsonObject(tables + ("count_trust_control" to JsonArray(listOf(next))))))
+    }
+
+    private suspend fun assertReplayImage(stage: String, expected: JsonObject) {
+        val actual = mainImage()
+        if (expected == actual) return
+        // Keep the failure location visible even when the full image exceeds the runner's log limit.
+        val sections = (expected.keys + actual.keys).filter { expected[it] != actual[it] }
+        val left = expected.getValue("tables").jsonObject
+        val right = actual.getValue("tables").jsonObject
+        val changed = (left.keys + right.keys).filter { left[it] != right[it] }
+        val control = "count_trust_control"
+        val old = left[control]?.jsonArray?.singleOrNull()?.jsonObject
+        val new = right[control]?.jsonArray?.singleOrNull()?.jsonObject
+        val fields = (old?.keys.orEmpty() + new?.keys.orEmpty()).filter { old?.get(it) != new?.get(it) }
+        fail("$stage changed sections=$sections tables=$changed controlFields=$fields")
+    }
+
     private val codec = Json { encodeDefaults = true }
     private fun timers(http: NextSyncHttp) = NextTimerRequestStore(db, tokens, sessions, sender(http))
 
@@ -216,8 +254,12 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(NextOperationAcceptance.COMMITTED, timers(http).accept(delivered))
         assertEquals(requests, server.requests.size)
         val accepted = mainImage()
-        reopenWithoutFault(); assertEquals(NextOperationAcceptance.REPLAYED, timers(http).sendAndAccept(access(), first.commandId))
-        assertEquals(requests, server.requests.size); assertEquals(accepted, mainImage())
+        reopenWithoutFault()
+        assertReplayImage("Cold open after accepted start", accepted)
+        val expected = expectedAfterReplay(accepted)
+        assertEquals(NextOperationAcceptance.REPLAYED, timers(http).sendAndAccept(access(), first.commandId))
+        assertEquals(requests, server.requests.size)
+        assertReplayImage("Accepted start replay", expected)
     }
 
     @Test fun responseLossReplaysExactOriginalCommandThenColdAcceptanceNeedsNoNetwork() = runBlocking<Unit> {
@@ -305,8 +347,15 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(60_000L, db.timeLogDao().getDayAllocations(completed.uuid).sumOf { it.durationMillis })
         assertEquals(2, db.timeLogDao().getTimerSegments(completed.uuid).size); assertEquals(0, count("timer_command_outbox"))
         assertEquals(sequence, requireNotNull(merge().state(access(), true)).cursor)
-        commands.forEach { assertEquals(NextOperationAcceptance.REPLAYED, timers(http).sendAndAccept(access(), it.commandId)) }
-        assertEquals(requests, server.requests.size); assertEquals(accepted, mainImage())
+        assertReplayImage("Cold open after completed timer recovery", accepted)
+        assertEquals(4, commands.size)
+        var expected = accepted
+        for (command in commands) {
+            expected = expectedAfterReplay(expected)
+            assertEquals(NextOperationAcceptance.REPLAYED, timers(http).sendAndAccept(access(), command.commandId))
+            assertEquals(requests, server.requests.size)
+            assertReplayImage("Recovered command replay ${command.sequence}", expected)
+        }
     }
 
     @Test fun noReceiptOrUnresolvedSuffixCannotBeAdoptedAsACompletedTimerByRecovery() = runBlocking<Unit> {

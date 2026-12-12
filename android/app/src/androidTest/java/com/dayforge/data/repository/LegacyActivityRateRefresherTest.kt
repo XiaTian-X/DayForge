@@ -17,6 +17,9 @@ import org.junit.runner.RunWith
 /** The real account coordinator and file Room; never a synthetic widget-cache authority. */
 @RunWith(AndroidJUnit4::class)
 class LegacyActivityRateRefresherTest : NextCoreRequestFixture() {
+    private val fault = SyncConflictNativeFault()
+    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) } }
+
     private fun refresher() = LegacyActivityRateRefresher(db, tokens, sessions)
     private suspend fun proof(except: Long? = null) = db.withTransaction {
         nextRestartDatabaseProof(db, excludedHabitId = except)
@@ -61,12 +64,13 @@ class LegacyActivityRateRefresherTest : NextCoreRequestFixture() {
         val second = legacy("Later failed", millis)
         val order = db.habitDao().getVisibleHabitsOnce().map { it.id }
         assertTrue(order.indexOf(first.id) < order.indexOf(second.id))
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER fail_late_activity BEFORE UPDATE OF activityRate ON habits " +
-            "WHEN NEW.id=${second.id} BEGIN SELECT RAISE(ABORT,'late activity failure'); END")
         val before = proof()
-        rejected { refresher().refresh() }
+        fault.arm(SyncConflictNativeFault.Operation.LATE_RATE_UPDATE, second.id, earlierHabitId = first.id)
+        fault.requireRejected(rejected { refresher().refresh() })
         assertEquals(before, proof())
-        storage.reopen(); assertEquals(before, proof())
+        storage.reopen()
+        fault.requireReleasedByReopen()
+        assertEquals(before, proof())
     }
 
     @Test fun cancelledRefreshDuringAccountTransitionDoesNotWriteOrLeakItsJob() = runBlocking<Unit> {

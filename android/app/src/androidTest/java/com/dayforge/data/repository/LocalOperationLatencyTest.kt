@@ -66,7 +66,10 @@ class LocalOperationLatencyTest : NextObjectEditorFixture() {
                         0 -> com.dayforge.domain.service.readCurrentHabitSnapshot {
                             val current = requireNotNull(habits.getHabitById(habit.id))
                             check(current.uuid == habit.uuid)
-                            CountHistoryReader(db, tokens, sessions).read(current)
+                            // Use the detail screen's authenticated snapshot when a count updates the habit row.
+                            val detail = habits.getRecurringSnapshot(current)
+                            assertEquals(current, detail.habit)
+                            assertNotNull(detail.countHistory)
                         }
                         1 -> editor.metric(metric.id)
                         else -> assertNotNull(tokens.localIconAccess())

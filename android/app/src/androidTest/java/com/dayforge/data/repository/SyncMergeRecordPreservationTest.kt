@@ -1,5 +1,10 @@
 package com.dayforge.data.repository
 
+import android.database.sqlite.SQLiteConstraintException
+import androidx.room.withTransaction
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.dto.SyncV2Change
 import com.dayforge.data.local.PhysicalDatabaseRule
@@ -161,15 +166,73 @@ class SyncMergeRecordPreservationTest {
         assertTrue(db.timeLogDao().getAllTimeLogsForHabit(old.id).isEmpty())
     }
 
+    /** This fixed fault lives on the selected test writer only. The production helper
+     * still verifies the unmodified main schema on both sides of the cold reopen. */
+    private class MergeUpdateFault : SupportSQLiteOpenHelper.Factory {
+        private lateinit var helper: SupportSQLiteOpenHelper
+        private lateinit var original: SupportSQLiteDatabase
+        override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
+            check(configuration.context.packageName == "com.dayforge.testbed")
+            return FrameworkSQLiteOpenHelperFactory().create(configuration).also { helper = it }
+        }
+
+        private fun writer(block: (SupportSQLiteDatabase) -> Unit) {
+            val raw = helper.writableDatabase
+            check(!raw.inTransaction())
+            raw.beginTransaction()
+            try {
+                block(raw)
+                raw.setTransactionSuccessful()
+            } finally { raw.endTransaction() }
+        }
+
+        fun arm() = writer { raw ->
+            original = raw
+            raw.execSQL("""CREATE TEMP TRIGGER reject_sync_update BEFORE UPDATE ON main.habits
+                WHEN OLD.uuid='habit-a' AND OLD.name='Timer' AND NEW.uuid=OLD.uuid AND NEW.name='Updated timer'
+                AND EXISTS (SELECT 1 FROM main.sync_control WHERE id=1 AND suppressOutbox=1)
+                AND EXISTS (SELECT 1 FROM main.habits h JOIN main.sync_entity_state s ON s.entityUuid=h.uuid
+                    WHERE h.uuid='new-a' AND h.name='Earlier page row' AND s.entityType='plan_node'
+                    AND s.revision=2 AND s.deleted=0)
+                BEGIN SELECT RAISE(ABORT, 'test update failure'); END""")
+        }
+
+        fun requireColdRelease() {
+            assertFalse(original.isOpen)
+            writer { raw ->
+                assertNotSame(original, raw)
+                for (schema in listOf("main", "temp")) {
+                    raw.query("SELECT 1 FROM $schema.sqlite_master WHERE name='reject_sync_update'").use {
+                        assertFalse(it.moveToFirst())
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun failedUpdateRollsBackEarlierPageChangesAndDoesNotAdvanceShadow() = runBlocking {
+        val fault = MergeUpdateFault()
+        storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) }
+        storage.reopen()
         val habit = habit()
         val timer = start(habit)
         val commands = db.timeLogDao().getPendingTimerCommands()
         val pending = db.syncOutboxDao().count()
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER reject_sync_update BEFORE UPDATE ON habits BEGIN SELECT RAISE(ABORT, 'test update failure'); END")
+        suspend fun image() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
+        val before = image()
+        fault.arm()
         val changes = listOf(habitChange("new-a", "Earlier page row"), habitChange())
-        assertTrue(runCatching { merger.apply(changes) }.exceptionOrNull() is SyncMergeException)
+        val failure = runCatching { merger.apply(changes) }.exceptionOrNull()
+        assertTrue(failure is SyncMergeException)
+        val merge = failure as SyncMergeException
+        assertEquals(changes.last(), merge.change)
+        assertTrue(generateSequence(merge.cause) { it.cause }.any {
+            it is SQLiteConstraintException && it.message.orEmpty().contains("test update failure")
+        })
+        assertEquals(before, image())
         storage.reopen()
+        assertEquals(before, image())
+        fault.requireColdRelease()
         assertNull(db.habitDao().getHabitByUuid("new-a"))
         assertEquals(habit, db.habitDao().getHabitByUuid(habit.uuid))
         assertEquals(timer, db.timeLogDao().getById(timer.id))
@@ -178,10 +241,18 @@ class SyncMergeRecordPreservationTest {
         db.openHelper.writableDatabase.query("SELECT COUNT(*) FROM sync_entity_state").use {
             assertTrue(it.moveToFirst()); assertEquals(0, it.getInt(0))
         }
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_sync_update")
         merger.apply(changes)
+        assertEquals("Earlier page row", db.habitDao().getHabitByUuid("new-a")?.name)
         assertEquals("Updated timer", db.habitDao().getHabitByUuid(habit.uuid)?.name)
         assertEquals(timer, db.timeLogDao().getById(timer.id))
+        assertEquals(commands, db.timeLogDao().getPendingTimerCommands())
+        assertEquals(pending, db.syncOutboxDao().count())
+        for (change in changes) {
+            val shadow = requireNotNull(db.syncOutboxDao().getState(change.entityType, change.entityUuid))
+            assertEquals(change.revision, shadow.revision)
+            assertEquals(change.payload.toString(), shadow.payloadJson)
+            assertFalse(shadow.deleted)
+        }
     }
 
     @Test fun syncUpdateWithMissingLocalIdFailsRatherThanSilentlyInserting() = runBlocking {

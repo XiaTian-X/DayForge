@@ -6,7 +6,10 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.local.HabitDatabaseProvider
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
@@ -27,7 +30,61 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class G0ConnectionBoundaryTest : NextCoreRequestFixture() {
+    // Keep the production Room builder, guarded handle and authenticated MAIN schema.
+    // Only the first physical writer gets this empty, connection-local container.
+    // No native handle or general DDL capability escapes the open callback.
+    private object ProbeFactory : SupportSQLiteOpenHelper.Factory {
+        const val NONCE_DDL = "CREATE TEMP TABLE g0_connection_nonce (nonce TEXT NOT NULL)"
+
+        override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
+            check(configuration.context.packageName == "com.dayforge.testbed" && configuration.name == "habit_database")
+            val parent = configuration.callback
+            val callback = object : SupportSQLiteOpenHelper.Callback(parent.version) {
+                private var fresh = false
+                override fun onConfigure(db: SupportSQLiteDatabase) = parent.onConfigure(db)
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                    parent.onCreate(db)
+                    fresh = true
+                }
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) =
+                    parent.onUpgrade(db, oldVersion, newVersion)
+                override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) =
+                    parent.onDowngrade(db, oldVersion, newVersion)
+                override fun onOpen(db: SupportSQLiteDatabase) {
+                    parent.onOpen(db)
+                    // Room sets up temp_store during open. Install only after that,
+                    // in the writer, and never reinstall on a connection change.
+                    if (!fresh) return
+                    fresh = false
+                    db.beginTransactionNonExclusive()
+                    try {
+                        db.execSQL(NONCE_DDL)
+                        db.setTransactionSuccessful()
+                    } finally { db.endTransaction() }
+                }
+                override fun onCorruption(db: SupportSQLiteDatabase) = parent.onCorruption(db)
+            }
+            return FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(configuration.context)
+                .name(configuration.name).callback(callback).noBackupDirectory(configuration.useNoBackupDirectory).build())
+        }
+    }
+    init { storage.isolatedBuilder = { HabitDatabaseProvider.build(it, nativeFactory = ProbeFactory) } }
+
     private val sql get() = db.openHelper.writableDatabase
+
+    // A synthetic tombstone outside the seeded metric. Its timestamp is a durable
+    // scalar for the WAL probe. Adding a MAIN table would retire the trusted owner.
+    private val probeId = id(909)
+    private val probeKey = "entityType='metric' AND entityUuid=?"
+    private fun probeValue() = sql.query("SELECT updatedAt FROM main.sync_entity_state WHERE $probeKey",
+        arrayOf<Any>(probeId)).use { cursor ->
+        check(cursor.moveToFirst() && cursor.getType(0) == android.database.Cursor.FIELD_TYPE_INTEGER)
+        cursor.getLong(0).also { check(!cursor.moveToNext()) }
+    }
+    private fun externalWrite(outside: SQLiteDatabase, value: Long) {
+        outside.execSQL("UPDATE main.sync_entity_state SET updatedAt=? WHERE $probeKey", arrayOf<Any>(value, probeId))
+    }
+
     private fun number(database: SupportSQLiteDatabase, query: String): Long = database.query(query).use {
         check(it.moveToFirst()); it.getLong(0)
     }
@@ -41,14 +98,24 @@ class G0ConnectionBoundaryTest : NextCoreRequestFixture() {
     }
     private suspend fun prepare(): String = db.withTransaction {
         assertEquals("wal", text(sql, "PRAGMA journal_mode"))
-        sql.execSQL("CREATE TABLE g0_connection_probe (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)")
-        sql.execSQL("INSERT INTO g0_connection_probe VALUES(1,0)")
+        val denied = runCatching { sql.execSQL(ProbeFactory.NONCE_DDL) }.exceptionOrNull()
+        assertTrue(denied is IllegalStateException)
+        assertEquals("COUNT_TRUST_SCHEMA_DDL_DENIED", denied?.message)
+        assertEquals(0L, number(sql, "SELECT count(*) FROM temp.g0_connection_nonce"))
+        assertEquals(0L, number(sql, "SELECT count(*) FROM main.sqlite_master WHERE name='g0_connection_nonce'"))
         val token = UUID.randomUUID().toString()
-        sql.execSQL("CREATE TEMP TABLE g0_connection_nonce (nonce TEXT NOT NULL)")
         sql.execSQL("INSERT INTO temp.g0_connection_nonce VALUES(?)", arrayOf(token))
+        assertEquals(1L, number(sql, "SELECT count(*) FROM temp.g0_connection_nonce"))
+        assertEquals(token, nonce())
+        sql.execSQL("INSERT INTO main.sync_entity_state(entityType,entityUuid,revision,deleted,updatedAt) " +
+            "VALUES('metric',?,1,1,0)", arrayOf(probeId))
+        assertEquals(0L, probeValue())
         token
     }
-    private fun nonce() = text(sql, "SELECT nonce FROM temp.g0_connection_nonce")
+    private fun nonce() = sql.query("SELECT nonce FROM temp.g0_connection_nonce LIMIT 2").use { cursor ->
+        check(cursor.moveToFirst() && cursor.getType(0) == android.database.Cursor.FIELD_TYPE_STRING)
+        cursor.getString(0).also { check(!cursor.moveToNext()) }
+    }
     private fun version() = number(sql, "PRAGMA main.data_version")
 
     @Test fun hundredWriterTransactionsKeepConnectionNonceAndDoNotInvalidateOwnVersion() = runBlocking<Unit> {
@@ -61,13 +128,13 @@ class G0ConnectionBoundaryTest : NextCoreRequestFixture() {
                 db.withTransaction {
                     assertEquals(token, nonce())
                     assertEquals("Own COMMIT must not force a cold audit", baseline, version())
-                    sql.execSQL("UPDATE g0_connection_probe SET value=value+1 WHERE id=1")
+                    sql.execSQL("UPDATE main.sync_entity_state SET updatedAt=updatedAt+1 WHERE $probeKey", arrayOf(probeId))
                 }
             }
             times += SystemClock.elapsedRealtimeNanos() - started
         }
         db.withTransaction {
-            assertEquals(100L, number(sql, "SELECT value FROM g0_connection_probe"))
+            assertEquals(100L, probeValue())
             assertEquals(token, nonce()); assertEquals(baseline, version())
             Log.i("G0Connection", "sqlite=${text(sql, "SELECT sqlite_version()")} samples=100 " +
                 "transaction_ns=${times.joinToString(",")}")
@@ -77,23 +144,23 @@ class G0ConnectionBoundaryTest : NextCoreRequestFixture() {
     @Test fun externalCommitAfterReleaseIsSeenBeforeNextProtectedRead() = runBlocking<Unit> {
         val token = prepare()
         val trusted = db.withTransaction { version() }
-        external().use { outside -> outside.execSQL("UPDATE g0_connection_probe SET value=7 WHERE id=1") }
+        external().use { outside -> externalWrite(outside, 7L) }
         db.withTransaction {
             assertEquals(token, nonce())
             assertNotEquals("Never replace the trusted version after releasing the transaction", trusted, version())
-            assertEquals(7L, number(sql, "SELECT value FROM g0_connection_probe"))
+            assertEquals(7L, probeValue())
         }
     }
 
     @Test fun writerReservationExcludesExternalCommitUntilTheProtectedTransactionEnds() = runBlocking<Unit> {
-        prepare()
+        val token = prepare()
         external().use { outside ->
             outside.rawQuery("PRAGMA busy_timeout=100", null).use { check(it.moveToFirst()) }
             val trusted = db.withTransaction {
                 val initial = version()
                 coroutineScope {
                     val result = async(Dispatchers.IO) {
-                        try { outside.execSQL("UPDATE g0_connection_probe SET value=9 WHERE id=1"); false }
+                        try { externalWrite(outside, 9L); false }
                         catch (failure: SQLiteException) {
                             check(failure.message.orEmpty().contains("locked", ignoreCase = true) ||
                                 failure.message.orEmpty().contains("busy", ignoreCase = true))
@@ -103,11 +170,14 @@ class G0ConnectionBoundaryTest : NextCoreRequestFixture() {
                     assertTrue("An external writer committed inside the protected boundary", result.await())
                 }
                 assertEquals(initial, version())
-                assertEquals(0L, number(sql, "SELECT value FROM g0_connection_probe"))
+                assertEquals(0L, probeValue())
                 initial
             }
-            outside.execSQL("UPDATE g0_connection_probe SET value=9 WHERE id=1")
-            db.withTransaction { assertNotEquals(trusted, version()) }
+            externalWrite(outside, 9L)
+            db.withTransaction {
+                assertEquals(token, nonce()); assertNotEquals(trusted, version())
+                assertEquals(9L, probeValue())
+            }
         }
     }
 
@@ -117,14 +187,15 @@ class G0ConnectionBoundaryTest : NextCoreRequestFixture() {
         val deliberate = IllegalArgumentException("G0_EXPECTED_ROLLBACK")
         val failure = runCatching {
             db.withTransaction {
-                sql.execSQL("UPDATE g0_connection_probe SET value=10 WHERE id=1")
+                sql.execSQL("UPDATE main.sync_entity_state SET updatedAt=10 WHERE $probeKey", arrayOf(probeId))
+                assertEquals(10L, probeValue())
                 throw deliberate
             }
         }.exceptionOrNull()
         assertSame(deliberate, failure)
         db.withTransaction {
             assertEquals(token, nonce()); assertEquals(initial, version())
-            assertEquals(0L, number(sql, "SELECT value FROM g0_connection_probe"))
+            assertEquals(0L, probeValue())
         }
     }
 
@@ -133,7 +204,7 @@ class G0ConnectionBoundaryTest : NextCoreRequestFixture() {
         storage.reopen()
         db.withTransaction {
             assertEquals(0L, number(sql, "SELECT count(*) FROM sqlite_temp_master WHERE name='g0_connection_nonce'"))
-            assertEquals(0L, number(sql, "SELECT value FROM g0_connection_probe"))
+            assertEquals(0L, probeValue())
         }
     }
 

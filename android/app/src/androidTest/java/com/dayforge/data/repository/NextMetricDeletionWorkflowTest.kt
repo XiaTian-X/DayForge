@@ -198,22 +198,77 @@ class NextMetricDeletionWorkflowTest : NextDeletionRoundFixture() {
         assertEquals(before, mainImage())
         assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
         assertEquals(links, db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id)); assertEquals(queue, db.syncOutboxDao().getAll())
+        suspend fun stagedDeletes(): List<SyncOutboxEntity> {
+            val rows = db.syncOutboxDao().getAll()
+            val deletes = rows.filter { it.action == "delete" }
+            assertEquals(queue, rows - deletes.toSet())
+            assertEquals(2, deletes.size)
+            assertEquals(setOf("link" to links.single().uuid, "metric" to metric.uuid),
+                deletes.map { it.recordType to it.entityUuid }.toSet())
+            deletes.forEach { assertNotNull(NextMetricDeletionStore.payload(it)) }
+            return deletes
+        }
+
+        // Keep the original cancellation inside the producer callback. Outbox markers
+        // alone cannot hide a metric or link before the producer binds their origins.
         var cancellationReached = false
-        coroutineScope { launch {
+        val early = launch {
             writeFixtureSource {
                 NextMetricDeletionStore(db).stageMetric(metric)
-                assertNull(db.metricDao().getVisibleMetricById(metric.id))
-                assertEquals(metric, db.metricDao().getMetricById(metric.id))
-                assertTrue(db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id).isEmpty())
+                for (row in stagedDeletes()) assertNull(db.nextRequestDao().origin(NEXT_OPERATION, row.operationId))
+                assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
+                assertEquals(links, db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id))
                 cancellationReached = true
                 cancel(); currentCoroutineContext().ensureActive()
             }
-        }.join() }
-        assertTrue(cancellationReached)
+        }
+        early.join()
+        assertTrue(cancellationReached && early.isCancelled)
+        assertEquals(before, mainImage())
+
+        // A second cancellation holds the outer Room transaction open after the real
+        // editor + producer have written both origins. Visibility must now be filtered.
+        val repo = creatingMetrics()
+        val ticket = requireNotNull(repo.getMetricForEditing(metric.id).authority)
+        var hiddenBeforeCancellation = false
+        val late = launch {
+            db.withTransaction {
+                repo.deleteMetric(metric, ticket)
+                for (row in stagedDeletes()) {
+                    val origin = originalIntent(row)
+                    assertEquals(5, origin.protocol)
+                    assertEquals(row.id, origin.queueId)
+                    assertEquals(row.operationId, origin.requestId)
+                    assertEquals(NextRequestSql.sourceHash(row), origin.sourceHash)
+                    assertEquals("delete", decodeNextOperationIntent(origin.intentJson).action)
+                }
+                assertNull(db.metricDao().getVisibleMetricById(metric.id))
+                assertEquals(metric, db.metricDao().getMetricById(metric.id))
+                assertTrue(db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id).isEmpty())
+                assertEquals(links, db.habitMetricLinkDao().getAllLinksForMetric(metric.id))
+                hiddenBeforeCancellation = true
+                cancel(); currentCoroutineContext().ensureActive()
+            }
+        }
+        late.join()
+        assertTrue(hiddenBeforeCancellation && late.isCancelled)
         assertEquals(before, mainImage())
         assertEquals(queue, db.syncOutboxDao().getAll()); assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
+        assertEquals(links, db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id))
+        val closed = db
+        reopen()
+        assertFalse(closed.isOpen)
+        assertNotSame(closed, db)
+        assertEquals(before, mainImage())
+        assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
+        assertEquals(links, db.habitMetricLinkDao().getVisibleLinksForHabit(habit.id))
+        assertEquals(queue, db.syncOutboxDao().getAll())
         register(permissions = setOf("sync.read"))
-        rejected { creatingMetrics().deleteMetric(metric) }
+        val coldRepo = creatingMetrics()
+        val readOnly = requireNotNull(coldRepo.getMetricForEditing(metric.id).authority)
+        val denied = rejected { coldRepo.deleteMetric(metric, readOnly) }
+        assertEquals(NextRequestException.Reason.PERMISSION_DENIED, (denied as NextRequestException).reason)
+        assertEquals(before, mainImage())
         assertEquals(queue, db.syncOutboxDao().getAll()); assertEquals(metric, db.metricDao().getVisibleMetricById(metric.id))
     }
 

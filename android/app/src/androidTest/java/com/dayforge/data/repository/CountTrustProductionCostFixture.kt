@@ -50,7 +50,7 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
     init {
         // This is the unchanged production builder with its supported synchronous observer.
         // Do not put G0DomainSqlGate/G0TimingFactory between Room and the production factory.
-        storage.isolatedBuilder = { context -> HabitDatabaseProvider.build(context, trace) }
+        storage.isolatedBuilder = { context -> HabitDatabaseProvider.build(context, trace.connection()) }
     }
     override fun tokenCipher(): TokenCipher {
         val real = AndroidKeystoreTokenCipher(alias)
@@ -126,7 +126,8 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
         val before = root; val start = now(); trace.begin()
         var finished = false
         try {
-            val value = body(); val end = now(); val sql = trace.end(end); finished = true
+            val value = body(); val end = now(); finished = true
+            val sql = trace.finish(end)
             val diagnosticStart = now(); val after = root(); val diagnosticEnd = now(); root = after
             log {
                 put("kind", "stage"); put("history", history); put("stage", stage); put("returned", true)
@@ -136,6 +137,11 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
                 put("full_history_proof_sql_sentinels", sql.fullProofSentinels)
                 put("all_completion_detail_scans", sql.allDetailScans); put("scoped_lifetime_detail_scans", sql.scopedLifetimeDetailScans)
                 put("transaction_begin_callbacks", sql.beginCount); put("transaction_end_callbacks", sql.endCount)
+                put("transaction_scope", "all_outer_callbacks_intersecting_stage")
+                put("callback_drain_ns", diagnosticStart - end)
+                put("room_refresh_pairs", sql.refreshes); put("orphan_end_callbacks", sql.orphanEnds)
+                put("open_at_entry", sql.carriedIn); put("open_at_return", sql.carriedOut)
+                put("completion_upper_bound_scope", "awaited_foreground_only")
                 put("begin_to_end_callback_max_ns", sql.callbackSpanMax)
                 put("begin_to_confirmed_completion_upper_bound_max_ns", sql.completionUpperBoundMax)
                 put("unmatched_transactions", sql.unmatched); put("database_lock_occupancy_measured", false)
@@ -155,7 +161,7 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
                 if (!mutation && (after.digest != before?.digest || after.generation != before?.generation))
                     failures += "$stage changed read-only root"
             }
-            if (sql.beginCount != sql.endCount || sql.unmatched != 0) failures += "$stage transaction callback measurement incomplete"
+            if (sql.beginCount <= sql.refreshes.toLong() || sql.beginCount != sql.endCount || sql.unmatched != 0) failures += "$stage transaction callback measurement incomplete"
             return Measured(value, start, end, sql)
         } finally {
             if (!finished) {
@@ -170,7 +176,7 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
         }
     }
     private fun warm(label: String, value: Measured<*>) {
-        if (value.sql.beginCount == 0L) failures += "$label has no observed transaction; 150ms evidence unavailable"
+        if (value.sql.beginCount <= value.sql.refreshes.toLong()) failures += "$label has no observed transaction; 150ms evidence unavailable"
         budget("$label transaction completion upper bound", value.sql.completionUpperBoundMax, 150_000_000L)
     }
     private suspend fun home(graph: Graph): Home {

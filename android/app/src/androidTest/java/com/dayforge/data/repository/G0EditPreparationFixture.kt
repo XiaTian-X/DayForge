@@ -89,9 +89,10 @@ abstract class G0EditPreparationFixture : G0SealedDomainFixture() {
         private var stopped=false
         suspend fun initialize() {
             val captured=access()
-            val runtime=G0DeviceBoundMetricRuntime(captured,owner) {
+            val runtime=G0DeviceBoundMetricRuntime(captured,owner,
+                beforeColdAdmissionForTest={beforeInitialization()}) {
                 // owner.async does not inherit adapter's caller trace. Measure actual cold work here.
-                beforeInitialization();builds.incrementAndGet()
+                builds.incrementAndGet()
                 coldTrace.run {
                     G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid,prepareColdInputs=false).also {
                         it.initialize(captured,trustedDomainSchema(true));store=it

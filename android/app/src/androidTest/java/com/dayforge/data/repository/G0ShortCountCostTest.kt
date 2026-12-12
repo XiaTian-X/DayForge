@@ -25,6 +25,12 @@ class G0ShortCountCostTest:G0ShortCountFixture() {
         }.toString())
         return Timed(value,end-start,hold)
     }
+    // Keep the non-null View out of the large paired loop's coroutine spill slots.
+    private suspend fun verifyCandidate(store:G0ShortCountStore,factId:Long) {
+        val candidateView=view(store,factId)
+        reopenReference()
+        sameAsOriginal(candidateView)
+    }
     @Test(timeout=900_000) fun eightFactsCountOutboxAckAndReadModels()=runBlocking<Unit> {measure(8)}
     @Test(timeout=900_000) fun eightyFactsCountOutboxAckAndReadModels()=runBlocking<Unit> {measure(80)}
     private suspend fun measure(historySize:Int)=coroutineScope {
@@ -87,9 +93,7 @@ class G0ShortCountCostTest:G0ShortCountFixture() {
             val end=now();val state=pageNativeState()
             assertEquals(NextOperationAcceptance.REPLAYED,store?.acknowledge(own.value) ?: requests.acceptOperation(own.value))
             assertEquals(state,pageNativeState())
-            val candidateView=store?.let {view(it,saved.factId)}
-            if(store!=null)reopenReference()
-            candidateView?.let {sameAsOriginal(it)}
+            if(store!=null) verifyCandidate(store,saved.factId)
             assertEquals(historySize+2,count("completions"));assertEquals(historySize+2,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
             assertEquals(NextOperationAcceptance.REPLAYED,sender(http).acceptOperation(own.value));assertEquals(state,pageNativeState())
             Log.i("G0ShortCountMeasure",buildJsonObject {

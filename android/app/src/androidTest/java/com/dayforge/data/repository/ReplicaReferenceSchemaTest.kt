@@ -1,6 +1,7 @@
 package com.dayforge.data.repository
 
 import com.dayforge.data.local.CURRENT_HABIT_VERSION
+import com.dayforge.data.local.currentHabitIdentity
 
 import com.dayforge.data.local.ReplicaSqlSchema
 import com.dayforge.data.local.ReplicaReferenceSchema
@@ -254,7 +255,7 @@ class ReplicaReferenceSchemaTest {
             val values = calls.awaitAll()
             values.forEach { assertSame(values.first(), it) }
             assertEquals(1, builds.get()); assertEquals(CURRENT_HABIT_VERSION, values.first().version)
-            assertEquals(NextReplicaV20StorageView.ROOM_IDENTITY, values.first().roomIdentity)
+            assertEquals(currentHabitIdentity(), values.first().roomIdentity)
             assertTrue(values.first().objects.containsKey("table.count_trust_control"))
         }
     }
