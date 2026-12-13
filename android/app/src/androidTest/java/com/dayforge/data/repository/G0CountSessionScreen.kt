@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 
 private class SessionPresentation { var drewReady = false }
@@ -70,9 +71,10 @@ internal fun G0CountSessionScreen(runtime:G0CountSessionRuntime,seen:G0ScreenObs
                 page?.let {currentPage->
                     val visible=currentFrame()
                     Box(Modifier.fillMaxWidth().height(28.dp)) {if(!visible)Text("正在核验页面，请稍候")}
-                    // Keep the screen composed during an ACK invalidation. Removing it
-                    // would run onDispose and detach the observer needed for fresh data.
-                    Box(Modifier.drawWithContent {
+                    // A draw guard alone leaves the old text in the accessibility tree.
+                    // Keep the page composed so disposal cannot detach its refresh observer.
+                    val personal=if(visible)Modifier else Modifier.clearAndSetSemantics { }
+                    Box(personal.drawWithContent {
                         if(currentFrame()) {
                             drawContent()
                             if(pageState?.phase==G0ShortCountPage.Phase.READY && currentFrame())presentation.drewReady=true
