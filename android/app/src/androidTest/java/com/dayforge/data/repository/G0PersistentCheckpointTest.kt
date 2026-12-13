@@ -139,10 +139,23 @@ class G0PersistentCheckpointTest : G0PersistentCheckpointFixture() {
         val atEnd = writer.spans.filter { it.start >= end.start && it.end <= end.end }
         assertTrue(atEnd.any { it.phase == "engine_end_call" && it.ok })
         assertTrue(atEnd.any { it.phase == "engine_end_postcheck" && !it.ok })
-        assertArrayEquals(old,checkpointFile.readBytes());failure { candidate.refreshCheckpoint() }
+        assertArrayEquals(old,checkpointFile.readBytes())
+        val rejected = failure { candidate.refreshCheckpoint() }
+        if (rejected is CancellationException) throw rejected
+        assertTrue(rejected is IllegalStateException)
+        assertEquals("G0_SHORT_RECOVERY_REQUIRED", rejected.message)
+        assertArrayEquals(old,checkpointFile.readBytes())
         cold();val restored=checkpoint();val recovered=certify(restored)
         assertFalse(restored.hit);assertEquals("Unknown checkpoint write",recovered.read(access()).name)
         rawReopen();assertEquals(2,count("next_request_origins"));assertEquals(1,count("sync_outbox"))
+        val pending = db.syncOutboxDao().getAll().single()
+        assertEquals(id(810), pending.operationId)
+        assertEquals(metric.uuid, pending.entityUuid)
+        val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, id(810)))
+        assertEquals(pending.id, origin.queueId)
+        assertEquals(NextRequestSql.sourceHash(pending), origin.sourceHash)
+        assertNull(db.nextRequestDao().transmission(NEXT_OPERATION, id(810)))
+        assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, id(810)))
     }
     @Test fun failedSidecarPublicationKeepsKnownSavedWriteAndOldCheckpoint()=runBlocking<Unit> {
         seed(1);val cp=checkpoint();val candidate=certify(cp);val old=checkpointFile.readBytes()

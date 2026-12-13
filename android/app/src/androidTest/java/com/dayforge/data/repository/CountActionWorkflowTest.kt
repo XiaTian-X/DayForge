@@ -141,19 +141,27 @@ class CountActionWorkflowTest : NextObjectEditorFixture() {
         advance(releaseUndo)
         withContext(Dispatchers.Main) { model.logCompletion() }
         withTimeout(10_000) { while (model.uiState.value.lastCompletionId == null) delay(20) }
+        val releaseReplacement = awaitRelease()
         val replacement = db.completionDao().getByHabitOnce(habit.id).single()
+        assertNotEquals(fact.uuid, replacement.uuid)
         assertEquals(replacement.id, model.uiState.value.lastCompletionId)
+        assertNull(model.uiState.value.errorMessage)
+        val beforeReauth = db.syncOutboxDao().getAll()
         val previousGeneration = requireNotNull(model.uiState.value.countActionIdentity).session
         tokens.saveLoginSession("synthetic-reauth", "synthetic-refresh", "member", id(1), false)
         withTimeout(10_000) {
             while (model.uiState.value.countActionIdentity?.session.let { it == null || it == previousGeneration }) delay(20)
         }
+        // Finishing the old session's pending cooldown must not revive its undo handle.
+        advance(releaseReplacement)
         assertNull("Undo ID must not be rebound to a new authentication generation", model.uiState.value.lastCompletionId)
         val beforeLogout = db.syncOutboxDao().getAll()
+        assertEquals(beforeReauth, beforeLogout)
+        assertEquals(replacement, db.completionDao().getByHabitOnce(habit.id).single())
         tokens.clearTokens()
         withTimeout(10_000) { while (!model.uiState.value.readError) delay(20) }
         withContext(Dispatchers.Main) { model.logCompletion(); model.undoCompletion() }
         assertEquals(beforeLogout, db.syncOutboxDao().getAll())
-        assertEquals(1, db.completionDao().getByHabitOnce(habit.id).size)
+        assertEquals(replacement, db.completionDao().getByHabitOnce(habit.id).single())
     }
 }
