@@ -12,6 +12,17 @@ import java.util.UUID
  */
 internal class G0DomainJournal(private val sql: SupportSQLiteDatabase, private val compact: Boolean = true,
     countCertificateScope:Boolean = false,countBlockScope:Boolean = false,countRootScope:Boolean = false) {
+    /** Block bodies and certificate chunks can occupy tens of MiB in a transaction. Keep one owned
+     * byte per element and the exact List<Byte> equality used by the two journal reads. */
+    class Blob(source: ByteArray) : AbstractList<Byte>(), java.util.RandomAccess {
+        private val bytes = source.copyOf()
+        override val size: Int get() = bytes.size
+        override fun get(index: Int): Byte = bytes[index]
+        override fun equals(other: Any?): Boolean =
+            if (other is Blob) bytes.contentEquals(other.bytes) else super.equals(other)
+        override fun hashCode(): Int = bytes.contentHashCode()
+    }
+
     data class Cell(val type: Int, val value: Any?)
     data class Change(val sequence: Long, val table: String, val operation: String,
         val old: List<Cell>?, val new: List<Cell>?)
@@ -108,7 +119,7 @@ internal class G0DomainJournal(private val sql: SupportSQLiteDatabase, private v
                         Cursor.FIELD_TYPE_NULL -> null
                         Cursor.FIELD_TYPE_INTEGER -> c.getLong(i)
                         Cursor.FIELD_TYPE_FLOAT -> java.lang.Double.doubleToRawLongBits(c.getDouble(i))
-                        Cursor.FIELD_TYPE_BLOB -> c.getBlob(i).toList()
+                        Cursor.FIELD_TYPE_BLOB -> Blob(c.getBlob(i))
                         Cursor.FIELD_TYPE_STRING -> c.getString(i)
                         else -> error("G0_DOMAIN_CELL_TYPE")
                     }) })
