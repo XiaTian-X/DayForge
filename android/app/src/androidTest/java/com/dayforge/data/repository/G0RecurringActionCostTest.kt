@@ -1,19 +1,82 @@
 package com.dayforge.data.repository
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.local.entity.SyncOutboxEntity
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestName
 import org.junit.runner.RunWith
+import org.junit.runners.model.MultipleFailureException
 
 /** Original service baseline with real Keystore, facts and loopback ACKs. No screen or sealed
  * incremental writer is claimed. All history is created by the original command service.
  */
 @RunWith(AndroidJUnit4::class)
-class G0RecurringActionCostTest:G0RecurringActionFixture() {
+class G0RecurringActionCostTest {
+    // Compose the existing physical fixture so an unconfirmed drain can block key,
+    // database and client cleanup. JUnit continues invoking inherited @Afters after a failure.
+    private val journey = OriginalActionJourney()
+    @get:Rule(order = -2) val widgets = journey.widgetRefresh
+    @get:Rule val storage = journey.storage
+    @get:Rule(order = 1) val method = TestName()
+    private var history: G0ActionHistoryStages? = null
+    @Volatile private var verified = false
+
+    @Before fun setUpOriginalJourney() {
+        val started = SystemClock.elapsedRealtime()
+        journey.setup()
+        val stages = G0ActionHistoryStages(journey, started)
+        history = stages
+        stages.register()
+        if (method.methodName == "eightyAcceptedFactsThenTwentyOriginalIncrements") {
+            stages.prepare { first, last -> journey.prepareHistory(first, last) }
+        }
+    }
+
+    @Test(timeout=900_000) fun eightAcceptedFactsThenTwentyOriginalIncrements() =
+        runBlocking<Unit>(requireNotNull(history).owner) {
+            ensureActive()
+            journey.measure(8)
+        }
+
+    // Preparation is independently time-bounded and reported. This original JUnit
+    // deadline still covers all 20 measured writes, their ACKs/replays and the cold reopen.
+    @Test(timeout=900_000) fun eightyAcceptedFactsThenTwentyOriginalIncrements() =
+        runBlocking<Unit>(requireNotNull(history).owner) {
+            ensureActive()
+            journey.measure(80)
+            verified = true
+        }
+
+    @After fun closeOriginalJourney() {
+        val terminal = SystemClock.elapsedRealtime()
+        try {
+            history?.drain()
+            val errors = mutableListOf<Throwable>()
+            try { journey.closeActionIcons() } catch (failure: Throwable) { errors += failure }
+            try { journey.removeSealedKey() } catch (failure: Throwable) { errors += failure }
+            try { journey.cleanup() } catch (failure: Throwable) { errors += failure }
+            MultipleFailureException.assertEmpty(errors)
+        } finally {
+            if (method.methodName == "eightyAcceptedFactsThenTwentyOriginalIncrements") history?.report(terminal, verified)
+        }
+    }
+}
+
+private class OriginalActionJourney : G0RecurringActionFixture() {
     init { installCommandOwner() }
+    private lateinit var original: Actions
+    private lateinit var requests: NextCoreRequestStore
+    private lateinit var prefix: G0ActionHistoryPrefix
+
     private fun spans(trace:G0PhaseTrace)=synchronized(trace.spans) { trace.spans.toList() }
     private fun transactionMax(trace:G0PhaseTrace):Long {
         val all=spans(trace);val starts=all.filter { it.phase=="tx_begin_outer" }
@@ -25,28 +88,59 @@ class G0RecurringActionCostTest:G0RecurringActionFixture() {
         } ?: 0L
     }
     private fun p95(values:List<Long>)=values.sorted()[kotlin.math.ceil(values.size*.95).toInt()-1]
-    @Test(timeout=900_000) fun eightAcceptedFactsThenTwentyOriginalIncrements()=runBlocking<Unit> { measure(8) }
-    @Test(timeout=900_000) fun eightyAcceptedFactsThenTwentyOriginalIncrements()=runBlocking<Unit> { measure(80) }
-    private suspend fun measure(history:Int) {
+    private suspend fun start() {
         configureAction(target=1_000_000)
-        val http=startCommandRounds();val actions=actions();val requests=sender(http)
-        suspend fun accept(trace:G0PhaseTrace?=null):List<Long> {
-            val row=db.syncOutboxDao().getAll().single()
-            assertEquals("completion",row.recordType)
-            val sendAt=android.os.SystemClock.elapsedRealtimeNanos()
-            val delivery=requireNotNull(requests.sendOperation(access(),row.operationId))
-            val sent=android.os.SystemClock.elapsedRealtimeNanos()
-            val started=android.os.SystemClock.elapsedRealtimeNanos()
-            val accepted=if(trace==null) requests.acceptOperation(delivery) else trace.run { requests.acceptOperation(delivery) }
-            val elapsed=android.os.SystemClock.elapsedRealtimeNanos()-started
-            assertEquals(NextOperationAcceptance.COMMITTED,accepted)
-            val replayAt=android.os.SystemClock.elapsedRealtimeNanos()
-            assertEquals(NextOperationAcceptance.REPLAYED,requests.acceptOperation(delivery))
-            val replayNanos=android.os.SystemClock.elapsedRealtimeNanos()-replayAt
-            assertTrue(db.syncOutboxDao().getAll().isEmpty())
-            return listOf(sent-sendAt,elapsed,replayNanos)
+        val http = startCommandRounds()
+        original = actions()
+        requests = sender(http)
+    }
+
+    private suspend fun accept(trace:G0PhaseTrace?=null, retain: ((SyncOutboxEntity) -> Unit)? = null):List<Long> {
+        val row=db.syncOutboxDao().getAll().single()
+        assertEquals("completion",row.recordType)
+        val sendAt=android.os.SystemClock.elapsedRealtimeNanos()
+        val delivery=requireNotNull(requests.sendOperation(access(),row.operationId))
+        val sent=android.os.SystemClock.elapsedRealtimeNanos()
+        val started=android.os.SystemClock.elapsedRealtimeNanos()
+        val accepted=if(trace==null) requests.acceptOperation(delivery) else trace.run { requests.acceptOperation(delivery) }
+        val elapsed=android.os.SystemClock.elapsedRealtimeNanos()-started
+        assertEquals(NextOperationAcceptance.COMMITTED,accepted)
+        val replayAt=android.os.SystemClock.elapsedRealtimeNanos()
+        assertEquals(NextOperationAcceptance.REPLAYED,requests.acceptOperation(delivery))
+        val replayNanos=android.os.SystemClock.elapsedRealtimeNanos()-replayAt
+        assertTrue(db.syncOutboxDao().getAll().isEmpty())
+        retain?.invoke(row)
+        return listOf(sent-sendAt,elapsed,replayNanos)
+    }
+
+    suspend fun prepareHistory(first: Int, last: Int) {
+        if (first == 1) {
+            start()
+            prefix = G0ActionHistoryPrefix(this, requests)
+            prefix.open()
         }
-        repeat(history) { commandIncrement(actions);accept() }
+        prefix.requireContinuation(first - 1)
+        for (index in first..last) {
+            val result = commandIncrement(original)
+            assertTrue(result.recorded)
+            val uuid = requireNotNull(result.followUp).claim.completionUuid
+            accept { row ->
+                assertEquals(uuid, row.entityUuid)
+                prefix.append(index, row)
+            }
+        }
+        prefix.seal(last)
+    }
+
+    suspend fun measure(history:Int) {
+        if (history == 8) {
+            start()
+            repeat(history) { commandIncrement(original); accept() }
+        } else {
+            check(history == 80)
+            prefix.requireContinuation(history)
+        }
+        val actions = original
         assertEquals(history,count("completions"));assertEquals(history,count("next_acceptances"))
         val actionTimes=mutableListOf<Long>();val ackTimes=mutableListOf<Long>();val holds=mutableListOf<Long>()
         repeat(20) { sample ->
