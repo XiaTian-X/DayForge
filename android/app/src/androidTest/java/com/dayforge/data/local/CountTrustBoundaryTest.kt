@@ -217,7 +217,19 @@ class CountTrustBoundaryTest {
                 assertTrue(runCatching { (blobs[1].old!!.last().value as MutableList<*>).clear() }.exceptionOrNull() is UnsupportedOperationException)
                 assertTrue(runCatching { (changes as MutableList<*>).clear() }.exceptionOrNull() is UnsupportedOperationException)
                 assertEquals(36, CountTrustJournal.COLUMNS.size)
-                assertEquals(108L, scalar("SELECT count(*) FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'count_trust_journal_%'"))
+                val tables = CountTrustJournal.COLUMNS.keys + "remote_timer_terminals"
+                val expected = tables.flatMap { table ->
+                    listOf("INSERT", "UPDATE", "DELETE").map { operation ->
+                        "count_trust_journal_${table}_$operation" to table
+                    }
+                }
+                val installed = sql.query(
+                    "SELECT name,tbl_name FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'count_trust_journal_%'"
+                ).use { cursor ->
+                    buildList { while (cursor.moveToNext()) add(cursor.getString(0) to cursor.getString(1)) }
+                }
+                assertEquals(111, installed.size)
+                assertEquals(expected.toSet(), installed.toSet())
             }
         }
         assertFalse(runtime.isRetired)
