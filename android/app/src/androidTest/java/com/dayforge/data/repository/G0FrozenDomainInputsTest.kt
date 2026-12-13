@@ -10,7 +10,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
-class G0FrozenDomainInputsTest : G0SealedDomainFixture() {
+class G0FrozenDomainInputsTest : G0ColdRoomFixture() {
     private fun oldCapture() = G0PersistentCheckpoint(File(directory, "unused-native-proof"), "unused-native-key", "native")
     private suspend fun frozen(schema: List<List<String?>>): G0FrozenDomainInputs =
         db.withTransaction { domainGate.coldRead(db) { G0FrozenDomainInputs.capture(db, domainGate, schema) } }
@@ -50,6 +50,7 @@ class G0FrozenDomainInputsTest : G0SealedDomainFixture() {
     }
 
     @Test fun rawTextBlobRealIntegerNullAndDuplicateMembersArePreservedWithoutDtoNormalization() = runBlocking<Unit> {
+        assertRefreshAfterColdRead()
         val schema = trustedDomainSchema()
         val sql = db.openHelper.writableDatabase
         // sqlite_sequence has no column affinity: preserve the native types actually returned by SQLite.

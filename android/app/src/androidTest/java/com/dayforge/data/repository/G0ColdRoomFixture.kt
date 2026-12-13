@@ -16,7 +16,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 
-/** These two fixtures repeatedly enter an exclusive cold read in a real Room transaction.
+/** These fixtures repeatedly enter an exclusive cold read in a real Room transaction.
  * Queue Room's own invalidation behind that transaction. Other threads still have no access
  * to the snapshot. Resolve the gate on every open, including a restored certificate image.
  */

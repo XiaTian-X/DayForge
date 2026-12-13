@@ -13,7 +13,7 @@ import org.junit.runner.RunWith
  * Actual validation, fresh authority and known-END installation belong to the cold owner.
  */
 @RunWith(AndroidJUnit4::class)
-class G0FrozenIndexBoundaryTest:G0SealedDomainFixture() {
+class G0FrozenIndexBoundaryTest:G0ColdRoomFixture() {
     private suspend fun snapshot(schema:List<List<String?>>):G0FrozenDomainInputs =
         db.withTransaction {domainGate.coldRead(db) {G0FrozenDomainInputs.capture(db,domainGate,schema)}}
 
@@ -21,6 +21,7 @@ class G0FrozenIndexBoundaryTest:G0SealedDomainFixture() {
         listOf(G0DomainJournal.Cell(Cursor.FIELD_TYPE_INTEGER,metric.id)))
 
     @Test fun stagedRowsMembersAndCountsExactlyMatchTheLegacyNativeIndexReader()=runBlocking<Unit> {
+        assertRefreshAfterColdRead()
         val schema=trustedDomainSchema()
         db.withTransaction {domainGate.coldRead(db) {
             val sql=db.openHelper.writableDatabase
