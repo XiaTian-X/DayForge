@@ -186,12 +186,12 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
             val version = base.getValue("user_version").jsonPrimitive.int
             val atLimit = image(base, ReplicaStorageBudget.BUSINESS_LIMIT)
             assertEquals(base.getValue("user_version"), atLimit.getValue("user_version"))
-            val rawBytes = atLimit.toString().toByteArray(Charsets.UTF_8).size.toLong()
+            val rawBytes = replicaStorageFingerprint(atLimit).bytes
             assertTrue(rawBytes > ReplicaStorageBudget.BUSINESS_LIMIT)
             assertTrue(rawBytes - ReplicaStorageBudget.BUSINESS_LIMIT in 1L..ReplicaStorageBudget.OWNED_METADATA_LIMIT)
             assertEquals(ReplicaStorageBudget.BUSINESS_LIMIT, ReplicaStorageBudget.requireWithin(atLimit))
             val plusOne = image(base, ReplicaStorageBudget.BUSINESS_LIMIT + 1)
-            assertTrue(plusOne.toString().toByteArray(Charsets.UTF_8).size <= ReplicaStorageBudget.RAW_LIMIT)
+            assertTrue(replicaStorageFingerprint(plusOne).bytes <= ReplicaStorageBudget.RAW_LIMIT)
             assertEquals("SYNC_RECOVERY_PREVIEW_TOO_LARGE",
                 runCatching { ReplicaStorageBudget.requireWithin(plusOne) }.exceptionOrNull()?.message)
             val tables = atLimit.getValue("tables").jsonObject
@@ -224,24 +224,32 @@ class CountTrustRecoveryCapacityTest : CountTrustRecoveryFixture() {
                     if (row["name"]?.jsonObject?.get("value") == JsonPrimitive(name))
                         JsonObject(row + ("hidden_payload" to JsonPrimitive("must-not-be-exempt"))) else row
                 })))
-                assertTrue(hiddenData.toString().toByteArray(Charsets.UTF_8).size <= ReplicaStorageBudget.RAW_LIMIT)
+                assertTrue(replicaStorageFingerprint(hiddenData).bytes <= ReplicaStorageBudget.RAW_LIMIT)
                 assertEquals("v$version / $name", if (version == 19) "SYNC_REPLICA_V18_VIEW_INVALID" else "SYNC_REPLICA_V19_VIEW_INVALID",
                     runCatching { ReplicaStorageBudget.requireWithin(hiddenData) }.exceptionOrNull()?.message)
             }
         }
     }
 
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private fun archive(body: JsonObject): ReplicaArchiveReceipt {
         val namespace = AccountIconNamespace(id(1), id(2), id(3)); val archiveId = UUID.randomUUID().toString()
         val root = File(directory, "replica-archives-v1/${id(1)}/${id(2)}/${id(3)}").apply { check(isDirectory || mkdirs()) }
         val file = File(root, "$archiveId.candidate")
-        val contents = listOf("input.json" to "{}", "business.json" to body.toString(), "icons.json" to "{}")
-        val entries = contents.map { (name, text) -> ReplicaArchiveEntry(name, text.toByteArray(Charsets.UTF_8).size.toLong(), syncPayloadHash(text)) }
+        val empty = JsonObject(emptyMap())
+        val contents = listOf("input.json" to empty, "business.json" to body, "icons.json" to empty)
+        // A separate encoder writes the actual file. The reader must match its exact
+        // length and digest against the independently framed row fingerprint.
+        val entries = contents.map { (name, value) ->
+            val fingerprint = replicaStorageFingerprint(value)
+            ReplicaArchiveEntry(name, fingerprint.bytes, fingerprint.hash)
+        }
         DataOutputStream(file.outputStream().buffered()).use { out ->
             out.write("DayForge private replica candidate\n1\n".toByteArray(Charsets.US_ASCII))
             contents.zip(entries).forEach { (value, entry) ->
                 val name = entry.name.toByteArray(Charsets.US_ASCII)
-                out.writeInt(name.size); out.write(name); out.writeLong(entry.byteLength); out.write(value.second.toByteArray(Charsets.UTF_8))
+                out.writeInt(name.size); out.write(name); out.writeLong(entry.byteLength)
+                Json.encodeToStream(JsonObject.serializer(), value.second, out)
             }
             out.writeInt(0)
         }

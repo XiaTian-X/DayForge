@@ -3,6 +3,7 @@ package com.dayforge.data.repository
 import android.os.SystemClock
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.appearance.strictAppearanceJson
 import java.util.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
@@ -13,6 +14,44 @@ import org.junit.runner.RunWith
 /** Executed on the physical Android device; exact old encoding remains the independent oracle. */
 @RunWith(AndroidJUnit4::class)
 class ReplicaStorageEncodingTest {
+    @Test fun archiveReaderMatchesStrictDecoderAcrossBuffersAndRejectsInvalidMembers() {
+        fun parse(bytes: ByteArray, limit: Int = bytes.size) =
+            readArchiveObject(bytes, limit, {}, ::error)
+        fun compare(bytes: ByteArray) {
+            val text = strictAppearanceJson(bytes, bytes.size, {}, ::error)
+            val expected = Json.parseToJsonElement(text).jsonObject
+            val actual = parse(bytes)
+            assertEquals(expected, actual)
+            assertEquals(expected.toString(), actual.toString())
+        }
+        fun rejected(bytes: ByteArray, reason: String, limit: Int = bytes.size) {
+            assertEquals(reason, runCatching { strictAppearanceJson(bytes, limit, {}, ::error) }.exceptionOrNull()?.message)
+            assertEquals(reason, runCatching { parse(bytes, limit) }.exceptionOrNull()?.message)
+        }
+        val bom = "\uFEFF".toByteArray()
+        val value = """{"z":-0,"a":1e200,"n":9223372036854775808,"items":[null,true,{"n":false}]}"""
+        compare(bom + value.toByteArray())
+        val prefix = "{\"a\":\""
+        for (offset in listOf(8190, 8191, 8192, 8193, 8194, 8195, 16383, 524288)) {
+            compare((prefix + "x".repeat(offset - prefix.length) + "\uD83D\uDE00中文\\n\\uD83D\\uDE00\"}").toByteArray())
+        }
+        compare((prefix + "x".repeat(16381 - prefix.length) + "\\uD83D\\uDE00\"}").toByteArray())
+        val duplicate = "{\"a\":1,\"\\u0061\":2}".toByteArray()
+        rejected(duplicate, "DUPLICATE")
+        rejected("{\"a\":\"\\uD800\"}".toByteArray(), "UNICODE")
+        rejected(("{\"a\":" + "[".repeat(16) + "]".repeat(16) + "}").toByteArray(), "DEPTH")
+        rejected("{\"a\":}".toByteArray(), "JSON")
+        val badTail = duplicate + " ".repeat(8192).toByteArray() + byteArrayOf(0xf0.toByte(), 0x90.toByte())
+        rejected(badTail, "UTF8")
+        rejected(badTail, "LIMIT", badTail.size - 1)
+        val stop = CancellationException("Stop during archive readback")
+        var polls = 0
+        assertSame(stop, runCatching {
+            readArchiveObject(badTail, badTail.size, { if (++polls == 2) throw stop }, ::error)
+        }.exceptionOrNull())
+        compare(value.toByteArray())
+    }
+
     @Test fun completeStorageDigestPreservesOriginalUtf8FramingAndOrder() {
         fun verify(image: JsonObject): ReplicaStorageFingerprint {
             val old = image.toString().toByteArray(Charsets.UTF_8)
