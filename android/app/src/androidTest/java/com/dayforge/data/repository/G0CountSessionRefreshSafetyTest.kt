@@ -60,6 +60,10 @@ class G0CountSessionRefreshSafetyTest:G0CountSessionRuntimeFixture() {
             observe(warm).awaitAny {listOf(warm.state.value.version)}
             val prior=warm.state.value;val priorView=requireNotNull(prior.view)
             val oldMarker=observe(warm).frozenMarker(prior.version)
+            val opened=runtime.state.value
+            val target=requireNotNull(observe(warm).bounds["increment"])
+            assertTrue(runtime.acceptsInput(opened,warm))
+            assertFalse(runtime.acceptsInput(opened,first))
             assertEquals(G0ShortCountPage.Phase.READY,prior.phase);assertTrue(priorView.valid())
             requireVisiblePageText(setOf("卡片：9","首页：9 / 1000000"))
             warm.beforeRefreshForTest={refreshEntered.complete(Unit);refreshRelease.await()}
@@ -91,12 +95,19 @@ class G0CountSessionRefreshSafetyTest:G0CountSessionRuntimeFixture() {
                 }
             }
             assertFalse(priorView.valid());assertEquals(prior.version,warm.state.value.version)
+            // Only the anonymous input slot survives. No stale pixels, synthetic
+            // gesture, or new command can come from the ACK wake-up itself.
+            assertEquals(target,observe(warm).bounds["increment"])
+            assertTrue(runtime.acceptsInput(opened,warm));assertFalse(runtime.renderable())
+            assertTrue(observe(warm).clicks.isEmpty());assertNull(warm.commandTiming)
             stage="natural_refresh_after_release";refreshRelease.complete(Unit)
             val refreshed=withTimeout(15_000) {warm.state.first {
                 it.version>prior.version && it.phase==G0ShortCountPage.Phase.READY && it.view?.valid()==true
             }}
             // await only observes screenshots; it cannot schedule a Compose draw.
             observe(warm).await(refreshed.version)
+            assertEquals(target,observe(warm).bounds["increment"])
+            assertTrue(runtime.acceptsInput(opened,warm));assertNull(warm.commandTiming)
             assertTrue(runtime.renderable());assertTrue(warm.live());assertNull(warm.error);assertNull(runtime.error)
             assertTrue(observe(warm).draws.any {it.version==refreshed.version})
             requireVisiblePageText(setOf("卡片：9","首页：9 / 1000000"))

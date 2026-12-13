@@ -87,6 +87,18 @@ internal class G0CountSessionRuntime(
             current.page?.let {it.live() && it.state.value.view?.valid()!=false}==true
     }
 
+    /** An ACK may expire the picture while a finger is down. This admits only an
+     * intent on the same live page. increment() rechecks the slot and performs
+     * a fresh read when needed; this check never grants display or write authority. */
+    fun acceptsInput(expected:State,page:G0ShortCountPage):Boolean {
+        if(closed || !control.isActive || state.value!==expected || expected.phase!=Phase.OPEN ||
+            expected.page!==page || !page.live())return false
+        val current=page.state.value
+        if(current.view==null || current.phase !in setOf(G0ShortCountPage.Phase.READY,G0ShortCountPage.Phase.RESULT))return false
+        try {authority.checkLease(requireNotNull(lease))} catch(_:G0AuthorityOwner.Denied) {return false}
+        return !closed && control.isActive && state.value===expected && page.live()
+    }
+
     /** Only the installed page collects this read-only wake hint. It invalidates
      * cached drawing; neither its value nor receiving it grants display authority. */
     internal fun displayChanges():StateFlow<Long> = changes()

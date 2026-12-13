@@ -19,6 +19,15 @@ import org.junit.runner.RunWith
 class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
     private fun now()=SystemClock.elapsedRealtimeNanos()
     private fun record(body:JsonObjectBuilder.()->Unit)=Log.i("G0SessionMeasure",buildJsonObject(body).toString())
+    /** One physical gesture. Require the DOWN and UP receipts in the original
+     * window, then verify Compose and the business command independently. */
+    private fun tap(screen:G0ScreenObservation,key:String):Long {
+        lateinit var unbind:()->Unit
+        activity.scenario.onActivity {host->
+            unbind=screen.bindInteractionWindow(host.window.decorView,host.window)
+        }
+        return try {screen.tap(key)} finally {unbind()}
+    }
     @Test(timeout=900_000) fun eightFactsThreeVisitsAndBackgroundProgress()=runBlocking<Unit> {journey(8)}
     @Test(timeout=900_000) fun eightyFactsThreeVisitsAndBackgroundProgress()=runBlocking<Unit> {journey(80)}
     private suspend fun journey(history:Int)=coroutineScope {
@@ -38,7 +47,7 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
             repeat(3) {visit->
                 stage="visit:$visit:open feedback"
                 val eventStart=runtime.events.size
-                val start=seen.tap(if(visit==0)"open" else "reopen");if(visit==0)firstInput=start
+                val start=tap(seen,if(visit==0)"open" else "reopen");if(visit==0)firstInput=start
                 val feedback=seen.awaitAny {runtime.events.drop(eventStart).filter {
                     it.phase in setOf(G0CountSessionRuntime.Phase.LOADING,G0CountSessionRuntime.Phase.OPEN)
                 }.map {it.version}}
@@ -67,8 +76,9 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
                     setOf(G0CountSessionRuntime.Phase.LOADING,G0CountSessionRuntime.Phase.OPEN)}}.minBy {it.at}
                 val writeTrace=G0PhaseTrace(driverTiming=false);page.trace=writeTrace
                 val eventOffset=page.events.size
+                stage="visit:$visit:count touch"
+                val input=tap(screen,"increment")
                 stage="visit:$visit:count feedback"
-                val input=screen.tap("increment")
                 val saving=screen.awaitAny {page.events.drop(eventOffset).filter {it.phase in setOf(
                     G0ShortCountPage.Phase.VERIFYING,G0ShortCountPage.Phase.SAVING,G0ShortCountPage.Phase.SAVED,
                     G0ShortCountPage.Phase.RESULT)}.map {it.version}}
@@ -77,12 +87,26 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
                         G0ShortCountPage.Phase.SAVED,G0ShortCountPage.Phase.RESULT)}}
                     .minOf {it.at}
                 stage="visit:$visit:away state"
-                val leave=seen.tap("leave")
+                val leave=tap(seen,"leave")
                 withTimeout(20_000) {runtime.state.first {runtime.error?.let {throw it};it.phase==G0CountSessionRuntime.Phase.AWAY}}
                 stage="visit:$visit:away pixels"
                 val away=seen.await(runtime.state.value.version)
                 page.settled();assertNull(page.error);assertNull(runtime.error)
                 val saved=requireNotNull(page.saved);requests+=saved.requestId
+                stage="visit:$visit:count admission"
+                val touch=screen.inputs.single()
+                val click=screen.clicks.single()
+                val timing=requireNotNull(page.commandTiming)
+                val admitted=page.events.single {it.version==timing.firstStateVersion}
+                assertEquals("increment",touch.key);assertEquals(input,touch.started)
+                assertEquals(touch.key,click.key)
+                assertTrue(admitted.phase in setOf(G0ShortCountPage.Phase.VERIFYING,G0ShortCountPage.Phase.SAVING))
+                assertTrue(input<=click.at && click.at<=admitted.publishedAt && admitted.publishedAt<=feedbackDraw)
+                assertSame(page.command,timing.command)
+                assertEquals(presented.habit.uuid,timing.command.habitUuid)
+                assertEquals(timing.command.requestId,saved.requestId);assertEquals(timing.command.factUuid,saved.factUuid)
+                assertEquals(page.committedAt,timing.knownCommitAt)
+                assertEquals(1,page.events.count {it.phase==G0ShortCountPage.Phase.SAVING})
                 assertFalse(page.live());assertNull(page.state.value.view)
                 assertEquals(history+visit+1,pageRowCount("completions"))
                 assertEquals(1,factories.get());assertEquals(0,closes.get())
@@ -93,6 +117,8 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
                     put("open_ns",start-firstInput);put("open_feedback_draw_ns",loadingDraw.at-start)
                     put("open_feedback_observed_ns",feedback.observed-start);put("open_ready_observed_ns",content.observed-start)
                     put("count_ns",input-firstInput);put("count_feedback_draw_ns",feedbackDraw-input)
+                    put("count_click_ns",click.at-input);put("count_admitted_ns",admitted.publishedAt-input)
+                    put("count_admitted_as",admitted.phase.name)
                     put("count_feedback_observed_ns",saving.observed-input);put("count_commit_ns",page.committedAt-input)
                     put("leave_ns",leave-firstInput);put("leave_away_observed_ns",away.observed-leave)
                     put("left_before_known_commit",leave<page.committedAt)
@@ -117,7 +143,7 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
             // A fourth fresh page observes accepted facts; old-page READY versions must
             // never match its pixels. No extra count is executed on this terminal visit.
             stage="terminal open"
-            val terminalOpen=seen.tap("reopen")
+            val terminalOpen=tap(seen,"reopen")
             val finalPage=withTimeout(20_000) {runtime.state.first {runtime.error?.let {throw it};it.phase==G0CountSessionRuntime.Phase.OPEN}}.page!!
             withTimeout(20_000) {finalPage.state.first {it.view?.valid()==true}}
             stage="terminal pixels"
@@ -125,6 +151,10 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
             val final=finalPage.state.value.view!!
             requireVisiblePageText(setOf("卡片：${history+3}","首页：${history+3} / 1000000"))
             assertEquals((history+3).toLong(),final.history.todayQuantity)
+            val navigation=listOf("open","leave","reopen","leave","reopen","leave","reopen")
+            assertEquals(navigation,seen.inputs.map {it.key});assertEquals(navigation,seen.clicks.map {it.key})
+            assertTrue(pageSeen(finalPage).inputs.isEmpty());assertTrue(pageSeen(finalPage).clicks.isEmpty())
+            assertNull(finalPage.commandTiming);assertEquals(3,requests.distinct().size)
             assertEquals(4,pages.size);assertEquals(1,factories.get());assertEquals(1,runtime.coldStarts)
             assertEquals(4,runtime.openTraces.size);assertTrue(runtime.openTraces.all {it.count("decrypt_access")>=2})
             stage="shutdown and reference replay"
@@ -172,7 +202,9 @@ class G0CountSessionRuntimeCostTest:G0CountLoadingFixture() {
                     put("error",page.error?.javaClass?.simpleName ?: "none")
                     putJsonArray("events") {page.events.forEach {add("${it.version}:${it.phase}")}}
                     putJsonArray("draws") {screen.draws.forEach {add(it.version)}}
+                    putJsonArray("inputs") {screen.inputs.forEach {add("${it.key}:${it.started}:${it.upReturned}")}}
                     putJsonArray("clicks") {screen.clicks.forEach {add(it.key)}}
+                    put("admitted",page.commandTiming!=null)
                 })}}
                 putJsonArray("sync") {runtime.workerAttempts.forEach {a->add(buildJsonObject {
                     put("send_started",a.sendStarted);put("send_ended",a.sendEnded)
