@@ -107,8 +107,23 @@ class G0InteractionSafetyTest : G0InteractionFixture() {
     }
     @Test fun unknownCommitCannotBePresentedAsFailureAndRetried()=runBlocking<Unit> {
         setupInteraction();openReady();draft("Unknown persisted")
-        endFaults.failAfterNextEnd.set(true)
-        assertTrue(interaction.confirm());phase(G0InteractionSession.Phase.RECOVERY);interaction.awaitSettled()
+        val writer = G0PhaseTrace(driverTiming = false)
+        adapter.traceForTest = writer
+        activeStore.beforeFinalForTest = {
+            assertSame(writer, G0PhaseTrace.current.get())
+            endFaults.failAfterNextEndIn(writer)
+        }
+        try {
+            assertTrue(interaction.confirm());phase(G0InteractionSession.Phase.RECOVERY);interaction.awaitSettled()
+        } finally {
+            activeStore.beforeFinalForTest = {}
+            adapter.traceForTest = null
+        }
+        assertFalse(endFaults.failAfterNextEnd.get())
+        val lost = writer.spans.single { it.phase == "tx_end_outer" && !it.ok }
+        val atEnd = writer.spans.filter { it.start >= lost.start && it.end <= lost.end }
+        assertTrue(atEnd.any { it.phase == "engine_end_call" && it.ok })
+        assertTrue(atEnd.any { it.phase == "engine_end_postcheck" && !it.ok })
         assertNull(interaction.state.value.publication);assertFalse(interaction.confirm())
         assertTrue(interaction.events.none { it.kind=="committed" || it.kind=="state_SAVED_REFRESHING" })
         compose.onNodeWithText("已保存，正在更新显示").assertDoesNotExist()
