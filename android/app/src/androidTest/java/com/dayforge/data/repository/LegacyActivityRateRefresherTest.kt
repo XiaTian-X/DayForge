@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import android.database.Cursor
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.local.businessDate
@@ -21,9 +22,7 @@ class LegacyActivityRateRefresherTest : NextCoreRequestFixture() {
     init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) } }
 
     private fun refresher() = LegacyActivityRateRefresher(db, tokens, sessions)
-    private suspend fun proof(except: Long? = null) = db.withTransaction {
-        nextRestartDatabaseProof(db, excludedHabitId = except)
-    }
+    private suspend fun proof() = db.withTransaction { nextRestartDatabaseProof(db) }
     private suspend fun legacy(name: String, created: Long = millis): HabitEntity {
         val row = HabitEntity(name = name, habitType = HabitType.CHECK_IN, iconResId = 1,
             colorHex = "#123456", schedule = HabitSchedule.Daily, createdAt = created,
@@ -38,7 +37,8 @@ class LegacyActivityRateRefresherTest : NextCoreRequestFixture() {
         val partial = habit.copy(id = 0, uuid = id(60), name = "Partial typed", appearance = null,
             activityRate = 4, activityRateUpdatedAt = 1L)
         val partialId = db.habitDao().insert(partial)
-        val before = proof(row.id)
+        val evidence = CountConsumerReadFixtureAssertions(db, tokens, sessions)
+        val before = evidence.capture()
         val dates = db.completionDao().getByHabitOnce(row.id).map { it.businessDate }
         refresher().refresh()
         val saved = requireNotNull(db.habitDao().getHabitById(row.id))
@@ -46,7 +46,29 @@ class LegacyActivityRateRefresherTest : NextCoreRequestFixture() {
         assertTrue(saved.activityRateUpdatedAt > row.activityRateUpdatedAt)
         assertEquals(row, saved.copy(activityRate = row.activityRate, activityRateUpdatedAt = row.activityRateUpdatedAt))
         assertEquals(partial.copy(id = partialId), db.habitDao().getHabitById(partialId))
-        assertEquals(before, proof(row.id)) // ALL other rows/tables, including original sources and queues
+
+        // One real UPDATE invalidates trust once. Preserve even the other columns of that
+        // habit and the original command root, as well as every source, queue and fact.
+        fun integer(value: Long) = ConsumerNativeCell(Cursor.FIELD_TYPE_INTEGER, value)
+        val control = before.getValue("count_trust_control").single()
+        assertEquals(integer(1), control.getValue("id"))
+        assertEquals(integer(1), control.getValue("dirty"))
+        val generation = control.getValue("generation")
+        assertEquals(Cursor.FIELD_TYPE_INTEGER, generation.type)
+        val next = integer(Math.addExact(generation.value as Long, 1L))
+        val habits = before.getValue("habits")
+        val target = habits.single { it.getValue("id") == integer(row.id) }
+        val updated = target + mapOf(
+            "activityRate" to integer(saved.activityRate.toLong()),
+            "activityRateUpdatedAt" to integer(saved.activityRateUpdatedAt)
+        )
+        val expected = before + mapOf(
+            "habits" to habits.map { if (it === target) updated else it },
+            "count_trust_control" to listOf(control + ("generation" to next))
+        )
+        val actual = evidence.capture()
+        assertEquals(expected.keys, actual.keys)
+        expected.forEach { (table, rows) -> assertEquals(table, rows, actual.getValue(table)) }
     }
 
     @Test fun loggedOutAndUnboundAuthenticationDoNotRefreshRetainedPersonalData() = runBlocking<Unit> {

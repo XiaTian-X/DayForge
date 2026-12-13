@@ -131,9 +131,74 @@ class WidgetConfigurationEntryTest {
     }
     private suspend fun await(condition: () -> Boolean) = withTimeout(5000) { while (!condition()) delay(20) }
 
+    /** Observe the successful source read while the actual launcher submission is still
+     * suspended. Neither an error, a retry nor a session change can establish a new baseline. */
+    private inner class SelectorProof {
+        private var qualification = CountReadQualificationFixtureAssertions(storage.database, tokens, sessions)
+        private lateinit var image: CountReadQualificationFixtureAssertions.Image
+        private lateinit var digest: String
+
+        suspend fun begin() {
+            image = qualification.beginBeforeFirstRead()
+            digest = proof()
+        }
+
+        suspend fun checkInReady(habitId: Long) {
+            val state = CheckInWidget().getAppWidgetState<androidx.datastore.preferences.core.Preferences>(
+                app, requireNotNull(ids[74301]))
+            assertEquals(habitId, state[CheckInWidget.HABIT_ID_KEY])
+            assertEquals("Entry configuration CHECK_IN", state[CheckInWidget.HABIT_NAME_KEY])
+            assertEquals(true, state[CheckInWidget.DATA_LOADED_KEY])
+            assertEquals(false, state[CheckInWidget.READ_FAILED_KEY])
+            assertNotNull(state[CheckInWidget.ACTION_PROOF_KEY])
+            val issued = qualification.verifyFirstRetry(image)
+            val current = proof()
+            if (issued == image) assertEquals(digest, current)
+            image = issued
+            digest = current
+        }
+
+        suspend fun countReady(habitId: Long) {
+            val state = CountingWidget().getAppWidgetState<androidx.datastore.preferences.core.Preferences>(
+                app, requireNotNull(ids[74302]))
+            assertEquals(habitId, state[CountingWidget.HABIT_ID_KEY])
+            assertEquals("Entry configuration COUNTING", state[CountingWidget.HABIT_NAME_KEY])
+            assertEquals(true, state[CountingWidget.DATA_LOADED_KEY])
+            assertEquals(false, state[CountingWidget.READ_FAILED_KEY])
+            assertNotNull(state[CountingWidget.ACTION_PROOF_KEY])
+            assertUnchanged()
+        }
+
+        suspend fun beforeTimer() {
+            // Authenticate the prior clean directory before TIMER can extend it.
+            val extension = CountReadQualificationFixtureAssertions(storage.database, tokens, sessions)
+            val initial = extension.beginBeforeFirstRead()
+            assertEquals(image, initial)
+            qualification = extension
+            image = initial
+        }
+
+        suspend fun firstTimerReady(timerId: Long) {
+            val state = TimerWidget().getAppWidgetState<androidx.datastore.preferences.core.Preferences>(
+                app, requireNotNull(ids[74303]))
+            assertEquals(timerId, state[TimerWidget.HABIT_ID_KEY])
+            assertEquals(true, state[TimerWidget.DATA_LOADED_KEY])
+            assertEquals(false, state[TimerWidget.READ_FAILED_KEY])
+            assertNotNull(state[TimerWidget.ACTION_PROOF_KEY])
+            image = qualification.verifyFirstEmptyTimerExtension(image, timerId)
+            digest = proof()
+        }
+
+        suspend fun assertUnchanged() {
+            qualification.assertUnchanged(image)
+            assertEquals(digest, proof())
+        }
+    }
+
     @Test fun allThreeProductionSelectorsConfigureOnceOnDoubleClickWithActualTypedDisplay() = runBlocking<Unit> {
         val types = listOf(HabitType.CHECK_IN, HabitType.COUNTING, HabitType.TIMER)
-        val rows = types.map { create(it) }; val before = proof()
+        val rows = types.map { create(it) }
+        val evidence = SelectorProof().apply { begin() }
         for (n in 0..2) {
             val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
             when (n) {
@@ -145,9 +210,16 @@ class WidgetConfigurationEntryTest {
                 try {
                     val text = "Entry configuration ${types[n]}"; waitForText(text)
                     types.filter { it != types[n] }.forEach { compose.onNodeWithText("Entry configuration $it").assertDoesNotExist() }
+                    evidence.assertUnchanged()
+                    if (n == 2) evidence.beforeTimer()
                     compose.onNodeWithText(text).performClick()
                     withTimeout(5000) { entered.await() }
                     compose.onNodeWithText(text).performClick()
+                    when (n) {
+                        0 -> evidence.checkInReady(rows[n])
+                        1 -> evidence.countReady(rows[n])
+                        2 -> evidence.firstTimerReady(rows[n])
+                    }
                     release.complete(Unit); await { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
                     assertEquals(Activity.RESULT_OK, scenario.result.resultCode)
                     assertEquals(74301 + n, scenario.result.resultData.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1))
@@ -155,39 +227,60 @@ class WidgetConfigurationEntryTest {
                     val state = CheckInWidget().getAppWidgetState<androidx.datastore.preferences.core.Preferences>(app, requireNotNull(ids[74301 + n]))
                     val nameKey = when (n) { 0 -> CheckInWidget.HABIT_NAME_KEY; 1 -> CountingWidget.HABIT_NAME_KEY; else -> TimerWidget.HABIT_NAME_KEY }
                     assertEquals(text, state[nameKey])
+                    evidence.assertUnchanged()
                 } finally { release.complete(Unit) }
             }
         }
         coVerify(exactly = 1) { anyConstructed<CheckInWidget>().update(any(), any()) }
         coVerify(exactly = 1) { anyConstructed<CountingWidget>().update(any(), any()) }
         coVerify(exactly = 1) { anyConstructed<TimerWidget>().update(any(), any()) }
-        assertEquals(3, widgets.requestCount); assertEquals(before, proof())
+        assertEquals(3, widgets.requestCount); evidence.assertUnchanged()
     }
 
     @Test fun actualHostFailureShowsRetryInsteadOfResultOkAndRetryReloadsRealChoices() = runBlocking<Unit> {
-        val habitId = create(HabitType.CHECK_IN); val before = proof()
-        coEvery { anyConstructed<CheckInWidget>().update(any(), any()) } throws IOException("host rejected")
+        val habitId = create(HabitType.CHECK_IN)
+        val evidence = SelectorProof().apply { begin() }
+        val entered = CompletableDeferred<Unit>()
+        val reject = CompletableDeferred<Unit>()
+        coEvery { anyConstructed<CheckInWidget>().update(any(), any()) } coAnswers {
+            entered.complete(Unit)
+            reject.await()
+            throw IOException("host rejected")
+        }
         launch(0).use { scenario ->
-            val text = "Entry configuration CHECK_IN"; waitForText(text); compose.onNodeWithText(text).performClick()
+            val text = "Entry configuration CHECK_IN"; waitForText(text)
+            evidence.assertUnchanged()
+            try {
+                compose.onNodeWithText(text).performClick()
+                withTimeout(5000) { entered.await() }
+                evidence.checkInReady(habitId)
+            } finally { reject.complete(Unit) }
             waitForText(app.getString(R.string.widget_configuration_error))
             assertNotEquals(androidx.lifecycle.Lifecycle.State.DESTROYED, scenario.state)
             assertEquals(-1L, prefs(0).getLong("habit_id_74301", -1))
+            evidence.assertUnchanged()
             coEvery { anyConstructed<CheckInWidget>().update(any(), any()) } just Runs
             compose.onNodeWithText(app.getString(R.string.action_retry)).performClick()
             waitForText(text); compose.onNodeWithText(text).performClick()
             await { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
             assertEquals(Activity.RESULT_OK, scenario.result.resultCode)
-            assertEquals(habitId, prefs(0).getLong("habit_id_74301", -1)); assertEquals(before, proof())
+            assertEquals(habitId, prefs(0).getLong("habit_id_74301", -1))
+            coVerify(exactly = 2) { anyConstructed<CheckInWidget>().update(app, requireNotNull(ids[74301])) }
+            evidence.assertUnchanged()
         }
     }
 
     @Test fun accountChangeDuringConfigurationCancelsOldPageWithoutTouchingNewBindingOrDisplay() = runBlocking<Unit> {
-        create(HabitType.CHECK_IN); val before = proof()
+        val habitId = create(HabitType.CHECK_IN)
+        val evidence = SelectorProof().apply { begin() }
         val entered = CompletableDeferred<Unit>()
         coEvery { anyConstructed<CheckInWidget>().update(any(), any()) } coAnswers { entered.complete(Unit); awaitCancellation() }
         launch(0).use { scenario ->
-            val text = "Entry configuration CHECK_IN"; waitForText(text); compose.onNodeWithText(text).performClick()
+            val text = "Entry configuration CHECK_IN"; waitForText(text)
+            evidence.assertUnchanged()
+            compose.onNodeWithText(text).performClick()
             withTimeout(5000) { entered.await() }
+            evidence.checkInReady(habitId)
             sessions.exclusive {
                 tokens.saveLoginSession("synthetic-other", "synthetic-refresh", "other", id(2), false)
                 assertTrue(prefs(0).edit().putLong("habit_id_74301", 999).commit())
@@ -198,7 +291,8 @@ class WidgetConfigurationEntryTest {
             assertEquals(Activity.RESULT_CANCELED, scenario.result.resultCode)
             assertEquals(999L, prefs(0).getLong("habit_id_74301", -1))
             val state = CheckInWidget().getAppWidgetState<androidx.datastore.preferences.core.Preferences>(app, requireNotNull(ids[74301]))
-            assertEquals("new account", state[CheckInWidget.HABIT_NAME_KEY]); assertEquals(before, proof())
+            assertEquals("new account", state[CheckInWidget.HABIT_NAME_KEY])
+            evidence.assertUnchanged()
         }
     }
 

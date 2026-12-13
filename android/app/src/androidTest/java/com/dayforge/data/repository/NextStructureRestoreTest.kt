@@ -2,10 +2,12 @@ package com.dayforge.data.repository
 
 import android.content.Context
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.data.api.dto.*
+import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.PhysicalDatabaseRule
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.TokenManager
@@ -45,6 +47,10 @@ class NextStructureRestoreTest {
     private val metricId = "82000000-0000-4000-8000-000000000003"
     private val device = "82000000-0000-4000-8000-000000000004"
     private val eventId = "82000000-0000-4000-8000-000000000005"
+    private val fault = NextStructureRestoreFault(taskId, metricId, eventId)
+    init {
+        storage.isolatedBuilder = { HabitDatabaseProvider.build(it, storage.queryCallback, nativeFactory = fault) }
+    }
     private val stamp = "2026-09-27T16:00:01Z"
     private fun sync() = OneTimeAcceptedEventStore(db, tokens, sessions, OneTimeLocalIntentStore(db, tokens, sessions, preferences))
     private val template by lazy {
@@ -94,6 +100,29 @@ class NextStructureRestoreTest {
         return NextSyncBootstrapResponse(changes.toList(), 20, stamp, checkpoints)
     }
     private suspend fun restore(response: NextSyncBootstrapResponse) = sync().restoreStructuresAndHistories(sync().context(), response)
+    private suspend fun rejectRestore(write: NextStructureRestoreFault.Write, response: NextSyncBootstrapResponse) {
+        fault.arm(write)
+        val failure = try {
+            restore(response)
+            throw AssertionError("Restore committed despite $write")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            error
+        }
+        fault.requireRollback(failure)
+        // Inspect TEMP on the writer before closing it. A cold reopen alone would hide leftover TEMP objects.
+        db.withTransaction {
+            val sql = db.openHelper.writableDatabase
+            for (schema in listOf("temp", "main")) {
+                sql.query("SELECT 1 FROM $schema.sqlite_master WHERE name IN ('structure_fault', 'structure_hits')").use {
+                    assertFalse(it.moveToFirst())
+                }
+            }
+            assertEquals(0, db.syncOutboxDao().count())
+            assertNull(db.syncOutboxDao().getState("activity_event", eventId))
+        }
+    }
     private suspend fun empty() {
         assertTrue(db.habitDao().getAllHabitsOnce().isEmpty()); assertTrue(db.metricDao().getAllMetricsOnce().isEmpty())
         assertTrue(db.completionDao().getAllCompletionsOnce().isEmpty()); assertTrue(db.syncOutboxDao().getAll().isEmpty())
@@ -264,11 +293,15 @@ class NextStructureRestoreTest {
     }
 
     @Test fun silentlyIgnoredInsertCannotCommitOtherStructuresOrHistory() = runBlocking {
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER ignore_metric BEFORE INSERT ON metrics BEGIN SELECT RAISE(IGNORE); END")
-        assertTrue(runCatching { restore(snapshot(task(), metric(), completed())) }.isFailure)
+        val response = snapshot(task(), metric(), completed())
+        rejectRestore(NextStructureRestoreFault.Write.METRIC, response)
         storage.reopen(); empty()
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER ignore_metric")
-        assertEquals(1, restore(snapshot(task(), metric(), completed())).single().confirmed.version)
+        assertNull(db.syncOutboxDao().getState("metric", metricId))
+        assertNull(db.syncOutboxDao().getState("activity_event", eventId))
+        assertEquals(1, restore(response).single().confirmed.version)
+        assertEquals(metricId, db.metricDao().getAllMetricsOnce().single().uuid)
+        assertEquals(eventId, db.completionDao().getAllCompletionsOnce().single().uuid)
+        assertEquals(0, db.syncOutboxDao().count())
     }
 
     @Test fun structuralRenameKeepsAnUnconfirmedFactAndItsOriginalOperation() = runBlocking {
@@ -292,16 +325,18 @@ class NextStructureRestoreTest {
         val original = task()
         restore(snapshot(original))
         val before = db.habitDao().getHabitByUuid(taskId)
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER reject_fact_shadow BEFORE INSERT ON sync_entity_state WHEN NEW.entityType='activity_event' BEGIN SELECT RAISE(ABORT,'synthetic'); END")
         val response = snapshot(task(name = "renamed", revision = 2), completed())
-        assertTrue(runCatching { restore(response) }.isFailure)
+        rejectRestore(NextStructureRestoreFault.Write.EVENT_SHADOW, response)
         storage.reopen()
         assertEquals(before, db.habitDao().getHabitByUuid(taskId))
         assertEquals(original.payload.toString(), db.syncOutboxDao().getState("plan_node", taskId)!!.payloadJson)
         assertTrue(db.completionDao().getAllCompletionsOnce().isEmpty())
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_fact_shadow")
+        assertNull(db.syncOutboxDao().getState("activity_event", eventId))
+        assertEquals(0, db.syncOutboxDao().count())
         assertEquals(1, restore(response).single().confirmed.version)
         assertEquals("renamed", db.habitDao().getHabitByUuid(taskId)!!.name)
+        assertEquals(eventId, db.completionDao().getAllCompletionsOnce().single().uuid)
+        assertEquals(completed().payload.toString(), db.syncOutboxDao().getState("activity_event", eventId)!!.payloadJson)
         assertEquals(0, db.syncOutboxDao().count())
     }
 
