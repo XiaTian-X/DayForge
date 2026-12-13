@@ -24,7 +24,7 @@ internal open class ReplicaAdditiveTableView(
         if (proof.contents.getValue("user_version") != JsonPrimitive(version)) return null
         if (proof.contents.getValue("tables").jsonObject.getValue(owner).jsonArray.isNotEmpty()) return null
         val previous = forAccounting(proof.contents)
-        return ReplicaStorageProof(previous, syncPayloadHash(previous.toString()))
+        return ReplicaStorageProof(previous, replicaStorageFingerprint(previous).hash)
     }
 
     private fun cell(type: Int, value: JsonElement) = buildJsonObject {

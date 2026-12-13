@@ -57,7 +57,7 @@ internal object NextReplicaV18StorageView {
     }
 
     fun project(proof: ReplicaStorageProof): ReplicaStorageProof? = projectContents(proof)?.let {
-        ReplicaStorageProof(it, syncPayloadHash(it.toString()))
+        ReplicaStorageProof(it, replicaStorageFingerprint(it).hash)
     }
 
     /** Same strict comparison shape for bounded byte accounting; no unused legacy hash. */

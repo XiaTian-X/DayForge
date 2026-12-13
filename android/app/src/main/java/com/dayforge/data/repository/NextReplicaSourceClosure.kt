@@ -30,7 +30,7 @@ internal object NextReplicaSourceClosure {
         require(tables.keys.containsAll(inventory)) { "SYNC_REPLICA_RECOVERY_SCHEMA_REVIEW_REQUIRED" }
         val normalized = JsonObject(proof.contents + ("tables" to JsonObject(tables +
             (local + "next_replica_fence").associateWith { JsonArray(emptyList()) })))
-        return syncPayloadHash(normalized.toString())
+        return replicaStorageFingerprint(normalized).hash
     }
 
     fun input(input: ReplicaArchiveInput, actual: NextReplicaFenceEntity?): String =
@@ -88,8 +88,9 @@ internal object NextReplicaSourceClosure {
             tables.getValue("next_replica_fence") == JsonArray(actual?.let { listOf(row(it)) }.orEmpty())) {
             "SYNC_REPLICA_FENCE_CHANGED"
         }
-        return syncPayloadHash(JsonObject(proof.contents + ("tables" to JsonObject(tables +
-            ("next_replica_fence" to JsonArray(emptyList()))))).toString())
+        val normalized = JsonObject(proof.contents + ("tables" to JsonObject(tables +
+            ("next_replica_fence" to JsonArray(emptyList())))))
+        return replicaStorageFingerprint(normalized).hash
     }
 
     private fun row(fence: NextReplicaFenceEntity) = buildJsonObject {
