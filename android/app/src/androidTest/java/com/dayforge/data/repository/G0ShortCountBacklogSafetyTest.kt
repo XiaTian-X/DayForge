@@ -5,6 +5,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.appearance.MaterialSocketServer
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
@@ -19,6 +20,103 @@ import org.junit.runner.RunWith
 open class G0ShortCountBacklogSafetyTest:G0SendAttributionFixture() {
     private suspend fun failed(worker:G0ShortCountSyncWorker):Exception =
         requireNotNull(try {worker.finish();null} catch(e:Exception) {e})
+
+    @Test fun pushResponseAndNextCountWaitForTheCommittedWriterToPublishItsProof()=runBlocking<Unit> {
+        seedAccepted(1)
+        val store=openCount()
+        val first=store.increase()
+        val pushed=CompletableDeferred<Unit>()
+        val reply=CountDownLatch(1)
+        val (http,server)=channel { input ->
+            if(input.path.endsWith("/push")) {
+                pushed.complete(Unit)
+                check(reply.await(20,TimeUnit.SECONDS))
+            }
+            successReply(input)
+        }
+        val send=G0PhaseTrace(driverTiming=false)
+        val write=G0PhaseTrace(driverTiming=false)
+        val entered=CompletableDeferred<Unit>()
+        val release=CountDownLatch(1)
+        domainGate.beforeOwnerPromotionForTest(write) {
+            assertFalse(db.inTransaction())
+            entered.complete(Unit)
+            check(release.await(20,TimeUnit.SECONDS))
+        }.use {
+            Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { lane ->
+                val sent=async(lane) {send.run {requireNotNull(store.send(http,first.requestId))}}
+                try {
+                    withTimeout(15_000) {pushed.await()}
+                    val old=view(store)
+                    val second=async(Dispatchers.IO) {write.run {store.increase()}}
+                    withTimeout(15_000) {entered.await()}
+                    val committed=pageNativeState()
+                    assertEquals(3,pageRowCount("completions"))
+                    assertEquals(2,pageRowCount("sync_outbox"))
+                    assertFalse(old.valid())
+                    assertEquals("G0_COUNT_UNOBSERVED_COMMIT",
+                        runCatching {store.probeUncoordinatedCurrentForTest()}.exceptionOrNull()?.message)
+
+                    reply.countDown()
+                    withTimeout(15_000) {
+                        while(synchronized(send.spans) {send.count("count_send_push")==0})delay(1)
+                        // Run behind the response continuation on its own lane. It must
+                        // have yielded at the busy account before it can authenticate.
+                        withContext(lane) {assertFalse(sent.isCompleted)}
+                    }
+                    val nextTrace=G0PhaseTrace(driverTiming=false)
+                    val next=async(start=CoroutineStart.UNDISPATCHED) {nextTrace.run {store.increase()}}
+                    assertFalse(next.isCompleted)
+                    assertEquals(0,nextTrace.count("decrypt_access"))
+                    assertEquals(committed,pageNativeState())
+                    val releasedAt=send.now()
+                    release.countDown()
+                    val b=second.await()
+                    val delivery=sent.await()
+                    val c=next.await()
+                    assertEquals(first.requestId,delivery.requestId)
+                    val response=send.spans.single {it.phase=="count_send_after_response"}
+                    val wait=send.spans.single {it.phase=="count_account_wait" && it.start>=response.start}
+                    assertTrue(wait.start<=releasedAt && releasedAt<=wait.end)
+                    fun fresh(trace:G0PhaseTrace,from:Long,to:Long) {
+                        val checks=trace.spans.filter {it.phase.startsWith("decrypt_") &&
+                            it.start>=from && it.end<=to}
+                        assertEquals(if(jointCountAuthority) 1 else 2,checks.size)
+                        assertTrue(checks.all {it.ok && it.phase=="decrypt_access"})
+                    }
+                    fresh(send,wait.end,response.end)
+                    for(trace in listOf(send,write,nextTrace)) {
+                        val entry=trace.spans.first {it.phase=="count_account_hold"}
+                        val finalCheck=trace.spans.single {it.phase=="domain_final_auth"}
+                        assertTrue(entry.ok && finalCheck.ok && entry.end<=finalCheck.start)
+                        fresh(trace,entry.start,entry.end)
+                        fresh(trace,finalCheck.start,finalCheck.end)
+                    }
+                    assertEquals(NextOperationAcceptance.COMMITTED,store.acknowledge(delivery))
+                    val deliveries=listOf(delivery)+listOf(b,c).map {saved ->
+                        val later=requireNotNull(store.send(http,saved.requestId))
+                        assertEquals(NextOperationAcceptance.COMMITTED,store.acknowledge(later))
+                        later
+                    }
+                    assertEquals(listOf(first,b,c).map {it.requestId},
+                        server.requests.filter {it.path.endsWith("/push")}.map {wireOrIdentity(it)})
+                    assertEquals(0,pageRowCount("sync_outbox"))
+                    for(table in listOf("completions","next_request_origins","next_acceptances"))
+                        assertEquals(table,4,pageRowCount(table))
+                    val current=view(store,c.factId)
+                    val native=pageNativeState()
+                    reopenReference()
+                    sameAsOriginal(current)
+                    deliveries.forEach {assertEquals(NextOperationAcceptance.REPLAYED,sender(http).acceptOperation(it))}
+                    assertEquals(native,pageNativeState())
+                } finally {
+                    reply.countDown()
+                    release.countDown()
+                    withContext(NonCancellable) {sent.join()}
+                }
+            }
+        }
+    }
     @Test fun cancelledBeforeStartLeavesExactDurableQueueAndCannotClaimDrain()=runBlocking<Unit> {
         seedAccepted(1);val store=openCount();val saved=store.increase();val (http,server)=channel {successReply(it)}
         val worker=G0ShortCountSyncWorker(store,http,this);worker.offer(saved.requestId);val before=pageNativeState()

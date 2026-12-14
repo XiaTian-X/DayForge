@@ -37,6 +37,9 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
     private var epoch=0L
     private var ready=false
     private var poisoned=false
+    // Identity only. No mutable proof state or permission is captured here.
+    private data class CommandContext(val session:LocalDataSession,val habitUuid:String)
+    @Volatile private var commandContext:CommandContext?=null
     private var lastFactId=0L
     private var lastQueueId=0L
     private val origins=linkedMapOf<String,NextRequestOriginEntity>()
@@ -57,7 +60,11 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
 
     class Command internal constructor(val requestId:String,val factUuid:String,
         internal val session:LocalDataSession,internal val habitUuid:String)
-    fun newCommand():Command {current();return Command(UUID.randomUUID().toString(),UUID.randomUUID().toString(),scope.session,habit.uuid)}
+    fun newCommand():Command {
+        val context=checkNotNull(commandContext) {"G0_COUNT_RECOVERY_REQUIRED"}
+        gate.requireSealedConnection()
+        return Command(UUID.randomUUID().toString(),UUID.randomUUID().toString(),context.session,context.habitUuid)
+    }
     data class Saved(val factId:Long,val factUuid:String,val requestId:String)
     class View internal constructor(val habit:HabitEntity,val history:CountHistory,val followUp:WidgetFactSnapshot,
         val factRevision:Long,val proofRevision:Long,val presentationRevision:Long,private val stillCurrent:()->Boolean) {
@@ -150,8 +157,9 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
                 require(tokens.isCurrentDisplayReadAuthority(scope,registered))
             }
             authority.checkLease(lease);gate.seal();epoch=gate.revision;ready=true
+            commandContext=CommandContext(scope.session,habit.uuid)
         }
-        } catch(error:Throwable) {poisoned=true;throw error}
+        } catch(error:Throwable) {poisoned=true;commandContext=null;throw error}
     }
 
     private fun current() {
@@ -165,9 +173,18 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
         require(if(jointAuthority)tokens.isCurrentDisplayReadAuthority(scope,registered)
             else tokens.localCoreWriteAccess()==scope && tokens.isCurrentSyncAuthority(registered)) { "G0_COUNT_AUTH_CHANGED" }
     }
-    private suspend fun entryLease():G0AuthorityOwner.Lease {
+    internal fun probeUncoordinatedCurrentForTest()=current()
+
+    // Hold the existing account mutex across the guard and snapshot. A native END
+    // can advance gate.revision before the same writer promotes epoch and its index.
+    private suspend fun <T> prepare(capture:()->T):Pair<G0AuthorityOwner.Lease,T> {
+        val entry=if(jointAuthority)authority.lease() else null
+        return account { entryLeaseOwned(entry) to capture() }
+    }
+    private suspend fun entryLeaseOwned(captured:G0AuthorityOwner.Lease?=null):G0AuthorityOwner.Lease {
         current()
-        val lease=if(jointAuthority)authority.lease() else null
+        val lease=if(jointAuthority)captured ?: authority.lease() else null
+        if(lease!=null)authority.checkLease(lease)
         authenticate()
         afterEntryAuthenticationForTest()
         if(lease!=null) {
@@ -212,7 +229,7 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
                     gate.finalRead { authenticate() }
                     result
                 }
-            } catch(error:Throwable) { poisoned=true;index.invalidate();throw error }
+            } catch(error:Throwable) { poisoned=true;commandContext=null;index.invalidate();throw error }
         }
     }
 
@@ -240,8 +257,7 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
     }
     suspend fun increase(command:Command=newCommand()):Saved=reprepare {increaseOnce(command)}
     private suspend fun increaseOnce(command:Command):Saved {
-        val lease=entryLease()
-        val before=account {
+        val (lease,before)=prepare {
             current();require(command.session==scope.session && command.habitUuid==habit.uuid)
             require(isContractUuid(command.requestId) && isContractUuid(command.factUuid) && command.requestId !in origins &&
                 history.completions.none {it.uuid==command.factUuid}) {"G0_COUNT_COMMAND_ALREADY_EXISTS"}
@@ -309,8 +325,7 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
         // Retry ONLY the typed pre-transaction witness conflict. No network call is
         // inside this scope; a committed/unknown transmission is never resubmitted here.
         val prepared=timed("count_send_prepare_commit") { reprepare {
-            val lease=entryLease()
-            val before=account { current();require(id in pending && id !in receipts);request(id) }
+            val (lease,before)=prepare { current();require(id in pending && id !in receipts);request(id) }
             val origin=before.origin;val op=before.operation
             val bytes=before.transmission?.wireBytes?.copyOf() ?: encodeSyncRequest(NextSyncPushRequest.serializer(),NextSyncPushRequest(requireNotNull(registered.deviceId),listOf(op)))
             require(validateNextOperationEnvelope(origin.intentJson,bytes,requireNotNull(registered.deviceId))==op)
@@ -327,8 +342,12 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
         val (bytes,lease,hash)=prepared
         val response=timed("count_send_push") {G0HistoricalPush.send(http, channel.origin, registered, bytes.copyOf())}
         timed("count_send_after_response") {
-            authenticate()
-            account {gate.transaction(db,G0DomainSqlGate.Phase.READ) {current();authority.checkLease(lease);require(transmissionHashes[id]==hash && id in pending)}}
+            account {
+                authenticate()
+                gate.transaction(db,G0DomainSqlGate.Phase.READ) {
+                    current();authority.checkLease(lease);require(transmissionHashes[id]==hash && id in pending)
+                }
+            }
         }
         NextCoreDelivery(registered,id,response,requireNotNull(hash))
         }
@@ -342,8 +361,8 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
         return reprepare {acknowledgeOnce(delivery,response)}
     }
     private suspend fun acknowledgeOnce(delivery:NextCoreDelivery<NextSyncPushResponse>,response:NextSyncPushResponse):NextOperationAcceptance {
-        val lease=entryLease();val id=delivery.requestId
-        val before=account {request(id)}
+        val id=delivery.requestId
+        val (lease,before)=prepare {request(id)}
         require(before.transmissionHash==delivery.transmissionProof && before.transmission!=null)
         val origin=before.origin;val operation=before.operation
         require(validateNextOperationEnvelope(origin.intentJson,requireNotNull(before.transmission).wireBytes,requireNotNull(registered.deviceId))==operation)
@@ -392,7 +411,7 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
      * No cached permission; the caller must clear its visible content on revocation/lifecycle.
      * This first owner exposes a callback, not an enduring publication capability. */
     suspend fun readAndPublish(sourceId:Long?=null,publish:(View)->Unit)=account {
-        val lease=entryLease()
+        val lease=entryLeaseOwned()
         authority.finalPermit(lease).use {
             val view=gate.transaction(db,G0DomainSqlGate.Phase.READ) {
                 current();require(LocalDate.now()==history.today) { "G0_COUNT_DATE_CHANGED" }
@@ -433,7 +452,7 @@ internal class G0ShortCountStore(private val db:HabitDatabase, private val token
     suspend fun recover(command:Command):Saved?=account {
         // Preserve the original default refusal order; the candidate binds its
         // entire fresh observation to a lease captured before the snapshot.
-        val lease=if(jointAuthority)entryLease().also {
+        val lease=if(jointAuthority)entryLeaseOwned().also {
             require(command.session==scope.session && command.habitUuid==habit.uuid)
         } else {
             authenticate();require(command.session==scope.session && command.habitUuid==habit.uuid)
