@@ -39,10 +39,16 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         withTimeout(10_000) { job?.join() }
         presentation?.close(); presentation?.awaitClosed()
     }
-    private suspend fun settle() = withTimeout(140_000) { model!!.state.first { it.checked && !it.busy } }
+    private suspend fun settle(closing: Boolean = false) = withTimeout(140_000) {
+        model!!.state.first { it.checked && !it.busy && (!closing || !it.visible) }
+    }
     private suspend fun click(tag: String) {
+        val started = android.os.SystemClock.elapsedRealtime()
+        android.util.Log.i("RecoveryUiGate", "Starting $tag")
         compose.onNodeWithTag("replica-recovery-list").performScrollToNode(hasTestTag(tag))
-        compose.onNodeWithTag(tag).performClick(); settle()
+        compose.onNodeWithTag(tag).performClick()
+        val state = settle(closing = tag == "replica-recovery-close")
+        android.util.Log.i("RecoveryUiGate", "Settled $tag in ${android.os.SystemClock.elapsedRealtime() - started}ms notice=${state.notice}")
     }
     @Test fun explicitUiArchiveConsentAndForwardCompletionUseTheCanonicalProductionChain() = runBlocking<Unit> {
         initialize(); materialReply = { materialResponse(it, emptyList()) }
@@ -85,6 +91,7 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         withTimeout(10_000) { gate.state.first { it is ReplicaPresentationState.Open } }
         compose.onNodeWithText(app.getString(R.string.replica_recovery_completed)).assertExists()
         click("replica-recovery-close")
+        compose.onNodeWithTag("replica-recovery-list").assertDoesNotExist()
         compose.onNodeWithText("Ordinary business").assertIsDisplayed()
         assertFalse(db.nextRequestDao().hasAny()); assertTrue(db.syncOutboxDao().getAll().isEmpty())
     }

@@ -243,9 +243,23 @@ class IndependentMetricConsumerPhysicalTest {
     @Test(timeout = 150_000) fun firstHistoryPageCannotReplaceCompleteOriginalChartInputOrItsOrder() = runBlocking<Unit> {
         val metric = seed()
         val now = System.currentTimeMillis()
+        // Keep floating point cancellation order-sensitive within the sync range.
+        val extremes = listOf(8.0e13, -8.0e13, 0.001)
+        assertNotEquals(extremes.sum(), extremes.asReversed().sum(), 0.0)
+        val values = extremes + List(12) { it.toDouble() }
         epochs.current { graph ->
-            // Calibrate the ORIGINAL legal legacy repository; no fake typed ticket or source.
-            val values = listOf(1.0e16, -1.0e16, 1.0) + List(12) { it.toDouble() }
+            val queued = graph.database.syncOutboxDao().getAll()
+            for (invalid in listOf(1.0e16, -1.0e16)) {
+                try {
+                    graph.metricRepository.recordValue(metric.id, invalid, "out of range", now,
+                        expectedMetricUuid = metric.uuid)
+                    fail("An out-of-range chart fixture must not be committed")
+                } catch (error: IllegalArgumentException) {
+                    assertEquals("Metric value must round-trip through synchronized storage", error.message)
+                }
+                assertTrue(graph.metricLogDao.getAllLogsForMetric(metric.id).isEmpty())
+                assertEquals(queued, graph.database.syncOutboxDao().getAll())
+            }
             values.forEachIndexed { n, value -> graph.metricRepository.recordValue(metric.id, value, "original-$n", now + n * 1_000L,
                 expectedMetricUuid = metric.uuid) }
             graph.metricRepository.recordValue(metric.id, 99.0, "retained older", now - 60L * 86_400_000L,
@@ -254,6 +268,7 @@ class IndependentMetricConsumerPhysicalTest {
         show(metric)
         val original = epochs.current { it.metricLogDao.getAllLogsForMetric(metric.id) }
         val frame = model.uiState.value
+        assertEquals(values.asReversed() + 99.0, original.map { it.value })
         assertEquals(16L, frame.totalLogCount)
         assertEquals(original.take(10), frame.logs)
         assertEquals("Full DESC input, including future/old rows, remains the old chart's input", original, frame.trendLogs)

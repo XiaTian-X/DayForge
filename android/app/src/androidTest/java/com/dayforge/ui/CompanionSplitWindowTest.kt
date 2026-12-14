@@ -92,6 +92,7 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
         val observations = mutableListOf<JsonObject>()
         var stage = "before_launch"
         var failure: Throwable? = null
+        var requestedOriginalTask = false
         val cardTag = "dashboard-habit-$checkUuid"
         lateinit var full: Rect
         val callbacks = object : Application.ActivityLifecycleCallbacks {
@@ -195,6 +196,26 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
             waitFor("check_completed_in_split") { a, b -> b != null && a.focus && partitions(a, b, full) }
             withContext(Dispatchers.Main.immediate) { closePeer() }
             waitFor("restored_single_window") { a, b ->
+                // Closing the peer can leave the original task minimized in the
+                // system split picker. Only bring back the exact surviving test
+                // task. Never relaunch the dashboard or select another task.
+                if (!requestedOriginalTask && b == null && a.task == sourceTask && a.split && !a.pip &&
+                    !a.focus && a.visible && !a.pixels.isEmpty && !full.contains(a.pixels) &&
+                    !main.isFinishing && !main.isDestroyed) {
+                    val visible = Rect(a.pixels)
+                    if (visible.intersect(full) &&
+                        (visible.height() < a.pixels.height() / 2 || visible.width() < a.pixels.width() / 2)) {
+                        val manager = requireNotNull(app.getSystemService(ActivityManager::class.java))
+                        val own = manager.appTasks.single { it.taskInfo.taskId == sourceTask }
+                        val info = own.taskInfo
+                        check(info.baseActivity == main.componentName && info.topActivity == main.componentName)
+                        requestedOriginalTask = true
+                        stage = "return_to_minimized_source"
+                        record()
+                        stage = "restored_single_window"
+                        own.moveToFront()
+                    }
+                }
                 b == null && a.task == sourceTask && a.focus && !a.split && a.visible && a.metrics == initial.state.metrics
             }
             waitFor("restored_dashboard") { a, _ ->
@@ -250,6 +271,7 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
                 if (originalFailure == null) throw cleanup else originalFailure.addSuppressed(cleanup)
             } finally {
                 File(evidence, "split-windows.json").writeText(buildJsonObject {
+                    put("requested_original_task", requestedOriginalTask)
                     put("nonce", nonce); put("model", Build.MODEL); put("sdk", Build.VERSION.SDK_INT)
                     put("uid", Process.myUid()); put("pid", Process.myPid()); put("requested_component", target.flattenToShortString())
                     put("original_metrics_px", initial.state.metrics.flattenToString())
