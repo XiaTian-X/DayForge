@@ -246,7 +246,7 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         }
     }
 
-    private suspend fun graph(): Pair<ValidatedConfigBundle, NextSyncHttp> {
+    private suspend fun graph(initialBundle: ValidatedConfigBundle? = null): Pair<ValidatedConfigBundle, NextSyncHttp> {
         register(); db.clearAllData() // Testbed only; no application reset or production data.
         val (http, _) = channel(::response)
         val runtime = NextSyncRuntime(db, tokens, sessions, http, preferences, AccountMaterialDependencyGate(icons))
@@ -254,8 +254,9 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         assertEquals(1, checkpoint.challengeContract)
         assertEquals(0L, checkpoint.cursor)
         val source = source()
-        val id = service().confirm(service().preview(source))
-        timed("seed source graph through actual local commit") { service().resume(id, source) }
+        val initial = initialBundle ?: source
+        val id = service().confirm(service().preview(initial))
+        timed("seed source graph through actual local commit") { service().resume(id, initial) }
         timed("seed source material and actual business acknowledgements") { drain(http) }
         return source to http
     }
@@ -356,8 +357,13 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
     }
 
     @Test fun directSenderCannotJumpCreationPhasesAndLateExactAckReplayIsIdempotent() = runBlocking<Unit> {
+        // Exercise unequal deletion and creation frontiers. Keep the role, pinned
+        // asset, metric and linked task in the old group, then create ALL six
+        // activities. The continuous seven-stage case also replaces a full group.
+        val full = ConfigFileFixture.manifest()
+        val initial = full.copy(nodes = full.nodes.filter { it.key in setOf("goal", "check", "count", "task") })
         val run = DirectSenderSteps()
-        run.createOriginalGroup()
+        run.createOriginalGroup(ConfigBundleOutput.create(initial, ConfigFileFixture::content))
         run.acceptDeletionPrerequisites()
         for (phase in 3..5) run.verifyCreationPhase(phase)
         run.replayAgainstLaterGroup()
@@ -370,13 +376,16 @@ class NextConfigReplacementRepositoryTest : NextObjectEditorFixture() {
         private lateinit var steps: List<ConfigNetworkStep>
         private var laterId: String? = null
 
-        internal suspend fun createOriginalGroup() {
-            val initial = timed("original graph") { graph() }
+        internal suspend fun createOriginalGroup(initialBundle: ValidatedConfigBundle? = null) {
+            val initial = timed("original graph") { graph(initialBundle) }
             source = initial.first
             http = initial.second
             id = timed("first local replacement") { confirm(source).also { service().resume(it, source) } }
             steps = network(id).plan.steps
             assertEquals((0..5).toList(), steps.map { it.phase }.distinct())
+            val expectedDeletes = if (initialBundle == null) 7 else 4
+            assertEquals(listOf(1, expectedDeletes, 1, 2, 6, 1),
+                (0..5).map { phase -> steps.count { it.phase == phase } })
         }
 
         internal suspend fun acceptDeletionPrerequisites() {
