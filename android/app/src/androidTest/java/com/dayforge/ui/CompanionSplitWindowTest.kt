@@ -1,5 +1,6 @@
 package com.dayforge.ui
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Application
@@ -13,12 +14,17 @@ import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.view.Display
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.activity.ComponentActivity
 import androidx.annotation.RequiresApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
+import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.MainActivity
 import com.dayforge.sync.AutoSyncCoordinator
 import dagger.hilt.android.testing.BindValue
@@ -77,8 +83,76 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
             stacked(transpose(first), transpose(second), transpose(full)) || stacked(transpose(second), transpose(first), transpose(full))
     }
 
+    @Suppress("DEPRECATION")
+    private fun requireUnobstructedGap(x: Int, y: Int) {
+        val ui = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val flag = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        val added = ui.serviceInfo.flags and flag == 0
+        try {
+            if (added) ui.serviceInfo = ui.serviceInfo.apply { flags = flags or flag }
+            val visible = ui.windows
+            try {
+                check(visible.any { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused })
+                // Some system dividers expose no accessible node. A hit on any
+                // other accessible surface is never a safe starting point.
+                check(visible.none {
+                    it.type != AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER &&
+                        android.graphics.Region().also(it::getRegionInScreen).contains(x, y)
+                }) { "Split divider is obstructed" }
+            } finally { visible.forEach { it.recycle() } }
+        } finally {
+            if (added) ui.serviceInfo = ui.serviceInfo.apply { flags = flags and flag.inv() }
+        }
+    }
+
+    // K60 opens a minimized task picker if its peer is finished from split mode.
+    // Dismiss the divider while BOTH panes are still owned by this fixture.
+    private fun expandSource(source: Pane, peer: Pane, full: Rect) {
+        check(source.display == Display.DEFAULT_DISPLAY && source.focus && !peer.focus)
+        check(partitions(source, peer, full) && source.pixels == source.metrics && peer.pixels == peer.metrics)
+        val a = source.pixels
+        val b = peer.pixels
+        val vertical = a.bottom <= b.top || b.bottom <= a.top
+        val visible = Rect(b)
+        check(visible.intersect(full))
+        val (edge, opposite, target) = when {
+            a.bottom <= b.top -> Triple(a.bottom, b.top, visible.bottom - visible.height() * .05f)
+            b.bottom <= a.top -> Triple(a.top, b.bottom, visible.top + visible.height() * .05f)
+            a.right <= b.left -> Triple(a.right, b.left, visible.right - visible.width() * .05f)
+            else -> Triple(a.left, b.right, visible.left + visible.width() * .05f)
+        }
+        val divider = (edge + opposite) / 2f
+        check(kotlin.math.abs(opposite - edge) in 2..(if (vertical) b.height() else b.width()) / 10)
+        val x = if (vertical) full.exactCenterX() else divider
+        val y = if (vertical) divider else full.exactCenterY()
+        check(full.contains(x.toInt(), y.toInt()) && !a.contains(x.toInt(), y.toInt()) && !b.contains(x.toInt(), y.toInt()))
+        check(visible.contains((if (vertical) x else target).toInt(), (if (vertical) target else y).toInt()))
+        requireUnobstructedGap(x.toInt(), y.toInt())
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val downTime = SystemClock.uptimeMillis()
+        var position = divider
+        fun send(action: Int) {
+            val event = journeyFinger(downTime, action, if (vertical) x else position, if (vertical) position else y)
+            try { check(automation.injectInputEvent(event, true)) { "System rejected divider action $action" } }
+            finally { event.recycle() }
+        }
+        send(MotionEvent.ACTION_DOWN)
+        try {
+            for (step in 1..20) {
+                SystemClock.sleep(16)
+                position = divider + (target - divider) * step / 20f
+                send(MotionEvent.ACTION_MOVE)
+            }
+            send(MotionEvent.ACTION_UP)
+        } catch (error: Throwable) {
+            try { send(MotionEvent.ACTION_CANCEL) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
+            throw error
+        }
+    }
+
     @Test(timeout = 150_000) fun realAdjacentTaskSilencesTheUnfocusedDashboardAndKeepsItsOriginalCheck() = runBlocking<Unit> {
         startWindowJourney("split")
+        scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         val initial = windowFrame("before_split")
         val preference = placePartner(initial)
         val nonceKey = "com.dayforge.testbed.WINDOW_JOURNEY"
@@ -92,7 +166,8 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
         val observations = mutableListOf<JsonObject>()
         var stage = "before_launch"
         var failure: Throwable? = null
-        var requestedOriginalTask = false
+        val useDivider = Build.DEVICE == "corot" && Build.MODEL == "23078RKD5C"
+        var dividerCompleted = false
         val cardTag = "dashboard-habit-$checkUuid"
         lateinit var full: Rect
         val callbacks = object : Application.ActivityLifecycleCallbacks {
@@ -194,29 +269,27 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
             val savedFact = tapAndProve(control)
             visibleSavedCheck("split_saved")
             waitFor("check_completed_in_split") { a, b -> b != null && a.focus && partitions(a, b, full) }
-            withContext(Dispatchers.Main.immediate) { closePeer() }
-            waitFor("restored_single_window") { a, b ->
-                // Closing the peer can leave the original task minimized in the
-                // system split picker. Only bring back the exact surviving test
-                // task. Never relaunch the dashboard or select another task.
-                if (!requestedOriginalTask && b == null && a.task == sourceTask && a.split && !a.pip &&
-                    !a.focus && a.visible && !a.pixels.isEmpty && !full.contains(a.pixels) &&
-                    !main.isFinishing && !main.isDestroyed) {
-                    val visible = Rect(a.pixels)
-                    if (visible.intersect(full) &&
-                        (visible.height() < a.pixels.height() / 2 || visible.width() < a.pixels.width() / 2)) {
-                        val manager = requireNotNull(app.getSystemService(ActivityManager::class.java))
-                        val own = manager.appTasks.single { it.taskInfo.taskId == sourceTask }
-                        val info = own.taskInfo
-                        check(info.baseActivity == main.componentName && info.topActivity == main.componentName)
-                        requestedOriginalTask = true
-                        stage = "return_to_minimized_source"
-                        record()
-                        stage = "restored_single_window"
-                        own.moveToFront()
-                    }
+            if (useDivider) {
+                stage = "expand_original_task"
+                val panes = withContext(Dispatchers.Main.immediate) {
+                    val other = requireNotNull(peer)
+                    check(main.taskId == sourceTask && !main.isFinishing && !main.isDestroyed)
+                    check(other.componentName == target && other.intent.getStringExtra(nonceKey) == nonce)
+                    check(other.isTaskRoot && !other.isFinishing && !other.isDestroyed)
+                    record()
+                    pane(main) to pane(other)
                 }
-                b == null && a.task == sourceTask && a.focus && !a.split && a.visible && a.metrics == initial.state.metrics
+                expandSource(panes.first, panes.second, full)
+                dividerCompleted = true
+            } else withContext(Dispatchers.Main.immediate) { closePeer() }
+            var closeRequested = !useDivider
+            waitFor("restored_single_window") { a, b ->
+                val restored = a.task == sourceTask && a.focus && !a.split && a.visible && a.metrics == initial.state.metrics
+                if (restored && b != null && !closeRequested) {
+                    closeRequested = true
+                    closePeer()
+                }
+                b == null && restored
             }
             waitFor("restored_dashboard") { a, _ ->
                 a.focus && windows.snapshotOf(main.window)?.let { snap ->
@@ -271,7 +344,7 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
                 if (originalFailure == null) throw cleanup else originalFailure.addSuppressed(cleanup)
             } finally {
                 File(evidence, "split-windows.json").writeText(buildJsonObject {
-                    put("requested_original_task", requestedOriginalTask)
+                    put("divider_profile", useDivider); put("divider_gesture_completed", dividerCompleted)
                     put("nonce", nonce); put("model", Build.MODEL); put("sdk", Build.VERSION.SDK_INT)
                     put("uid", Process.myUid()); put("pid", Process.myPid()); put("requested_component", target.flattenToShortString())
                     put("original_metrics_px", initial.state.metrics.flattenToString())
