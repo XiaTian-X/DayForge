@@ -5,7 +5,7 @@ description = "Self-hosted synchronization backend for DayForge"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "aiosqlite==0.22.1",
-    "alembic==1.20.0",
+    "alembic==1.20.1",
     "bcrypt==4.3.0",
     "email-validator==2.4.0",
     "fastapi==0.168.0",
@@ -16,8 +16,8 @@ dependencies = [
     "python-multipart==0.0.34",
     # Dependabot resolves each group in declaration order. Update SQLModel
     # before the SQLAlchemy version constrained by its current upper bound.
-    "sqlmodel==0.0.42",
-    "sqlalchemy[asyncio]==2.0.54",
+    "sqlmodel==0.0.50",
+    "sqlalchemy[asyncio]==2.1.10",
     "uvicorn[standard]==0.54.0",
 ]
 
