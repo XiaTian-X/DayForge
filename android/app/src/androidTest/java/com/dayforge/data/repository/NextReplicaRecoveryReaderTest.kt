@@ -23,7 +23,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class NextReplicaRecoveryReaderTest : NextCoreRequestFixture() {
     private val json = Json { encodeDefaults = true }
-    private val legacy = mockk<IncrementalSyncRepository>(relaxed = true)
+    private val legacy = mockk<SyncProblemRepository>(relaxed = true)
     private var observedEpoch = id(3)
     private var rejectMetric = false
     private lateinit var http: NextSyncHttp
@@ -32,10 +32,10 @@ class NextReplicaRecoveryReaderTest : NextCoreRequestFixture() {
     private fun driver(): BusinessSyncRepository {
         val monitor = mockk<NetworkMonitor>()
         coEvery { monitor.localNetworks() } returns emptyList()
-        return BusinessSyncRepository(legacy, EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport()),
+        return BusinessSyncRepository(EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport()),
             db, tokens, sessions, http, NextSyncRuntime(db, tokens, sessions, http, preferences))
     }
-    private fun observed() = ServerIdentityResponse(id(2), id(99), 5, caps.toList(), time)
+    private fun observed() = ServerIdentityResponse(id(2), id(99), 5, listOf("sync.read", FIRST_RELEASE_CAPABILITY), time)
     private suspend fun read() = NextReplicaRecoveryReader(db, tokens, sessions).read(access(), observed())
     private suspend fun initialize() {
         db.clearAllData() // Only this physical testbed fixture, never formal data.
@@ -67,7 +67,13 @@ class NextReplicaRecoveryReaderTest : NextCoreRequestFixture() {
             }
         }
         http = channel; peer = server
-        driver().sync()
+        confirmFixtureRegistration(SyncManager(legacy, driver())).getOrThrow()
+        val registration = peer.requests.single { it.path == "/api/v2/devices/register" }
+        val request = json.decodeFromString<DeviceRegisterRequest>(registration.body.toString(Charsets.UTF_8))
+        assertEquals(5, request.protocolVersion)
+        assertEquals(tokens.registeredInstallationId(), request.installationId)
+        assertTrue(peer.requests.single { it.path == "/api/v2/sync/rounds/bootstrap" }.target.contains("challenge_contract=1"))
+        assertEquals(1, db.nextSyncStateDao().rows().single().challengeContract)
     }
     private suspend fun queuedMetric(): SyncOutboxEntity {
         val writer = producer()
@@ -105,7 +111,7 @@ class NextReplicaRecoveryReaderTest : NextCoreRequestFixture() {
         val report = (error as NextReplicaRecoveryRequired).assessment
         assertFalse(report.activationAuthorized); assertEquals(original, report.original)
         assertEquals(listOf("/api/v2/system/identity"), peer.requests.drop(calls).map { it.path })
-        coVerify(exactly = 0) { legacy.syncForAuthentication(any(), any(), any()) }
+        io.mockk.confirmVerified(legacy)
         assertEquals(last, preferences.lastSyncTimestamp.first()); assertEquals(original, access())
         assertArrayEquals(before, storage.snapshotClosedDatabase())
         assertTrue(rejected { driver().retrySync() } is NextReplicaRecoveryRequired)

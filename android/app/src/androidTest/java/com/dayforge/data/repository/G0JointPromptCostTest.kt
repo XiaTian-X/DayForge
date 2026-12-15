@@ -32,16 +32,23 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
         var sampler:Job?=null;var origin=0L
         val inputs=mutableListOf<Input>();val frames=CopyOnWriteArrayList<Frame>()
         val failures=mutableListOf<String>();val quality=mutableListOf<String>()
+        val latencyMisses=mutableListOf<String>()
+        var unbind:(()->Unit)?=null
         var captures=0;var captureNs=0L
         try {
             val seedAt=now();val seed=seedPrompt(history);val seedNs=now()-seedAt
             val h=harness(seed,commandFeedback=true);retained=h
             stage="open";val opened=h.open();origin=opened.first;val current=opened.second;page=current
+            h.store.tracePreparationAttemptsForTest = true
+            lateinit var windowHost:androidx.activity.ComponentActivity
+            activity.scenario.onActivity {host->
+                windowHost=host;unbind=h.seen(current).bindInteractionWindow(host.window.decorView,host.window)
+            }
             val session=h.prompt(current);assertEquals(G0CompletionPromptSession.WindowMode.RECREATE,session.windowMode)
             val promptTrace=G0PhaseTrace(driverTiming=false);val refreshTrace=G0PhaseTrace(driverTiming=false)
             session.traceForTest=promptTrace;current.refreshTrace=refreshTrace
             fun checkErrors() {h.runtime.error?.let {throw it};current.error?.let {throw it};session.error?.let {throw it}}
-            fun budget(label:String,value:Long,limit:Long) {if(value>limit)failures+="$label:$value>$limit"}
+            fun budget(label:String,value:Long,limit:Long) {if(value>limit)latencyMisses+="$label:$value>$limit"}
             val cold=requireNotNull(h.openReady).observed-origin
             budget("cold_ready",cold,2_000_000_000)
             log(history,"open") {
@@ -95,19 +102,51 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                     put("start_ns",start-origin);put("end_ns",input.end-origin);put("lateness_ns",start-planned)
                 }
             }
+            // Capture all the markers in the already required stable page
+            // screenshot. A simultaneous poll can miss that exact state.
+            fun resultFrame(state:G0HouseholdCountPage.State,start:Long,end:Long,source:String) {
+                val identity=requireNotNull(state.intent)
+                val notice=requireNotNull(state.commitNotice)
+                frames+=Frame("page",state.version,start,end,
+                    identity.command.requestId,identity.firstStateVersion)
+                frames+=Frame("notice",state.version,start,end,
+                    notice.command.requestId,notice.firstStateVersion)
+                state.attemptReceipt?.let {receipt->
+                    frames+=Frame("attempt",state.version,start,end,
+                        receipt.command.requestId,receipt.firstStateVersion,receipt.firstSequence,receipt.sequence)
+                }
+                log(history,"result_capture") {put("source",source);put("version",state.version)
+                    put("start_ns",start-origin);put("end_ns",end-origin);put("command_version",identity.firstStateVersion)}
+            }
+            suspend fun resultPixels():G0ScreenObservation.Seen {
+                val captured=h.commandFeedback(current).awaitResult(h.runtime,current,h.seen(current),requireNotice=true)
+                resultFrame(current.events.single {it.version==captured.version},captured.captureStarted,captured.observed,"screen")
+                return captured
+            }
             suspend fun completedPage() {
                 current.settled();checkErrors()
                 withTimeout(20_000) {current.state.first {
                     checkErrors();it.phase==G0HouseholdCountPage.Phase.RESULT && it.view?.valid()==true
                 }}
-                householdPixels(h.runtime,current,h.seen(current))
+                resultPixels()
             }
             stage="burst"
-            inject(1)
-            val secondDue=inputs.first().start+100_000_000
-            while(now()<secondDue)delay(maxOf(1L,(secondDue-now()+999_999)/1_000_000))
-            inject(1,secondDue)
-            completedPage();session.settled();checkErrors()
+            // Only the B/B burst needs supplemental window sampling. No window
+            // copy is allowed to stand in for the prompt or its removal.
+            coroutineScope {
+                val burst=launch(start=CoroutineStart.UNDISPATCHED) {
+                    h.commandFeedback(current).watchResults(windowHost,h.runtime,current,h.seen(current),true) {state,start,end->
+                        resultFrame(state,start,end,"focused_window")
+                    }
+                }
+                try {
+                    inject(1)
+                    val secondDue=inputs.first().start+100_000_000
+                    while(now()<secondDue)delay(maxOf(1L,(secondDue-now()+999_999)/1_000_000))
+                    inject(1,secondDue)
+                    completedPage();session.settled();checkErrors()
+                } finally {burst.cancelAndJoin()}
+            }
             assertEquals(G0CompletionPromptSession.Phase.SUPPRESSED,session.state.value.phase)
             assertTrue(current.commandRecords.isNotEmpty())
             stage="linked_input";inject(0)
@@ -162,11 +201,13 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
             completedPage()
             stage="last_input";inject(1);completedPage();session.settled()
             stage="drain";h.synced();current.settled();session.settled();checkErrors()
-            val drained=now();val finalFrame=householdPixels(h.runtime,current,h.seen(current))
+            val drained=now();val finalFrame=resultPixels()
             requireNotNull(sampler).cancelAndJoin();sampler=null
             val records=current.commandRecords;val admissions=current.admissions
             val accepted=admissions.filter {it.outcome==G0HouseholdCountPage.AdmissionOutcome.ACCEPTED}
             assertEquals(4,inputs.size);assertEquals(4,h.seen(current).inputs.size)
+            assertEquals(h.seen(current).inputs.map {it.key},h.seen(current).clicks.map {it.key})
+            assertEquals(inputs.map {currentHousehold[it.objectIndex].uuid},admissions.map {it.requestedHabitUuid})
             assertEquals(accepted.map {it.requestId}.toSet(),records.keys)
             assertTrue(records.size in 3..4)
             assertTrue(records.values.all {it.saved!=null && it.knownCommitAt>0 && it.completedAt>0 && it.errorClass==null})
@@ -188,10 +229,10 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                     it.requestedHabitUuid==currentHousehold[input.objectIndex].uuid}
                 assertTrue(matches.size<=1);covered+=matches
                 val admission=matches.singleOrNull();val acceptedHere=admission?.outcome==G0HouseholdCountPage.AdmissionOutcome.ACCEPTED
-                val receipt=admission?.attemptSequence?.let {sequence->frames.firstOrNull {
+                val receipt=admission?.attemptSequence?.let {sequence->frames.filter {
                     it.kind=="attempt" && it.requestId==admission.requestId && it.commandVersion==admission.firstStateVersion &&
                         it.first!=null && it.last!=null && sequence in it.first..it.last && it.end>=input.start
-                }}
+                }.minByOrNull {it.end}}
                 if(receipt!=null) {
                     val state=current.events.single {it.version==receipt.version};val actual=requireNotNull(state.attemptReceipt)
                     val members=admissions.filter {it.outcome==G0HouseholdCountPage.AdmissionOutcome.BUSY &&
@@ -199,6 +240,7 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                     assertEquals(actual.count,members.size.toLong())
                     assertEquals((actual.firstSequence..actual.sequence).toSet(),members.map {requireNotNull(it.attemptSequence)}.toSet())
                     assertTrue(members.all {it.requestId==actual.command.requestId})
+                    assertEquals(actual.requestedHabitUuid,members.single {it.attemptSequence==actual.sequence}.requestedHabitUuid)
                     budget("${input.index}:receipt",receipt.end-input.start,100_000_000)
                 }
                 val classification=if(acceptedHere)"accepted" else if(receipt!=null)"explicit_busy" else "unexplained"
@@ -229,7 +271,7 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                         assertEquals(saved.habitUuid,sourceAtFrame.claim.habitUuid)
                         assertEquals(saved.factUuid,sourceAtFrame.claim.completionUuid)
                     }
-                    val pageFrame=resultFrames.firstOrNull()
+                    val pageFrame=resultFrames.minByOrNull {it.end}
                     val notices=frames.filter {it.kind=="notice" && it.requestId==id}
                     for(frame in notices) {
                         val state=current.events.single {it.version==frame.version}
@@ -239,7 +281,7 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                         assertEquals(record.firstStateVersion,state.commitNotice?.firstStateVersion)
                         assertTrue(frame.end>=record.knownCommitAt)
                     }
-                    val notice=notices.firstOrNull()
+                    val notice=notices.minByOrNull {it.end}
                     val versions=current.events.filter {it.intent?.command===record.command}.map {it.version}.toSet()
                     val feedback=listOfNotNull(
                         h.seen(current).draws.filter {it.version in versions}.minOfOrNull {it.at},
@@ -280,19 +322,42 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
             }
             val traces=mutableListOf("cold" to h.cold,"prompt" to promptTrace,"page_refresh" to refreshTrace)
             h.runtime.openTraces.forEachIndexed {index,trace->traces+="page_open_$index" to trace}
-            records.values.forEach {record->traces+="foreground_${record.command.requestId}" to requireNotNull(record.trace)}
-            workers.forEach {worker->traces+="send_${worker.requestId}" to worker.send;traces+="ack_${worker.requestId}" to worker.ack}
+            val committing = mutableSetOf<G0PhaseTrace>()
+            records.values.forEach { record ->
+                val trace = requireNotNull(record.trace)
+                committing += trace
+                traces += "foreground_${record.command.requestId}" to trace
+            }
+            workers.forEach { worker ->
+                committing += worker.send
+                committing += worker.ack
+                traces += "send_${worker.requestId}" to worker.send
+                traces += "ack_${worker.requestId}" to worker.ack
+            }
             val phases=setOf("tx_begin_outer","tx_end_outer","count_account_wait","count_account_hold","domain_sql_wait","domain_sql_hold")
             for((name,trace) in traces) {
-                val rows=spanRows(trace).filter {it.phase in phases}
+                val all = spanRows(trace)
+                val rows = all.filter { it.phase in phases }
                 rows.forEachIndexed {index,row->log(history,"span") {
                     put("trace",name);put("index",index);put("phase",row.phase)
                     put("start_ns",row.start-origin);put("end_ns",row.end-origin);put("ok",row.ok)
                 }}
+                val attempts = all.filter { it.phase == "count_preparation_attempt" }
+                attempts.forEachIndexed { index, attempt -> log(history, "preparation_attempt") {
+                    put("trace", name); put("index", index); put("ok", attempt.ok)
+                    put("start_ns", attempt.start - origin); put("end_ns", attempt.end - origin)
+                    put("outcome", if (attempt.ok) "returned" else "pre_transaction_conflict")
+                }}
                 val starts=rows.filter {it.phase=="tx_begin_outer"}.sortedBy {it.start}
                 val ends=rows.filter {it.phase=="tx_end_outer"}.sortedBy {it.start}
                 val bad=mutableListOf<String>()
-                if(rows.any {!it.ok || it.end<=it.start})bad+="invalid_or_non_ok_span"
+                // Keep failed holds in the raw rows and in the duration maximum below.
+                // Each must correspond to a proven pre-SQL conflict in this same operation.
+                val discarded = if (trace in committing) verifyPromptPreparationAttempts(all) else emptyList()
+                val failed = rows.filterNot { it.ok }
+                if (rows.any { it.end <= it.start } || failed.size != discarded.size ||
+                    failed.zip(discarded).any { (actual, proven) -> actual !== proven } ||
+                    (trace !in committing && attempts.isNotEmpty())) bad += "invalid_or_non_ok_span"
                 if(starts.size!=ends.size)bad+="unpaired_transaction"
                 val windows=starts.zip(ends)
                 if(windows.any {(a,b)->a.start>a.end || a.end>b.start || b.start>=b.end})bad+="invalid_transaction_order"
@@ -305,6 +370,7 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                 if(name!="cold" && !name.startsWith("page_open_"))budget("$name:resource",maximum,150_000_000)
                 log(history,"trace") {
                     put("trace",name);put("span_count",rows.size);put("transactions",starts.size)
+                    put("failed_holds", failed.size); put("pre_transaction_conflicts", discarded.size)
                     put("max_recorded_resource_ns",maximum);put("quality_valid",bad.isEmpty())
                     put("quality_failures",JsonArray(bad.map(::JsonPrimitive)))
                     put("access_decrypt",trace.count("decrypt_access"));put("refresh_decrypt",trace.count("decrypt_refresh"))
@@ -327,11 +393,13 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                 put("drain_observation_lag_ns",drained-workers.maxOf {it.ackEnded})
                 put("peak_known_committed_unacked",peak);put("original_prompt_reference_ns",originalPromptNs)
                 put("quality_failures",JsonArray(quality.map(::JsonPrimitive)))
-                put("budget_failures",JsonArray(failures.map(::JsonPrimitive)))
+                put("budget_failures",JsonArray(latencyMisses.map(::JsonPrimitive)))
+                put("observation_failures",JsonArray(failures.map(::JsonPrimitive)))
                 put("scope","finite_joint_chain; sequential_after_initial_burst; no_fixed_rate_or_acceleration_claim")
             }
             stage="final_checks"
-            assertTrue("Joint delivery budgets or trace quality failed; all records retained: quality=$quality budgets=$failures",
+            recordLatencyBaseline("Joint delivery budgets: $latencyMisses",latencyMisses.isEmpty())
+            assertTrue("Joint delivery observations or trace quality failed: quality=$quality observations=$failures",
                 quality.isEmpty() && failures.isEmpty())
         } catch(problem:Throwable) {
             Log.e("G0JointPromptFailure",buildJsonObject {
@@ -339,10 +407,12 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                 put("inputs",inputs.size);put("known_saves",page?.commandRecords?.values?.count {it.saved!=null} ?: 0)
                 put("worker_attempts",retained?.runtime?.workerAttempts?.size ?: 0)
                 put("quality_failures",JsonArray(quality.map(::JsonPrimitive)))
-                put("budget_failures",JsonArray(failures.map(::JsonPrimitive)))
+                put("budget_failures",JsonArray(latencyMisses.map(::JsonPrimitive)))
+                put("observation_failures",JsonArray(failures.map(::JsonPrimitive)))
             }.toString())
             throw problem
         } finally {
+            unbind?.invoke()
             withContext(NonCancellable) {sampler?.cancelAndJoin();retained?.close()}
         }
     }

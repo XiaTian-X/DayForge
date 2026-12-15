@@ -88,6 +88,7 @@ fun EditGoalScreen(
                     }
                 },
                 actions = {
+                    com.dayforge.ui.companion.QuietCompanion()
                     IconButton(enabled = !uiState.sourceExpired && uiState.goalId != null && !uiState.isDeleting && !uiState.isSaving, onClick = { viewModel.toggleDeleteDialog(uiState) }) {
                         Icon(
                             Icons.Default.Delete,
@@ -339,18 +340,27 @@ fun EditGoalScreen(
                 // Save button
                 item {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = { viewModel.saveGoal(uiState) },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = uiState.goalId != null && !uiState.sourceExpired && !uiState.isSaving && !uiState.isDeleting
+                    // A retained semantics click reads the clickable node's current callback.
+                    // Replace just this node when the inputs compared by sameSaveInput change.
+                    // The text fields, lazy item and its placement keep their existing identity.
+                    key(
+                        uiState.sourceSelection, uiState.goalId, uiState.goalUuid,
+                        uiState.name, uiState.description, uiState.iconResId, uiState.appearance,
+                        uiState.colorHex, uiState.targetCycles, uiState.failMode, uiState.editAuthority
                     ) {
-                        if (uiState.isSaving) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                        } else {
-                            Text(stringResource(R.string.action_save))
+                        Button(
+                            onClick = { viewModel.saveGoal(uiState) },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = uiState.goalId != null && !uiState.sourceExpired && !uiState.isSaving && !uiState.isDeleting
+                        ) {
+                            if (uiState.isSaving) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Text(stringResource(R.string.action_save))
+                            }
                         }
                     }
                 }

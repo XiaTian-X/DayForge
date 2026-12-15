@@ -2,6 +2,7 @@ package com.dayforge.domain.service
 
 import androidx.room.withTransaction
 import com.dayforge.data.export.ConfigMapper
+import com.dayforge.data.export.requireImportMetricNumbers
 import com.dayforge.data.export.dto.ConfigExportDto
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.dao.HabitDao
@@ -78,6 +79,7 @@ class ConfigImportService @Inject constructor(
                 )
             }
 
+            requireImportMetricNumbers(jsonString, legacy = true)
             ConfigImportValidator.validate(config)
 
             // 3. Execute import in transaction

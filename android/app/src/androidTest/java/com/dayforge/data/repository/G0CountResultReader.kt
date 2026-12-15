@@ -1,6 +1,7 @@
 package com.dayforge.data.repository
 
 import com.dayforge.data.local.HabitDatabase
+import com.dayforge.data.local.LocalReplicaIdentity
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.businessDate
 import com.dayforge.data.local.entity.HabitEntity
@@ -107,7 +108,8 @@ internal class G0CountResultReader(private val database:HabitDatabase,private va
             if (sourceDay == today) it else it.copy(today = sourceDay, todayPolicy = it.policies[sourceDay])
         }
         val sourceChecks = checkHistory?.let { if (sourceDay == today) it else it.copy(today = sourceDay) }
-        val followUp = recurringFactSnapshot(habit, access, rounds, sourceCount, sourceChecks, sourceDay, sourceZone, source)
+        val followUp = recurringFactSnapshot(habit, access, rounds, sourceCount, sourceChecks, sourceDay, sourceZone,
+            source, storageId = LocalReplicaIdentity.readInTransaction(database))
         return RecurringCompletionSnapshot(habit, authority, checkHistory, count, followUp)
     }
 

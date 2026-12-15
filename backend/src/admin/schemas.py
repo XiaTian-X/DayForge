@@ -1,27 +1,31 @@
 """Pydantic schemas for admin endpoints."""
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from typing import Literal, Optional
 from uuid import UUID
 
 from src.time_utils import UTCResponseDatetime
 
 
-class AdminUserCreate(BaseModel):
+class AdminInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AdminUserCreate(AdminInput):
     """Create a local account managed by an administrator."""
 
     username: str = Field(min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_]+$")
     password: str = Field(min_length=8, max_length=128)
-    is_admin: bool = False
+    is_admin: StrictBool = False
 
 
-class UserStatusUpdate(BaseModel):
+class UserStatusUpdate(AdminInput):
     """Request schema for updating user status."""
 
-    is_active: bool
+    is_active: StrictBool
 
 
-class AdminPasswordReset(BaseModel):
+class AdminPasswordReset(AdminInput):
     """Request schema for admin password reset."""
 
     new_password: str = Field(min_length=8, max_length=128)
@@ -30,7 +34,6 @@ class AdminPasswordReset(BaseModel):
 class AdminUserResponse(BaseModel):
     """Admin user response schema with all fields."""
 
-    id: int
     public_id: UUID
     username: str
     email: Optional[str] = None
@@ -45,17 +48,17 @@ class AdminUserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class AdminHouseholdCreate(BaseModel):
+class AdminHouseholdCreate(AdminInput):
     name: str = Field(min_length=1, max_length=100)
 
 
-class AdminHouseholdUpdate(BaseModel):
+class AdminHouseholdUpdate(AdminInput):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
-    is_active: Optional[bool] = None
+    is_active: Optional[StrictBool] = None
 
 
-class AdminHouseholdMemberUpsert(BaseModel):
-    user_id: UUID
+class AdminHouseholdMemberUpsert(AdminInput):
+    user_uuid: UUID
     role: Literal["owner", "admin", "member"] = "member"
 
 
@@ -77,15 +80,15 @@ class AdminHouseholdResponse(BaseModel):
     members: list[AdminHouseholdMemberResponse] = Field(default_factory=list)
 
 
-class AdminDeviceProvision(BaseModel):
+class AdminDeviceProvision(AdminInput):
     installation_id: str = Field(min_length=8, max_length=100)
     platform: Literal["desktop", "hardware", "service"]
     device_class: Literal["hardware", "automation"]
     display_name: Optional[str] = Field(default=None, max_length=100)
 
 
-class AdminDeviceEditingUpdate(BaseModel):
-    structural_edit_enabled: bool
+class AdminDeviceEditingUpdate(AdminInput):
+    structural_edit_enabled: StrictBool
 
 
 __all__ = [

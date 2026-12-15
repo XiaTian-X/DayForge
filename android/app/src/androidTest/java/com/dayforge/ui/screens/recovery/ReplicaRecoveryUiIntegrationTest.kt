@@ -39,16 +39,22 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         withTimeout(10_000) { job?.join() }
         presentation?.close(); presentation?.awaitClosed()
     }
-    private suspend fun settle() = withTimeout(140_000) { model!!.state.first { it.checked && !it.busy } }
-    private suspend fun click(tag: String) {
-        compose.onNodeWithTag("replica-recovery-list").performScrollToNode(hasTestTag(tag))
-        compose.onNodeWithTag(tag).performClick(); settle()
+    private suspend fun settle(closing: Boolean = false) = withTimeout(140_000) {
+        model!!.state.first { it.checked && !it.busy && (!closing || !it.visible) }
     }
-    @Test fun explicitUiArchiveConsentAndForwardCompletionUseTheCanonicalProductionChain() = runBlocking<Unit> {
+    private suspend fun click(tag: String) {
+        val started = android.os.SystemClock.elapsedRealtime()
+        android.util.Log.i("RecoveryUiGate", "Starting $tag")
+        compose.onNodeWithTag("replica-recovery-list").performScrollToNode(hasTestTag(tag))
+        compose.onNodeWithTag(tag).performClick()
+        val state = settle(closing = tag == "replica-recovery-close")
+        android.util.Log.i("RecoveryUiGate", "Settled $tag in ${android.os.SystemClock.elapsedRealtime() - started}ms notice=${state.notice}")
+    }
+    @Test(timeout = 300_000) fun explicitUiArchiveConsentAndForwardCompletionUseTheCanonicalProductionChain() = runBlocking<Unit> {
         initialize(); materialReply = { materialResponse(it, emptyList()) }
         val context = object : ContextWrapper(app) { override fun getFilesDir() = directory }
         val network = mockk<NetworkMonitor>(); coEvery { network.localNetworks() } returns emptyList()
-        val business = BusinessSyncRepository(mockk(), mockk(), db, tokens, sessions, http,
+        val business = BusinessSyncRepository(mockk(), db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences))
         val icons = AccountIconController({ runtime() }, tokens)
         val connection = ReplicaRecoveryConnection(EndpointResolver(network, preferences, tokens, Json, SelectedNetworkTransport()),
@@ -64,7 +70,7 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         val oldTheme = com.dayforge.data.appearance.DeviceThemeStore(dataStore, themes).read()
         val calls = peer.requests.size
         withContext(Dispatchers.Main) { viewModel.show() }; settle()
-        compose.setContent { ReplicaRecoveryRoot(gate, viewModel) { Text("Ordinary business") } }
+        compose.setContent { ReplicaRecoveryRoot(gate, viewModel) { _ -> Text("Ordinary business") } }
         assertEquals(calls, peer.requests.size) // Opening/inspection alone never sends HTTP.
         click("replica-recovery-preview")
         assertNotNull(viewModel.state.value.preview); assertNull(tokens.activeReplicaStage())
@@ -85,6 +91,7 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         withTimeout(10_000) { gate.state.first { it is ReplicaPresentationState.Open } }
         compose.onNodeWithText(app.getString(R.string.replica_recovery_completed)).assertExists()
         click("replica-recovery-close")
+        compose.onNodeWithTag("replica-recovery-list").assertDoesNotExist()
         compose.onNodeWithText("Ordinary business").assertIsDisplayed()
         assertFalse(db.nextRequestDao().hasAny()); assertTrue(db.syncOutboxDao().getAll().isEmpty())
     }

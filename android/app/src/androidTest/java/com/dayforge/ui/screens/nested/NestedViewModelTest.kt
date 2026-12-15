@@ -61,6 +61,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -516,13 +517,54 @@ class NestedViewModelTest {
         assertEquals("", viewModel.reactivationHabitName.value)
     }
 
+    @Test fun aDepartedChildFailureCannotSendAToastToTheNextPage() = runTest {
+        val parent = habit(HabitType.GOAL, "Parent", uuid = "parent-source")
+        habitDao.insert(parent)
+        val child = habit(HabitType.COUNTING, "Child", uuid = "child-source", parentUuid = parent.uuid)
+        val id = habitDao.insert(child)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.topLevelHabitsWithChildren.collect {} }
+        withContext(Dispatchers.Default) { withTimeout(5_000) {
+            viewModel.topLevelHabitsWithChildren.first { rows -> rows.any { row -> row.children.any { it.habit.id == id } } }
+        } }
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        io.mockk.coEvery { checkInService.incrementCount(context, id) } coAnswers {
+            entered.complete(Unit); release.await(); throw IllegalStateException("original result unavailable")
+        }
+        val source = com.dayforge.data.local.DatabaseEpochPublication(Any(), { true }, { it(); true }, { it() })
+        val selection = com.dayforge.data.local.DatabaseObjectSelection.habit(id, child.uuid, source)
+        val page = com.dayforge.ui.companion.CompletionFeedbackPage { true }
+        viewModel.completionFeedbackPage = page
+        val messages = java.util.concurrent.CopyOnWriteArrayList<CharSequence>()
+        io.mockk.mockkStatic(android.widget.Toast::class)
+        try {
+            io.mockk.every { android.widget.Toast.makeText(context, capture(messages), android.widget.Toast.LENGTH_LONG) } returns io.mockk.mockk(relaxed = true)
+            viewModel.incrementCount(id, selection)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { entered.await() } }
+            assertTrue(id in viewModel.busyHabitIds.value)
+            page.leave(); viewModel.completionFeedbackPage = com.dayforge.ui.companion.CompletionFeedbackPage { true }
+            release.complete(Unit)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { viewModel.busyHabitIds.first { id !in it } } }
+            assertTrue(messages.toString(), messages.isEmpty())
+            viewModel.incrementCount(id, selection)
+            withContext(Dispatchers.Default) { withTimeout(5_000) {
+                while (messages.isEmpty()) kotlinx.coroutines.delay(10)
+            } }
+            assertEquals(listOf(context.getString(com.dayforge.R.string.companion_verify)), messages.toList())
+        } finally {
+            release.complete(Unit)
+            io.mockk.unmockkStatic(android.widget.Toast::class)
+        }
+    }
+
     @Test fun acceptedChildIncrementRetainsFollowUpsWhenHierarchyExpires() = runTest {
+        viewModel.companionMetricRouting = com.dayforge.ui.metrics.PageMetricRouting.Invitation
         val parent = habit(HabitType.GOAL, "Goal", uuid = "offscreen-goal")
         habitDao.insert(parent)
         val child = habit(HabitType.COUNTING, "Offscreen child", uuid = "offscreen-child",
             parentUuid = parent.uuid, targetCycles = 1)
         val childId = habitDao.insert(child)
-        val linked = metric("Linked", "kg", 1, "offscreen-metric")
+        val linked = metric("Linked", "kg", 1, java.util.UUID.randomUUID().toString())
         val metricId = metricDao.insert(linked)
         linkDao.insert(link(childId, child.uuid, metricId, linked.uuid, true))
         val release = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -549,9 +591,46 @@ class NestedViewModelTest {
         assertTrue(viewModel.showGoalDialog.value)
         assertEquals(childId, viewModel.goalHabitId.value)
         assertEquals(1, viewModel.goalTarget.value)
-        assertEquals(metricId, viewModel.postCheckInState.value?.linkedMetrics?.single()?.metricId)
+        assertEquals(child.uuid, viewModel.fixedGoalState.value?.habitUuid)
+        assertNull(viewModel.postCheckInState.value)
+        assertTrue(viewModel.fixedInvitations.value.isEmpty())
         awaitHierarchy { parents -> parents.any { p -> p.children.any { it.habit.id == childId && it.completedToday } } }
         assertTrue(viewModel.showGoalDialog.value)
+        testDispatcher.scheduler.advanceTimeBy(1_001)
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(viewModel.topLevelHabitsWithChildren.value.isEmpty())
+
+        // Finish the original child's goal. Even after archiving, its own invitation opens the form.
+        io.mockk.mockkStatic(android.widget.Toast::class)
+        try {
+            val message = context.getString(com.dayforge.R.string.toast_habit_completed)
+            io.mockk.every { android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT) } returns io.mockk.mockk(relaxed = true)
+            viewModel.confirmGoalCompletion()
+            awaitGoalDialogVisibility(visible = false)
+            withContext(Dispatchers.Default) { withTimeout(5_000) { viewModel.busyHabitIds.first { childId !in it } } }
+        } finally { io.mockk.unmockkStatic(android.widget.Toast::class) }
+        assertEquals(false, habitDao.getHabitById(childId)?.isActive)
+        assertNull(viewModel.postCheckInState.value)
+        val invitation = viewModel.fixedInvitations.value.single()
+        assertEquals(child.name, invitation.habitName)
+        assertEquals(child.uuid, invitation.prompt.habitUuid)
+        assertEquals(metricId, invitation.prompt.linkedMetrics.single().metricId)
+        assertTrue(metricLogDao.getLogsByMetric(metricId).first().isEmpty())
+        viewModel.openInvitation(invitation)
+        val form = withContext(Dispatchers.Default) {
+            withTimeout(5_000) { requireNotNull(viewModel.postCheckInState.first { it != null }) }
+        }
+        assertSame(invitation.prompt, form)
+        assertTrue(form.show)
+        assertEquals(metricId, form.linkedMetrics.single().metricId)
+        assertEquals(linked.uuid, form.linkedMetrics.single().metricUuid)
+        assertTrue(viewModel.fixedInvitations.value.isEmpty())
+        assertTrue(viewModel.recordMetricValues(childId, listOf(MetricValueInput(metricId, 7.5, "after goal")),
+            expectedPreferenceClaim = requireNotNull(form.preferenceClaim)))
+        val log = metricLogDao.getLogsByMetric(metricId).first().single()
+        assertEquals(7.5, log.value, 0.0)
+        assertEquals("after goal", log.note)
+        assertEquals(1, completionDao.getByHabitOnce(childId).size)
     }
 
     private suspend fun awaitGoalDialogVisibility(visible: Boolean) {

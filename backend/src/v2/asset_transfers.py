@@ -70,10 +70,9 @@ class AssetTransfers:
         variant: Variant,
         *,
         write: bool,
-        record_use: bool,
         protocol_headers: tuple[str, ...] | None = None,
     ) -> tuple[TransferAuthorization, AccountIconBlob]:
-        user = await authenticate_header(header, session, record_token_use=record_use)
+        user = await authenticate_header(header, session)
         if protocol_headers is not None:
             await require_next_protocol(
                 session, user, context.device_id, protocol_headers
@@ -119,7 +118,6 @@ class AssetTransfers:
                 asset_id,
                 variant,
                 write=write,
-                record_use=False,
                 protocol_headers=protocol_headers,
             )
             return binding
@@ -157,7 +155,6 @@ class AssetTransfers:
                 asset_id,
                 variant,
                 write=True,
-                record_use=False,
                 protocol_headers=protocol_headers,
             )
             if authorization is not None:
@@ -187,7 +184,6 @@ class AssetTransfers:
                 asset_id,
                 variant,
                 write=True,
-                record_use=True,
                 protocol_headers=protocol_headers,
             )
             self._same_binding(before, after)
@@ -233,7 +229,6 @@ class AssetTransfers:
                 asset_id,
                 variant,
                 write=False,
-                record_use=False,
                 protocol_headers=protocol_headers,
             )
             if authorization is not None:
@@ -254,7 +249,6 @@ class AssetTransfers:
                 asset_id,
                 variant,
                 write=False,
-                record_use=True,
                 protocol_headers=protocol_headers,
             )
             self._same_binding(before, after)

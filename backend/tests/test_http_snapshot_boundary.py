@@ -7,8 +7,8 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 
 from src.v2 import read_service, service, timer_service
+from tests.round_http_fixtures import initial_push, journey_batch
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
-from tests.test_sync_contract_matrix import fixture, with_device
 from tests.test_sync_v2 import goal_operation
 
 
@@ -19,9 +19,9 @@ async def test_stale_snapshot_rolls_back_request_and_original_identity_can_retry
     client, engine, headers, _, device = runtime_http
     if kind == "timer":
         setup = await client.post(
-            "/api/v2/sync/push",
+            "/api/v2/sync/rounds/push",
             headers=headers,
-            json=with_device(fixture("client/push-all-entities.json"), device),
+            json=journey_batch("push", device),
         )
         assert all(item["status"] == "applied" for item in setup.json()["results"])
     module = (
@@ -50,23 +50,28 @@ async def test_stale_snapshot_rolls_back_request_and_original_identity_can_retry
 
     monkeypatch.setattr(module, "require_device", concurrent_commit)
     body = (
-        with_device(fixture("client/timer-commands.json"), device)
+        journey_batch("timer", device)
         if kind == "timer"
-        else {"device_id": device, "operations": [goal_operation()]}
+        else initial_push({"device_id": device, "operations": [goal_operation()]})
     )
 
     async def request():
         if kind in {"bootstrap", "pull"}:
             path = "bootstrap" if kind == "bootstrap" else "changes"
             return await client.get(
-                f"/api/v2/sync/{path}",
+                f"/api/v2/sync/rounds/{path}",
                 headers=headers,
                 params={
+                    "challenge_contract": 1,
                     "device_id": device,
                     **({"cursor": 0} if kind == "pull" else {}),
                 },
             )
-        path = "/api/v2/timers/commands" if kind == "timer" else "/api/v2/sync/push"
+        path = (
+            "/api/v2/timers/rounds/commands"
+            if kind == "timer"
+            else "/api/v2/sync/rounds/push"
+        )
         return await client.post(path, headers=headers, json=body)
 
     failed = await request()
@@ -97,16 +102,18 @@ async def test_stale_snapshot_rolls_back_request_and_original_identity_can_retry
 async def test_existing_writer_lock_rolls_back_without_partial_operations(runtime_http):
     client, engine, headers, _, device = runtime_http
     before = await database_state(engine)
-    body = {"device_id": device, "operations": [goal_operation()]}
+    body = initial_push({"device_id": device, "operations": [goal_operation()]})
     async with engine.connect() as writer:
         transaction = await writer.begin()
         await writer.execute(text("UPDATE users SET is_verified = 1"))
-        response = await client.post("/api/v2/sync/push", headers=headers, json=body)
+        response = await client.post(
+            "/api/v2/sync/rounds/push", headers=headers, json=body
+        )
         assert response.status_code == 503, response.text
         assert response.json()["detail"]["code"] == "DATABASE_BUSY"
         await transaction.rollback()
     assert await database_state(engine) == before
-    retry = await client.post("/api/v2/sync/push", headers=headers, json=body)
+    retry = await client.post("/api/v2/sync/rounds/push", headers=headers, json=body)
     assert retry.status_code == 200, retry.text
     assert retry.json()["results"][0]["status"] == "applied"
 
@@ -114,7 +121,7 @@ async def test_existing_writer_lock_rolls_back_without_partial_operations(runtim
 async def test_busy_at_commit_never_acknowledges_saved_operations(runtime_http):
     client, engine, headers, _, device = runtime_http
     before = await database_state(engine)
-    body = {"device_id": device, "operations": [goal_operation()]}
+    body = initial_push({"device_id": device, "operations": [goal_operation()]})
 
     def fail_commit(connection):
         original = sqlite3.OperationalError("injected busy COMMIT with private details")
@@ -123,13 +130,15 @@ async def test_busy_at_commit_never_acknowledges_saved_operations(runtime_http):
 
     event.listen(engine.sync_engine, "commit", fail_commit)
     try:
-        failed = await client.post("/api/v2/sync/push", headers=headers, json=body)
+        failed = await client.post(
+            "/api/v2/sync/rounds/push", headers=headers, json=body
+        )
         assert failed.status_code == 503, failed.text
         assert failed.json()["detail"]["code"] == "DATABASE_BUSY"
         assert "private" not in failed.text and "applied" not in failed.text
     finally:
         event.remove(engine.sync_engine, "commit", fail_commit)
     assert await database_state(engine) == before
-    retry = await client.post("/api/v2/sync/push", headers=headers, json=body)
+    retry = await client.post("/api/v2/sync/rounds/push", headers=headers, json=body)
     assert retry.status_code == 200, retry.text
     assert retry.json()["results"][0]["status"] == "applied"

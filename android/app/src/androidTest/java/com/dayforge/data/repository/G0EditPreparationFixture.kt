@@ -42,11 +42,11 @@ abstract class G0EditPreparationFixture : G0SealedDomainFixture() {
         val ids=mutableListOf<String>()
         repeat(history) { index ->
             val row=editMetric("Accepted definition $index",baseDescription)
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery));ids+=row.operationId
         }
         val pending=editMetric(baseName,baseDescription)
-        val delivery=requireNotNull(sender(http).sendOperation(access(),pending.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),pending.operationId))
         assertEquals(history,count("next_acceptances"));assertEquals(history+1,count("next_request_origins"))
         assertEquals(1,count("sync_outbox"))
         // Helper checkpoints/closes the DB before reading; its finally creates a fresh original Room.
@@ -89,9 +89,10 @@ abstract class G0EditPreparationFixture : G0SealedDomainFixture() {
         private var stopped=false
         suspend fun initialize() {
             val captured=access()
-            val runtime=G0DeviceBoundMetricRuntime(captured,owner) {
+            val runtime=G0DeviceBoundMetricRuntime(captured,owner,
+                beforeColdAdmissionForTest={beforeInitialization()}) {
                 // owner.async does not inherit adapter's caller trace. Measure actual cold work here.
-                beforeInitialization();builds.incrementAndGet()
+                builds.incrementAndGet()
                 coldTrace.run {
                     G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid,prepareColdInputs=false).also {
                         it.initialize(captured,trustedDomainSchema(true));store=it
@@ -237,7 +238,7 @@ abstract class G0EditPreparationFixture : G0SealedDomainFixture() {
         return Harness(seed).also { harnesses+=it;it.initialize() }
     }
     internal suspend fun original(h:Harness) {
-        h.stop();storage.isolatedBuilder=null;storage.reopen()
+        h.stop();reopenG0Reference()
     }
     internal data class Terminal(val command:String,val actualId:String,val origins:Int,val receipts:Int,val supersessions:Int)
     internal suspend fun verifyTerminal(h:Harness,ackBeforeConfirm:Boolean):Terminal {
@@ -274,7 +275,7 @@ abstract class G0EditPreparationFixture : G0SealedDomainFixture() {
             }
         }
         for(id in listOf(h.seed.pending.requestId,call.command,actual).distinct())
-            assertEquals(NextOperationAcceptance.REPLAYED,sender(h.seed.http).sendAndAcceptOperation(current,id))
+            assertEquals(NextOperationAcceptance.REPLAYED,historicalReference(h.seed.http).sendAndAcceptOperation(current,id))
         assertEquals("Original full proof and original-ID replay must be read-only",native,pageNativeState())
         return Terminal(call.command,actual,expectedOrigins,h.seed.history+2,if(ackBeforeConfirm) 0 else 1)
     }

@@ -18,7 +18,9 @@ internal class NextPlanDeletionNativeFault : SupportSQLiteOpenHelper.Factory {
         ORIGIN("INSERT OR ABORT INTO `next_request_origins` (`kind`,`requestId`,`queueId`,`protocol`,`accountId`,`serverInstanceId`,`syncEpoch`,`sourceHash`,`intentJson`) VALUES (?,?,?,?,?,?,?,?,?)", "next_request_origins", "delete origin unavailable"),
         ACK("INSERT OR ABORT INTO `next_acceptances` (`kind`,`requestId`,`originHash`,`transmissionHash`,`resultHash`,`resultJson`) VALUES (?,?,?,?,?,?)", "next_acceptances", "delete ack unavailable")
     }
-    private class Attempt(val actor: Actor, val entityUuid: String, val requestId: String?) {
+    private enum class Entity(val recordType: String) { PLAN("habit"), METRIC("metric") }
+    private class Attempt(val actor: Actor, val entity: Entity, val entityUuid: String, val requestId: String?,
+        val localMetricId: Long?) {
         val armed = AtomicBoolean(true)
         val actors = AtomicInteger()
         val ends = AtomicInteger()
@@ -37,12 +39,16 @@ internal class NextPlanDeletionNativeFault : SupportSQLiteOpenHelper.Factory {
     @Volatile private var opened: SupportSQLiteDatabase? = null
 
     fun installOnNextOpen() { check(installations.get() == 0 && installNext.compareAndSet(false, true)) }
-    fun armOrigin(entityUuid: String) = arm(Actor.ORIGIN, entityUuid, null)
-    fun armAck(requestId: String, entityUuid: String) = arm(Actor.ACK, entityUuid, requestId)
-    private fun arm(actor: Actor, entityUuid: String, requestId: String?) {
+    fun armOrigin(entityUuid: String) = arm(Actor.ORIGIN, Entity.PLAN, entityUuid, null)
+    fun armMetricOrigin(entityUuid: String, localId: Long) {
+        require(localId > 0)
+        arm(Actor.ORIGIN, Entity.METRIC, entityUuid, null, localId)
+    }
+    fun armAck(requestId: String, entityUuid: String) = arm(Actor.ACK, Entity.PLAN, entityUuid, requestId)
+    private fun arm(actor: Actor, entity: Entity, entityUuid: String, requestId: String?, localMetricId: Long? = null) {
         check(installations.get() == 1 && !installNext.get() && selected.get() == null)
         require(isContractUuid(entityUuid) && (requestId == null || isContractUuid(requestId)))
-        selected.set(Attempt(actor, entityUuid, requestId))
+        selected.set(Attempt(actor, entity, entityUuid, requestId, localMetricId))
     }
     fun requireTriggered(failure: Throwable) {
         val attempt = requireNotNull(selected.get())
@@ -71,7 +77,7 @@ internal class NextPlanDeletionNativeFault : SupportSQLiteOpenHelper.Factory {
     }
     private fun install(raw: SupportSQLiteDatabase) {
         check(!raw.inTransaction()); val before = schema(raw)
-        raw.execSQL("CREATE TEMP TABLE plan_delete_fault_gate(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL,actor TEXT NOT NULL,requestId TEXT,entityUuid TEXT,queueId INTEGER)")
+        raw.execSQL("CREATE TEMP TABLE plan_delete_fault_gate(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL,actor TEXT NOT NULL,recordType TEXT,requestId TEXT,entityUuid TEXT,queueId INTEGER)")
         raw.execSQL("INSERT INTO temp.plan_delete_fault_gate(id,enabled,actor) VALUES(1,0,'disabled')")
         for (actor in Actor.entries) {
             val queue = if (actor == Actor.ORIGIN) "NEW.queueId" else "(SELECT queueId FROM plan_delete_fault_gate WHERE id=1)"
@@ -80,7 +86,7 @@ internal class NextPlanDeletionNativeFault : SupportSQLiteOpenHelper.Factory {
                 "AND (SELECT actor FROM plan_delete_fault_gate WHERE id=1)='${actor.name}' " +
                 "AND NEW.requestId=(SELECT requestId FROM plan_delete_fault_gate WHERE id=1) " +
                 "AND EXISTS(SELECT 1 FROM main.sync_outbox WHERE id=$queue AND operationId=NEW.requestId " +
-                "AND recordType='habit' AND action='delete' AND entityUuid=(SELECT entityUuid FROM plan_delete_fault_gate WHERE id=1)) " +
+                "AND recordType=(SELECT recordType FROM plan_delete_fault_gate WHERE id=1) AND action='delete' AND entityUuid=(SELECT entityUuid FROM plan_delete_fault_gate WHERE id=1)) " +
                 "BEGIN SELECT RAISE(ABORT,'${actor.tag}'); END")
         }
         check(schema(raw) == before) { "Fixed TEMP installation changed signed main schema" }
@@ -99,13 +105,19 @@ internal class NextPlanDeletionNativeFault : SupportSQLiteOpenHelper.Factory {
                 c.getLong(0).also { check(!c.moveToNext()) }
             }
         }
-        if (scalar(raw, "SELECT count(*) FROM main.sync_outbox WHERE id=? AND operationId=? AND recordType='habit' AND action='delete' AND entityUuid=?",
-                arrayOf<Any?>(queueId, requestId, attempt.entityUuid)) != 1L) return action()
+        if (scalar(raw, "SELECT count(*) FROM main.sync_outbox WHERE id=? AND operationId=? AND recordType=? AND action='delete' AND entityUuid=?",
+                arrayOf<Any?>(queueId, requestId, attempt.entity.recordType, attempt.entityUuid)) != 1L) return action()
         check(raw.inTransaction() && isContractUuid(requestId) && queueId > 0)
         check(attempt.armed.compareAndSet(true, false))
         check(scalar(raw, "SELECT enabled FROM temp.plan_delete_fault_gate WHERE id=1") == 0L)
         check(scalar(raw, "SELECT count(*) FROM main.${actor.table} WHERE kind=? AND requestId=?", arrayOf(NEXT_OPERATION, requestId)) == 0L)
-        if (actor == Actor.ORIGIN) {
+        if (actor == Actor.ORIGIN && attempt.entity == Entity.METRIC) {
+            val retainedId = requireNotNull(attempt.localMetricId)
+            check(scalar(raw, "SELECT count(*) FROM main.metrics m JOIN main.sync_outbox q ON q.entityUuid=m.uuid " +
+                "WHERE m.id=? AND m.uuid=? AND q.id=? AND q.operationId=? AND q.wireEntityUuid=m.uuid " +
+                "AND q.referenceUuid=?", arrayOf<Any?>(retainedId, attempt.entityUuid, queueId, requestId,
+                    "next-metric-delete:{\"local_id\":$retainedId}")) == 1L)
+        } else if (actor == Actor.ORIGIN) {
             check(scalar(raw, "SELECT count(*) FROM main.habits WHERE uuid=? AND name=?",
                 arrayOf(attempt.entityUuid, "pending-delete-${attempt.entityUuid}")) == 1L)
         } else {
@@ -118,8 +130,8 @@ internal class NextPlanDeletionNativeFault : SupportSQLiteOpenHelper.Factory {
                 arrayOf(attempt.entityUuid)) == 1L)
         }
         attempt.businessEffectVerified = true
-        raw.execSQL("UPDATE temp.plan_delete_fault_gate SET enabled=1,actor=?,requestId=?,entityUuid=?,queueId=? WHERE id=1",
-            arrayOf<Any?>(actor.name, requestId, attempt.entityUuid, queueId))
+        raw.execSQL("UPDATE temp.plan_delete_fault_gate SET enabled=1,actor=?,recordType=?,requestId=?,entityUuid=?,queueId=? WHERE id=1",
+            arrayOf<Any?>(actor.name, attempt.entity.recordType, requestId, attempt.entityUuid, queueId))
         check(scalar(raw, "SELECT changes()") == 1L)
         attempt.native = raw; attempt.boundRequestId = requestId; attempt.boundQueueId = queueId
         writer.set(attempt); check(attempt.actors.incrementAndGet() == 1)

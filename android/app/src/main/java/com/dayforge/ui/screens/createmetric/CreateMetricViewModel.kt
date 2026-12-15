@@ -1,5 +1,6 @@
 package com.dayforge.ui.screens.createmetric
 
+import com.dayforge.domain.model.MetricWriteRules
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -371,8 +372,8 @@ class CreateMetricViewModel private constructor(
                     decimalPlaces = currentState.decimalPlaces,
                     aggregationType = currentState.aggregationType,
                     targetDirection = currentState.targetDirection,
-                    targetValue = NumericInputUtils.parseFiniteDouble(currentState.targetValueInput),
-                    targetValueUpper = NumericInputUtils.parseFiniteDouble(currentState.targetValueUpperInput),
+                    targetValue = MetricWriteRules.parse(currentState.targetValueInput),
+                    targetValueUpper = MetricWriteRules.parse(currentState.targetValueUpperInput),
                     iconResId = currentState.iconResId,
                     colorHex = currentState.colorHex,
                     isActive = true,

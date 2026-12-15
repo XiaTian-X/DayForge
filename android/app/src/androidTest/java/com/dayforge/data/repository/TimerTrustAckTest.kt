@@ -83,15 +83,10 @@ class TimerTrustAckTest : NextCoreRequestFixture() {
     }
     private fun respond(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
         if (input.path.endsWith("/identity")) return reply(input)
-        val formal = input.path == "/api/v2/timers/rounds/commands"
-        val command = if (formal) {
-            val request = json.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
-            assertEquals(initial(timerHabit.uuid).head, request.contexts.single().head)
-            request.commands.single()
-        } else {
-            assertEquals("/api/v2/timers/commands", input.path)
-            json.decodeFromString<TimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8)).commands.single()
-        }
+        assertEquals("/api/v2/timers/rounds/commands", input.path)
+        val request = json.decodeFromString<RoundTimerCommandBatchRequest>(input.body.toString(Charsets.UTF_8))
+        assertEquals(initial(timerHabit.uuid).head, request.contexts.single().head)
+        val command = request.commands.single()
         val timer = responsesByCommand[command.commandId] ?: run {
             val previous = responsesBySession[command.sessionId]
             val policy = command.startPolicy ?: requireNotNull(previous).let {
@@ -117,7 +112,6 @@ class TimerTrustAckTest : NextCoreRequestFixture() {
             }
         }
         val result = TimerCommandResult(command.commandId, command.sessionId, "applied", session = timer)
-        if (!formal) return MaterialSocketServer.Reply(json.encodeToString(TimerCommandBatchResponse(listOf(result), time)).toByteArray())
         val meta = metadata(command.sessionId, timer.state == "completed")
         return MaterialSocketServer.Reply(json.encodeToString(RoundTimerCommandBatchResponse(listOf(result), time, 1,
             meta.checkpoints, meta.births)).toByteArray())
@@ -186,18 +180,26 @@ class TimerTrustAckTest : NextCoreRequestFixture() {
         assertEquals(local, TimerHistoryReader(db, tokens, sessions).read(timerHabit, displayTime.toLocalDate()).activeLog)
     }
 
-    @Test(timeout = 150_000) fun plainSendAndAckPreserveIssuedTimerProofWithoutInventingChallengeMetadata() = runBlocking<Unit> {
+    @Test(timeout = 150_000) fun plainTimerSourceIsRefusedBeforeSendAndColdRetryPreservesTheIssuedProof() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[Job]))
         register(); val command = start(); val (http, server) = channel(::respond); calibrateCompleteReader()
-        val view = projected(); val before = cleanRoot(); completeReads.set(0)
-        val store = timers(http); val delivery = requireNotNull(store.send(access(), command.commandId))
-        assertNull(delivery.challengeMetadata); assertEquals(before.revision + 1, cleanRoot().revision)
-        assertEquals(NextOperationAcceptance.COMMITTED, store.accept(delivery)); val accepted = cleanRoot()
-        assertEquals(view, projected()); assertEquals(0, completeReads.get()); assertEquals(0, count("next_challenge_state"))
-        val requests = server.requests.size
-        assertEquals(NextOperationAcceptance.REPLAYED, store.sendAndAccept(access(), command.commandId))
-        assertEquals(accepted, cleanRoot()); assertEquals(requests, server.requests.size)
-        assertEquals(view, projected()); assertEquals(0, completeReads.get()); assertEquals(0, count("timer_command_outbox"))
+        val view = projected(); val before = cleanRoot(); val original = exactMain()
+        completeReads.set(0)
+        assertEquals("SYNC_CHALLENGE_SOURCE_REQUIRED",
+            rejected { timers(http).send(access(), command.commandId) }.message)
+        storage.reopen()
+        assertEquals(original, exactMain())
+        assertEquals("SYNC_CHALLENGE_SOURCE_REQUIRED",
+            rejected { timers(http).sendAndAccept(access(), command.commandId) }.message)
+        assertEquals(original, exactMain()); assertEquals(before, cleanRoot())
+        assertEquals(view, projected()); assertEquals(0, completeReads.get())
+        assertEquals(command, db.timeLogDao().getTimerCommand(command.id))
+        assertNull(db.nextRequestDao().transmission(NEXT_TIMER, command.commandId))
+        assertNull(db.nextRequestDao().acceptance(NEXT_TIMER, command.commandId))
+        assertEquals(0, count("next_challenge_state"))
+        assertEquals(2, server.requests.size)
+        assertTrue(server.requests.all { it.method == "GET" && it.path == "/api/v2/system/identity" &&
+            it.headers["authorization"] == null })
     }
 
     @Test(timeout = 150_000) fun repeatedSameValueMarkerRemainsWholeDirtyAndCannotPartiallyResealReplay() = runBlocking<Unit> {

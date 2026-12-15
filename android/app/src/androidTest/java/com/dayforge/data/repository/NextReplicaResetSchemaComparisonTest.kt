@@ -28,11 +28,22 @@ class NextReplicaResetSchemaComparisonTest : NextReplicaDestinationFixture() {
             val captured = CountCommandMigrationFixture.snapshot(sql).contents
             ReplicaStorageProof(captured, syncPayloadHash(captured.toString())) to ReplicaProjection.schemaHash(18, ReplicaSqlSchema.read(sql))
         }
-        assertEquals(20, db.openHelper.writableDatabase.version)
+        com.dayforge.data.local.assertCurrentHabitSchema(db.openHelper.writableDatabase)
         assertTrue("Actual pre-migration18 image must be preserved completely", old.first.contents == NextReplicaCompatibilityViews.projected(raw()).single {
             it.contents.getValue("user_version") == JsonPrimitive(18)
         }.contents)
         return Old(old.first, old.second, requireNotNull(schema19))
+    }
+    private fun assertCommandViews(current: ReplicaStorageProof) {
+        val views = NextReplicaCompatibilityViews.projected(current)
+        assertEquals(listOf(21, 20), views.map { it.contents.getValue("user_version").jsonPrimitive.int })
+        val tables = current.contents.getValue("tables").jsonObject
+        for (view in views) {
+            val previous = view.contents.getValue("tables").jsonObject
+            for (table in CountCommandV20Schema.tables) assertEquals(tables.getValue(table), previous.getValue(table))
+            assertFalse("remote_timer_terminals" in previous)
+            assertEquals(view.contents.getValue("user_version") == JsonPrimitive(21), "timer_metric_stops" in previous)
+        }
     }
     private suspend fun reset(): Old {
         initialize(); val old = previous(); db.clearAllData()
@@ -82,7 +93,7 @@ class NextReplicaResetSchemaComparisonTest : NextReplicaDestinationFixture() {
         assertEquals(CountCommandRootCodec.Mode.EMPTY, primary.header.mode); assertEquals(1L, primary.header.revision)
         assertTrue(NextReplicaCompatibilityViews.matchesSchema(db, old.schema18))
         assertTrue(NextReplicaCompatibilityViews.matchesSchema(db, old.schema19))
-        assertTrue(NextReplicaCompatibilityViews.projected(after).isEmpty())
+        assertCommandViews(after)
         assertFalse(NextReplicaSourceClosure.matchesStorage(after, stage.fence, stage.sourceHash))
         assertFalse(NextReplicaSourceClosure.matchesArchiveInput(buildJsonObject { put("business_hash", after.hash) }, after,
             "0".repeat(64), old.source.hash))
@@ -131,16 +142,18 @@ class NextReplicaResetSchemaComparisonTest : NextReplicaDestinationFixture() {
             assertTrue("Only the fixed fault row was removed", before == raw().contents)
         }
         CountCommandStore(db, tokens, sessions).bindEmptyNamespace()
-        val bound = raw(); assertTrue(NextReplicaCompatibilityViews.projected(bound).isEmpty())
+        val bound = raw(); assertCommandViews(bound)
         assertFalse(NextReplicaCompatibilityViews.matchesSchema(db, old.schema18))
         assertFalse(NextReplicaCompatibilityViews.matchesSchema(db, old.schema19))
         assertTrue(bound.contents == raw().contents)
     }
 
     @Test(timeout = 150_000) fun changedNativeRemovedIndexCannotHideBehindFilteringAndActualSchemaStillRejects() = runBlocking<Unit> {
-        val old = reset()
         val nativeFault = RemovedIndexFault()
+        // previous() now reopens its real frozen v19 file through the same diagnostic builder
+        // whose later cold connection supplies the index fault. The fault stays disarmed until explicitly invoked.
         storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, nativeFault) }
+        val old = reset()
         storage.reopen()
         val before = raw()
         val initial = db.withTransaction { ReplicaSqlSchema.read(db.openHelper.writableDatabase) }

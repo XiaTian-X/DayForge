@@ -1,9 +1,11 @@
 package com.dayforge.domain.service
 
+import com.dayforge.domain.model.MetricWriteRules
 import com.dayforge.data.export.ConfigMapper
 import com.dayforge.data.export.dto.ConfigExportDto
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
+import com.dayforge.domain.model.isContractName
 import java.util.UUID
 
 /** Reject malformed configuration before replacement can delete existing data. */
@@ -18,8 +20,7 @@ internal object ConfigImportValidator {
         val metrics = config.metrics.associateBy { it.uuid }
         config.habits.forEach { dto ->
             val habit = ConfigMapper.dtoToHabitEntity(dto)
-            require(habit.name.isNotBlank()) { "Habit name is required" }
-            validateLength(habit.name, 100)
+            require(isContractName(habit.name, 100)) { "Invalid habit name" }
             validateLength(habit.description, 1000)
             validateColor(habit.colorHex)
             require(habit.targetCycles == null || habit.targetCycles > 0) { "Target cycles must be positive" }
@@ -55,16 +56,14 @@ internal object ConfigImportValidator {
             }
         }
         config.metrics.forEach { metric ->
-            require(metric.name.isNotBlank() && metric.unit.isNotBlank()) { "Metric name and unit are required" }
-            validateLength(metric.name, 100)
+            require(isContractName(metric.name, 100) && isContractName(metric.unit, 50)) { "Invalid metric name or unit" }
             validateLength(metric.description, 1000)
-            validateLength(metric.unit, 50)
             validateColor(metric.color)
             require(metric.decimalPlaces in 0..6) { "Invalid decimal places" }
             require(metric.aggregationType in setOf("average", "sum", "by_time")) { "Invalid aggregation type" }
             require(metric.targetDirection == null || metric.targetDirection in setOf("increase", "decrease", "range")) { "Invalid target direction" }
-            require(metric.targetValue == null || metric.targetValue.isFinite()) { "Invalid target value" }
-            require(metric.targetValueUpper == null || metric.targetValueUpper.isFinite()) { "Invalid upper target" }
+            require(metric.targetValue == null || MetricWriteRules.accepts(metric.targetValue)) { "Invalid target value" }
+            require(metric.targetValueUpper == null || MetricWriteRules.accepts(metric.targetValueUpper)) { "Invalid upper target" }
             if (metric.targetDirection == "range") {
                 require(metric.targetValue != null && metric.targetValueUpper != null && metric.targetValueUpper >= metric.targetValue) { "Invalid target range" }
             }
@@ -73,7 +72,7 @@ internal object ConfigImportValidator {
         config.links.forEach { link ->
             require(link.habitUuid in habits && link.metricUuid in metrics) { "Missing linked entity" }
             require(habits.getValue(link.habitUuid).type != HabitType.GOAL.name) { "Metric links require a basic habit" }
-            require(link.coefficient.isFinite()) { "Invalid link coefficient" }
+            require(MetricWriteRules.accepts(link.coefficient)) { "Invalid link coefficient" }
         }
     }
 

@@ -102,7 +102,7 @@ class CountEvidenceRulesDifferentialTest : NextCoreRequestFixture() {
     }
 
     @Test fun firstQuantityAckMatchesFullStoreAndPreservesNormalizedDetail() = runBlocking<Unit> {
-        val row = completion()
+        val row = completion(bootstrapRounds = true)
         val (_, delivery) = success(row)
         val input = captured(row, delivery)
         val plan = compare(input)
@@ -118,7 +118,7 @@ class CountEvidenceRulesDifferentialTest : NextCoreRequestFixture() {
     }
 
     @Test fun knownMatchingShadowPreservesReceiptBaseAndMatchesFullStoreAgain() = runBlocking<Unit> {
-        val row = completion()
+        val row = completion(bootstrapRounds = true)
         val (_, delivery) = success(row)
         compare(captured(row, delivery))
         val second = captured(row, delivery)
@@ -129,10 +129,10 @@ class CountEvidenceRulesDifferentialTest : NextCoreRequestFixture() {
     }
 
     @Test fun lateQuantityAckAfterLocalUndoDoesNotRecreateCompletion() = runBlocking<Unit> {
-        val row = completion()
+        val row = completion(bootstrapRounds = true)
         val (_, delivery) = success(row)
         val fact = requireNotNull(db.completionDao().getCompletionByUuid(row.entityUuid))
-        producer().write(local()) { db.completionDao().delete(fact) }
+        writeFixtureSource { db.completionDao().delete(fact) }
         val input = captured(row, delivery)
         assertTrue(input.entityPending.any { it.entityUuid == row.entityUuid && it.action == "delete" })
         val plan = compare(input)
@@ -142,11 +142,11 @@ class CountEvidenceRulesDifferentialTest : NextCoreRequestFixture() {
     }
 
     private suspend fun revertCase(): Pair<SyncOutboxEntity, NextCoreDelivery<NextSyncPushResponse>> {
-        val first = completion()
+        val first = completion(bootstrapRounds = true)
         val (core, accepted) = success(first)
         assertEquals(NextOperationAcceptance.COMMITTED, core.acceptOperation(accepted))
         val fact = requireNotNull(db.completionDao().getCompletionByUuid(first.entityUuid))
-        producer().write(local()) { db.completionDao().delete(fact) }
+        writeFixtureSource { db.completionDao().delete(fact) }
         val row = db.syncOutboxDao().getAll().single()
         return row to success(row).second
     }
@@ -162,7 +162,7 @@ class CountEvidenceRulesDifferentialTest : NextCoreRequestFixture() {
     }
 
     @Test fun changedNativeFactAndDayPolicyRejectLikeTheOriginalStoreWithoutWrites() = runBlocking<Unit> {
-        val row = completion()
+        val row = completion(bootstrapRounds = true)
         val (_, delivery) = success(row)
         val input = captured(row, delivery)
         val before = db.withTransaction { nextRestartDatabaseProof(db) }
@@ -213,7 +213,7 @@ class CountEvidenceRulesDifferentialTest : NextCoreRequestFixture() {
     }
 
     @Test fun unresolvedOwnConflictRejectsLikeTheFullStoreAndLeavesAllRowsUnchanged() = runBlocking<Unit> {
-        val row = completion()
+        val row = completion(bootstrapRounds = true)
         val (_, delivery) = success(row)
         val input = captured(row, delivery)
         val conflict = SyncConflictEntity(operationId = id(903), recordType = "completion",
@@ -234,7 +234,7 @@ class CountEvidenceRulesDifferentialTest : NextCoreRequestFixture() {
     }
 
     @Test fun unrelatedAcceptedCountOnSameDayStillParticipatesInPolicyConflict() = runBlocking<Unit> {
-        val row = completion()
+        val row = completion(bootstrapRounds = true)
         val (_, delivery) = success(row)
         val input = captured(row, delivery)
         val other = id(901)

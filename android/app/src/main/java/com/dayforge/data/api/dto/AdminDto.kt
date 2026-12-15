@@ -5,7 +5,6 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class AdminUserResponse(
-    val id: Int,
     @SerialName("public_id")
     val publicId: String,
     val username: String,
@@ -22,7 +21,9 @@ data class AdminUserResponse(
     val createdAt: String,
     @SerialName("updated_at")
     val updatedAt: String
-)
+) {
+    init { require(com.dayforge.domain.model.isContractUuid(publicId)) { "INVALID_PUBLIC_USER_ID" } }
+}
 
 @Serializable
 data class AdminUserCreate(

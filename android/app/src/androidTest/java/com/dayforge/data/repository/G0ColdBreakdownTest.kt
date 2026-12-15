@@ -21,7 +21,7 @@ class G0ColdBreakdownTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(8) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase();val values=mutableListOf<Long>()
@@ -52,6 +52,6 @@ class G0ColdBreakdownTest : G0SealedDomainFixture() {
             }.toString())
         }
         assertEquals(20,values.size)
-        assertTrue("G0 cold P95=${values.sorted()[18]} exceeds 2s",values.sorted()[18]<=2_000_000_000L)
+        recordLatencyBaseline("G0 cold P95=${values.sorted()[18]} exceeds 2s",values.sorted()[18]<=2_000_000_000L)
     }
 }

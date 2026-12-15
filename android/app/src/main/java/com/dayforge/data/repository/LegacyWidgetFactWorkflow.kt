@@ -275,11 +275,17 @@ class LegacyWidgetFactWorkflow @Inject constructor(
     suspend fun applyGoal(context: Context, identity: LegacyWidgetRestartClaim, complete: Boolean) =
         applyGoalInternal(context, identity, complete, null)
 
+    internal suspend fun applyTimerGoal(context: Context, identity: LegacyWidgetRestartClaim, complete: Boolean,
+        stopSessionUuid: String, writer: NextTimerWriter) =
+        applyGoalInternal(context, identity, complete, null) {
+            writer.resolveStopGoalInTransaction(stopSessionUuid, identity.habitUuid)
+        }
+
     internal suspend fun applyGoalWithCommand(context: Context, identity: LegacyWidgetRestartClaim, complete: Boolean,
         command: CountCommandReceipt) = applyGoalInternal(context, identity, complete, command)
 
     private suspend fun applyGoalInternal(context: Context, identity: LegacyWidgetRestartClaim, complete: Boolean,
-        command: CountCommandReceipt?) {
+        command: CountCommandReceipt?, resolveTimer: (suspend () -> Unit)? = null) {
         requireCurrent(identity, requirePlan = true)
         structural.requireAllowed()
         val habit = sessions.exclusive {
@@ -288,6 +294,7 @@ class LegacyWidgetFactWorkflow @Inject constructor(
                 command?.let { CountCommandStore(database, tokens, sessions).requirePendingGoalInTransaction(
                     it.committed.reference, current.uuid, requireNotNull(it.factUuid)) }
                 check(current.targetCycles != null && progress(current) >= current.targetCycles) { "LEGACY_WIDGET_GOAL_CHANGED" }
+                resolveTimer?.invoke()
                 if (complete) database.habitDao().updateIsActive(current.id, false)
                 else if (current.failMode == FailMode.STRICT) database.habitDao().updateFailMode(current.id, FailMode.LOOSE)
                 verifier.requireIdentity(identity, requirePlan = false, permission = "structure.write")

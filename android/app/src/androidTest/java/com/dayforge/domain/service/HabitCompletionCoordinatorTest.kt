@@ -3,12 +3,14 @@ package com.dayforge.domain.service
 import android.content.Context
 import com.dayforge.data.local.dao.LinkedMetricSnapshot
 import com.dayforge.data.local.entity.HabitEntity
+import com.dayforge.data.model.CheckFactChange
 import com.dayforge.data.model.CheckInResult
 import com.dayforge.data.model.FailMode
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.repository.MetricRepository
+import com.dayforge.domain.model.CheckActionIdentity
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.coVerify
@@ -17,6 +19,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -25,6 +28,36 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 
 @RunWith(AndroidJUnit4::class)
 class HabitCompletionCoordinatorTest {
+    @Test fun addOnlyRefusalEscapesBeforeAnyGoalOrMetricAndOneTimeKeepsItsOriginalEntry() = runTest {
+        val shown = habit(targetCycles = 1).copy(completionPolicy = "recurring",
+            appearance = com.dayforge.domain.model.ObjectAppearance(
+                com.dayforge.domain.model.IconReference.Role("habit.custom"), "#123456", "object"))
+        val identity = mockk<CheckActionIdentity>()
+        val refusal = CheckAlreadyRecorded()
+        coEvery { checkInService.toggleCheckIn(context, shown.id, shown.uuid, identity = identity,
+            onlyIfIncomplete = true) } throws refusal
+        try {
+            coordinator.checkIn(shown.id, true, checkIdentity = identity, onlyIfIncomplete = true) { shown }
+            org.junit.Assert.fail("A rejected addition has no completion or follow-up to deliver")
+        } catch (actual: CheckAlreadyRecorded) {
+            assertSame(refusal, actual)
+        }
+        coVerify(exactly = 1) { checkInService.toggleCheckIn(context, shown.id, shown.uuid, identity = identity,
+            onlyIfIncomplete = true) }
+        val once = shown.copy(completionPolicy = "one_and_done")
+        val authority = mockk<com.dayforge.domain.model.OneTimeActionAuthority>()
+        coEvery { checkInService.toggleCheckIn(context, once.id, once.uuid, authority) } returns
+            CheckInResult.Success(false, 0, false)
+        assertEquals(HabitCompletionOutcome.NONE,
+            coordinator.checkIn(once.id, true, oneTimeAuthority = authority, onlyIfIncomplete = true) { once })
+        coVerify(exactly = 1) { checkInService.toggleCheckIn(context, once.id, once.uuid, authority) }
+        val temporary = temporaryTask()
+        coEvery { checkInService.toggleCheckIn(context, temporary.id) } returns CheckInResult.Success(false, 0, false)
+        assertEquals(HabitCompletionOutcome.NONE, coordinator.checkIn(temporary.id, true, onlyIfIncomplete = true) { temporary })
+        coVerify(exactly = 1) { checkInService.toggleCheckIn(context, temporary.id) }
+        io.mockk.confirmVerified(checkInService, habitRepository, metricRepository)
+    }
+
     @Test fun typedFollowUpsUseTheVerifiedPostCommitPlanNotTheOldCard() = runTest {
         val shown = habit(targetCycles = 1).copy(completionPolicy = "recurring",
             appearance = com.dayforge.domain.model.ObjectAppearance(
@@ -63,6 +96,25 @@ class HabitCompletionCoordinatorTest {
         coVerify(exactly = 0) { habitRepository.getHabitById(any()) }
     }
 
+    @Test fun anotherCompletionStillQualifyingTheDayCannotCreateAnInvitationForAnUndoOrNoChange() = runTest {
+        val shown = habit().copy(completionPolicy = "recurring",
+            appearance = com.dayforge.domain.model.ObjectAppearance(
+                com.dayforge.domain.model.IconReference.Role("habit.custom"), "#123456", "object"))
+        val identity = mockk<CheckActionIdentity>()
+        val snapshot = mockk<com.dayforge.data.repository.WidgetFactSnapshot>()
+        every { snapshot.habit } returns shown
+        every { snapshot.completed } returns true
+        for (change in listOf(CheckFactChange(CheckFactChange.Kind.ADDED, 21),
+            CheckFactChange(CheckFactChange.Kind.REMOVED, 21), CheckFactChange(CheckFactChange.Kind.NO_CHANGE, null))) {
+            coEvery { checkInService.toggleCheckIn(context, 7L, shown.uuid, identity = identity, captureChange = true) } returns
+                CheckInResult.Success(true, 1, false, followUp = snapshot, checkChange = change)
+            val outcome = coordinator.checkIn(7L, true, checkIdentity = identity, captureChange = true) { shown }
+            assertSame(snapshot, outcome.followUp)
+            assertSame(change, outcome.checkChange)
+            assertEquals(if (change.kind == CheckFactChange.Kind.ADDED) shown else null, outcome.metricPromptHabit)
+        }
+    }
+
     @Test fun typedSuccessWithoutOriginalFollowUpCannotFallBackToLegacyPrompt() = runTest {
         val shown = habit().copy(completionPolicy = "recurring",
             appearance = com.dayforge.domain.model.ObjectAppearance(
@@ -76,6 +128,53 @@ class HabitCompletionCoordinatorTest {
             assertEquals("COMPLETION_FOLLOW_UP_REQUIRED", error.cause?.message)
         }
         coVerify(exactly = 0) { metricRepository.getLinkedMetricSnapshots(any()) }
+    }
+
+    @Test fun checkObserverReachesTheOriginalWriterAndFollowUpFailureRetainsItsChange() = runTest {
+        val shown = habit().copy(completionPolicy = "recurring", appearance = com.dayforge.domain.model.ObjectAppearance(
+            com.dayforge.domain.model.IconReference.Role("habit.custom"), "#123456", "object"))
+        val identity = mockk<CheckActionIdentity>()
+        val change = CheckFactChange(CheckFactChange.Kind.REMOVED, 11L)
+        val observed = mutableListOf<CheckFactChange>()
+        val observer: (CheckFactChange) -> Unit = { observed.add(it) }
+        coEvery { checkInService.toggleCheckIn(context, 7L, shown.uuid, identity = identity,
+            captureChange = true, onLocalCheck = observer) } coAnswers {
+            observer(change)
+            CheckInResult.Success(false, 0, false, checkChange = change)
+        }
+        try {
+            coordinator.checkIn(7L, true, checkIdentity = identity, captureChange = true, onLocalCheck = observer) { shown }
+            org.junit.Assert.fail("Missing typed follow-up must still fail")
+        } catch (error: CommittedActionRefreshFailed) {
+            assertEquals("COMPLETION_FOLLOW_UP_REQUIRED", error.cause?.message)
+            assertSame(change, error.checkChange)
+        }
+        assertSame(change, observed.single())
+        coVerify(exactly = 1) { checkInService.toggleCheckIn(context, 7L, shown.uuid, identity = identity,
+            captureChange = true, onLocalCheck = observer) }
+    }
+
+    @Test fun explicitCheckUndoKeepsTheRenderedIdentityAndRejectsOtherKindsBeforeLookup() = runTest {
+        val shown = habit().copy(completionPolicy = "recurring", appearance = com.dayforge.domain.model.ObjectAppearance(
+            com.dayforge.domain.model.IconReference.Role("habit.custom"), "#123456", "object"))
+        val identity = mockk<CheckActionIdentity>()
+        every { identity.habitId } returns shown.id
+        every { identity.habitUuid } returns shown.uuid
+        val change = CheckFactChange(CheckFactChange.Kind.REMOVED, 11L)
+        coEvery { habitRepository.applyCheckChange(context, shown, null, identity, 11L) } returns change
+        assertSame(change, coordinator.undoCheck(shown, 11L, identity))
+        for ((row, ticket) in listOf(shown to null, shown.copy(uuid = "other") to identity,
+            habit(HabitType.COUNTING) to null, habit(HabitType.TIMER) to null, temporaryTask() to null,
+            habit().copy(completionPolicy = "one_and_done") to null, habit() to identity)) {
+            try {
+                coordinator.undoCheck(row, 11L, ticket)
+                org.junit.Assert.fail("This control cannot authorize a recurring CHECK undo")
+            } catch (error: IllegalArgumentException) {
+                assertEquals(if (row == shown) "CHECK_ACTION_REQUIRED" else "CHECK_ACTION_EXPIRED", error.message)
+            }
+        }
+        coVerify(exactly = 1) { habitRepository.applyCheckChange(context, shown, null, identity, 11L) }
+        io.mockk.confirmVerified(habitRepository, checkInService)
     }
 
     @Test fun typedClickWithoutDisplayedIdentityDoesNotWriteOrCaptureNewAuthority() = runTest {
@@ -194,6 +293,15 @@ class HabitCompletionCoordinatorTest {
         assertEquals(1, outcome.goalProgress)
         assertEquals(habit, outcome.metricPromptHabit)
         assertFalse(outcome.shouldDeleteTemporaryTask)
+        coVerify(exactly = 0) { metricRepository.getLinkedMetricSnapshots(any()) }
+    }
+
+    @Test fun thePageCanReportAKnownPreWriteRefusalWithoutEnablingFactChangeCapture() = runTest {
+        coEvery { checkInService.toggleCheckIn(context, 7L) } returns CheckInResult.Error("Habit changed", rejectedBeforeWrite = true)
+        assertEquals(HabitCompletionOutcome.NONE, coordinator.checkIn(7L, true) { habit() })
+        assertTrue(coordinator.checkIn(7L, true, reportWriteRefusal = true) { habit() }.rejectedBeforeWrite)
+        assertTrue(coordinator.checkIn(7L, true, reportWriteRefusal = true) { null }.rejectedBeforeWrite)
+        coVerify(exactly = 2) { checkInService.toggleCheckIn(context, 7L) }
         coVerify(exactly = 0) { metricRepository.getLinkedMetricSnapshots(any()) }
     }
 

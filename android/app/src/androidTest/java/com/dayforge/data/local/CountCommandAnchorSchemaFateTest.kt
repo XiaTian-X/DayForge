@@ -69,8 +69,12 @@ class CountCommandAnchorSchemaFateTest : CountCommandMigrationFixture() {
     }
     @Test(timeout = 150_000) fun freshParsedReplacementObjectsCannotBeSubstitutedFromAnOlderProof() = runBlocking<Unit> {
         upgrade(); val db = unowned(); val sql = db.openHelper.writableDatabase
-        val captured = image(db); val old = requireNotNull(NextReplicaV19StorageView.project(captured))
-        assertNotNull(db.withTransaction { NextReplicaV19StorageView.parsedPrevious(captured, old, ReplicaSqlSchema.read(sql)) })
+        val captured = image(db); val v21 = requireNotNull(NextReplicaV21StorageView.project(captured))
+        val v20 = requireNotNull(NextReplicaV20StorageView.project(v21))
+        val old = requireNotNull(NextReplicaV19StorageView.project(v20))
+        fun prior(fresh: Map<String, ReplicaSqlSchema.SchemaObject>) =
+            requireNotNull(NextReplicaV20StorageView.parsedPrevious(v21, requireNotNull(NextReplicaV21StorageView.parsedPrevious(captured, fresh))))
+        assertNotNull(db.withTransaction { NextReplicaV19StorageView.parsedPrevious(v20, old, prior(ReplicaSqlSchema.read(sql))) })
         for (table in listOf(true, false)) {
             try {
                 db.withTransaction<Unit> {
@@ -80,7 +84,7 @@ class CountCommandAnchorSchemaFateTest : CountCommandMigrationFixture() {
                         sql.execSQL("CREATE TRIGGER `${CountCommandControlSchema.GUARD}` BEFORE UPDATE ON count_trust_control BEGIN SELECT 1; END")
                     }
                     val fresh = ReplicaSqlSchema.read(sql)
-                    assertNull(NextReplicaV19StorageView.parsedPrevious(captured, old, fresh))
+                    assertNull(NextReplicaV19StorageView.parsedPrevious(v20, old, prior(fresh)))
                     throw Rollback()
                 }
             } catch (_: Rollback) { }

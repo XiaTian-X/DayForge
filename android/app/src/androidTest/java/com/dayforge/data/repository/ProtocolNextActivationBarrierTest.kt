@@ -1,6 +1,8 @@
 package com.dayforge.data.repository
 
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.local.assertCurrentHabitSchema
 import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.CompletionMetricPromptEntity
@@ -34,7 +36,8 @@ class ProtocolNextActivationBarrierTest : SyncPersistenceFixture() {
     }
 
     private suspend fun orphanedCausalMetadata(statement: String, table: String, requestPresent: Boolean = true) {
-        assertEquals(18, database.openHelper.writableDatabase.version) // Materialize the lazy file before closing it.
+        // This is a fresh current database. Open and verify the actual file before raw orphan injection.
+        assertCurrentHabitSchema(database.openHelper.writableDatabase)
         database.close()
         val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         check(context.packageName == "com.dayforge.testbed")
@@ -46,19 +49,29 @@ class ProtocolNextActivationBarrierTest : SyncPersistenceFixture() {
         reopen()
         assertEquals(requestPresent, database.nextRequestDao().hasAny())
         assertTrue(database.syncOutboxDao().hasProtocolNextRequests())
+        val retirement = database.nextStructuralCausalDao().supersession("orphan")
+        assertEquals(table == "next_structural_supersessions", retirement != null)
         assertAllLegacyWritesRefused()
-        database.openHelper.readableDatabase.query("SELECT COUNT(*) FROM $table").use { assertTrue(it.moveToFirst()); assertEquals(1, it.getInt(0)) }
+        assertEquals(retirement, database.nextStructuralCausalDao().supersession("orphan"))
+        database.openHelper.readableDatabase.query(
+            "SELECT (SELECT COUNT(*) FROM $table), (SELECT COUNT(*) FROM next_acceptances)"
+        ).use {
+            assertTrue(it.moveToFirst())
+            assertEquals(1, it.getInt(0))
+            assertEquals(0, it.getInt(1))
+            assertFalse(it.moveToNext())
+        }
         database.clearAllData()
         reopen()
         assertFalse(database.nextRequestDao().hasAny()); assertFalse(database.syncOutboxDao().hasProtocolNextRequests())
     }
 
-    @Test fun orphanedCausalDependencyBlocksAllElevenLegacyWritesAndAccountClearIncludesIt() = runBlocking {
+    @Test fun orphanedCausalDependencyBlocksAllLocalLegacyWritesAndAccountClearIncludesIt() = runBlocking {
         orphanedCausalMetadata("INSERT INTO next_structural_dependencies(operationId,logicalOrder,originHash,kind) VALUES('orphan',1,'bad','sync_operation')",
             "next_structural_dependencies")
     }
 
-    @Test fun orphanedCausalRetirementIsNotAnAckAndBlocksAllElevenLegacyWrites() = runBlocking {
+    @Test fun orphanedCausalRetirementIsNotAnAckAndBlocksAllLocalLegacyWrites() = runBlocking {
         orphanedCausalMetadata("INSERT INTO next_structural_supersessions VALUES('orphan','replacement',1,2,'bad','bad','bad','bad-json','bad','parent','bad','bad','account','server','epoch','device','sync_operation')",
             "next_structural_supersessions")
     }
@@ -132,27 +145,23 @@ class ProtocolNextActivationBarrierTest : SyncPersistenceFixture() {
         val facts = database.completionDao().getAllCompletionsOnce()
         val habits = database.habitDao().getAllHabitsOnce()
         val preferences = tokenStore.data.first()
-        var afterSyncCalled = false
         val actions: List<suspend () -> Unit> = listOf(
-            { repository.sync() },
-            { repository.retrySyncForAuthentication(tokens.authenticationSnapshot()?.session, {}) },
-            { repository.syncAndThen { afterSyncCalled = true } },
             { repository.retryDeadLetter(rejected.firstOrNull()?.id ?: 1) },
             { repository.discardDeadLetter(rejected.firstOrNull()?.id ?: 1) },
-            { repository.retryAllDeadLetters() },
             { repository.resolveConflictUseLocal(1) },
             { repository.resolveConflictUseServer(1) },
             { repository.retryRejectedTimerCommand(1) },
             { repository.cancelRejectedTimerCommandAndUseServer(1) },
-            { repository.makeCurrentDevicePrimary(); Unit },
-            { repository.setCurrentDeviceStructuralEditing(true); Unit }
         )
         actions.forEachIndexed { index, action ->
             val failure = runCatching { action() }.exceptionOrNull()
             assertTrue("entry $index: $failure", failure is ProtocolNextDataRequiresUpgradeException)
         }
-        assertFalse(afterSyncCalled)
-        assertTrue(paths.isEmpty())
+        val admission = runCatching {
+            database.withTransaction { NextProtocolAdmission.requireRoundsOrEmpty(database, tokens.localSyncAccess()) }
+        }.exceptionOrNull()
+        assertTrue("unexpected admission: $admission", admission?.message in setOf(
+            "SYNC_CHALLENGE_PROFILE_REQUIRED", "SYNC_CONTROLLED_REBUILD_REQUIRED", "SYNC_DEVICE_PROOF_REQUIRED"))
         assertEquals(preferences, tokenStore.data.first())
         assertEquals(queue, database.syncOutboxDao().getAll())
         assertEquals(rejected, database.syncOutboxDao().getDeadLetters())

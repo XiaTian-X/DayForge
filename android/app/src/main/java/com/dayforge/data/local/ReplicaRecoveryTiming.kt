@@ -7,7 +7,7 @@ package com.dayforge.data.local
 internal object ReplicaRecoveryTiming {
     enum class Stage { SCHEMA, BUSINESS_RAW, BUSINESS_PROJECTION, ICON_REFERENCE, ICON_ACTUAL,
         // Diagnostic children of BUSINESS_RAW; do not add them to that inclusive parent.
-        RAW_READ_BUILD, RAW_JSON, RAW_UTF8_LENGTH, RAW_BUDGET, RAW_HASH_WITH_UTF8,
+        RAW_READ_BUILD, RAW_JSON_UTF8_HASH, RAW_BUDGET,
         // FINISH_COORDINATED includes its children and entry wait; never add parent and children.
         FINISH_CATCHUP, FINISH_COORDINATED, FINISH_MATERIAL_PROOF, FINISH_DESTINATION_RECHECK,
         FINISH_RELEASE_CLOSE, FINISH_FINAL_PROOF, FINISH_PUBLISH }

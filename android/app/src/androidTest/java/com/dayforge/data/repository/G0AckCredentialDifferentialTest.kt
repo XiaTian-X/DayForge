@@ -10,8 +10,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Same-image differential against the untouched production ACK. Only unused refresh
- * decryptions may differ. All attempted writes, persistent cells and rejection sites agree.
+/** Both the current registered ACK and the split probe validate access only. Compare
+ * fresh authorization, attempted writes, persistent cells and exact rejection sites.
  */
 @RunWith(AndroidJUnit4::class)
 class G0AckCredentialDifferentialTest : G0DomainFixture() {
@@ -82,13 +82,98 @@ class G0AckCredentialDifferentialTest : G0DomainFixture() {
         storage.restoreClosedDatabase(image); storage.reopen(); clockWindow = null
         assertEquals("$label identical starting image", before, state())
         val candidate = execute(true)
-        val expectedDecrypts = if (label.startsWith("ack-")) reference.decrypts / 2 else reference.decrypts
-        assertEquals("$label exact required decrypt count", expectedDecrypts, candidate.decrypts)
-        assertEquals("$label outcome / rejection point / attempted writes / entire persisted state",
-            reference.copy(decrypts = candidate.decrypts), candidate)
+        assertEquals("$label exact required decrypt count", reference.decrypts, candidate.decrypts)
+        assertEquals("$label outcome / rejection point / attempted writes / entire persisted state", reference, candidate)
         Log.i("G0CredentialDifferential", "case=$label accepted=$accepted tables=${candidate.state.size} attempted_writes=${candidate.writes.size} state=${digest(candidate.state.toString())}")
         clockWindow = null
         return candidate
+    }
+
+    private enum class Ack(val accepted: Boolean) {
+        COMMITTED(true), REPLAYED(true), DOMAIN_REJECTED(false), STALE_ACCESS(false)
+    }
+
+    private suspend fun compareAck(label: String, expected: Ack,
+        action: suspend (scheduled: Boolean) -> NextOperationAcceptance): Outcome {
+        val reference = G0PhaseTrace()
+        val candidate = G0PhaseTrace()
+        val outcome = compare(label, expected.accepted) { scheduled ->
+            val trace = if (scheduled) candidate else reference
+            trace.run { action(scheduled) }
+        }
+        if (expected.accepted) assertEquals(label, expected.name, outcome.value)
+        if (expected == Ack.STALE_ACCESS) assertTrue(label, requireNotNull(outcome.failure)
+            .startsWith("${NextRequestException::class.java.name}:${NextRequestException.Reason.STALE_ACCESS}:"))
+
+        // Metadata mismatch stops before decryption and BEGIN. Domain rejection rolls back
+        // without a final guard. Both commit and exact replay need a second fresh snapshot.
+        val steps = buildList {
+            add("datastore_read")
+            if (expected != Ack.STALE_ACCESS) {
+                add("decrypt_access")
+                add("tx_begin_outer")
+                if (expected.accepted) {
+                    add("datastore_read")
+                    add("decrypt_access")
+                }
+                add("tx_end_outer")
+            }
+        }
+        assertEquals(label, steps.count { it == "decrypt_access" }.toLong(), outcome.decrypts)
+        for ((source, trace) in listOf("production" to reference, "scheduled" to candidate)) {
+            val events = trace.spans.filter { it.phase == "datastore_read" || it.phase.startsWith("decrypt_") ||
+                it.phase == "tx_begin_outer" || it.phase == "tx_end_outer" }
+            assertEquals("$label $source fresh ACK guards", steps, events.map { it.phase })
+            assertTrue("$label $source failed credential or transaction step", events.all { it.ok })
+            assertTrue("$label $source overlapping ACK steps", events.zipWithNext().all { (a, b) -> a.end <= b.start })
+            if (expected.accepted) {
+                // Observe the real SQL boundary on both paths, including production where
+                // the probe's entry_auth/domain/final_auth labels are unavailable.
+                val begin = events.single { it.phase == "tx_begin_outer" }
+                val end = events.single { it.phase == "tx_end_outer" }
+                val lastRead = events.last { it.phase == "datastore_read" }
+                val sql = trace.spans.filter { it.start >= begin.end && it.start < end.start &&
+                    it.phase in setOf("sql_cursor", "sql_cursor_step", "sql_statement") }
+                assertTrue("$label $source authorization must follow all ACK statements and reads",
+                    sql.isNotEmpty() && sql.all { it.end <= lastRead.start })
+            }
+        }
+        val entry = candidate.spans.single { it.phase == "entry_auth" }
+        assertEquals(label, expected != Ack.STALE_ACCESS, entry.ok)
+        val entryRead = candidate.spans.first { it.phase == "datastore_read" }
+        assertTrue(label, entry.start <= entryRead.start && entryRead.end <= entry.end)
+        if (expected != Ack.STALE_ACCESS) assertTrue(label, candidate.spans.first { it.phase == "decrypt_access" }.end <= entry.end)
+        assertEquals(label, if (expected.accepted) 1 else 0, candidate.count("final_auth"))
+        if (expected == Ack.DOMAIN_REJECTED) {
+            assertFalse(label, candidate.spans.single { it.phase == "domain" }.ok)
+            val reason = requireNotNull(outcome.failure)
+            when (label) {
+                "ack-changed-value" -> assertTrue(reason, reason.startsWith(
+                    "${NextFactMergeException::class.java.name}:${NextFactMergeException.Reason.FACT_DIVERGED}:"))
+                "ack-recreated-outbox" -> assertTrue(reason, reason.startsWith(
+                    "${NextRequestException::class.java.name}:${NextRequestException.Reason.INVALID_LOCAL_STATE}:"))
+                "ack-missing-parent", "ack-name-conflict" -> {
+                    val store = if (label == "ack-missing-parent") "NextCommonFactStore" else "NextStructureStore"
+                    assertTrue(reason, reason.startsWith("java.lang.IllegalArgumentException:") && reason.contains(store))
+                    assertTrue(label, outcome.writes.isEmpty())
+                }
+                "ack-late-origin" -> {
+                    assertTrue(reason, reason.startsWith("java.lang.IllegalStateException:") &&
+                        reason.contains("NextCoreRequestStore.kt:"))
+                    assertTrue(label, outcome.writes.isNotEmpty() && shadowClockValues.isNotEmpty())
+                }
+                else -> error("Missing ACK rejection contract for $label")
+            }
+        }
+        if (expected.accepted) {
+            val domain = candidate.spans.single { it.phase == "domain" }
+            val final = candidate.spans.single { it.phase == "final_auth" }
+            val lastRead = candidate.spans.last { it.phase == "datastore_read" }
+            val lastDecrypt = candidate.spans.last { it.phase == "decrypt_access" }
+            assertTrue(label, domain.ok && final.ok && domain.end <= final.start &&
+                final.start <= lastRead.start && lastDecrypt.end <= final.end)
+        }
+        return outcome
     }
 
     @Test fun deterministicWarmWritePreservesOriginalOriginAndOutboxAtomically() = runBlocking<Unit> {
@@ -119,70 +204,70 @@ class G0AckCredentialDifferentialTest : G0DomainFixture() {
 
     @Test fun actualAckAndExactReplayHaveIdenticalReceiptRetirementAndNoExtraHttp() = runBlocking<Unit> {
         register(); val row = observation(); val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
         suspend fun accept(scheduled: Boolean) = if (scheduled) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery)
         shadowClockKey = "metric_observation" to row.entityUuid
-        compare("ack-commit", true, ::accept)
+        compareAck("ack-commit", Ack.COMMITTED, ::accept)
         assertNull(db.syncOutboxDao().getById(row.id)); assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
         shadowClockKey = null
-        compare("ack-replay", true, ::accept)
+        compareAck("ack-replay", Ack.REPLAYED, ::accept)
         assertEquals(requests, server.requests.size)
     }
 
     @Test fun missingParentIsNotTreatedAsAuthorizedDeletion() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         db.withTransaction {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
             db.metricDao().delete(metric)
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         }
-        compare("ack-missing-parent", false) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
+        compareAck("ack-missing-parent", Ack.DOMAIN_REJECTED) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
         assertUnaccepted(row)
     }
 
     @Test fun coherentlyChangedResponseCannotChangeImmutableFact() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val result = delivery.result.results.single()
         val changed = delivery.copy(result = delivery.result.copy(results = listOf(result.copy(
             entity = JsonObject(requireNotNull(result.entity) + ("value" to JsonPrimitive(99)))))))
-        compare("ack-changed-value", false) { if (it) bridge(true).acknowledge(http, changed) else sender(http).acceptOperation(changed) }
+        compareAck("ack-changed-value", Ack.DOMAIN_REJECTED) { if (it) bridge(true).acknowledge(http, changed) else sender(http).acceptOperation(changed) }
         assertUnaccepted(row)
     }
 
     @Test fun lateReceiptTriggerCannotRewriteOriginalEvidence() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         db.openHelper.writableDatabase.execSQL("CREATE TRIGGER g0_late_origin_fault AFTER INSERT ON next_acceptances BEGIN UPDATE next_request_origins SET intentJson='{}' WHERE requestId='${row.operationId}'; END")
         shadowClockKey = "metric_observation" to row.entityUuid
-        compare("ack-late-origin", false) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
+        compareAck("ack-late-origin", Ack.DOMAIN_REJECTED) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
         assertUnaccepted(row)
     }
 
     @Test fun recreatedOutboxAfterReceiptIsRejectedAsNegativeDependencyViolation() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         sender(http).acceptOperation(delivery)
         db.syncOutboxDao().insert(row)
-        compare("ack-recreated-outbox", false) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
+        compareAck("ack-recreated-outbox", Ack.DOMAIN_REJECTED) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
         assertNotNull(db.syncOutboxDao().getById(row.id))
     }
 
     @Test fun oldAccountDeliveryIsRejectedBeforeAnyMainTableWrite() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         tokens.saveLoginSession("synthetic-new", "synthetic-new-refresh", "member", id(999), false)
-        val outcome = compare("ack-old-account", false) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
+        val outcome = compareAck("ack-old-account", Ack.STALE_ACCESS) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
         assertTrue(outcome.writes.isEmpty()); assertUnaccepted(row)
     }
     @Test fun metricDefinitionAckPreservesLaterLocalEditAndShadow() = runBlocking<Unit> {
         register(); val row = editMetric("Sent name")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         editMetric("Later local name")
         shadowClockKey = "metric" to metric.uuid
-        compare("ack-metric-successor", true) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
+        compareAck("ack-metric-successor", Ack.COMMITTED) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
         assertEquals("Later local name", db.metricDao().getMetricById(metric.id)!!.name)
         assertEquals(1, db.syncOutboxDao().getAll().size)
     }
@@ -190,14 +275,14 @@ class G0AckCredentialDifferentialTest : G0DomainFixture() {
     @Test fun metricNameConflictHasIdenticalRollback() = runBlocking<Unit> {
         register(); val row = editMetric("Sent name")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         db.withTransaction {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
             db.metricDao().insert(metric.copy(id = 0, uuid = id(850), name = "Sent name"))
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         }
         shadowClockKey = "metric" to metric.uuid
-        compare("ack-name-conflict", false) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
+        compareAck("ack-name-conflict", Ack.DOMAIN_REJECTED) { if (it) bridge(true).acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
         assertUnaccepted(row)
     }
 

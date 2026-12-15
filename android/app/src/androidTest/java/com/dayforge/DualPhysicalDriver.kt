@@ -17,6 +17,7 @@ import java.util.UUID
 import kotlinx.serialization.json.*
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.data.repository.DualPhysicalScenario
+import com.dayforge.data.repository.DualTimerProtocol
 import dagger.hilt.android.testing.HiltTestApplication
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -33,7 +34,7 @@ class DualPhysicalDriver : Instrumentation() {
         require(input.getString("timeout_msec") == "150000")
         require(UUID.fromString(requireNotNull(input.getString("df_dual_run"))).toString() == input.getString("df_dual_run"))
         require(requireNotNull(input.getString("df_dual_nonce")).matches(Regex("[a-f0-9]{32}")))
-        require(input.getString("df_dual_phase") in listOf("A1", "B1", "B2", "B3", "A2", "B4", "A3", "B5", "A4"))
+        require(input.getString("df_dual_phase") in listOf("A1", "B1", "B2", "B3", "A2", "B4", "A3", "B5", "A4") + DualTimerProtocol.phases)
         require(input.getString("df_dual_previous") == "none" || requireNotNull(input.getString("df_dual_previous")).matches(Regex("[a-f0-9]{64}")))
         deadline = SystemClock.elapsedRealtime() + 150_000
         InstrumentationRegistry.registerInstance(this, Bundle(input))

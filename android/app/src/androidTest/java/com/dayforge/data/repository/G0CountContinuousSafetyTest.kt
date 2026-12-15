@@ -25,7 +25,7 @@ open class G0CountContinuousSafetyTest:G0CountDashboardFixture() {
     }
     @Test fun pipelinedSendAndAckAfterThreeRealClicksStillReachOneCurrentPage()=runBlocking<Unit> {
         configureAction(target=1000);increment(actions());val (http,_)=channel {successReply(it)}
-        val requests=sender(http)
+        val requests=historicalReference(http)
         var sent:Deferred<NextCoreDelivery<NextSyncPushResponse>> = CompletableDeferred(requireNotNull(
             requests.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId)))
         val flow=page();val home=dashboard();val a=G0ScreenObservation();val b=G0ScreenObservation()
@@ -75,7 +75,7 @@ open class G0CountContinuousSafetyTest:G0CountDashboardFixture() {
     }
     @Test fun nextActualClickCanCompleteBeforeTheHomeCatchesUpAndOldReadCannotPublish()=runBlocking<Unit> {
         configureAction(target=1000);increment(actions())
-        val (http,_)=channel {successReply(it)};val requests=sender(http)
+        val (http,_)=channel {successReply(it)};val requests=historicalReference(http)
         val prior=requireNotNull(requests.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val flow=page();val home=dashboard();val a=G0ScreenObservation();val b=G0ScreenObservation()
         installBoth(flow,home,a,b);both(flow,home,a,b)

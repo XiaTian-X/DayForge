@@ -17,16 +17,6 @@ internal class NextConfigImportBarrier(private val database: HabitDatabase) {
     internal var requiredContent: Set<String> = emptySet()
         private set
 
-    /** Scheduling hint only. Queue absence NEVER proves an earlier phase's ACK.
-     * The sender's requireReady still audits every required original receipt at its boundaries.
-     */
-    suspend fun schedulingPhases(access: LocalSyncAccess): Map<String, Int> {
-        check(database.inTransaction())
-        val entry = journal.activeNetwork() ?: return emptyMap()
-        requireTarget(entry, access)
-        return entry.plan.steps.associate { it.operationId to it.phase }
-    }
-
     suspend fun requireReady(operation: SyncV2Operation, access: LocalSyncAccess, expectedProof: String? = null,
         replay: Boolean = false): String? {
         check(database.inTransaction())
@@ -48,7 +38,7 @@ internal class NextConfigImportBarrier(private val database: HabitDatabase) {
 
     private suspend fun ready(entry: NextConfigImportStore.NetworkEntry, operation: SyncV2Operation,
         access: LocalSyncAccess): String? {
-        requireTarget(entry, access)
+        entry.requireTarget(access)
         val own = entry.plan.steps.singleOrNull { it.operationId == operation.operationId }
         own?.requireOperation(operation)
         // Every retained delete is guarded, including a cold retry after a partial remote ACK.
@@ -79,14 +69,14 @@ internal class NextConfigImportBarrier(private val database: HabitDatabase) {
     }
 
     suspend fun requireTerminalIfMarked(entry: NextConfigImportStore.NetworkEntry, access: LocalSyncAccess) {
-        requireTarget(entry, access)
+        entry.requireTarget(access)
         if (entry.accepted != null) require(proofs(entry, access) == entry.accepted) { "CONFIG_IMPORT_ACCEPTANCES_CHANGED" }
     }
 
     /** Read-only UI progress: prove each present receipt; absence is not acceptance. */
     suspend fun acceptedCount(entry: NextConfigImportStore.NetworkEntry, access: LocalSyncAccess): Int {
         check(database.inTransaction())
-        requireTarget(entry, access)
+        entry.requireTarget(access)
         val sql = database.openHelper.writableDatabase
         val causal = NextStructuralCausalStore(database)
         val accepted = buildMap {
@@ -106,7 +96,7 @@ internal class NextConfigImportBarrier(private val database: HabitDatabase) {
     suspend fun finishIfAccepted(access: LocalSyncAccess) {
         check(database.inTransaction())
         val entry = journal.activeNetwork() ?: return
-        requireTarget(entry, access)
+        entry.requireTarget(access)
         val sql = database.openHelper.writableDatabase
         for (step in entry.plan.steps) {
             currentCoroutineContext().ensureActive()
@@ -115,8 +105,8 @@ internal class NextConfigImportBarrier(private val database: HabitDatabase) {
                     arrayOf(NEXT_OPERATION, step.operationId)) == null) return
         }
         val accepted = proofs(entry, access)
-        journal.accepted(entry, accepted)
-        val saved = journal.network(entry.plan.importId)
+        val saved = journal.accepted(entry, accepted)
+        currentCoroutineContext().ensureActive()
         requireTerminalIfMarked(saved, access)
     }
 
@@ -127,12 +117,5 @@ internal class NextConfigImportBarrier(private val database: HabitDatabase) {
             val (operation, hash) = causal.acceptedOperationProof(step.operationId, access)
             step.requireOperation(operation); step.operationId to hash
         }
-    }
-
-    private fun requireTarget(entry: NextConfigImportStore.NetworkEntry, access: LocalSyncAccess) {
-        val target = entry.plan.target
-        check(target.accountId == access.session.authentication.userId && target.serverInstanceId == access.session.serverInstanceId &&
-            target.syncEpoch == access.session.syncEpoch && target.deviceId == access.deviceId) { "CONFIG_IMPORT_TARGET_CHANGED" }
-        if ("structure.write" !in access.capabilities) rejectNextRequest(NextRequestException.Reason.PERMISSION_DENIED)
     }
 }

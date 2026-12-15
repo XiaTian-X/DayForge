@@ -196,15 +196,14 @@ class CheckHouseholdJourneyTest {
         assertEquals(0, epochs.realRoomCreates)
         recordMetrics = !gated
         val server = CheckHouseholdServer(withMetrics = recordMetrics).also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
         assertEquals(0, epochs.realRoomCreates)
-        epochs.connect(); epochs.login()
+        epochs.connect(); epochs.loginAt(server)
         val prepared = epochs.host.sessionPreparation.value
         if (prepared !is SessionPreparationState.Satisfied)
             throw DatabaseRuntimeHost.SessionPreparationUnavailable(prepared)
         assertEquals(SessionPreparationDisposition.CURRENT_GENERATION, prepared.disposition)
         assertTrue(epochs.tokens.isCurrentPersonalDisplayStamp(prepared.attempt.stamp))
-        sync.sync().getOrThrow() // Sole foreground bootstrap, before Worker/UI observations.
+        epochs.confirmPeer(sync) // Sole foreground bootstrap, before Worker/UI observations.
         epochs.current { graph ->
             originalPublication = epochs.host.currentPublication()
             a = requireNotNull(graph.habitDao.getHabitByUuid(server.checks[0].uuid))

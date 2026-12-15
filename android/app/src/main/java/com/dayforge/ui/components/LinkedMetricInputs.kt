@@ -1,6 +1,7 @@
 package com.dayforge.ui.components
 
 import com.dayforge.ui.metrics.SavedMetricSubmission
+import com.dayforge.domain.model.MetricWriteRules
 import com.dayforge.util.NumericInputUtils
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -31,12 +32,18 @@ internal class LinkedMetricInputs private constructor(
     val submission: List<MetricValueInput>?
 ) {
     companion object {
-        fun validate(draft: List<MetricInputState>): LinkedMetricInputs {
+        fun validate(draft: List<MetricInputState>,
+            committed: Map<Long, Pair<String, String>> = emptyMap()): LinkedMetricInputs {
+            // Let an unchanged historical group reach the repository's original receipt checks.
+            // Any edited value, note or selection must satisfy the current new-write rules.
+            val selected = draft.filter { it.inputValue.isNotBlank() }
+            val replay = committed.isNotEmpty() && selected.size == committed.size &&
+                selected.associate { it.metricId to (it.inputValue to it.note) } == committed
             val invalid = mutableSetOf<Long>()
             val values = mutableListOf<MetricValueInput>()
-            for (field in draft) {
-                if (field.inputValue.isBlank()) continue
-                val value = NumericInputUtils.parseFiniteDouble(field.inputValue)
+            for (field in selected) {
+                val value = if (replay) NumericInputUtils.parseFiniteDouble(field.inputValue)
+                    else MetricWriteRules.parse(field.inputValue)
                 if (value == null) invalid.add(field.metricId)
                 else values.add(MetricValueInput(field.metricId, value, field.note))
             }

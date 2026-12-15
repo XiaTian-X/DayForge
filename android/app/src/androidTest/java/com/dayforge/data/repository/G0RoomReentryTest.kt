@@ -51,7 +51,7 @@ class G0RoomReentryTest : G0SealedDomainFixture() {
         freshGateForColdOpen();storage.reopen()
         assertFalse(previous.isOpen);assertNotSame(previous,db);assertFalse(db.isOpen)
     }
-    private fun original() { storage.isolatedBuilder=null;storage.reopen() }
+    private fun original() { reopenG0Reference() }
     private fun state():Map<String,String> {
         val sql=db.openHelper.writableDatabase
         val tables=sql.query("SELECT name FROM sqlite_master WHERE type='table'").use { c -> buildList { while(c.moveToNext()) add(c.getString(0)) } }
@@ -97,7 +97,7 @@ class G0RoomReentryTest : G0SealedDomainFixture() {
     }
     @Test fun changedAcceptedSourceAfterCloseCannotReuseOldProofOrChangePersistentState()=runBlocking<Unit> {
         register();val row=editMetric("Accepted original");val (http,_)=channel { successReply(it) }
-        val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         val old=port();val held=old.open();assertTrue(held.valid());reopen();assertFalse(held.valid())
         db.openHelper.writableDatabase.execSQL("UPDATE next_request_origins SET sourceHash='changed-after-close'")

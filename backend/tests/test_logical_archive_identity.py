@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy import MetaData, create_engine, select
 
 from src.storage import logical_archive
+from src.storage.first_release import create_restore_asset_root
 from src.storage.logical_archive import TABLE_ORDER, export_archive, import_archive
 from src.storage.sqlite_maintenance import StorageValidationError
 from tests.test_logical_archive import migrate, seed_source
@@ -213,7 +214,40 @@ def test_frozen_old_archive_imports_then_exports_v3(tmp_path, version):
     assert exported["collections"]["api_tokens"] == bundle["collections"]["api_tokens"]
 
 
-@pytest.mark.parametrize("version", [None, True, 1.0, "1", 0, 5])
+def test_legacy_bundle_relabelled_as_first_release_never_adopts_target_identity(
+    tmp_path,
+):
+    bundle = json.loads(FIXTURE.read_text())
+    bundle["manifest"]["format_version"] = 5
+    target = tmp_path / "target.sqlite"
+    url = migrate(target)
+    before = database_dump(target)
+    archive = write_bundle(tmp_path / "relabelled.zip", bundle)
+    with pytest.raises(StorageValidationError, match="canonical public UUID"):
+        import_archive(url, archive)
+    assert database_dump(target) == before
+
+    # This fixture's real original instance and a correctly paired root still
+    # cannot turn its protocol-4 source record into a first-release record.
+    source_id = bundle["manifest"]["server_instance_id"]
+    material = tmp_path / "restored-assets"
+    create_restore_asset_root(material, source_id)
+    original_material = {entry.name: entry.read_bytes() for entry in material.iterdir()}
+    with pytest.raises(
+        StorageValidationError, match="first-release archive identity mismatch"
+    ):
+        import_archive(
+            url, archive, expected_instance_id=source_id, asset_root=material
+        )
+    assert database_dump(target) == before
+    assert {
+        entry.name: entry.read_bytes() for entry in material.iterdir()
+    } == original_material
+    with closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA application_id").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("version", [None, True, 1.0, "1", 0, 6])
 def test_unsupported_or_noninteger_version_leaves_target_unchanged(tmp_path, version):
     bundle = json.loads(FIXTURE.read_text())
     bundle["manifest"]["format_version"] = version

@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
-import com.dayforge.data.api.SyncV2Api
 import com.dayforge.data.api.AuthApi
 import com.dayforge.data.local.DataStoreProvider
 import com.dayforge.data.local.HabitDatabase
@@ -22,7 +21,7 @@ import com.dayforge.data.local.dao.TimeLogDao
 import com.dayforge.data.local.dao.SyncConflictDao
 import com.dayforge.data.local.dao.SyncOutboxDao
 import com.dayforge.domain.service.StructuralEditGuard
-import com.dayforge.data.repository.IncrementalSyncRepository
+import com.dayforge.data.repository.SyncProblemRepository
 import com.dayforge.data.repository.SyncV2Merger
 import com.dayforge.domain.service.ConfigImportService
 import dagger.Module

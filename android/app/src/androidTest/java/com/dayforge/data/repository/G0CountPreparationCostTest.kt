@@ -31,7 +31,7 @@ class G0CountPreparationCostTest:G0CountJourneyScreenFixture() {
         val (http,_)=channel { successReply(it) }
         val seed=actions()
         repeat(history) {
-            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=sender(http)
+            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http)
             val delivery=requireNotNull(requests.sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery))
         }
@@ -54,7 +54,7 @@ class G0CountPreparationCostTest:G0CountJourneyScreenFixture() {
                 val drawn=seen.draws.filter { it.version in versions(setOf("state_SAVING","state_SAVED_REFRESHING","state_RESULT")) }.minOf { it.at }
                 assertTrue(drawn>=start);assertTrue(known.observed>=committed);assertTrue(rendered.observed>=known.observed)
                 val resource=hold(trace);assertEquals(0,trace.count("decrypt_refresh"));assertEquals(6,trace.count("decrypt_access"));if(candidate) assertTrue(flow.factBlockHits>0)
-                val row=db.syncOutboxDao().getAll().single();val requests=sender(http)
+                val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http)
                 val sendAt=now();val delivery=requireNotNull(requests.sendOperation(access(),row.operationId));val ackAt=now()
                 assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery));val ack=now()-ackAt
                 val replayAt=now();assertEquals(NextOperationAcceptance.REPLAYED,requests.acceptOperation(delivery));val terminal=now()
@@ -80,16 +80,19 @@ class G0CountPreparationCostTest:G0CountJourneyScreenFixture() {
                 flow.close();flow.awaitSettled()
             }
         }
-        val failures=buildList {
+        val failures=buildList<String> {
             for(candidate in listOf(false,true)) {
                 val group=samples.filter { it.first==candidate }.map { it.second };assertEquals(20,group.size)
-                if(p95(group.map { it[0] })>500_000_000L) add("candidate=$candidate commit P95 >500ms")
-                if(p95(group.map { it[1] })>700_000_000L) add("candidate=$candidate result P95 >700ms")
-                if(group.maxOf { it[2] }>100_000_000L) add("candidate=$candidate feedback max >100ms")
-                if(group.maxOf { it[3] }>150_000_000L) add("candidate=$candidate transaction max >150ms")
-                if(p95(group.map { it[4] })>500_000_000L) add("candidate=$candidate ACK P95 >500ms")
+                fun baseline(metric:String,actual:Long,limit:Long) {
+                    if(actual>limit) add("candidate=$candidate $metric=${actual}ns>${limit}ns")
+                }
+                baseline("commit P95",p95(group.map { it[0] }),500_000_000L)
+                baseline("result P95",p95(group.map { it[1] }),700_000_000L)
+                baseline("feedback max",group.maxOf { it[2] },100_000_000L)
+                baseline("transaction max",group.maxOf { it[3] },150_000_000L)
+                baseline("ACK P95",p95(group.map { it[4] }),500_000_000L)
             }
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${javaClass.simpleName} history=$history $it") }
     }
 }

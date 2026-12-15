@@ -21,7 +21,7 @@ import org.junit.runner.RunWith
  * issued here. Real whole-count continuation belongs to HouseholdCertificateSafetyTest.
  */
 @RunWith(AndroidJUnit4::class)
-class G0CountCertificateInputTest:G0SealedDomainFixture() {
+class G0CountCertificateInputTest:G0ColdRoomFixture() {
     private data class Reference(val schema:List<List<String?>>,val identity:List<Pair<Long,String>>) {
         val main get()=schema.filter {it[0]=="main"}.map {
             G0SchemaRow(requireNotNull(it[1]),requireNotNull(it[2]),requireNotNull(it[3]),it[4])
@@ -112,6 +112,14 @@ class G0CountCertificateInputTest:G0SealedDomainFixture() {
         freshGateForColdOpen(recurringReads=true,countWrites=true,householdCountWrites=true,countCertificateScope=true)
         storage.restoreClosedDatabase(image)
         storage.reopen() // restore's production builder is never used for a capture capability.
+    }
+
+    @Test fun restoredCertificateDatabaseDeliversRoomRefreshAfterTheOwnedRead() = runBlocking<Unit> {
+        prepare()
+        restore(storage.snapshotClosedDatabase())
+        val before = native()
+        assertRefreshAfterColdRead()
+        assertEquals(before, native())
     }
 
     @Test fun optionalRowsAreFullyCapturedButNeitherChangePrimaryRootsNorEnterBusinessIndex()=runBlocking<Unit> {

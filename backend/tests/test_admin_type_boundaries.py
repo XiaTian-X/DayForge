@@ -21,13 +21,13 @@ from tests.test_http_commit_boundary import runtime_http as runtime_http
 async def test_missing_household_creator_remains_generic_500_and_rolls_back(
     runtime_http, monkeypatch, operation
 ):
-    client, engine, bearer, api_headers, _ = runtime_http
+    client, engine, bearer, _, _ = runtime_http
     created = await client.post(
-        "/api/v1/admin/households", headers=bearer, json={"name": "Original"}
+        "/api/v2/admin/households", headers=bearer, json={"name": "Original"}
     )
     assert created.status_code == 201
     household_id = created.json()["household_id"]
-    baseline = await client.get("/api/v1/admin/households", headers=bearer)
+    baseline = await client.get("/api/v2/admin/households", headers=bearer)
     assert baseline.status_code == 200
     async with engine.connect() as connection:
         creator_id = (
@@ -46,17 +46,17 @@ async def test_missing_household_creator_remains_generic_500_and_rolls_back(
     with monkeypatch.context() as patch:
         patch.setattr(AsyncSession, "get", missing_creator)
         if operation == "list":
-            response = await client.get("/api/v1/admin/households", headers=api_headers)
+            response = await client.get("/api/v2/admin/households", headers=bearer)
         else:
             response = await client.patch(
-                f"/api/v1/admin/households/{household_id}",
-                headers=api_headers,
+                f"/api/v2/admin/households/{household_id}",
+                headers=bearer,
                 json={"name": "Must roll back"},
             )
     assert response.status_code == 500
     assert response.text == "Internal Server Error"
     assert await database_state(engine) == before
-    recovered = await client.get("/api/v1/admin/households", headers=bearer)
+    recovered = await client.get("/api/v2/admin/households", headers=bearer)
     assert recovered.status_code == 200
     assert recovered.json() == baseline.json()
 

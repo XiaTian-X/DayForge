@@ -4,9 +4,9 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.dayforge.R
-import com.dayforge.data.api.AuthApi
+import com.dayforge.data.api.TrustedServer
+import com.dayforge.data.api.VerifiedLogin
 import com.dayforge.data.api.EndpointResolver
-import com.dayforge.data.api.dto.LoginRequest
 import com.dayforge.data.api.dto.TokenResponse
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.AuthenticationSession
@@ -34,7 +34,6 @@ import javax.inject.Inject
 /** Handles login to an administrator-managed DayForge server account. */
 @HiltViewModel
 class LoginViewModel private constructor(
-    private val authApi: AuthApi,
     private val endpointResolver: EndpointResolver,
     private val tokenManager: TokenManager,
     private val syncManager: SyncManager,
@@ -44,15 +43,15 @@ class LoginViewModel private constructor(
     @param:ApplicationContext private val context: Context,
     private val databaseHost: com.dayforge.data.local.DatabaseRuntimeHost?
 ) : ViewModel() {
-    constructor(authApi: AuthApi, endpointResolver: EndpointResolver, tokenManager: TokenManager,
+    constructor(endpointResolver: EndpointResolver, tokenManager: TokenManager,
         syncManager: SyncManager, habitRepository: HabitRepository, preferencesManager: PreferencesManager,
         accountSessionCoordinator: AccountSessionCoordinator, context: Context) :
-        this(authApi, endpointResolver, tokenManager, syncManager, habitRepository, preferencesManager,
+        this(endpointResolver, tokenManager, syncManager, habitRepository, preferencesManager,
             accountSessionCoordinator, context, null)
-    @Inject internal constructor(authApi: AuthApi, endpointResolver: EndpointResolver, tokenManager: TokenManager,
+    @Inject internal constructor(endpointResolver: EndpointResolver, tokenManager: TokenManager,
         syncManager: SyncManager, preferencesManager: PreferencesManager, accountSessionCoordinator: AccountSessionCoordinator,
         @ApplicationContext context: Context, databaseHost: com.dayforge.data.local.DatabaseRuntimeHost) :
-        this(authApi, endpointResolver, tokenManager, syncManager, null, preferencesManager,
+        this(endpointResolver, tokenManager, syncManager, null, preferencesManager,
             accountSessionCoordinator, context, databaseHost)
     private val habitRepository get() = fixedHabitRepository ?: requireNotNull(databaseHost).boundGraph().habitRepository
     private suspend fun <T> withControlGraph(block: suspend () -> T): T = if (databaseHost == null) block()
@@ -66,20 +65,19 @@ class LoginViewModel private constructor(
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
-    private val _showSyncPrompt = MutableStateFlow(false)
-    val showSyncPrompt: StateFlow<Boolean> = _showSyncPrompt.asStateFlow()
     private val _syncErrorMessage = MutableStateFlow<String?>(null)
     val syncErrorMessage: StateFlow<String?> = _syncErrorMessage.asStateFlow()
     private val _localDataPrompt = MutableStateFlow<LocalDataPrompt?>(null)
     val localDataPrompt: StateFlow<LocalDataPrompt?> = _localDataPrompt.asStateFlow()
 
-    private data class PendingLogin(val response: TokenResponse, val source: PersonalDataDisplayMemory.Stamp)
+    private data class PendingLogin(val login: VerifiedLogin, val source: PersonalDataDisplayMemory.Stamp,
+        val priorSettings: TrustedServer?, val discard: Boolean = false)
     private var pendingLoginResponse: PendingLogin? = null
 
     private val _serverUrl = MutableStateFlow("")
     val serverUrl: StateFlow<String> = _serverUrl.asStateFlow()
-    private val _serverProtocol = MutableStateFlow("https")
-    val serverProtocol: StateFlow<String> = _serverProtocol.asStateFlow()
+    private val _expectedServer = MutableStateFlow("")
+    val expectedServer: StateFlow<String> = _expectedServer.asStateFlow()
     private val _serverHostPort = MutableStateFlow("")
     val serverHostPort: StateFlow<String> = _serverHostPort.asStateFlow()
     private val _remoteServerHostPort = MutableStateFlow("")
@@ -87,13 +85,19 @@ class LoginViewModel private constructor(
     private val _showServerSettings = MutableStateFlow(false)
     val showServerSettings: StateFlow<Boolean> = _showServerSettings.asStateFlow()
 
+    private data class Registration(val server: String, val epoch: String, val installation: String, val origin: String)
+
+    internal enum class SyncPrompt { REQUIRED_FIRST_SYNC, OPTIONAL_SYNC }
+
     private sealed interface Transition {
+        data class AwaitingRegistration(val pending: PendingLogin) : Transition
         data object Activating : Transition
         data class Syncing(val session: AuthenticationSession) : Transition
         data class Saved(val session: AuthenticationSession, val stamp: PersonalDataDisplayMemory.Stamp,
-            val readyToNavigate: Boolean) : Transition
+            val readyToNavigate: Boolean, val registration: Registration? = null, val prompt: SyncPrompt? = null) : Transition
     }
     private val transition = MutableStateFlow<Transition?>(null)
+    internal val syncPrompt = transition.map { (it as? Transition.Saved)?.prompt }.distinctUntilChanged()
     private fun Transition?.isBusy() = this == Transition.Activating || this is Transition.Syncing
     internal val isActivationBusy: Boolean get() = transition.value.isBusy()
     internal val activationBusy: Flow<Boolean> = transition.map { it.isBusy() }.distinctUntilChanged()
@@ -101,6 +105,7 @@ class LoginViewModel private constructor(
 
     internal fun canResumeLoginTransition(): Boolean = when (val current = transition.value) {
         Transition.Activating -> true
+        is Transition.AwaitingRegistration -> tokenManager.isCurrentPersonalDisplayStamp(current.pending.source)
         is Transition.Syncing -> true // No private fields are rendered while this session-bound operation finishes.
         is Transition.Saved -> tokenManager.isCurrentPersonalDisplayStamp(current.stamp)
         null -> false
@@ -116,42 +121,79 @@ class LoginViewModel private constructor(
             LoginEvent.Success else null
     }
 
+    internal val registrationOrigin = transition.map { state ->
+        when (state) {
+            is Transition.AwaitingRegistration -> state.pending.login.endpoint.route.origin.toString()
+            is Transition.Saved -> state.registration?.origin?.takeUnless { state.readyToNavigate }
+            else -> null
+        }
+    }.distinctUntilChanged()
+
     internal fun acknowledgeLoginSuccess() {
         val current = transition.value as? Transition.Saved ?: return
         if (current.readyToNavigate) transition.compareAndSet(current, null)
     }
 
     init {
+        val openingStamp = tokenManager.capturePersonalDisplayStamp()
         viewModelScope.launch {
-            preferencesManager.serverUrl.collect { savedUrl ->
-                _serverUrl.value = savedUrl.orEmpty()
-                if (savedUrl.isNullOrBlank()) {
-                    _serverProtocol.value = "https"
-                    _serverHostPort.value = ""
-                } else {
-                    parseStoredUrl(savedUrl)
-                }
+            val saved = try {
+                preferencesManager.trustedServer.first()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                _errorMessage.value = parseLoginError(error)
+                null
             }
-        }
-        viewModelScope.launch {
-            preferencesManager.remoteServerUrl.collect { savedUrl ->
-                _remoteServerHostPort.value = savedUrl?.let { url ->
-                    runCatching { URI(url) }.getOrNull()?.let { uri ->
-                        if (uri.port > 0) "${uri.host}:${uri.port}" else uri.host.orEmpty()
+            saved?.let { settings ->
+                _expectedServer.value = settings.serverId
+                fun host(url: okhttp3.HttpUrl?): String = url?.let { URI(it.toString()).rawAuthority }.orEmpty()
+                _serverHostPort.value = host(settings.local)
+                _remoteServerHostPort.value = host(settings.remote)
+                if (openingStamp != null) {
+                    try {
+                        resumeIncompleteBootstrap(settings, openingStamp)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        _errorMessage.value = parseLoginError(error)
                     }
-                }.orEmpty()
-            }
+                }
+            } ?: run { _showServerSettings.value = true }
         }
     }
 
-    private fun parseStoredUrl(url: String) {
-        runCatching { URI(url) }.onSuccess { uri ->
-            _serverProtocol.value = uri.scheme ?: "https"
-            val host = uri.host.orEmpty()
-            _serverHostPort.value = if (uri.port > 0) "$host:${uri.port}" else host
-        }.onFailure {
-            _serverProtocol.value = "https"
-            _serverHostPort.value = ""
+    /** An acknowledged registration may survive process death before the first Room commit. */
+    private suspend fun resumeIncompleteBootstrap(settings: TrustedServer, stamp: PersonalDataDisplayMemory.Stamp) {
+        val actor = tokenManager.authenticationSnapshot()?.session ?: return
+        val pending = tokenManager.pendingRegistration(actor.userId)
+        if (pending != null && tokenManager.syncDeviceId.first() == null) {
+            check(pending.serverInstanceId == settings.serverId && listOfNotNull(settings.local, settings.remote)
+                .any { it.toString() == pending.origin } && pending.installationId == tokenManager.registeredInstallationId()) {
+                "FORMAL_SERVER_CONFIGURATION_CHANGED"
+            }
+            accountSessionCoordinator.exclusive {
+                if (!_isLoading.value && transition.value == null && tokenManager.authenticationSnapshot()?.session == actor)
+                    tokenManager.publishPersonalDisplayStamp(stamp) {
+                        transition.value = Transition.Saved(actor, stamp, false,
+                            Registration(pending.serverInstanceId, pending.syncEpoch, pending.installationId, pending.origin))
+                        true
+                    }
+            }
+            return
+        }
+        val access = tokenManager.localSyncAccess() ?: return
+        if (access.deviceId == null || access.session.serverInstanceId != settings.serverId ||
+            !tokenManager.isCurrentPersonalDisplayStamp(stamp)) return
+        val expected = access.session.authentication
+        if (syncManager.firstReleaseReplicaReady(expected)) return
+        accountSessionCoordinator.exclusive {
+            if (!_isLoading.value && transition.value == null && tokenManager.authenticationSnapshot()?.session == expected)
+                tokenManager.publishPersonalDisplayStamp(stamp) {
+                    _syncErrorMessage.value = null
+                    transition.value = Transition.Saved(expected, stamp, false, prompt = SyncPrompt.REQUIRED_FIRST_SYNC)
+                    true
+                }
         }
     }
 
@@ -172,7 +214,6 @@ class LoginViewModel private constructor(
         if (canResumeLoginTransition()) return
         val source = tokenManager.capturePersonalDisplayStamp() ?: return
         transition.value = null
-        _showSyncPrompt.value = false
         _localDataPrompt.value = null
         pendingLoginResponse = null
         val username = _username.value.trim()
@@ -190,27 +231,45 @@ class LoginViewModel private constructor(
         viewModelScope.launch {
             _errorMessage.value = null
             try {
-                persistServerSelection()
-                endpointResolver.resolve()
-                val health = authApi.health()
-                check(health.status == "ok") { "Server is not ready" }
-                val response = authApi.login(LoginRequest(username, password))
-
+                val settings = draftSettings()
+                val previous = preferencesManager.trustedServer.first()
+                if (previous != null) check(previous.serverId == settings.serverId) { "SERVER_IDENTITY_MISMATCH" }
+                val login = endpointResolver.loginAtVerifiedOrigin(settings, username, password)
+                _password.value = ""
                 withControlGraph { accountSessionCoordinator.exclusive {
                     check(tokenManager.isCurrentPersonalDisplayStamp(source)) { "Login session expired" }
-                    val localDataOwner = tokenManager.syncAccountId.first()
-                    val accountChanged = localDataOwner != response.userId
-                    if (accountChanged && syncManager.hasLocalData()) {
-                        pendingLoginResponse = PendingLogin(response, source)
-                        _localDataPrompt.value = LocalDataPrompt(
-                            accountName = response.username,
-                            canMerge = localDataOwner == null
-                        )
-                    } else {
-                        activate(response, clearLocal = accountChanged)
+                    check(preferencesManager.trustedServer.first() == previous) { "FORMAL_SERVER_CONFIGURATION_CHANGED" }
+                    val owner = tokenManager.syncAccountId.first()
+                    val device = tokenManager.syncDeviceId.first()
+                    val knownServer = tokenManager.serverInstanceId.first()
+                    val knownEpoch = tokenManager.syncEpoch.first()
+                    if (previous == null) {
+                        check(owner == null && tokenManager.userId.first() == null && device == null &&
+                            knownEpoch == null && knownServer == null) { "FORMAL_LOCAL_DATA_REQUIRES_ISOLATION" }
+                        syncManager.requireEmptyFirstReleaseReplicaWhileAccountLocked()
                     }
-                }
-                }
+                    if (knownServer != null) check(knownServer == settings.serverId) { "SERVER_IDENTITY_MISMATCH" }
+                    if (knownEpoch != null) check(knownEpoch == login.endpoint.identity.syncEpoch) { "SYNC_EPOCH_MISMATCH" }
+                    tokenManager.pendingRegistration(login.response.userId)?.let { witness ->
+                        check(witness.serverInstanceId == settings.serverId && witness.syncEpoch == login.endpoint.identity.syncEpoch &&
+                            witness.origin == login.endpoint.route.origin.toString() &&
+                            witness.installationId == tokenManager.registeredInstallationId()) { "FORMAL_SERVER_CONFIGURATION_CHANGED" }
+                    }
+                    val pending = PendingLogin(login, source, previous)
+                    if (owner != null && owner != login.response.userId) {
+                        pendingLoginResponse = pending
+                        _localDataPrompt.value = LocalDataPrompt(accountName = login.response.username)
+                    } else if (device == null) {
+                        if (previous != null) syncManager.requireEmptyFirstReleaseReplicaWhileAccountLocked()
+                        transition.value = Transition.AwaitingRegistration(pending)
+                    } else {
+                        check(previous != null && owner == login.response.userId && knownServer == settings.serverId &&
+                            knownEpoch == login.endpoint.identity.syncEpoch) { "FORMAL_LOCAL_DATA_REQUIRES_ISOLATION" }
+                        activate(pending, null)
+                    }
+                } }
+                val saved = transition.value as? Transition.Saved
+                if (saved != null) presentExistingSyncChoice(saved)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
@@ -221,125 +280,172 @@ class LoginViewModel private constructor(
         }
     }
 
-    fun onSyncConfirm() = finishLogin(sync = true)
+    /** The readiness check owns its own Room snapshot and non-reentrant account lock. */
+    private suspend fun presentExistingSyncChoice(saved: Transition.Saved) {
+        val ready = try {
+            syncManager.firstReleaseReplicaReady(saved.session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            transition.compareAndSet(saved, null)
+            throw error
+        }
+        accountSessionCoordinator.exclusive {
+            if (tokenManager.authenticationSnapshot()?.session != saved.session ||
+                !tokenManager.publishPersonalDisplayStamp(saved.stamp) {
+                    transition.compareAndSet(saved, saved.copy(prompt = if (ready) SyncPrompt.OPTIONAL_SYNC else SyncPrompt.REQUIRED_FIRST_SYNC))
+                }) transition.compareAndSet(saved, null)
+        }
+    }
 
-    fun onSyncSkip() = finishLogin(sync = false)
-
-    private fun finishLogin(sync: Boolean) {
-        val saved = transition.value as? Transition.Saved ?: return
-        if (_isLoading.value || saved.readyToNavigate || !_showSyncPrompt.value) return
+    fun onSyncConfirm() {
+        val waiting = transition.value as? Transition.AwaitingRegistration
+        if (waiting == null) { finishLogin(sync = true); return }
+        if (_isLoading.value) return
         _isLoading.value = true
         viewModelScope.launch {
-            _showSyncPrompt.value = false
-            _syncErrorMessage.value = null
             try {
-                val valid = accountSessionCoordinator.exclusive {
-                    tokenManager.authenticationSnapshot()?.session == saved.session &&
-                        tokenManager.publishPersonalDisplayStamp(saved.stamp) {
-                            if (sync) transition.value = Transition.Syncing(saved.session)
-                            true
-                        }
-                }
-                if (!valid) {
-                    transition.value = null
-                    return@launch
-                }
-                val result = if (sync) syncManager.syncForAuthentication(saved.session) else Result.success(Unit)
-                accountSessionCoordinator.exclusive {
-                    // Initial registration can change the device's display stamp during this same login.
-                    // Rebind the result only to its original, freshly authenticated session.
-                    val stamp = if (sync) tokenManager.capturePersonalDisplayStamp() else saved.stamp
-                    val currentSession = tokenManager.authenticationSnapshot()?.session
-                    val error = result.exceptionOrNull()?.let {
-                        context.getString(R.string.login_sync_failed, it.message?.takeIf(String::isNotBlank)
-                            ?: context.getString(R.string.common_error))
-                    }
-                    if (stamp == null || currentSession != saved.session ||
-                        !tokenManager.publishPersonalDisplayStamp(stamp) {
-                            _syncErrorMessage.value = error
-                            _showSyncPrompt.value = result.isFailure
-                            transition.value = Transition.Saved(saved.session, stamp, result.isSuccess)
-                            true
-                        }) transition.value = null
-                }
+                endpointResolver.revalidateLoginOrigin(waiting.pending.login)
+                withControlGraph { accountSessionCoordinator.exclusive {
+                    val pending = waiting.pending
+                    check(transition.value === waiting && tokenManager.isCurrentPersonalDisplayStamp(pending.source))
+                    val identity = pending.login.endpoint.identity
+                    val authority = Registration(identity.serverInstanceId, identity.syncEpoch, tokenManager.getOrCreateInstallationId(),
+                        pending.login.endpoint.route.origin.toString())
+                    activate(pending, authority)
+                } }
+                deliver(checkNotNull(transition.value as? Transition.Saved), sync = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 transition.value = null
-                _errorMessage.value = context.getString(R.string.common_error)
+                _errorMessage.value = parseLoginError(error)
             } finally {
                 _isLoading.value = false
             }
         }
     }
 
-    /** Assign legacy, previously unowned local changes to the newly authenticated account. */
-    fun onMergeLocalData() {
-        val prompt = _localDataPrompt.value
-        if (prompt?.canMerge != true) return
-        continuePendingLogin(discardLocalData = false)
+    fun onSyncSkip() {
+        if (_isLoading.value) return
+        when (val state = transition.value) {
+            is Transition.AwaitingRegistration -> transition.compareAndSet(state, null)
+            is Transition.Saved -> {
+                if (state.prompt == SyncPrompt.OPTIONAL_SYNC) {
+                    finishLogin(sync = false)
+                } else if (state.registration != null || state.prompt == SyncPrompt.REQUIRED_FIRST_SYNC) {
+                    if (transition.compareAndSet(state, null)) _syncErrorMessage.value = null
+                }
+            }
+            else -> Unit
+        }
     }
 
-    /** Explicitly discard pending local changes before activating the new account. */
+    private fun finishLogin(sync: Boolean) {
+        val saved = transition.value as? Transition.Saved ?: return
+        if (_isLoading.value || saved.readyToNavigate || saved.registration == null && saved.prompt == null) return
+        _isLoading.value = true
+        viewModelScope.launch {
+            try {
+                deliver(saved, sync)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                transition.value = null
+                _errorMessage.value = parseLoginError(error)
+            } finally {
+                _isLoading.value = false
+            }
+        }
+    }
+
+    private suspend fun deliver(saved: Transition.Saved, sync: Boolean) {
+        _syncErrorMessage.value = null
+        val valid = accountSessionCoordinator.exclusive {
+            tokenManager.authenticationSnapshot()?.session == saved.session &&
+                tokenManager.publishPersonalDisplayStamp(saved.stamp) {
+                    if (sync) transition.value = Transition.Syncing(saved.session)
+                    true
+                }
+        }
+        if (!valid) {
+            transition.value = null
+            return
+        }
+        val registration = saved.registration
+        val operation = when {
+            sync && registration != null -> syncManager.confirmDeviceAndSync(saved.session,
+                registration.server, registration.epoch, registration.installation, registration.origin)
+            sync -> syncManager.syncForAuthentication(saved.session)
+            else -> Result.success(Unit)
+        }
+        // Registration can be durable while the first challenge GET/commit is still pending.
+        // This check uses only the local authenticated snapshot and works during an offline reopen.
+        val ready = syncManager.firstReleaseReplicaReady(saved.session)
+        val result = if (operation.isSuccess && !ready)
+            Result.failure(IllegalStateException(context.getString(R.string.login_bootstrap_required))) else operation
+        accountSessionCoordinator.exclusive {
+            // Initial registration can change the device's display stamp during this same login.
+            // Rebind the result only to its original, freshly authenticated session.
+            val stamp = if (sync) tokenManager.capturePersonalDisplayStamp() else saved.stamp
+            val currentSession = tokenManager.authenticationSnapshot()?.session
+            val error = result.exceptionOrNull()?.let {
+                context.getString(R.string.login_sync_failed, it.message?.takeIf(String::isNotBlank)
+                    ?: context.getString(R.string.common_error))
+            }
+            val retryRegistration = registration.takeIf { result.isFailure && tokenManager.syncDeviceId.first() == null }
+            if (stamp == null || currentSession != saved.session ||
+                !tokenManager.publishPersonalDisplayStamp(stamp) {
+                    _syncErrorMessage.value = error
+                    val prompt = when {
+                        result.isSuccess || retryRegistration != null -> null
+                        ready -> SyncPrompt.OPTIONAL_SYNC
+                        else -> SyncPrompt.REQUIRED_FIRST_SYNC
+                    }
+                    transition.value = Transition.Saved(saved.session, stamp, result.isSuccess, retryRegistration, prompt)
+                    true
+                }) transition.value = null
+        }
+    }
+
+    /** Account switching can clear only a previously verified formal account, at explicit consent. */
     fun onDiscardLocalData() {
-        if (_localDataPrompt.value == null) return
-        continuePendingLogin(discardLocalData = true)
+        if (_isLoading.value) return
+        val pending = pendingLoginResponse ?: return
+        pendingLoginResponse = null
+        _localDataPrompt.value = null
+        if (tokenManager.isCurrentPersonalDisplayStamp(pending.source)) {
+            transition.value = Transition.AwaitingRegistration(pending.copy(discard = true))
+        }
     }
 
-    /** Keep the current local account and its data; the new credentials are not stored. */
     fun onCancelLocalDataDecision() {
         if (_isLoading.value) return
         pendingLoginResponse = null
         _localDataPrompt.value = null
     }
 
-    private fun continuePendingLogin(discardLocalData: Boolean) {
-        if (_isLoading.value) return
-        _isLoading.value = true
-        viewModelScope.launch {
-            _errorMessage.value = null
-            try {
-                withControlGraph { accountSessionCoordinator.exclusive {
-                    val pending = checkNotNull(pendingLoginResponse) {
-                        "Login session expired"
-                    }
-                    check(tokenManager.isCurrentPersonalDisplayStamp(pending.source)) { "Login session expired" }
-                    if (!discardLocalData) {
-                        check(tokenManager.syncAccountId.first() == null) {
-                            "Local data is already assigned to another account"
-                        }
-                    }
-                    activate(pending.response, clearLocal = discardLocalData)
-                    pendingLoginResponse = null
-                    _localDataPrompt.value = null
-                }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (e: Exception) {
-                _errorMessage.value = parseLoginError(e)
-            } finally {
-                _isLoading.value = false
-            }
-        }
-    }
-
-    /** Only called within the control graph and account lock, after any required user consent. */
-    private suspend fun activate(response: TokenResponse, clearLocal: Boolean) {
+    /** Called inside the coordinator after the original display identity has been rechecked. */
+    private suspend fun activate(pending: PendingLogin, registration: Registration?) {
+        val login = pending.login
         transition.value = Transition.Activating
         try {
-            if (clearLocal) clearLocalAccountData()
-            saveCredentials(response)
+            check(preferencesManager.trustedServer.first() == pending.priorSettings &&
+                tokenManager.isCurrentPersonalDisplayStamp(pending.source)) { "FORMAL_SERVER_CONFIGURATION_CHANGED" }
+            if (pending.discard) clearLocalAccountData()
+            if (registration != null) syncManager.requireEmptyFirstReleaseReplicaWhileAccountLocked()
+            endpointResolver.publishLoginOrigin(login)
+            saveCredentials(login.response)
+            _serverUrl.value = login.endpoint.route.origin.toString()
             _password.value = ""
             _username.value = ""
             pendingLoginResponse = null
             _localDataPrompt.value = null
             val stamp = checkNotNull(tokenManager.capturePersonalDisplayStamp())
             val session = checkNotNull(tokenManager.authenticationSnapshot()).session
-            check(session.userId == response.userId && tokenManager.publishPersonalDisplayStamp(stamp) {
+            check(session.userId == login.response.userId && tokenManager.publishPersonalDisplayStamp(stamp) {
                 _syncErrorMessage.value = null
-                _showSyncPrompt.value = true
-                transition.value = Transition.Saved(session, stamp, false)
+                transition.value = Transition.Saved(session, stamp, false, registration)
                 true
             }) { "Login session expired" }
         } finally {
@@ -378,6 +484,13 @@ class LoginViewModel private constructor(
     }
 
     private fun parseLoginError(error: Exception): String = when {
+        error.message == "FORMAL_SERVER_CONFIGURATION_REQUIRED" -> context.getString(R.string.login_formal_server_id_hint)
+        error.message == "FORMAL_SERVER_HTTPS_ORIGIN_REQUIRED" -> context.getString(R.string.login_server_address_hint)
+        error.message in setOf("SYNC_RECOVERY_ENDPOINT_MISMATCH", "SERVER_IDENTITY_MISMATCH", "FORMAL_SERVER_CHANGED",
+            "FORMAL_SERVER_CONFIGURATION_CHANGED", "SYNC_EPOCH_MISMATCH", "SYNC_REGISTRATION_TARGET_CHANGED",
+            "SYNC_REGISTRATION_TARGET_AMBIGUOUS", "SYNC_REGISTRATION_WITNESS_INVALID", "FORMAL_LOGIN_ACCOUNT_CHANGED") -> context.getString(R.string.login_formal_server_changed)
+        error.message in setOf("FORMAL_LOCAL_DATA_REQUIRES_ISOLATION", "SYNC_CONTROLLED_REBUILD_REQUIRED") -> context.getString(R.string.login_formal_data_isolation)
+        error.message in setOf("FORMAL_SERVER_NOT_READY", "FORMAL_SERVER_UNAVAILABLE") -> context.getString(R.string.login_error_network)
         error.message?.contains("401") == true -> context.getString(R.string.login_error_wrong_credentials)
         error.message?.contains("403") == true -> context.getString(R.string.login_error_wrong_credentials)
         error.message?.contains("address", ignoreCase = true) == true -> context.getString(R.string.server_error_invalid_address)
@@ -389,79 +502,24 @@ class LoginViewModel private constructor(
         _showServerSettings.value = !_showServerSettings.value
     }
 
-    fun onServerProtocolChange(protocol: String) {
-        _serverProtocol.value = protocol
-        _errorMessage.value = null
+    fun onExpectedServerChange(value: String) {
+        if (!_isLoading.value && !canResumeLoginTransition()) _expectedServer.value = value.trim()
     }
 
     fun onServerHostPortChange(hostPort: String) {
-        _serverHostPort.value = hostPort
-        _errorMessage.value = null
+        if (!_isLoading.value && !canResumeLoginTransition()) _serverHostPort.value = hostPort
     }
 
     fun onRemoteServerHostPortChange(hostPort: String) {
-        _remoteServerHostPort.value = hostPort
-        _errorMessage.value = null
+        if (!_isLoading.value && !canResumeLoginTransition()) _remoteServerHostPort.value = hostPort
     }
 
-    fun saveServerUrl() {
-        if (_isLoading.value) return
-        _isLoading.value = true
-        viewModelScope.launch {
-            try { persistServerSelection() }
-            catch (error: Exception) {
-                if (error is kotlinx.coroutines.CancellationException) throw error
-                _errorMessage.value = context.getString(R.string.server_error_invalid_address)
-            } finally { _isLoading.value = false }
+    private fun draftSettings(): TrustedServer {
+        fun origin(input: String) = input.trim().takeIf { it.isNotEmpty() }?.let {
+            require(!it.contains("://") && it.none { c -> c in "/?#@\\" }) { "Invalid server address" }
+            "https://$it/"
         }
-    }
-
-    private suspend fun persistServerSelection() {
-        val hostPort = _serverHostPort.value.trim()
-        if (hostPort.isEmpty()) {
-            preferencesManager.setServerUrl(null)
-            _serverUrl.value = ""
-        } else {
-            val url = validatedServerUrl(_serverProtocol.value, hostPort)
-            preferencesManager.setServerUrl(url)
-            _serverUrl.value = url
-        }
-
-        val remoteHostPort = _remoteServerHostPort.value.trim()
-        val remoteUrl = if (remoteHostPort.isEmpty()) null
-        else validatedServerUrl("https", remoteHostPort)
-        preferencesManager.setRemoteServerUrl(remoteUrl)
-    }
-
-    private fun validatedServerUrl(protocol: String, hostPort: String): String {
-        require(Regex("^[a-zA-Z0-9.-]+(:[0-9]{1,5})?$").matches(hostPort)) {
-            "Invalid server address"
-        }
-        val url = "$protocol://$hostPort"
-        val uri = URI(url)
-        require(uri.host != null && uri.path.isNullOrEmpty() && uri.userInfo == null) {
-            "Invalid server address"
-        }
-        if (uri.port > 65535) throw IllegalArgumentException("Invalid server address")
-        return url
-    }
-
-    fun resetServerUrl() {
-        if (_isLoading.value) return
-        _isLoading.value = true
-        viewModelScope.launch {
-            try {
-                preferencesManager.setServerUrl(null)
-                preferencesManager.setRemoteServerUrl(null)
-                _serverUrl.value = ""
-                _serverProtocol.value = "https"
-                _serverHostPort.value = ""
-                _remoteServerHostPort.value = ""
-            } catch (error: Exception) {
-                if (error is kotlinx.coroutines.CancellationException) throw error
-                _errorMessage.value = context.getString(R.string.server_error_invalid_address)
-            } finally { _isLoading.value = false }
-        }
+        return TrustedServer.from(origin(_serverHostPort.value), origin(_remoteServerHostPort.value), _expectedServer.value)
     }
 
     sealed class LoginEvent {
@@ -469,7 +527,6 @@ class LoginViewModel private constructor(
     }
 
     data class LocalDataPrompt(
-        val accountName: String,
-        val canMerge: Boolean
+        val accountName: String
     )
 }

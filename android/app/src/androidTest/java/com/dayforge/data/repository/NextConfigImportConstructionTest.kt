@@ -1,5 +1,6 @@
 package com.dayforge.data.repository
 
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.appearance.ConfigBundleOutput
 import com.dayforge.data.appearance.ConfigFileFixture
@@ -16,6 +17,9 @@ import org.junit.runner.RunWith
 /** Real material controller + original creator/producer, not a durable replacement import service. */
 @RunWith(AndroidJUnit4::class)
 class NextConfigImportConstructionTest : NextObjectEditorFixture() {
+    private val fault = SyncConflictNativeFault()
+    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, fault, storage.queryCallback) } }
+
     private suspend fun prepare(): NextConfigImportPlan {
         register()
         val source = ConfigBundleOutput.create(ConfigFileFixture.manifest(), ConfigFileFixture::content)
@@ -69,17 +73,30 @@ class NextConfigImportConstructionTest : NextObjectEditorFixture() {
         val plan = prepare(); val context = icons.capture(); icons.installConfiguration(context, plan)
         val habits = db.habitDao().getAllHabitsOnce(); val metrics = db.metricDao().getAllMetricsOnce()
         val work = db.syncOutboxDao().getAll()
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER config_link_fault BEFORE INSERT ON habit_metric_links " +
-            "BEGIN SELECT RAISE(ABORT,'business construction fault'); END")
-        assertNotNull(runCatching { construct(plan) }.exceptionOrNull())
+        val before = db.withTransaction { nextRestartDatabaseProof(db) }
+        val linkUuid = plan.identities.ids.entries.single { it.key.startsWith("link:") }.value
+        fault.arm(SyncConflictNativeFault.Operation.IMPORT_LINK_INSERT, linkUuid)
+        fault.requireRejected(rejected { construct(plan) })
+        assertEquals(before, db.withTransaction { nextRestartDatabaseProof(db) })
+        for (id in plan.creationOperationIds.values) assertNull(db.nextRequestDao().origin(NEXT_OPERATION, id))
         assertEquals(habits, db.habitDao().getAllHabitsOnce()); assertEquals(metrics, db.metricDao().getAllMetricsOnce())
         assertEquals(work, db.syncOutboxDao().getAll()); assertTrue(db.habitMetricLinkDao().getAllLinksOnce().isEmpty())
         assertEquals(plan.iconPack, iconMetadata.pack(context, plan.iconPack!!.packId, 1))
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER config_link_fault")
+        fault.releaseForImportRetry()
         val restored = NextConfigImportPlan(plan.source, ConfigImportIdentities.decode(plan.identities.encode().toByteArray()))
         assertEquals(plan.creationOperationIds, restored.creationOperationIds)
         assertEquals(plan.habits, restored.habits)
         icons.installConfiguration(context, restored); construct(restored)
-        assertEquals(plan.creationOperationIds.values.toSet(), db.syncOutboxDao().getAll().map { it.operationId }.toSet())
+        val retried = db.syncOutboxDao().getAll()
+        assertEquals(plan.creationOperationIds.values.toSet(), retried.map { it.operationId }.toSet())
+        assertEquals(plan.creationOperationIds.size, retried.size)
+        assertEquals(linkUuid, db.habitMetricLinkDao().getAllLinksOnce().single().uuid)
+        for (row in retried) {
+            val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, row.operationId))
+            assertEquals(plan.creationOperationIds.getValue(row.entityUuid), row.operationId)
+            assertEquals(id(1), origin.accountId)
+            assertEquals(row.operationId, decodeNextOperationIntent(origin.intentJson).operationId)
+            assertEquals(NextRequestSql.sourceHash(row), origin.sourceHash)
+        }
     }
 }

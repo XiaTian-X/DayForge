@@ -7,7 +7,8 @@ import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.SyncConflictEntity
 import com.dayforge.data.local.entity.TimerCommandEntity
-import com.dayforge.data.repository.IncrementalSyncRepository
+import com.dayforge.data.repository.SyncProblemRepository
+import com.dayforge.data.repository.DeviceRegistrationConsent
 import com.dayforge.data.repository.BusinessSyncRepository
 import com.dayforge.data.repository.NextMaterialPending
 import kotlinx.coroutines.CancellationException
@@ -27,13 +28,13 @@ class SyncManager private constructor(
     private val tokens: TokenManager?,
     private val preferences: PreferencesManager?
 ) {
-    private class Fixed(val legacy: IncrementalSyncRepository, val business: BusinessSyncRepository)
-    // Explicit fixed graph remains useful for isolated original protocol fixtures.
-    constructor(syncRepository: IncrementalSyncRepository, businessSyncRepository: BusinessSyncRepository) :
+    private class Fixed(val problems: SyncProblemRepository, val business: BusinessSyncRepository)
+    // Fixed graph used by isolated runtime tests.
+    constructor(syncRepository: SyncProblemRepository, businessSyncRepository: BusinessSyncRepository) :
         this(Fixed(syncRepository, businessSyncRepository), null, null, null, null)
     @Inject internal constructor(host: DatabaseRuntimeHost, coordination: DatabaseSyncCoordination,
         tokens: TokenManager, preferences: PreferencesManager) : this(null, host, coordination, tokens, preferences)
-    private val syncRepository get() = fixed?.legacy ?: requireNotNull(host).boundGraph().incrementalSyncRepository
+    private val syncRepository get() = fixed?.problems ?: requireNotNull(host).boundGraph().syncProblemRepository
     private val businessSyncRepository get() = fixed?.business ?: requireNotNull(host).boundGraph().businessSyncRepository
     private val completions = coordination?.completed?.asStateFlow() ?: requireNotNull(fixed).business.completions
     private suspend fun <T> withDatabases(block: suspend () -> T): T =
@@ -85,13 +86,24 @@ class SyncManager private constructor(
     suspend fun sync(progressCallback: (SyncProgress) -> Unit = {}): Result<Unit> = synchronize(progressCallback, false)
     internal suspend fun syncForAuthentication(expected: AuthenticationSession): Result<Unit> =
         synchronize({}, false, expected)
+    internal suspend fun firstReleaseReplicaReady(expected: AuthenticationSession): Boolean =
+        if (host == null) businessSyncRepository.firstReleaseReplicaReady(expected)
+        else host.withGraph(DatabaseRuntimeHost.Work.CONTROL) { it.businessSyncRepository.firstReleaseReplicaReady(expected) }
+
+    /** Login already owns its physical control graph and non-reentrant account lock. */
+    internal suspend fun requireEmptyFirstReleaseReplicaWhileAccountLocked() =
+        businessSyncRepository.requireEmptyFirstReleaseReplicaWhileAccountLocked()
+    internal suspend fun confirmDeviceAndSync(expected: AuthenticationSession, serverInstanceId: String,
+        syncEpoch: String, installationId: String, origin: String): Result<Unit> =
+        synchronize({}, false, expected, DeviceRegistrationConsent(expected, serverInstanceId, syncEpoch, installationId, origin))
     suspend fun retrySync(progressCallback: (SyncProgress) -> Unit = {}): Result<Unit> = synchronize(progressCallback, true)
     private suspend fun synchronize(progressCallback: (SyncProgress) -> Unit, retryRejected: Boolean,
-        expectedAuthentication: AuthenticationSession? = null): Result<Unit> =
+        expectedAuthentication: AuthenticationSession? = null, consent: DeviceRegistrationConsent? = null): Result<Unit> =
         withDatabases {
             try {
                 val report: (SyncProgress) -> Unit = { progress -> _syncProgress.value = progress; progressCallback(progress) }
                 when {
+                    consent != null -> businessSyncRepository.confirmDeviceAndSync(consent, report)
                     retryRejected -> businessSyncRepository.retrySync(report)
                     expectedAuthentication != null -> businessSyncRepository.syncForAuthentication(expectedAuthentication, report)
                     else -> businessSyncRepository.sync(progress = report)
@@ -175,9 +187,9 @@ class SyncManager private constructor(
         withProblemSource(frame) { syncRepository.retryRejectedTimerCommand(frame.timer(row)) }
     internal suspend fun cancelRejectedTimerCommandAndUseServer(frame: SyncProblemFrame, row: TimerCommandEntity) =
         withProblemSource(frame) { syncRepository.cancelRejectedTimerCommandAndUseServer(frame.timer(row)) }
-    fun getLastSyncTime(): Flow<Long?> = preferences?.lastSyncTimestamp ?: requireNotNull(fixed).legacy.getLastSyncTime()
-    fun canEditStructure(): Flow<Boolean> = tokens?.canEditStructure ?: requireNotNull(fixed).legacy.canEditStructure()
-    fun isPrimaryEditor(): Flow<Boolean> = tokens?.isPrimaryEditor ?: requireNotNull(fixed).legacy.isPrimaryEditor()
+    fun getLastSyncTime(): Flow<Long?> = preferences?.lastSyncTimestamp ?: requireNotNull(fixed).problems.getLastSyncTime()
+    fun canEditStructure(): Flow<Boolean> = tokens?.canEditStructure ?: requireNotNull(fixed).problems.canEditStructure()
+    fun isPrimaryEditor(): Flow<Boolean> = tokens?.isPrimaryEditor ?: requireNotNull(fixed).problems.isPrimaryEditor()
     suspend fun makeCurrentDevicePrimary() { withDatabases { businessSyncRepository.makeCurrentDevicePrimary() } }
     suspend fun setCurrentDeviceStructuralEditing(enabled: Boolean) {
         withDatabases { businessSyncRepository.setCurrentDeviceStructuralEditing(enabled) }

@@ -170,6 +170,44 @@ class G0CountRootChangesTest {
         val wrong = qrow.toMutableList().also { it[1] = Cell(Cursor.FIELD_TYPE_BLOB, listOf(2.toByte(), 1.toByte())) }
         rejected { validate(f, changed(actual, 2, actual[2].copy(new = wrong)), listOf(deletion, q)) }
         assertEquals(listOf(1.toByte(), 2.toByte()), qrow[1].value)
+
+        val bytes = byteArrayOf(0, -1, Byte.MIN_VALUE, Byte.MAX_VALUE)
+        val ordered = bytes.toList()
+        val owned = G0DomainJournal.Blob(bytes)
+        val same = G0DomainJournal.Blob(bytes)
+        bytes.fill(0)
+        assertEquals(ordered, owned); assertEquals(owned, ordered)
+        assertEquals(ordered.hashCode(), owned.hashCode()); assertEquals(owned, same)
+        assertNotEquals(owned, G0DomainJournal.Blob(ordered.reversed().toByteArray()))
+        val exposed: List<Byte> = owned
+        assertFalse(exposed is MutableList<*>)
+
+        fun body(blob: Any) = qrow.toMutableList().also { it[1] = Cell(Cursor.FIELD_TYPE_BLOB, blob) }
+        val left = G0DomainJournal.Blob(byteArrayOf(0, 31))
+        val right = G0DomainJournal.Blob(byteArrayOf(1, 0))
+        assertEquals(left.hashCode(), right.hashCode()); assertNotEquals(left, right)
+        val update = q.copy(operation = "UPDATE", old = body(left), new = body(owned))
+        val expected = listOf(deletion, update)
+        fun transcript(old: Any, new: Any) = changed(actual, 2, update.copy(sequence = 103, old = body(old), new = body(new)))
+        validate(f, transcript(left, same), expected)
+        validate(f, transcript(left.toList(), ordered), expected)
+        rejected { validate(f, transcript(right, same), expected) }
+        rejected { validate(f, transcript(left, ordered.reversed()), expected) }
+        rejected { validate(f, transcript(left, listOf(0, -1, -128, 127)), expected) }
+        rejected { validate(f, transcript(left, listOf(null)), expected) }
+        rejected { validate(f, transcript(left, bytes), expected) }
+
+        // Freeze a caller-owned list before inspecting the expected changes.
+        val mutable = ordered.toMutableList()
+        val later = object : AbstractList<Change>() {
+            override val size = expected.size
+            override fun get(index: Int): Change {
+                mutable[0] = 1
+                return expected[index]
+            }
+        }
+        validate(f, transcript(left, mutable), later)
+        assertEquals(1.toByte(), mutable[0])
     }
 
     @Test fun collectionAndCellBudgetsRejectBeforeReadingUnboundedTranscript() {
@@ -190,5 +228,28 @@ class G0CountRootChangesTest {
         }
         val next = f.next.toMutableList().also { it[9] = Cell(Cursor.FIELD_TYPE_BLOB, hugeBlob) }
         rejected { validate(f, next = next) }
+
+        // The same immutable quarter-MiB body counts four times per update.
+        // 63 updates leave room for the rows and markers, 64 cannot fit them.
+        val blob = G0DomainJournal.Blob(ByteArray(256 * 1024))
+        val row = listOf(Cell(Cursor.FIELD_TYPE_STRING, "key"), Cell(Cursor.FIELD_TYPE_BLOB, blob))
+        val write = Change(0, G0CountBlockSql.nodes, "UPDATE", row, row)
+        fun repeated(count: Int) {
+            val end = 7L + count
+            val seal = header(end)
+            val changes = buildList {
+                var before = f.boundary.marker
+                repeat(count) { i ->
+                    val after = marker(8L + i, 1)
+                    add(write); add(update(before, after))
+                    before = after
+                }
+                add(Change(0, G0CountRootSql.sealTable, "UPDATE", f.boundary.header, seal))
+                add(update(before, marker(end, 0)))
+            }
+            validate(f, ordinal(changes), expected = List(count) { write }, next = seal)
+        }
+        repeated(63)
+        rejected { repeated(64) }
     }
 }

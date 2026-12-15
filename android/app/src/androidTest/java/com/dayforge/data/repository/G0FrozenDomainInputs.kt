@@ -20,6 +20,8 @@ internal class G0FrozenDomainInputs private constructor(
     val schema: List<List<String?>>,
     val userVersion: Long,
     val tables: Map<String, Table>,
+    // Exact immutable names proved empty in this capture. No production row enters the index.
+    val emptyWitnessTables: Set<String>,
     val scannedRows: Long,
     val encodedBytes: Long,
     private val contentDigest: ByteArray,
@@ -148,9 +150,7 @@ internal class G0FrozenDomainInputs private constructor(
                 check(G0CountCertificateSql.tables.keys.none { it in protectedCatalog }) { "G0_COUNT_CERTIFICATE_SCOPE" }
                 protectedCatalog + G0CountCertificateSql.tables
             } else protectedCatalog
-            check(schema.filter { it[1] == "table" }.map { it[2] }.toSet() == catalog.keys) {
-                "G0_CHECKPOINT_TABLES"
-            }
+            val emptyWitnessTables = G0ProductionWitnessColumns.requireEmptyWitnesses(sql, schema, catalog.keys)
             sql.query(G0PersistentCheckpoint.INTEGRITY_SQL).use {
                 check(it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext()) { "G0_CHECKPOINT_INTEGRITY" }
             }
@@ -284,7 +284,7 @@ internal class G0FrozenDomainInputs private constructor(
             textOut?.flush()
             gate.requireColdRead(db)
             currentCoroutineContext().ensureActive()
-            G0FrozenDomainInputs(schema, version, Collections.unmodifiableMap(tables), scanned, used,
+            G0FrozenDomainInputs(schema, version, Collections.unmodifiableMap(tables), emptyWitnessTables, scanned, used,
                 digest.digest(), countCertificateScope, textDigest?.digest())
         } catch (failure: Throwable) {
             gate.failColdRead(failure)

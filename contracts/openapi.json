@@ -1,21 +1,8 @@
 {
   "components": {
     "schemas": {
-      "ActiveTimerResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "server_time": {
-            "title": "Server Time"
-          },
-          "session": {}
-        },
-        "required": [
-          "server_time"
-        ],
-        "title": "ActiveTimerResponse",
-        "type": "object"
-      },
       "AdminDeviceEditingUpdate": {
+        "additionalProperties": false,
         "properties": {
           "structural_edit_enabled": {
             "title": "Structural Edit Enabled",
@@ -29,6 +16,7 @@
         "type": "object"
       },
       "AdminDeviceProvision": {
+        "additionalProperties": false,
         "properties": {
           "device_class": {
             "enum": [
@@ -75,6 +63,7 @@
         "type": "object"
       },
       "AdminHouseholdCreate": {
+        "additionalProperties": false,
         "properties": {
           "name": {
             "maxLength": 100,
@@ -138,6 +127,7 @@
         "type": "object"
       },
       "AdminHouseholdMemberUpsert": {
+        "additionalProperties": false,
         "properties": {
           "role": {
             "default": "member",
@@ -149,14 +139,14 @@
             "title": "Role",
             "type": "string"
           },
-          "user_id": {
+          "user_uuid": {
             "format": "uuid",
-            "title": "User Id",
+            "title": "User Uuid",
             "type": "string"
           }
         },
         "required": [
-          "user_id"
+          "user_uuid"
         ],
         "title": "AdminHouseholdMemberUpsert",
         "type": "object"
@@ -204,6 +194,7 @@
         "type": "object"
       },
       "AdminHouseholdUpdate": {
+        "additionalProperties": false,
         "properties": {
           "is_active": {
             "anyOf": [
@@ -234,6 +225,7 @@
         "type": "object"
       },
       "AdminPasswordReset": {
+        "additionalProperties": false,
         "description": "Request schema for admin password reset.",
         "properties": {
           "new_password": {
@@ -250,6 +242,7 @@
         "type": "object"
       },
       "AdminUserCreate": {
+        "additionalProperties": false,
         "description": "Create a local account managed by an administrator.",
         "properties": {
           "is_admin": {
@@ -298,10 +291,6 @@
             ],
             "title": "Email"
           },
-          "id": {
-            "title": "Id",
-            "type": "integer"
-          },
           "is_active": {
             "title": "Is Active",
             "type": "boolean"
@@ -346,7 +335,6 @@
           }
         },
         "required": [
-          "id",
           "public_id",
           "username",
           "is_active",
@@ -830,6 +818,7 @@
             ]
           },
           "legacy_initial": {
+            "const": false,
             "default": false,
             "title": "Legacy Initial",
             "type": "boolean"
@@ -928,74 +917,6 @@
         "title": "DeviceEditingUpdate",
         "type": "object"
       },
-      "DeviceRegisterRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "app_version": {
-            "anyOf": [
-              {
-                "maxLength": 50,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "App Version"
-          },
-          "device_class": {
-            "default": "interactive",
-            "enum": [
-              "interactive",
-              "hardware",
-              "automation"
-            ],
-            "title": "Device Class",
-            "type": "string"
-          },
-          "display_name": {
-            "anyOf": [
-              {
-                "maxLength": 100,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Display Name"
-          },
-          "installation_id": {
-            "maxLength": 100,
-            "minLength": 8,
-            "title": "Installation Id",
-            "type": "string"
-          },
-          "platform": {
-            "enum": [
-              "android",
-              "ios",
-              "desktop",
-              "hardware",
-              "service"
-            ],
-            "title": "Platform",
-            "type": "string"
-          },
-          "protocol_version": {
-            "default": 3,
-            "minimum": 1.0,
-            "title": "Protocol Version",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "installation_id",
-          "platform"
-        ],
-        "title": "DeviceRegisterRequest",
-        "type": "object"
-      },
       "DeviceResponse": {
         "additionalProperties": false,
         "properties": {
@@ -1041,6 +962,30 @@
           "last_seen_at"
         ],
         "title": "DeviceResponse",
+        "type": "object"
+      },
+      "GrantChoices": {
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/SourceChoice"
+            },
+            "title": "Devices",
+            "type": "array"
+          },
+          "metrics": {
+            "items": {
+              "$ref": "#/components/schemas/MetricChoice"
+            },
+            "title": "Metrics",
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices",
+          "metrics"
+        ],
+        "title": "GrantChoices",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -1232,6 +1177,29 @@
         "title": "IconPack",
         "type": "object"
       },
+      "MetricChoice": {
+        "properties": {
+          "metric_uuid": {
+            "title": "Metric Uuid",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "unit": {
+            "title": "Unit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "metric_uuid",
+          "name",
+          "unit"
+        ],
+        "title": "MetricChoice",
+        "type": "object"
+      },
       "NextSyncOperationResult": {
         "additionalProperties": false,
         "properties": {
@@ -1280,6 +1248,87 @@
           "status"
         ],
         "title": "NextSyncOperationResult",
+        "type": "object"
+      },
+      "ObservationAppend": {
+        "additionalProperties": false,
+        "properties": {
+          "external_event_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "External Event Id",
+            "type": "string"
+          },
+          "local_date": {
+            "pattern": "^\\d{4}-\\d\\d-\\d\\d$",
+            "title": "Local Date",
+            "type": "string"
+          },
+          "occurred_at": {
+            "maxLength": 40,
+            "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(?:\\.\\d{1,6})?(?:Z|[+-]\\d\\d:\\d\\d)$",
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          },
+          "unit": {
+            "maxLength": 50,
+            "minLength": 1,
+            "title": "Unit",
+            "type": "string"
+          },
+          "value": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^-?[0-9]+(?:\\.[0-9]+)?$",
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "external_event_id",
+          "value",
+          "unit",
+          "occurred_at",
+          "local_date",
+          "timezone"
+        ],
+        "title": "ObservationAppend",
+        "type": "object"
+      },
+      "ObservationReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "entity_uuid": {
+            "format": "uuid",
+            "title": "Entity Uuid",
+            "type": "string"
+          },
+          "operation_id": {
+            "format": "uuid",
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "applied",
+              "already_applied"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "operation_id",
+          "entity_uuid"
+        ],
+        "title": "ObservationReceipt",
         "type": "object"
       },
       "OneTimeProjection": {
@@ -1828,25 +1877,27 @@
         "title": "ServerIdentityResponse",
         "type": "object"
       },
-      "SyncBootstrapResponse": {
-        "additionalProperties": false,
+      "SourceChoice": {
         "properties": {
-          "changes": {
-            "title": "Changes"
+          "device_id": {
+            "title": "Device Id",
+            "type": "string"
           },
-          "next_cursor": {
-            "title": "Next Cursor"
+          "name": {
+            "title": "Name",
+            "type": "string"
           },
-          "server_time": {
-            "title": "Server Time"
+          "source_type": {
+            "title": "Source Type",
+            "type": "string"
           }
         },
         "required": [
-          "changes",
-          "next_cursor",
-          "server_time"
+          "device_id",
+          "name",
+          "source_type"
         ],
-        "title": "SyncBootstrapResponse",
+        "title": "SourceChoice",
         "type": "object"
       },
       "SyncChangeResponse": {
@@ -1946,160 +1997,6 @@
           "action"
         ],
         "title": "SyncOperationRequest",
-        "type": "object"
-      },
-      "SyncOperationResult": {
-        "additionalProperties": false,
-        "properties": {
-          "base_entity": {
-            "title": "Base Entity"
-          },
-          "conflict_kind": {
-            "title": "Conflict Kind"
-          },
-          "conflicting_fields": {
-            "title": "Conflicting Fields"
-          },
-          "entity": {
-            "title": "Entity"
-          },
-          "entity_type": {
-            "title": "Entity Type"
-          },
-          "entity_uuid": {
-            "title": "Entity Uuid"
-          },
-          "error_code": {
-            "title": "Error Code"
-          },
-          "local_entity": {
-            "title": "Local Entity"
-          },
-          "message": {
-            "title": "Message"
-          },
-          "operation_id": {
-            "title": "Operation Id"
-          },
-          "revision": {
-            "title": "Revision"
-          },
-          "status": {
-            "title": "Status"
-          }
-        },
-        "required": [
-          "operation_id",
-          "entity_type",
-          "entity_uuid",
-          "status"
-        ],
-        "title": "SyncOperationResult",
-        "type": "object"
-      },
-      "SyncPullResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "changes": {
-            "title": "Changes"
-          },
-          "has_more": {
-            "title": "Has More"
-          },
-          "next_cursor": {
-            "title": "Next Cursor"
-          },
-          "server_time": {
-            "title": "Server Time"
-          }
-        },
-        "required": [
-          "changes",
-          "next_cursor",
-          "has_more",
-          "server_time"
-        ],
-        "title": "SyncPullResponse",
-        "type": "object"
-      },
-      "SyncPushRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "device_id": {
-            "format": "uuid",
-            "title": "Device Id",
-            "type": "string"
-          },
-          "operations": {
-            "items": {
-              "$ref": "#/components/schemas/SyncOperationRequest"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "title": "Operations",
-            "type": "array"
-          }
-        },
-        "required": [
-          "device_id",
-          "operations"
-        ],
-        "title": "SyncPushRequest",
-        "type": "object"
-      },
-      "SyncPushResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "results": {
-            "title": "Results"
-          }
-        },
-        "required": [
-          "results"
-        ],
-        "title": "SyncPushResponse",
-        "type": "object"
-      },
-      "TimerCommandBatchRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "commands": {
-            "items": {
-              "$ref": "#/components/schemas/TimerCommandRequest"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "title": "Commands",
-            "type": "array"
-          },
-          "device_id": {
-            "format": "uuid",
-            "title": "Device Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "device_id",
-          "commands"
-        ],
-        "title": "TimerCommandBatchRequest",
-        "type": "object"
-      },
-      "TimerCommandBatchResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "results": {
-            "title": "Results"
-          },
-          "server_time": {
-            "title": "Server Time"
-          }
-        },
-        "required": [
-          "results",
-          "server_time"
-        ],
-        "title": "TimerCommandBatchResponse",
         "type": "object"
       },
       "TimerCommandRequest": {
@@ -2425,42 +2322,73 @@
         "type": "object"
       },
       "TokenCreate": {
-        "description": "Request schema for creating a new API token.",
+        "additionalProperties": false,
         "properties": {
+          "device_id": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "title": "Device Id",
+            "type": "string"
+          },
           "expires_in_days": {
-            "anyOf": [
-              {
-                "maximum": 365.0,
-                "minimum": 1.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Expires In Days"
+            "maximum": 90.0,
+            "minimum": 1.0,
+            "title": "Expires In Days",
+            "type": "integer"
+          },
+          "metric_uuid": {
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+            "title": "Metric Uuid",
+            "type": "string"
           },
           "name": {
             "maxLength": 100,
             "minLength": 1,
             "title": "Name",
             "type": "string"
+          },
+          "source_type": {
+            "enum": [
+              "smart_device",
+              "automation"
+            ],
+            "title": "Source Type",
+            "type": "string"
           }
         },
         "required": [
-          "name"
+          "device_id",
+          "metric_uuid",
+          "source_type",
+          "name",
+          "expires_in_days"
         ],
         "title": "TokenCreate",
         "type": "object"
       },
       "TokenListResponse": {
-        "description": "Response schema for listing tokens (excludes the raw token).",
         "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
           "created_at": {
             "description": "UTC instant serialized with Z; fractional seconds are preserved.",
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "device_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
           },
           "expires_at": {
             "anyOf": [
@@ -2492,6 +2420,18 @@
             ],
             "title": "Last Used At"
           },
+          "metric_uuid": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metric Uuid"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -2499,18 +2439,52 @@
           "prefix": {
             "title": "Prefix",
             "type": "string"
+          },
+          "revocation_id": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revocation Id",
+            "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "const": "metric_observation.append",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          },
+          "source_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "smart_device",
+                  "automation"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Type"
           }
         },
         "required": [
           "id",
           "name",
           "prefix",
+          "revocation_id",
           "created_at"
         ],
         "title": "TokenListResponse",
         "type": "object"
       },
       "TokenRefresh": {
+        "additionalProperties": false,
         "description": "Refresh token request.",
         "properties": {
           "refresh_token": {
@@ -2525,13 +2499,29 @@
         "type": "object"
       },
       "TokenResponse": {
-        "description": "Response schema for token creation (includes the raw token).",
         "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
           "created_at": {
             "description": "UTC instant serialized with Z; fractional seconds are preserved.",
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "device_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
           },
           "expires_at": {
             "anyOf": [
@@ -2563,6 +2553,18 @@
             ],
             "title": "Last Used At"
           },
+          "metric_uuid": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metric Uuid"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -2570,6 +2572,38 @@
           "prefix": {
             "title": "Prefix",
             "type": "string"
+          },
+          "revocation_id": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revocation Id",
+            "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "const": "metric_observation.append",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          },
+          "source_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "smart_device",
+                  "automation"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Type"
           },
           "token": {
             "title": "Token",
@@ -2580,13 +2614,15 @@
           "id",
           "name",
           "prefix",
-          "token",
-          "created_at"
+          "revocation_id",
+          "created_at",
+          "token"
         ],
         "title": "TokenResponse",
         "type": "object"
       },
       "UserLogin": {
+        "additionalProperties": false,
         "description": "Login request schema.",
         "properties": {
           "password": {
@@ -2618,10 +2654,6 @@
               }
             ],
             "title": "Email"
-          },
-          "id": {
-            "title": "Id",
-            "type": "integer"
           },
           "is_active": {
             "title": "Is Active",
@@ -2662,7 +2694,6 @@
           }
         },
         "required": [
-          "id",
           "public_id",
           "username",
           "is_active",
@@ -2673,6 +2704,7 @@
         "type": "object"
       },
       "UserStatusUpdate": {
+        "additionalProperties": false,
         "description": "Request schema for updating user status.",
         "properties": {
           "is_active": {
@@ -2728,23 +2760,16 @@
       }
     },
     "securitySchemes": {
-      "AppearanceApiToken": {
-        "in": "header",
-        "name": "Authorization",
-        "type": "apiKey"
-      },
-      "AppearanceBearer": {
+      "BearerAuth": {
+        "bearerFormat": "JWT",
         "scheme": "bearer",
         "type": "http"
       },
-      "OAuth2PasswordBearer": {
-        "flows": {
-          "password": {
-            "scopes": {},
-            "tokenUrl": "/api/v1/auth/login"
-          }
-        },
-        "type": "oauth2"
+      "ObservationToken": {
+        "description": "Token followed by the restricted append credential",
+        "in": "header",
+        "name": "Authorization",
+        "type": "apiKey"
       }
     }
   },
@@ -2772,9 +2797,9 @@
         "summary": "Root"
       }
     },
-    "/api/v1/admin/households": {
+    "/api/v2/admin/households": {
       "get": {
-        "operationId": "list_households_api_v1_admin_households_get",
+        "operationId": "list_households_api_v2_admin_households_get",
         "responses": {
           "200": {
             "content": {
@@ -2783,7 +2808,7 @@
                   "items": {
                     "$ref": "#/components/schemas/AdminHouseholdResponse"
                   },
-                  "title": "Response List Households Api V1 Admin Households Get",
+                  "title": "Response List Households Api V2 Admin Households Get",
                   "type": "array"
                 }
               }
@@ -2793,7 +2818,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Households",
@@ -2802,7 +2827,7 @@
         ]
       },
       "post": {
-        "operationId": "create_household_api_v1_admin_households_post",
+        "operationId": "create_household_api_v2_admin_households_post",
         "requestBody": {
           "content": {
             "application/json": {
@@ -2837,7 +2862,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Create Household",
@@ -2846,17 +2871,17 @@
         ]
       }
     },
-    "/api/v1/admin/households/{household_id}": {
+    "/api/v2/admin/households/{household_uuid}": {
       "patch": {
-        "operationId": "update_household_api_v1_admin_households__household_id__patch",
+        "operationId": "update_household_api_v2_admin_households__household_uuid__patch",
         "parameters": [
           {
             "in": "path",
-            "name": "household_id",
+            "name": "household_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "Household Id",
+              "title": "Household Uuid",
               "type": "string"
             }
           }
@@ -2895,7 +2920,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Update Household",
@@ -2904,17 +2929,17 @@
         ]
       }
     },
-    "/api/v1/admin/households/{household_id}/members": {
+    "/api/v2/admin/households/{household_uuid}/members": {
       "put": {
-        "operationId": "upsert_household_member_api_v1_admin_households__household_id__members_put",
+        "operationId": "upsert_household_member_api_v2_admin_households__household_uuid__members_put",
         "parameters": [
           {
             "in": "path",
-            "name": "household_id",
+            "name": "household_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "Household Id",
+              "title": "Household Uuid",
               "type": "string"
             }
           }
@@ -2953,7 +2978,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Upsert Household Member",
@@ -2962,27 +2987,27 @@
         ]
       }
     },
-    "/api/v1/admin/households/{household_id}/members/{user_id}": {
+    "/api/v2/admin/households/{household_uuid}/members/{user_uuid}": {
       "delete": {
-        "operationId": "remove_household_member_api_v1_admin_households__household_id__members__user_id__delete",
+        "operationId": "remove_household_member_api_v2_admin_households__household_uuid__members__user_uuid__delete",
         "parameters": [
           {
             "in": "path",
-            "name": "household_id",
+            "name": "household_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "Household Id",
+              "title": "Household Uuid",
               "type": "string"
             }
           },
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "User Id",
+              "title": "User Uuid",
               "type": "string"
             }
           }
@@ -3011,7 +3036,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Remove Household Member",
@@ -3020,10 +3045,10 @@
         ]
       }
     },
-    "/api/v1/admin/users": {
+    "/api/v2/admin/users": {
       "get": {
         "description": "List all users. Requires admin role.",
-        "operationId": "list_users_api_v1_admin_users_get",
+        "operationId": "list_users_api_v2_admin_users_get",
         "responses": {
           "200": {
             "content": {
@@ -3032,7 +3057,7 @@
                   "items": {
                     "$ref": "#/components/schemas/AdminUserResponse"
                   },
-                  "title": "Response List Users Api V1 Admin Users Get",
+                  "title": "Response List Users Api V2 Admin Users Get",
                   "type": "array"
                 }
               }
@@ -3042,7 +3067,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Users",
@@ -3052,7 +3077,7 @@
       },
       "post": {
         "description": "Create a local account. Public self-registration is intentionally disabled.",
-        "operationId": "create_user_api_v1_admin_users_post",
+        "operationId": "create_user_api_v2_admin_users_post",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3087,7 +3112,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Create User",
@@ -3096,17 +3121,17 @@
         ]
       }
     },
-    "/api/v1/admin/users/{user_id}/devices": {
+    "/api/v2/admin/users/{user_uuid}/devices": {
       "get": {
-        "operationId": "list_user_devices_api_v1_admin_users__user_id__devices_get",
+        "operationId": "list_user_devices_api_v2_admin_users__user_uuid__devices_get",
         "parameters": [
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "User Id",
+              "title": "User Uuid",
               "type": "string"
             }
           }
@@ -3119,7 +3144,7 @@
                   "items": {
                     "$ref": "#/components/schemas/DeviceResponse"
                   },
-                  "title": "Response List User Devices Api V1 Admin Users  User Id  Devices Get",
+                  "title": "Response List User Devices Api V2 Admin Users  User Uuid  Devices Get",
                   "type": "array"
                 }
               }
@@ -3139,7 +3164,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List User Devices",
@@ -3148,15 +3173,15 @@
         ]
       },
       "post": {
-        "operationId": "provision_user_device_api_v1_admin_users__user_id__devices_post",
+        "operationId": "provision_user_device_api_v2_admin_users__user_uuid__devices_post",
         "parameters": [
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "User Id",
+              "title": "User Uuid",
               "type": "string"
             }
           }
@@ -3195,7 +3220,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Provision User Device",
@@ -3204,17 +3229,17 @@
         ]
       }
     },
-    "/api/v1/admin/users/{user_id}/devices/{device_id}": {
+    "/api/v2/admin/users/{user_uuid}/devices/{device_id}": {
       "delete": {
-        "operationId": "admin_revoke_device_api_v1_admin_users__user_id__devices__device_id__delete",
+        "operationId": "admin_revoke_device_api_v2_admin_users__user_uuid__devices__device_id__delete",
         "parameters": [
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "User Id",
+              "title": "User Uuid",
               "type": "string"
             }
           },
@@ -3246,7 +3271,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Admin Revoke Device",
@@ -3255,17 +3280,17 @@
         ]
       }
     },
-    "/api/v1/admin/users/{user_id}/devices/{device_id}/editing": {
+    "/api/v2/admin/users/{user_uuid}/devices/{device_id}/editing": {
       "patch": {
-        "operationId": "admin_update_device_editing_api_v1_admin_users__user_id__devices__device_id__editing_patch",
+        "operationId": "admin_update_device_editing_api_v2_admin_users__user_uuid__devices__device_id__editing_patch",
         "parameters": [
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "User Id",
+              "title": "User Uuid",
               "type": "string"
             }
           },
@@ -3314,7 +3339,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Admin Update Device Editing",
@@ -3323,17 +3348,17 @@
         ]
       }
     },
-    "/api/v1/admin/users/{user_id}/devices/{device_id}/make-primary": {
+    "/api/v2/admin/users/{user_uuid}/devices/{device_id}/make-primary": {
       "post": {
-        "operationId": "admin_make_device_primary_api_v1_admin_users__user_id__devices__device_id__make_primary_post",
+        "operationId": "admin_make_device_primary_api_v2_admin_users__user_uuid__devices__device_id__make_primary_post",
         "parameters": [
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
               "format": "uuid",
-              "title": "User Id",
+              "title": "User Uuid",
               "type": "string"
             }
           },
@@ -3372,7 +3397,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Admin Make Device Primary",
@@ -3381,18 +3406,133 @@
         ]
       }
     },
-    "/api/v1/admin/users/{user_id}/reset-password": {
-      "post": {
-        "description": "Reset a user's password. Requires admin role.",
-        "operationId": "reset_user_password_api_v1_admin_users__user_id__reset_password_post",
+    "/api/v2/admin/users/{user_uuid}/grants": {
+      "get": {
+        "description": "List all API tokens for a specific user. Requires admin role.",
+        "operationId": "list_user_tokens_api_v2_admin_users__user_uuid__grants_get",
         "parameters": [
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
-              "title": "User Id",
+              "format": "uuid",
+              "title": "User Uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TokenListResponse"
+                  },
+                  "title": "Response List User Tokens Api V2 Admin Users  User Uuid  Grants Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List User Tokens",
+        "tags": [
+          "Admin Tokens"
+        ]
+      }
+    },
+    "/api/v2/admin/users/{user_uuid}/grants/{token_id}": {
+      "delete": {
+        "description": "Delete an API token for a specific user. Requires admin role.",
+        "operationId": "delete_user_token_api_v2_admin_users__user_uuid__grants__token_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_uuid",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "token_id",
+            "required": true,
+            "schema": {
+              "title": "Token Id",
               "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Grant-ID",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "X-Dayforge-Grant-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Delete User Token",
+        "tags": [
+          "Admin Tokens"
+        ]
+      }
+    },
+    "/api/v2/admin/users/{user_uuid}/reset-password": {
+      "post": {
+        "description": "Reset a user's password. Requires admin role.",
+        "operationId": "reset_user_password_api_v2_admin_users__user_uuid__reset_password_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_uuid",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Uuid",
+              "type": "string"
             }
           }
         ],
@@ -3428,7 +3568,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Reset User Password",
@@ -3437,18 +3577,19 @@
         ]
       }
     },
-    "/api/v1/admin/users/{user_id}/status": {
+    "/api/v2/admin/users/{user_uuid}/status": {
       "put": {
         "description": "Enable or disable a user account. Requires admin role.",
-        "operationId": "update_user_status_api_v1_admin_users__user_id__status_put",
+        "operationId": "update_user_status_api_v2_admin_users__user_uuid__status_put",
         "parameters": [
           {
             "in": "path",
-            "name": "user_id",
+            "name": "user_uuid",
             "required": true,
             "schema": {
-              "title": "User Id",
-              "type": "integer"
+              "format": "uuid",
+              "title": "User Uuid",
+              "type": "string"
             }
           }
         ],
@@ -3486,398 +3627,12 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Update User Status",
         "tags": [
           "Admin"
-        ]
-      }
-    },
-    "/api/v1/admin/users/{user_id}/tokens": {
-      "get": {
-        "description": "List all API tokens for a specific user. Requires admin role.",
-        "operationId": "list_user_tokens_api_v1_admin_users__user_id__tokens_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "user_id",
-            "required": true,
-            "schema": {
-              "title": "User Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/TokenListResponse"
-                  },
-                  "title": "Response List User Tokens Api V1 Admin Users  User Id  Tokens Get",
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "List User Tokens",
-        "tags": [
-          "Admin Tokens"
-        ]
-      },
-      "post": {
-        "description": "Create a new API token for a specific user. Requires admin role.",
-        "operationId": "create_user_token_api_v1_admin_users__user_id__tokens_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "user_id",
-            "required": true,
-            "schema": {
-              "title": "User Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TokenCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TokenResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Create User Token",
-        "tags": [
-          "Admin Tokens"
-        ]
-      }
-    },
-    "/api/v1/admin/users/{user_id}/tokens/{token_id}": {
-      "delete": {
-        "description": "Delete an API token for a specific user. Requires admin role.",
-        "operationId": "delete_user_token_api_v1_admin_users__user_id__tokens__token_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "user_id",
-            "required": true,
-            "schema": {
-              "title": "User Id",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "path",
-            "name": "token_id",
-            "required": true,
-            "schema": {
-              "title": "Token Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Delete User Token",
-        "tags": [
-          "Admin Tokens"
-        ]
-      }
-    },
-    "/api/v1/auth/login": {
-      "post": {
-        "description": "Log in to an account created by the local server administrator.",
-        "operationId": "login_api_v1_auth_login_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UserLogin"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Token"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Login",
-        "tags": [
-          "Authentication"
-        ]
-      }
-    },
-    "/api/v1/auth/refresh": {
-      "post": {
-        "description": "Rotate a valid refresh token.",
-        "operationId": "refresh_token_api_v1_auth_refresh_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TokenRefresh"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Token"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Refresh Token",
-        "tags": [
-          "Authentication"
-        ]
-      }
-    },
-    "/api/v1/auth/tokens": {
-      "get": {
-        "description": "List all API tokens for the authenticated user.",
-        "operationId": "list_tokens_api_v1_auth_tokens_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/TokenListResponse"
-                  },
-                  "title": "Response List Tokens Api V1 Auth Tokens Get",
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "List Tokens",
-        "tags": [
-          "User Tokens"
-        ]
-      },
-      "post": {
-        "description": "Create a new API token for the authenticated user.",
-        "operationId": "create_token_api_v1_auth_tokens_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TokenCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TokenResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Create Token",
-        "tags": [
-          "User Tokens"
-        ]
-      }
-    },
-    "/api/v1/auth/tokens/{token_id}": {
-      "delete": {
-        "description": "Delete an API token owned by the authenticated user.",
-        "operationId": "delete_token_api_v1_auth_tokens__token_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "token_id",
-            "required": true,
-            "schema": {
-              "title": "Token Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Delete Token",
-        "tags": [
-          "User Tokens"
-        ]
-      }
-    },
-    "/api/v1/auth/users/me": {
-      "get": {
-        "description": "Return the authenticated account.",
-        "operationId": "get_current_user_info_api_v1_auth_users_me_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UserResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Get Current User Info",
-        "tags": [
-          "Authentication"
         ]
       }
     },
@@ -3974,10 +3729,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Asset",
@@ -4057,10 +3809,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Asset",
@@ -4182,10 +3931,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Content",
@@ -4321,10 +4067,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Content",
@@ -4458,10 +4201,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Catalog",
@@ -4553,10 +4293,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Default Pack",
@@ -4626,10 +4363,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Default Pack",
@@ -4742,10 +4476,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Pack",
@@ -4836,10 +4567,7 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Put Pack",
@@ -4931,15 +4659,96 @@
         },
         "security": [
           {
-            "AppearanceBearer": []
-          },
-          {
-            "AppearanceApiToken": []
+            "BearerAuth": []
           }
         ],
         "summary": "Get Quota",
         "tags": [
           "v5-appearance"
+        ]
+      }
+    },
+    "/api/v2/auth/login": {
+      "post": {
+        "description": "Log in to an account created by the local server administrator.",
+        "operationId": "login_api_v2_auth_login_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserLogin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Token"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Login",
+        "tags": [
+          "Authentication"
+        ]
+      }
+    },
+    "/api/v2/auth/refresh": {
+      "post": {
+        "description": "Issue a new pair for a valid refresh token. The old token is reusable until expiry or revocation.",
+        "operationId": "refresh_token_api_v2_auth_refresh_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenRefresh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Token"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh Token",
+        "tags": [
+          "Authentication"
         ]
       }
     },
@@ -4964,7 +4773,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "List Client Devices",
@@ -4976,11 +4785,113 @@
     "/api/v2/devices/register": {
       "post": {
         "operationId": "register_client_device_api_v2_devices_register_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-DayForge-Protocol",
+            "required": true,
+            "schema": {
+              "enum": [
+                "5"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Server-Instance",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Sync-Epoch",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/DeviceRegisterRequest"
+                "additionalProperties": false,
+                "properties": {
+                  "app_version": {
+                    "anyOf": [
+                      {
+                        "maxLength": 50,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "App Version"
+                  },
+                  "challenge_contract": {
+                    "const": 1,
+                    "title": "Challenge Contract",
+                    "type": "integer"
+                  },
+                  "device_class": {
+                    "default": "interactive",
+                    "enum": [
+                      "interactive",
+                      "hardware",
+                      "automation"
+                    ],
+                    "title": "Device Class",
+                    "type": "string"
+                  },
+                  "display_name": {
+                    "anyOf": [
+                      {
+                        "maxLength": 100,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Display Name"
+                  },
+                  "installation_id": {
+                    "maxLength": 100,
+                    "minLength": 8,
+                    "title": "Installation Id",
+                    "type": "string"
+                  },
+                  "platform": {
+                    "enum": [
+                      "android",
+                      "ios",
+                      "desktop",
+                      "hardware",
+                      "service"
+                    ],
+                    "title": "Platform",
+                    "type": "string"
+                  },
+                  "protocol_version": {
+                    "const": 5,
+                    "title": "Protocol Version",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "installation_id",
+                  "protocol_version",
+                  "challenge_contract",
+                  "platform"
+                ],
+                "title": "DeviceRegisterRequest",
+                "type": "object"
               }
             }
           },
@@ -4996,21 +4907,11 @@
               }
             },
             "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
           }
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Register Client Device",
@@ -5019,7 +4920,7 @@
         ],
         "x-dayforge-protocol-5": {
           "contract": "contracts/next/openapi.json",
-          "request_model": "NextDeviceRegisterRequest",
+          "request_model": "DeviceRegisterRequest",
           "required_headers": [
             "X-DayForge-Protocol",
             "X-DayForge-Server-Instance",
@@ -5043,6 +4944,35 @@
               "title": "Device Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Protocol",
+            "required": true,
+            "schema": {
+              "enum": [
+                "5"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Server-Instance",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Sync-Epoch",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -5062,13 +4992,22 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Revoke Client Device",
         "tags": [
           "v2-sync"
-        ]
+        ],
+        "x-dayforge-protocol-5": {
+          "contract": "contracts/next/openapi.json",
+          "required_headers": [
+            "X-DayForge-Protocol",
+            "X-DayForge-Server-Instance",
+            "X-DayForge-Sync-Epoch"
+          ],
+          "requires_actual_server_version": 5
+        }
       }
     },
     "/api/v2/devices/{device_id}/editing": {
@@ -5082,6 +5021,35 @@
             "schema": {
               "format": "uuid",
               "title": "Device Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Protocol",
+            "required": true,
+            "schema": {
+              "enum": [
+                "5"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Server-Instance",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Sync-Epoch",
+            "required": true,
+            "schema": {
+              "format": "uuid",
               "type": "string"
             }
           }
@@ -5120,13 +5088,24 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Update Device Editing",
         "tags": [
           "v2-sync"
-        ]
+        ],
+        "x-dayforge-protocol-5": {
+          "contract": "contracts/next/openapi.json",
+          "request_model": "DeviceEditingUpdate",
+          "required_headers": [
+            "X-DayForge-Protocol",
+            "X-DayForge-Server-Instance",
+            "X-DayForge-Sync-Epoch"
+          ],
+          "requires_actual_server_version": 5,
+          "response_model": "DeviceResponse"
+        }
       }
     },
     "/api/v2/devices/{device_id}/make-primary": {
@@ -5140,6 +5119,35 @@
             "schema": {
               "format": "uuid",
               "title": "Device Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Protocol",
+            "required": true,
+            "schema": {
+              "enum": [
+                "5"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Server-Instance",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Sync-Epoch",
+            "required": true,
+            "schema": {
+              "format": "uuid",
               "type": "string"
             }
           }
@@ -5168,166 +5176,183 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Make Device Primary",
         "tags": [
           "v2-sync"
+        ],
+        "x-dayforge-protocol-5": {
+          "contract": "contracts/next/openapi.json",
+          "required_headers": [
+            "X-DayForge-Protocol",
+            "X-DayForge-Server-Instance",
+            "X-DayForge-Sync-Epoch"
+          ],
+          "requires_actual_server_version": 5,
+          "response_model": "DeviceResponse"
+        }
+      }
+    },
+    "/api/v2/grants": {
+      "get": {
+        "operationId": "list_tokens_api_v2_grants_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TokenListResponse"
+                  },
+                  "title": "Response List Tokens Api V2 Grants Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List Tokens",
+        "tags": [
+          "User Tokens"
         ]
-      }
-    },
-    "/api/v2/sync/bootstrap": {
-      "get": {
-        "operationId": "get_sync_bootstrap_api_v2_sync_bootstrap_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Device Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncBootstrapResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Get Sync Bootstrap",
-        "tags": [
-          "v2-sync"
-        ],
-        "x-dayforge-protocol-5": {
-          "contract": "contracts/next/openapi.json",
-          "required_headers": [
-            "X-DayForge-Protocol",
-            "X-DayForge-Server-Instance",
-            "X-DayForge-Sync-Epoch"
-          ],
-          "requires_actual_server_version": 5,
-          "response_model": "NextSyncBootstrapResponse"
-        }
-      }
-    },
-    "/api/v2/sync/changes": {
-      "get": {
-        "operationId": "get_sync_changes_api_v2_sync_changes_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Device Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "cursor",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "minimum": 0,
-              "title": "Cursor",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 500,
-              "maximum": 1000,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer",
-              "x-dayforge-protocol-maximum": {
-                "4": 500,
-                "5": 1000
-              }
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncPullResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Get Sync Changes",
-        "tags": [
-          "v2-sync"
-        ],
-        "x-dayforge-protocol-5": {
-          "contract": "contracts/next/openapi.json",
-          "required_headers": [
-            "X-DayForge-Protocol",
-            "X-DayForge-Server-Instance",
-            "X-DayForge-Sync-Epoch"
-          ],
-          "requires_actual_server_version": 5,
-          "response_model": "NextSyncPullResponse"
-        }
-      }
-    },
-    "/api/v2/sync/push": {
+      },
       "post": {
-        "operationId": "push_sync_operations_api_v2_sync_push_post",
+        "operationId": "create_token_api_v2_grants_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SyncPushRequest"
+                "$ref": "#/components/schemas/TokenCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Create Token",
+        "tags": [
+          "User Tokens"
+        ]
+      }
+    },
+    "/api/v2/grants/targets": {
+      "get": {
+        "operationId": "list_targets_api_v2_grants_targets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantChoices"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List Targets",
+        "tags": [
+          "User Tokens"
+        ]
+      }
+    },
+    "/api/v2/grants/{token_id}": {
+      "delete": {
+        "operationId": "delete_token_api_v2_grants__token_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token_id",
+            "required": true,
+            "schema": {
+              "title": "Token Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Grant-ID",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "X-Dayforge-Grant-Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Delete Token",
+        "tags": [
+          "User Tokens"
+        ]
+      }
+    },
+    "/api/v2/integrations/observations": {
+      "post": {
+        "operationId": "append_api_v2_integrations_observations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ObservationAppend"
               }
             }
           },
@@ -5338,7 +5363,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncPushResponse"
+                  "$ref": "#/components/schemas/ObservationReceipt"
                 }
               }
             },
@@ -5357,24 +5382,40 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "ObservationToken": []
           }
         ],
-        "summary": "Push Sync Operations",
+        "summary": "Append",
         "tags": [
-          "v2-sync"
+          "User Tokens"
+        ]
+      }
+    },
+    "/api/v2/me": {
+      "get": {
+        "description": "Return the authenticated account.",
+        "operationId": "get_current_user_info_api_v2_me_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
         ],
-        "x-dayforge-protocol-5": {
-          "contract": "contracts/next/openapi.json",
-          "request_model": "NextSyncPushRequest",
-          "required_headers": [
-            "X-DayForge-Protocol",
-            "X-DayForge-Server-Instance",
-            "X-DayForge-Sync-Epoch"
-          ],
-          "requires_actual_server_version": 5,
-          "response_model": "NextSyncPushResponse"
-        }
+        "summary": "Get Current User Info",
+        "tags": [
+          "Authentication"
+        ]
       }
     },
     "/api/v2/sync/rounds/bootstrap": {
@@ -5455,7 +5496,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Full Snapshot",
@@ -5463,7 +5504,7 @@
           "v5-challenge-profile"
         ],
         "x-dayforge-v5-challenge-profile": {
-          "activation": "guarded-not-default",
+          "activation": "first-release",
           "challenge_contract": 1,
           "contract": "contracts/next/openapi.json",
           "requires_actual_server_version": 5,
@@ -5572,7 +5613,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Changes",
@@ -5580,7 +5621,7 @@
           "v5-challenge-profile"
         ],
         "x-dayforge-v5-challenge-profile": {
-          "activation": "guarded-not-default",
+          "activation": "first-release",
           "challenge_contract": 1,
           "contract": "contracts/next/openapi.json",
           "requires_actual_server_version": 5,
@@ -5656,7 +5697,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Push",
@@ -5664,7 +5705,7 @@
           "v5-challenge-profile"
         ],
         "x-dayforge-v5-challenge-profile": {
-          "activation": "guarded-not-default",
+          "activation": "first-release",
           "challenge_contract": 1,
           "contract": "contracts/next/openapi.json",
           "requires_actual_server_version": 5,
@@ -5810,12 +5851,17 @@
             "description": "Validation Error"
           }
         },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
         "summary": "Recovery Preview",
         "tags": [
           "v5-challenge-profile"
         ],
         "x-dayforge-v5-challenge-profile": {
-          "activation": "guarded-not-default",
+          "activation": "first-release",
           "challenge_contract": 1,
           "contract": "contracts/next/openapi.json",
           "requires_actual_server_version": 5,
@@ -5843,121 +5889,6 @@
         "tags": [
           "v2-sync"
         ]
-      }
-    },
-    "/api/v2/timers/active": {
-      "get": {
-        "operationId": "read_active_timer_api_v2_timers_active_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Device Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ActiveTimerResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Read Active Timer",
-        "tags": [
-          "v2-sync"
-        ],
-        "x-dayforge-protocol-5": {
-          "contract": "contracts/next/openapi.json",
-          "required_headers": [
-            "X-DayForge-Protocol",
-            "X-DayForge-Server-Instance",
-            "X-DayForge-Sync-Epoch"
-          ],
-          "requires_actual_server_version": 5,
-          "response_model": "ActiveTimerResponse"
-        }
-      }
-    },
-    "/api/v2/timers/commands": {
-      "post": {
-        "operationId": "submit_timer_commands_api_v2_timers_commands_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TimerCommandBatchRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TimerCommandBatchResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Submit Timer Commands",
-        "tags": [
-          "v2-sync"
-        ],
-        "x-dayforge-protocol-5": {
-          "contract": "contracts/next/openapi.json",
-          "request_model": "TimerCommandBatchRequest",
-          "required_headers": [
-            "X-DayForge-Protocol",
-            "X-DayForge-Server-Instance",
-            "X-DayForge-Sync-Epoch"
-          ],
-          "requires_actual_server_version": 5,
-          "response_model": "TimerCommandBatchResponse"
-        }
       }
     },
     "/api/v2/timers/rounds/active": {
@@ -6038,7 +5969,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Active",
@@ -6046,7 +5977,7 @@
           "v5-challenge-profile"
         ],
         "x-dayforge-v5-challenge-profile": {
-          "activation": "guarded-not-default",
+          "activation": "first-release",
           "challenge_contract": 1,
           "contract": "contracts/next/openapi.json",
           "requires_actual_server_version": 5,
@@ -6122,7 +6053,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Commands",
@@ -6130,7 +6061,7 @@
           "v5-challenge-profile"
         ],
         "x-dayforge-v5-challenge-profile": {
-          "activation": "guarded-not-default",
+          "activation": "first-release",
           "challenge_contract": 1,
           "contract": "contracts/next/openapi.json",
           "requires_actual_server_version": 5,
@@ -6226,7 +6157,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Timer Status",
@@ -6234,79 +6165,11 @@
           "v5-challenge-profile"
         ],
         "x-dayforge-v5-challenge-profile": {
-          "activation": "guarded-not-default",
+          "activation": "first-release",
           "challenge_contract": 1,
           "contract": "contracts/next/openapi.json",
           "requires_actual_server_version": 5,
           "requires_registered_device_version": 5
-        }
-      }
-    },
-    "/api/v2/timers/{session_id}": {
-      "get": {
-        "operationId": "read_timer_status_api_v2_timers__session_id__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "session_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Session Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Device Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ActiveTimerResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "OAuth2PasswordBearer": []
-          }
-        ],
-        "summary": "Read Timer Status",
-        "tags": [
-          "v2-sync"
-        ],
-        "x-dayforge-protocol-5": {
-          "contract": "contracts/next/openapi.json",
-          "required_headers": [
-            "X-DayForge-Protocol",
-            "X-DayForge-Server-Instance",
-            "X-DayForge-Sync-Epoch"
-          ],
-          "requires_actual_server_version": 5,
-          "response_model": "ActiveTimerResponse"
         }
       }
     },
@@ -6321,6 +6184,35 @@
             "schema": {
               "format": "uuid",
               "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Protocol",
+            "required": true,
+            "schema": {
+              "enum": [
+                "5"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Server-Instance",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-DayForge-Sync-Epoch",
+            "required": true,
+            "schema": {
+              "format": "uuid",
               "type": "string"
             }
           }
@@ -6359,7 +6251,7 @@
         },
         "security": [
           {
-            "OAuth2PasswordBearer": []
+            "BearerAuth": []
           }
         ],
         "summary": "Submit Timer Heartbeat",

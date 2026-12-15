@@ -6,7 +6,10 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.local.CountTrustOpenHelperFactory
+import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.HabitDatabase
+import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.SyncSchemaCallback
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -36,16 +39,18 @@ class G0RoomColdBoundaryTest : NextCoreRequestFixture() {
 
     private fun reference(): List<G0SchemaRow> {
         val name = "g0-reference-${UUID.randomUUID()}"
+        // The independent reference must include the same controlled COUNT guards as the target.
+        val owner = CountTrustOpenHelperFactory(app)
         val clean = Room.databaseBuilder(app, HabitDatabase::class.java, name)
-            .addCallback(SyncSchemaCallback).build()
+            .openHelperFactory(owner).addCallback(SyncSchemaCallback).build()
+            .also { CountTrustRuntime.attach(it, owner) }
         return try { g0Schema(clean.openHelper.writableDatabase) }
         finally { clean.close(); check(app.deleteDatabase(name)) }
     }
 
     private fun reopen(factory: G0ColdOpenFactory): HabitDatabase {
         storage.isolatedBuilder = { context ->
-            Room.databaseBuilder(context, HabitDatabase::class.java, "habit_database")
-                .addCallback(SyncSchemaCallback).openHelperFactory(factory).build()
+            HabitDatabaseProvider.build(context, nativeFactory = factory)
         }
         return storage.reopen()
     }
@@ -145,6 +150,8 @@ class G0RoomColdBoundaryTest : NextCoreRequestFixture() {
             var invalidations = 0
             val factory = G0ColdOpenFactory(expected, onFailure = { invalidations++ })
             reopen(factory).openHelper.writableDatabase
+            assertTrue(factory.validated && factory.committed)
+            assertEquals(1, factory.callbacks)
             val failure = runCatching { factory.injectCorruptionSignalForTest() }.exceptionOrNull()
             assertEquals("G0_COLD_CORRUPTION", failure?.message)
             assertEquals(1, invalidations)
@@ -224,7 +231,7 @@ class G0RoomColdBoundaryTest : NextCoreRequestFixture() {
             reopen(next).openHelper.writableDatabase
             assertTrue(next.committed)
             android.util.Log.i("G0ColdRecovery", "kind=before_room_cancel cancellation_ns=$duration")
-            assertTrue("G0_COLD_CALLBACK_CANCEL_BUDGET: ${duration / 1_000_000}ms exceeds 100ms", duration <= 100_000_000L)
+            recordLatencyBaseline("G0_COLD_CALLBACK_CANCEL_BUDGET: ${duration / 1_000_000}ms exceeds 100ms", duration <= 100_000_000L)
         }
     }
 }

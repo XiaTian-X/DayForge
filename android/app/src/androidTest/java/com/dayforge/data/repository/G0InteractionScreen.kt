@@ -1,6 +1,9 @@
 package com.dayforge.data.repository
 
 import android.graphics.Bitmap
+import android.view.Display
+import android.view.View
+import android.view.Window
 import android.util.Log
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -8,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -17,8 +21,14 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
+import com.dayforge.ui.JourneyWindowInput
+import com.dayforge.ui.journeyFinger
+import java.lang.ref.WeakReference
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.FutureTask
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 
@@ -46,7 +56,73 @@ internal class G0ScreenObservation {
         return {bitmap->matches(bitmap,rect,version)}
     }
     fun drawn(version:Long) { if(draws.none { it.version==version }) draws+=Draw(version,SystemClock.elapsedRealtimeNanos()) }
+    private class BoundTouch(view: View, window: Window) {
+        val source = WeakReference(view)
+        val target = WeakReference(window)
+    }
+    @Volatile private var boundTouch: BoundTouch? = null
+
+    fun bindInteractionWindow(view: View, window: Window): () -> Unit {
+        val binding = BoundTouch(view, window)
+        boundTouch = binding
+        return { binding.source.clear(); binding.target.clear() }
+    }
+
+    private fun tapInteraction(key: String, binding: BoundTouch): Long {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        fun <T> onMain(block: () -> T): T {
+            val task = FutureTask(Callable(block))
+            instrumentation.runOnMainSync(task)
+            return task.get()
+        }
+        val witness = JourneyWindowInput()
+        val (windowId, point, restore) = onMain {
+            val view = requireNotNull(binding.source.get()) { "G0 interaction screen left before touch" }
+            check(binding === boundTouch && view.isShown && view.isAttachedToWindow && view.hasWindowFocus())
+            val window = requireNotNull(binding.target.get())
+            check(window.decorView === view.rootView && view.display?.displayId == Display.DEFAULT_DISPLAY &&
+                view.context.applicationInfo.uid == android.os.Process.myUid())
+            val id = System.identityHashCode(window.decorView)
+            val rect = requireNotNull(bounds[key]) { "G0 interaction button no longer laid out: $key" }
+            val screen = IntArray(2).also(view::getLocationOnScreen)
+            val local = IntArray(2).also(view::getLocationInWindow)
+            val center = rect.center + Offset((screen[0] - local[0]).toFloat(), (screen[1] - local[1]).toFloat())
+            val visible = android.graphics.Rect().also(window.decorView::getWindowVisibleDisplayFrame)
+            check(visible.contains(center.x.toInt(), center.y.toInt())) { "G0 interaction button outside visible window" }
+            val original = requireNotNull(window.callback)
+            val callback = object : Window.Callback by original {
+                override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+                    witness.observe(id, event) { original.dispatchTouchEvent(event) }
+            }
+            window.callback = callback
+            Triple(id, center) { if (window.callback === callback) window.callback = original }
+        }
+        val uptime = SystemClock.uptimeMillis()
+        val down = journeyFinger(uptime, MotionEvent.ACTION_DOWN, point.x, point.y)
+        try {
+            return witness.gesture(windowId, down, key) { inject ->
+                val start = SystemClock.elapsedRealtimeNanos()
+                inject(down)
+                val downReturned = SystemClock.elapsedRealtimeNanos()
+                val up = journeyFinger(uptime, MotionEvent.ACTION_UP, point.x, point.y)
+                val upStarted = SystemClock.elapsedRealtimeNanos()
+                try { inject(up) } finally { up.recycle() }
+                inputs += Input(key, start, downReturned, upStarted, SystemClock.elapsedRealtimeNanos())
+                start
+            }
+        } finally {
+            down.recycle()
+            onMain(restore)
+            witness.attempts.forEach { sample ->
+                Log.i("G0OriginalTouch", "key=$key window=$windowId action=${sample.action} x=${sample.x} y=${sample.y} " +
+                    "down_time_ms=${sample.downTime} requested_ns=${sample.requestedAt} returned_ns=${sample.injectionReturnedAt} " +
+                    "matches=${sample.matchingReceipts} entered_ns=${sample.receipt?.entered} handled_ns=${sample.receipt?.returned}")
+            }
+        }
+    }
+
     fun tap(key:String):Long {
+        boundTouch?.let { return tapInteraction(key, it) }
         val rect=requireNotNull(bounds[key]) { "G0_SCREEN_BUTTON_NOT_LAID_OUT:$key" }
         val automation=InstrumentationRegistry.getInstrumentation().uiAutomation
         val down=SystemClock.uptimeMillis();val start=SystemClock.elapsedRealtimeNanos()
@@ -62,25 +138,32 @@ internal class G0ScreenObservation {
         finally { a.recycle();b.recycle() }
         return start
     }
+    private fun markerState() = "rect=$marker last_drawn=${draws.lastOrNull()?.version}"
     suspend fun await(version:Long):Seen = awaitAny { listOf(version) }
     // A brief intermediate state need not reach a frame; accept a later verified saved result as well.
     suspend fun awaitAny(versions:()->List<Long>):Seen = withTimeout(15_000) {
         var attempts=0
-        while(true) {
-            val rect=marker
-            if(rect!=null) {
-                val start=SystemClock.elapsedRealtimeNanos()
-                val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-                val end=SystemClock.elapsedRealtimeNanos();attempts++
-                if(bitmap!=null) {
-                    val version=try { versions().firstOrNull { matches(bitmap,rect,it) } } finally { bitmap.recycle() }
-                    if(version!=null) {
-                        Log.i("G0ScreenSeen","{\"version\":$version,\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
-                        return@withTimeout Seen(version,start,end,attempts)
+        var requested:List<Long>?=null
+        try {
+            while(true) {
+                val rect=marker
+                if(rect!=null) {
+                    val start=SystemClock.elapsedRealtimeNanos()
+                    val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                    val end=SystemClock.elapsedRealtimeNanos();attempts++
+                    if(bitmap!=null) {
+                        val version=try { versions().also { requested=it }.firstOrNull { matches(bitmap,rect,it) } } finally { bitmap.recycle() }
+                        if(version!=null) {
+                            Log.i("G0ScreenSeen","{\"version\":$version,\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
+                            return@withTimeout Seen(version,start,end,attempts)
+                        }
                     }
                 }
+                delay(16)
             }
-            delay(16)
+        } catch (failure:TimeoutCancellationException) {
+            Log.e("G0PixelTimeout", "single attempts=$attempts requested=$requested ${markerState()}")
+            throw failure
         }
         @Suppress("UNREACHABLE_CODE") error("unreachable")
     }
@@ -94,19 +177,25 @@ internal class G0ScreenObservation {
                 }==true }
         suspend fun awaitTogether(targets:()->List<Target>?):Seen=withTimeout(15_000) {
             var attempts=0
-            while(true) {
-                val expected=targets()
-                if(expected!=null) {
-                    val start=SystemClock.elapsedRealtimeNanos()
-                    val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
-                    val end=SystemClock.elapsedRealtimeNanos();attempts++
-                    val matched=bitmap?.let { try { matchesTogether(it,expected) } finally { it.recycle() } } ?: false
-                    if(matched) {
-                        Log.i("G0FrameSeen","{\"versions\":${expected.map { it.version }},\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
-                        return@withTimeout Seen(expected.first().version,start,end,attempts)
+            var lastTargets:List<Target>?=null
+            try {
+                while(true) {
+                    val expected=targets()?.also { lastTargets=it }
+                    if(expected!=null) {
+                        val start=SystemClock.elapsedRealtimeNanos()
+                        val bitmap=InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+                        val end=SystemClock.elapsedRealtimeNanos();attempts++
+                        val matched=bitmap?.let { try { matchesTogether(it,expected) } finally { it.recycle() } } ?: false
+                        if(matched) {
+                            Log.i("G0FrameSeen","{\"versions\":${expected.map { it.version }},\"capture_start_ns\":$start,\"observed_ns\":$end,\"attempts\":$attempts}")
+                            return@withTimeout Seen(expected.first().version,start,end,attempts)
+                        }
                     }
+                    delay(16)
                 }
-                delay(16)
+            } catch (failure:TimeoutCancellationException) {
+                Log.e("G0PixelTimeout", "joint attempts=$attempts last_targets=${lastTargets?.map { it.version to it.observation.markerState() }}")
+                throw failure
             }
             @Suppress("UNREACHABLE_CODE") error("unreachable")
         }
@@ -122,14 +211,33 @@ internal class G0ScreenObservation {
     }
 }
 
+/** Prevent the system from consuming the first real DOWN to wake a dimmed test window. */
+@Composable
+internal fun G0VisibleTestWindow() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val original = view.keepScreenOn
+        view.keepScreenOn = true
+        onDispose { view.keepScreenOn = original }
+    }
+}
+
 @Composable
 internal fun G0InteractionScreen(session:G0InteractionSession, observation:G0ScreenObservation, stableFields:Boolean=false,
-    onConfirmDecision:((Boolean)->Unit)?=null) {
+    originWindow: Window? = null, onConfirmDecision:((Boolean)->Unit)?=null) {
+    G0VisibleTestWindow()
+    if (originWindow != null) {
+        val view = LocalView.current
+        DisposableEffect(originWindow, view, observation) {
+            onDispose(observation.bindInteractionWindow(view, originWindow))
+        }
+    }
     val state = session.state.collectAsState().value // Freeze the exact content version for its draw marker.
     val renderable=state.renderable()
     MaterialTheme {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().padding(20.dp).drawWithContent {
+            // Compose consumes the insets here only when a mixed-screen parent has not already applied them.
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(20.dp).drawWithContent {
                 // Recheck at DRAW as well as composition; stale authority cannot borrow a queued frame.
                 if(state.renderable()) drawContent() else drawRect(Color.Black)
             }) {

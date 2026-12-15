@@ -52,7 +52,7 @@ internal class NextOneTimeRequestStore(
         require(isContractUuid(id))
         val access = captured.copy(capabilities = captured.capabilities.toSet())
         authorize(access)
-        return http.session(access) { channel ->
+        return http.session(access, requireFirstRelease = true) { channel ->
             val prepared = sessions.exclusive {
                 authorize(access)
                 database.withTransaction {
@@ -64,8 +64,8 @@ internal class NextOneTimeRequestStore(
                     NextRequestSql.requireOutboxEnabled(database.openHelper.writableDatabase)
                     val terminals = NextRecoveryAuditStore(database).validatedMembers(access)
                     var evidence = evidence(access, id)
-                    val profile = roundOperationIntent(evidence.origin.intentJson) != null
-                    val checkpoint = if (profile) NextChallengeStore(database).activeInTransaction(access) else null
+                    val round = requireNotNull(roundOperationIntent(evidence.origin.intentJson)) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
+                    val checkpoint = NextChallengeStore(database).activeInTransaction(access)
                     if (evidence.transmission == null) {
                         // Birth is already proved. A legacy attempt/binding must never be adopted.
                         require(evidence.hashes.binding == null && hash("next_acceptances", id) == null)
@@ -74,10 +74,7 @@ internal class NextOneTimeRequestStore(
                         val original = requireNotNull(facts.prepareInTransaction(evidence.prepared.context,
                             activity(evidence.prepared.operation), journalled = true, trust = update))
                         require(original == evidence.prepared)
-                        val round = roundOperationIntent(evidence.origin.intentJson)
-                        val bytes = if (round == null) encodeSyncRequest(NextSyncPushRequest.serializer(), NextSyncPushRequest(
-                            requireNotNull(access.deviceId), listOf(original.operation)))
-                        else encodeSyncRequest(RoundSyncPushRequest.serializer(), RoundSyncPushRequest(1,
+                        val bytes = encodeSyncRequest(RoundSyncPushRequest.serializer(), RoundSyncPushRequest(1,
                             requireNotNull(access.deviceId), listOf(original.operation), listOf(round.context)))
                         val transmission = NextTransmissionEntity(NEXT_OPERATION, id, evidence.origin.queueId, 5,
                             evidence.origin.accountId, requireNotNull(access.session.serverInstanceId),
@@ -92,7 +89,7 @@ internal class NextOneTimeRequestStore(
                     require(savedOutcome(access, id) == null)
                     requireHead(evidence)
                     NextRequestSql.requireOutboxEnabled(database.openHelper.writableDatabase)
-                    if (checkpoint != null) check(NextChallengeStore(database).activeInTransaction(access) == checkpoint) {
+                    check(NextChallengeStore(database).activeInTransaction(access) == checkpoint) {
                         "SYNC_CHALLENGE_SOURCE_CHANGED"
                     }
                     require(NextRecoveryAuditStore(database).validatedMembers(access) == terminals) { "RECOVERY_TERMINAL_CHANGED" }
@@ -104,8 +101,8 @@ internal class NextOneTimeRequestStore(
             }
             val transmission = requireNotNull(prepared.transmission)
             // Both the account mutex and Room write transaction have ended before network I/O.
-            val round = if (roundOperationIntent(prepared.origin.intentJson) != null) channel.roundPushFrozen(transmission.wireBytes) else null
-            val response = if (round == null) channel.pushFrozen(transmission.wireBytes) else NextSyncPushResponse(round.results)
+            val round = channel.roundPushFrozen(transmission.wireBytes)
+            val response = NextSyncPushResponse(round.results)
             sessions.exclusive {
                 authorize(access)
                 database.withTransaction {
@@ -115,7 +112,7 @@ internal class NextOneTimeRequestStore(
                     if (hash("next_acceptances", id) != null) require(savedOutcome(access, id) is NextOneTimeOutcome.Accepted)
                 }
             }
-            NextCoreDelivery(access, id, response, requireNotNull(prepared.hashes.transmission), round?.metadata())
+            NextCoreDelivery(access, id, response, requireNotNull(prepared.hashes.transmission), round.metadata())
         }
     }
 

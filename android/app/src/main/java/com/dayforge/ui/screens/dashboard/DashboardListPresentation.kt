@@ -12,12 +12,18 @@ import com.dayforge.data.repository.DashboardProjectionBatch
 import com.dayforge.data.repository.DashboardReadRepository
 import com.dayforge.domain.model.FilterMode
 import com.dayforge.domain.service.readCurrentHabitSnapshot
+import com.dayforge.ui.ProgressReadSource
+import com.dayforge.ui.ProgressReadRequest
 import com.dayforge.ui.DataReadMonitor
 import java.time.Duration
 import java.time.ZonedDateTime
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
+
+/** One accepted batch, including the requested source even when the display filter hides it. */
+internal data class DashboardReadFrame(val rows: List<HabitWithStats>, val refreshed: HabitWithStats? = null,
+    val sources: Map<Long, ProgressReadSource.Identity?> = emptyMap())
 
 /** One active read + one dirty flag. Only this holder publishes the list AND its progress.
  * Registry -> monitor is the lock order; no repository/registry call may run under monitor.
@@ -44,6 +50,8 @@ internal class DashboardListPresentation(
     private val mutable = MutableStateFlow<List<HabitWithStats>>(emptyList())
     private val progress = MutableStateFlow(0 to 0)
     private val windows = MutableStateFlow<List<HabitWithStats>>(emptyList())
+    private val frame = MutableStateFlow(DashboardReadFrame(emptyList()))
+    val frames = frame.asStateFlow()
     val habits = mutable.asStateFlow()
     val todayProgress = progress.asStateFlow()
 
@@ -54,6 +62,7 @@ internal class DashboardListPresentation(
         // Empty list is the revocation marker observed by collectors. Clear its dependent
         // progress first, including undispatched collectors resumed inside StateFlow.value.
         mutable.value = emptyList()
+        frame.value = DashboardReadFrame(emptyList())
     }
     private val listener = object : PersonalDataDisplayMemory.Listener {
         override fun transition(blocked: Boolean) = synchronized(monitor) {
@@ -90,7 +99,7 @@ internal class DashboardListPresentation(
             wake.close()
         }
         scope.launch {
-            combine(mutable.subscriptionCount, progress.subscriptionCount) { a, b -> a + b > 0 }
+            combine(mutable.subscriptionCount, progress.subscriptionCount, frame.subscriptionCount) { a, b, c -> a + b + c > 0 }
                 .distinctUntilChanged().collectLatest { visible ->
                     if (!visible) {
                         delay(1_000)
@@ -98,8 +107,8 @@ internal class DashboardListPresentation(
                     } else {
                         synchronized(monitor) { active = true; dirty = true }
                         try {
-                            monitorRead.recover(Unit) { flow {
-                                try { observe() }
+                            monitorRead.recoverForGeneration(Unit) { retryGeneration -> flow {
+                                try { observe(monitorRead.takeProgressRead(retryGeneration)) }
                                 finally { authorityChanged() }
                             } }.collect { }
                         }
@@ -109,7 +118,7 @@ internal class DashboardListPresentation(
         }
     }
 
-    private suspend fun observe(): Unit = coroutineScope {
+    private suspend fun observe(request: ProgressReadRequest?): Unit = coroutineScope {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) { clockChanged() }
         }
@@ -126,7 +135,6 @@ internal class DashboardListPresentation(
             launch { repository.authorityChanges.collect { authorityChanged(); authorityReady.complete(Unit) } }
             launch { repository.changes.collect { requestRead(); databaseReady.complete(Unit) } }
             launch { preferences.dateChangeTrigger.collect { clockChanged(); requestRead(); calendarReady.complete(Unit) } }
-            launch { monitorRead.retries.collect { requestRead() } }
             launch { combine(preferences.filterMode.distinctUntilChanged(), pending) { _, _ -> Unit }.collect { requestArrange() } }
             launch(Dispatchers.Default) {
                 combine(windows, preferences.filterMode.distinctUntilChanged()) { rows, mode -> rows to mode }.collectLatest { (rows, mode) ->
@@ -144,27 +152,42 @@ internal class DashboardListPresentation(
             }
             awaitAll(authorityReady, databaseReady, calendarReady)
             requestRead()
-            for (ignored in wake) refresh()
+            var requestedRead = request
+            for (ignored in wake) {
+                requestedRead = refresh(requestedRead?.takeIf { it.outstanding })
+            }
         } finally { context.unregisterReceiver(receiver) }
     }
 
-    private suspend fun refresh() {
+    private suspend fun refresh(request: ProgressReadRequest?): ProgressReadRequest? {
         val work = synchronized(monitor) {
-            if (!active || blocked) return
+            if (!active || blocked) return null
             val previous = cached.takeUnless { dirty }
             dirty = false
             generation to previous
         }
         var succeeded = false
+        var refreshed: ProgressReadRequest? = null
         try {
             monitorRead.read(Unit) {
                 val (batch, stats) = work.second ?: readCurrentHabitSnapshot {
                     val batch = repository.readProjection(ZonedDateTime.now())
-                    batch to withContext(Dispatchers.Default) { project(batch) }
+                    batch to withContext(Dispatchers.Default) {
+                        val rows = project(batch)
+                        if (request == null) rows else rows.map { row ->
+                            if (request.matches(row.habit, row.countActionIdentity, row.checkActionIdentity))
+                                row.copy(progressReadGeneration = request.generation) else row
+                        }
+                    }
                 }
                 val mode = FilterMode.fromValue(preferences.filterMode.first())
                 val arranged = withContext(Dispatchers.Default) {
                     builder.arrange(stats, mode, ZonedDateTime.now(), pending.value)
+                }
+                // Keep only comparison data for filtered rows. It can invalidate an old
+                // action, but cannot supply an edit ticket or a replacement selection.
+                val sources = stats.associate { row ->
+                    row.habit.id to ProgressReadSource.identityOf(row.habit, row.countActionIdentity, row.checkActionIdentity)
                 }
                 val accepted = repository.publish(batch) {
                     synchronized(monitor) {
@@ -173,6 +196,9 @@ internal class DashboardListPresentation(
                             monitorRead.publicationSucceeded()
                             windows.value = stats
                             mutable.value = arranged
+                            val original = request?.let { r -> stats.firstOrNull { it.progressReadGeneration == r.generation } }
+                            frame.value = DashboardReadFrame(mutable.value, original, sources)
+                            if (original != null) refreshed = request
                             val eligible = arranged.filter { it.shouldCountToday }
                             progress.value = eligible.count { it.completedToday } to eligible.size
                             succeeded = true
@@ -192,5 +218,6 @@ internal class DashboardListPresentation(
                 onRead()
             } }
         }
+        return refreshed
     }
 }

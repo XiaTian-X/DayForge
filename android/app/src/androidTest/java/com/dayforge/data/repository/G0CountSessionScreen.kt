@@ -10,15 +10,21 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
+
+private class SessionPresentation { var drewReady = false }
 
 /** Screen departure retires only its page. A trusted outer owner explicitly shuts
  * down the runtime. Each page gets separate pixel codes, including its initial v1. */
 @Composable
 internal fun G0CountSessionScreen(runtime:G0CountSessionRuntime,seen:G0ScreenObservation,
     pageSeen:(G0ShortCountPage)->G0ScreenObservation) {
+    G0VisibleTestWindow()
     val state=runtime.state.collectAsState().value
     val page=state.page
+    val presentation=remember(page) {SessionPresentation()}
     val pageState=page?.let {key(it) {it.state.collectAsState().value}}
     // Observe the existing gate only after a page is installed. A hint wakes the
     // guard even while fresh reading is still in progress; it never admits pixels.
@@ -29,7 +35,7 @@ internal fun G0CountSessionScreen(runtime:G0CountSessionRuntime,seen:G0ScreenObs
         page.state.value.version==pageState.version && changes?.value==observedChange &&
         runtime.renderable()
     DisposableEffect(runtime) {onDispose {runtime.leavePage()}}
-    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.padding(16.dp)) {
+    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.safeDrawingPadding().padding(16.dp)) {
         Box(Modifier.fillMaxWidth().height(12.dp).onGloballyPositioned {seen.placed(it.boundsInWindow())}.drawWithContent {
             if(state.phase!=G0CountSessionRuntime.Phase.OPEN || currentFrame()) {
                 seen.drawn(state.version);val width=size.width/26
@@ -48,14 +54,33 @@ internal fun G0CountSessionScreen(runtime:G0CountSessionRuntime,seen:G0ScreenObs
                 SessionButton("leave","取消",seen) {runtime.leavePage()}
             }
             G0CountSessionRuntime.Phase.OPEN->{
-                SessionButton("leave","返回",seen) {runtime.leavePage()}
+                // Keep a single anonymous control above all changing content. A
+                // background ACK cannot move or disable it between DOWN and UP.
+                Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                    SessionButton("leave","返回",seen) {runtime.leavePage()}
+                    page?.let {currentPage->key(currentPage) {
+                        val host=LocalView.current
+                        val observation=pageSeen(currentPage)
+                        val enabled=(presentation.drewReady || currentFrame()) && runtime.acceptsInput(state,currentPage)
+                        SessionButton("increment","记录一次",observation,enabled) {
+                            if(host.hasWindowFocus() && presentation.drewReady &&
+                                runtime.acceptsInput(state,currentPage))currentPage.increment()
+                        }
+                    }}
+                }
                 page?.let {currentPage->
                     val visible=currentFrame()
-                    if(!visible)Text("正在核验页面，请稍候")
-                    // Keep the screen composed during an ACK invalidation. Removing it
-                    // would run onDispose and detach the observer needed for fresh data.
-                    Box(Modifier.drawWithContent {if(currentFrame())drawContent()}) {
-                        G0ShortCountScreen(currentPage,pageSeen(currentPage),detachOnDispose=true)
+                    Box(Modifier.fillMaxWidth().height(28.dp)) {if(!visible)Text("正在核验页面，请稍候")}
+                    // A draw guard alone leaves the old text in the accessibility tree.
+                    // Keep the page composed so disposal cannot detach its refresh observer.
+                    val personal=if(visible)Modifier else Modifier.clearAndSetSemantics { }
+                    Box(personal.drawWithContent {
+                        if(currentFrame()) {
+                            drawContent()
+                            if(pageState?.phase==G0ShortCountPage.Phase.READY && currentFrame())presentation.drewReady=true
+                        }
+                    }) {
+                        G0ShortCountScreen(currentPage,pageSeen(currentPage),detachOnDispose=true,showIncrement=false)
                     }
                 }
             }
@@ -74,8 +99,8 @@ internal fun G0CountSessionScreen(runtime:G0CountSessionRuntime,seen:G0ScreenObs
 }
 
 @Composable
-private fun SessionButton(key:String,label:String,seen:G0ScreenObservation,action:()->Unit) {
-    Button(onClick={seen.clicked(key);action()},modifier=Modifier.onGloballyPositioned {
+private fun SessionButton(key:String,label:String,seen:G0ScreenObservation,enabled:Boolean=true,action:()->Unit) {
+    Button(onClick={seen.clicked(key);action()},enabled=enabled,modifier=Modifier.onGloballyPositioned {
         seen.bounds[key]=it.boundsInWindow()
     }) {Text(label)}
 }

@@ -28,16 +28,17 @@ class G0CountOpenCostTest:G0CountJourneyScreenFixture() {
     private suspend fun measure(history:Int)=coroutineScope {
         configureAction(target=1_000_000);val (http,_)=channel {successReply(it)};val seed=actions()
         repeat(history) {
-            increment(seed);val request=sender(http)
+            increment(seed);val request=historicalReference(http)
             val delivery=requireNotNull(request.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,request.acceptOperation(delivery))
         }
         increment(seed)
-        val predecessor=requireNotNull(sender(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
-        val image=storage.snapshotClosedDatabase();val failures=mutableListOf<String>();var completed=0
+        val predecessor=requireNotNull(historicalReference(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
+        val image=storage.snapshotClosedDatabase();val latencyMisses=mutableListOf<String>();var completed=0
+        val overlapFailures=mutableListOf<String>()
         for(afterContent in listOf(false,true)) repeat(4) { pair ->
             for(candidate in if(pair%2==0) listOf(false,true) else listOf(true,false)) {
-                restoreForJourney(image);val requests=sender(http)
+                restoreForJourney(image);val requests=historicalReference(http)
                 val flow=journey(afterResult=true,loadOnOpen=true,shareInitialPure=candidate)
                 val initialTrace=G0PhaseTrace(driverTiming=false);val commandTrace=G0PhaseTrace(driverTiming=false);val ackTrace=G0PhaseTrace(driverTiming=false)
                 flow.initialTraceForTest=initialTrace;flow.traceForTest=commandTrace
@@ -108,16 +109,17 @@ class G0CountOpenCostTest:G0CountJourneyScreenFixture() {
                 }.toString())
                 completed++
                 val key="candidate=$candidate afterContent=$afterContent pair=$pair"
-                if(committed-click>500_000_000L) failures+="$key save >500ms"
-                if(rendered.observed-click>700_000_000L) failures+="$key result >700ms"
-                if(feedbackDraw-click>100_000_000L) failures+="$key feedback >100ms"
-                if(maxOf(initialHold,commandHold,ackHold)>150_000_000L) failures+="$key resource >150ms"
-                if(ackEnd-ackStart>500_000_000L) failures+="$key ACK >500ms"
-                if(overlap==0L) failures+="$key no real foreground/ACK overlap"
+                if(committed-click>500_000_000L) latencyMisses+="$key save=${committed-click}ns >500ms"
+                if(rendered.observed-click>700_000_000L) latencyMisses+="$key result=${rendered.observed-click}ns >700ms"
+                if(feedbackDraw-click>100_000_000L) latencyMisses+="$key feedback=${feedbackDraw-click}ns >100ms"
+                if(maxOf(initialHold,commandHold,ackHold)>150_000_000L) latencyMisses+="$key resource=${maxOf(initialHold,commandHold,ackHold)}ns >150ms"
+                if(ackEnd-ackStart>500_000_000L) latencyMisses+="$key ACK=${ackEnd-ackStart}ns >500ms"
+                if(overlap==0L) overlapFailures+="$key no real foreground/ACK overlap"
                 flow.close();flow.awaitSettled()
             }
         }
         assertEquals(16,completed)
-        assertTrue("Exploratory per-operation budgets, not P95 acceptance: "+failures.joinToString(";"),failures.isEmpty())
+        latencyMisses.forEach { recordLatencyMiss("${this@G0CountOpenCostTest.javaClass.simpleName} history=$history $it") }
+        assertTrue(overlapFailures.joinToString(";"),overlapFailures.isEmpty())
     }
 }

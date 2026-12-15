@@ -1,7 +1,10 @@
 package com.dayforge.data.repository
 
+import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -10,8 +13,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalView
 import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.time.ZonedDateTime
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -42,8 +48,13 @@ open class G0MixedRecoveryTest:G0SealedDomainFixture() {
     internal var configureAdapter:(G0RecurringInteractionAdapter)->Unit={}
     internal var configureReader:(G0RecurringReadOwner)->Unit={}
     internal var beforeReplace:suspend ()->Unit={}
+    private lateinit var seedStarted: ZonedDateTime
     internal suspend fun setupManaged(history:Int=2) {
-        register();ids=seedPageFacts(history)
+        // The long seed can outlast the display's dim timer. Keep only this test window awake.
+        activity.scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        register()
+        seedStarted = ZonedDateTime.now()
+        ids=seedPageFacts(history)
         val (http,_)=channel { input -> successReply(input,revision=(if(input.path.endsWith("/identity")) 0L else
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         lifecycle=G0MixedPageLifecycle(control,replaceConnection={
@@ -68,7 +79,11 @@ open class G0MixedRecoveryTest:G0SealedDomainFixture() {
             val facts=G0RecurringInteractionSession(readAdapter,owner,metricSession.state)
             G0MixedPageLifecycle.Page(metricSession,facts,owner)
         }
-        activity.scenario.onActivity { it.setContent {
+        activity.scenario.onActivity { screen -> screen.setContent {
+            val view = LocalView.current
+            DisposableEffect(view, screen.window) {
+                onDispose(controls.bindInteractionWindow(view, screen.window))
+            }
             val state=lifecycle.state.collectAsState().value
             MaterialTheme { Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Button(onClick={controls.clicked("recover");lifecycle.reopen()},
@@ -76,8 +91,12 @@ open class G0MixedRecoveryTest:G0SealedDomainFixture() {
                 val page=state.page
                 if(page==null) Text(if(state.phase==G0MixedPageLifecycle.Phase.PREPARING) "正在清理并重新核验" else "页面未就绪")
                 else {
-                    G0RecurringPane(page.facts,factsSeen)
-                    Box(Modifier.weight(1f)) { G0InteractionScreen(page.metric,metricSeen) }
+                    val observations = factsSeen
+                    DisposableEffect(view, screen.window, observations) {
+                        onDispose(observations.bindInteractionWindow(view, screen.window))
+                    }
+                    G0RecurringPane(page.facts, observations)
+                    Box(Modifier.weight(1f)) { G0InteractionScreen(page.metric, metricSeen, originWindow = screen.window) }
                 }
             } }
         } }
@@ -94,11 +113,80 @@ open class G0MixedRecoveryTest:G0SealedDomainFixture() {
         withTimeout(20_000) { p.facts.state.first { it.phase==G0RecurringInteractionSession.Phase.READY && it.renderable() } }
         p.metric.awaitSettled();p.facts.awaitSettled();return p
     }
-    internal suspend fun pixels(p:G0MixedPageLifecycle.Page)=G0ScreenObservation.awaitTogether {
-        val m=p.metric.state.value;val f=p.facts.state.value
-        if(m.publication==null || f.publication==null) null else listOf(
-            G0ScreenObservation.Target(metricSeen,m.version,m::renderable),G0ScreenObservation.Target(factsSeen,f.version,f::renderable))
+    /** Reacquire the live editor after a page replacement. Only lookup may wait. The single
+     * platform action must succeed and the same page must draw and display its new version. */
+    internal suspend fun typeName(old: String, new: String): Pair<Long, Long> {
+        val lookupAt = SystemClock.elapsedRealtimeNanos()
+        val page = page()
+        val observation = metricSeen
+        var window = -1
+        activity.scenario.onActivity { screen ->
+            val decor = screen.window.decorView
+            check(decor.isAttachedToWindow && decor.isShown && decor.hasWindowFocus())
+            window = decor.createAccessibilityNodeInfo().windowId
+        }
+        check(window >= 0)
+        fun editable(node: AccessibilityNodeInfo) = node.windowId == window && node.packageName?.toString() == app.packageName &&
+            node.isVisibleToUser && node.isEnabled && node.isEditable && node.text?.toString() == old &&
+            node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+        fun find(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (editable(node) && node.refresh() && editable(node)) return node
+            for (index in 0 until node.childCount) node.getChild(index)?.let { find(it)?.let { match -> return match } }
+            return null
+        }
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val node = withTimeout(5_000) {
+            var match: AccessibilityNodeInfo? = null
+            while (match == null) {
+                match = automation.rootInActiveWindow?.takeIf { it.windowId == window }?.let(::find)
+                if (match == null) delay(16)
+            }
+            requireNotNull(match)
+        }
+        val prior = page.metric.state.value
+        check(page === lifecycle.state.value.page && observation === metricSeen && prior.name == old &&
+            prior.phase == G0InteractionSession.Phase.EDITING && prior.renderable())
+        val at = SystemClock.elapsedRealtimeNanos()
+        val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, new)
+        })
+        Log.i("G0NaturalInputDriver", buildJsonObject {
+            put("lookup_ns", at - lookupAt); put("accepted", accepted); put("enabled", node.isEnabled)
+            put("refresh_checked", true); put("window", window); put("prior_version", prior.version)
+        }.toString())
+        assertTrue("Fresh enabled text node rejected action; phase=${page.metric.state.value.phase}", accepted)
+        val typed = withTimeout(5_000) { page.metric.state.first { it.name == new && it.version > prior.version } }
+        val seen = observation.await(typed.version)
+        val draw = observation.draws.first { it.version == typed.version }.at
+        assertTrue(draw >= at)
+        assertSame(page, lifecycle.state.value.page)
+        return (draw - at) to (seen.observed - at)
     }
+
+    internal suspend fun pixels(p: G0MixedPageLifecycle.Page) = try {
+        G0ScreenObservation.awaitTogether {
+            val m = p.metric.state.value; val f = p.facts.state.value
+            if (m.publication == null || f.publication == null) null else listOf(
+                G0ScreenObservation.Target(metricSeen, m.version, m::renderable),
+                G0ScreenObservation.Target(factsSeen, f.version, f::renderable))
+        }
+    } catch (timeout: TimeoutCancellationException) {
+        val metric = p.metric.state.value
+        val facts = p.facts.state.value
+        val observed = ZonedDateTime.now()
+        Log.e("G0MixedFrameTimeout", buildJsonObject {
+            put("seed_day", seedStarted.toLocalDate().toString()); put("seed_zone", seedStarted.zone.id)
+            put("observed_day", observed.toLocalDate().toString()); put("observed_zone", observed.zone.id)
+            put("generation", lifecycle.state.value.generation); put("same_page", lifecycle.state.value.page === p)
+            put("metric_phase", metric.phase.name); put("metric_version", metric.version)
+            put("metric_published", metric.publication != null); put("metric_drawn", metricSeen.draws.lastOrNull()?.version)
+            put("facts_phase", facts.phase.name); put("facts_version", facts.version)
+            put("facts_published", facts.publication != null); put("facts_drawn", factsSeen.draws.lastOrNull()?.version)
+            put("facts_day", facts.publication?.content?.counts?.values?.firstOrNull()?.today?.toString())
+        }.toString())
+        throw timeout
+    }
+
     @After fun cleanupManaged()=runBlocking<Unit> {
         if(::lifecycle.isInitialized) lifecycle.shutdown()
         control.coroutineContext.job.cancelAndJoin()
@@ -138,7 +226,7 @@ open class G0MixedRecoveryTest:G0SealedDomainFixture() {
         withTimeout(15_000) { fresh.metric.state.first { it.phase==G0InteractionSession.Phase.SYNCED } }
         fresh.metric.awaitSettled();fresh.facts.awaitSettled();pixels(fresh)
         assertEquals(0,fresh.metric.state.value.publication!!.value.pending)
-        lifecycle.shutdown();storage.isolatedBuilder=null;storage.reopen()
+        lifecycle.shutdown();reopenG0Reference()
         assertEquals(5,count("next_request_origins"));assertEquals(1,count("next_acceptances"));assertEquals(4,count("sync_outbox"))
     }
     @Test fun recoveryWaitsForHandedOffCommitAndDoesNotDuplicateIt()=runBlocking<Unit> {
@@ -154,7 +242,7 @@ open class G0MixedRecoveryTest:G0SealedDomainFixture() {
         val fresh=ready();pixels(fresh);assertFalse(old.isOpen)
         assertEquals("Committed across recovery",fresh.metric.state.value.publication!!.value.name)
         assertEquals(1,fresh.metric.state.value.publication!!.value.pending)
-        lifecycle.shutdown();storage.isolatedBuilder=null;storage.reopen();assertEquals(5,count("next_request_origins"));assertEquals(5,count("sync_outbox"))
+        lifecycle.shutdown();reopenG0Reference();assertEquals(5,count("next_request_origins"));assertEquals(5,count("sync_outbox"))
     }
     @Test fun revokedCredentialsCannotBeReactivatedByRecoveryButton()=runBlocking<Unit> {
         setupManaged();controls.tap("recover");val p=ready();pixels(p)

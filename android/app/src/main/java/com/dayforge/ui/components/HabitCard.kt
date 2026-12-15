@@ -1,6 +1,7 @@
 package com.dayforge.ui.components
 
 import android.graphics.Color.parseColor
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -74,11 +75,14 @@ fun HabitCard(
     slotProgress: String? = null,
     actionsEnabled: Boolean = true,
     countSummary: com.dayforge.domain.model.CountSummary? = countHistory?.summary,
-    countDisplay: com.dayforge.domain.model.CountDisplayProjection? = null
+    countDisplay: com.dayforge.domain.model.CountDisplayProjection? = null,
+    columnTitle: String? = null,
+    sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
 ) {
     require(countHistory == null || countSummary == countHistory.summary) { "COUNT_DISPLAY_INPUT_CHANGED" }
     require(countDisplay == null || countSummary == null) { "COUNT_DISPLAY_INPUT_CHANGED" }
     val countPolicy = if (countDisplay != null) countDisplay.todayPolicy else countSummary?.todayPolicy
+    var titleClipped by remember(habit.name) { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
@@ -96,6 +100,7 @@ fun HabitCard(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
+            .companionBounds(cardUuid = habit.uuid, name = habit.name, column = columnTitle, publication = sourceEpoch)
             .graphicsLayer { alpha = if (habit.isActive && isCheckInAllowed) 1f else 0.5f },
         onClick = onClick,
         colors = CardDefaults.cardColors(
@@ -113,9 +118,9 @@ fun HabitCard(
                         .fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ObjectIcon(habit, resolvedColors.iconColor, 40.dp, resolvedColors.backgroundColor)
+                    Box(Modifier.companionBounds()) { ObjectIcon(habit, resolvedColors.iconColor, 40.dp, resolvedColors.backgroundColor) }
                     Spacer(modifier = Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).companionBounds()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -126,6 +131,7 @@ fun HabitCard(
                                 color = resolvedColors.textColor,
                                 modifier = Modifier.weight(1f, fill = false),
                                 maxLines = 1,
+                                onTextLayout = { titleClipped = it.hasVisualOverflow },
                                 overflow = TextOverflow.Ellipsis
                             )
                             // 失败标记（错误色）- 优先级最高，白底确保可见性
@@ -241,7 +247,7 @@ fun HabitCard(
                         )
                     }
                     Box {
-                        IconButton(onClick = { showMenu = true }) {
+                        IconButton(onClick = { showMenu = true }, modifier = Modifier.companionBounds()) {
                             Icon(
                                 Icons.Default.MoreVert,
                                 contentDescription = stringResource(R.string.content_description_options),
@@ -303,7 +309,7 @@ fun HabitCard(
                     ) {
                         // Button
                         Box(
-                            modifier = Modifier.wrapContentWidth(),
+                            modifier = Modifier.wrapContentWidth().companionBounds(),
                             contentAlignment = Alignment.CenterStart
                         ) {
                             val displayCount = if (activeTimer?.habitId == habit.id) {
@@ -313,7 +319,9 @@ fun HabitCard(
                             }
                             CompletionButton(
                                 busy = habit.id in com.dayforge.ui.LocalInFlightHabitIds.current,
-                    countCommandModel = com.dayforge.ui.LocalCountButtonModels.current[habit.uuid],
+                                countCommandModel = com.dayforge.ui.LocalCountButtonModels.current[habit.uuid],
+                                countHabitUuid = habit.uuid,
+                                clippedCountName = if (titleClipped && com.dayforge.ui.companion.currentCompanionVisit() != null) habit.name else null,
                                 completed = completed,
                                 actionsEnabled = actionsEnabled,
                                 undoAvailable = undoAvailable,
@@ -358,7 +366,7 @@ fun HabitCard(
                                 StreakIndicator(
                                     activityRate = activityRate,
                                     textColor = resolvedColors.textColor,
-                                    modifier = Modifier
+                                    modifier = Modifier.companionBounds()
                                 )
                             }
                         } else if (companion != null) {
@@ -369,6 +377,8 @@ fun HabitCard(
                     }
                 }
 
+                com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
+
                 // Keep exact long-term counts accessible; the bottom edge is only a visual summary.
                 habit.targetCycles?.takeIf { it > 0 }?.let { target ->
                     val progressFraction = (targetProgress.toFloat() / target).coerceIn(0f, 1f)
@@ -377,7 +387,7 @@ fun HabitCard(
                         text = stringResource(R.string.habit_target_progress_format, targetProgress, target),
                         style = MaterialTheme.typography.labelSmall,
                         color = resolvedColors.textColor,
-                        modifier = Modifier.fillMaxWidth().progressSemantics(progressFraction)
+                        modifier = Modifier.fillMaxWidth().companionBounds().progressSemantics(progressFraction)
                     )
                 }
 

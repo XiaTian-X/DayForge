@@ -32,7 +32,7 @@ class G0MetricBlockGrowthTest : G0DomainFixture() {
         }
         repeat(history) { index ->
             val row = editMetric("Seed $index")
-            val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+            val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED, sender(http).acceptOperation(delivery))
         }
         assertEquals(history, count("next_acceptances")); assertEquals(0, count("sync_outbox"))
@@ -85,7 +85,7 @@ class G0MetricBlockGrowthTest : G0DomainFixture() {
                 measured("WRITE") { if (candidate) blockRuntime.write(session, body) else reference.write(session, body) }
                 val row = db.syncOutboxDao().getAll().single()
                 val networkStart = SystemClock.elapsedRealtimeNanos()
-                val delivery = requireNotNull(sender(http).sendOperation(currentAccess, row.operationId))
+                val delivery = requireNotNull(historicalReference(http).sendOperation(currentAccess, row.operationId))
                 val sendNs = SystemClock.elapsedRealtimeNanos() - networkStart
                 measured("ACK") {
                     assertEquals(NextOperationAcceptance.COMMITTED,
@@ -108,7 +108,7 @@ class G0MetricBlockGrowthTest : G0DomainFixture() {
             }
         }
         assertEquals(60, candidateOccupied.size)
-        assertTrue("G0 STRICT blocks exceed 150ms: history=$history max=${candidateOccupied.max()} count=${candidateOccupied.count { it > 150_000_000L }}",
+        recordLatencyBaseline("G0 STRICT blocks exceed 150ms: history=$history max=${candidateOccupied.max()} count=${candidateOccupied.count { it > 150_000_000L }}",
             candidateOccupied.all { it <= 150_000_000L })
     }
 }

@@ -1,38 +1,24 @@
 package com.dayforge.data.repository
 
-import android.net.ConnectivityManager
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.dayforge.data.api.*
-import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.model.*
 import java.time.Instant
 import java.time.ZoneId
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
-import okhttp3.MediaType.Companion.toMediaType
-import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import retrofit2.Retrofit
-import retrofit2.converter.kotlinx.serialization.asConverterFactory
 
-/** Actual private legacy producer, original v4 folding/ACK and same-ID recovery. Scripted
- * loopback server is a transport boundary, not NAS/server idempotency or process-death proof.
- * All ordinary helper/DAO/producer operations remain real; no suspend production spy.
- */
+/** Historical command outcomes stay readable across reopen without granting permission to upload old rows. */
 @RunWith(AndroidJUnit4::class)
 class CountCommandLegacyLifecycleTest : NextObjectEditorFixture() {
-    private val json = Json { ignoreUnknownKeys = true }
-    private val networkMonitors = arrayListOf<NetworkMonitor>()
-    private val pushes = arrayListOf<JsonObject>()
     private val legacyCaps get() = caps + "facts.write"
     private var serverIdentity = ""
     private var epochIdentity = ""
     private var deviceIdentity = ""
-    @After fun closeLegacyNetworkMonitors() { networkMonitors.forEach { it.close() } }
 
     private suspend fun legacy(countdown: Boolean = false, opaque: Boolean = false) {
         if (opaque) {
@@ -70,51 +56,14 @@ class CountCommandLegacyLifecycleTest : NextObjectEditorFixture() {
         storage.reopen(); editor = NextObjectEditor(db, tokens, sessions, icons); creator = NextObjectCreator(db, tokens, sessions, icons)
     }
 
-    private suspend fun sender(): IncrementalSyncRepository {
-        val server = MaterialSocketServer { request, _ ->
-            val body = request.body.takeIf { it.isNotEmpty() }?.toString(Charsets.UTF_8)?.let { Json.parseToJsonElement(it).jsonObject }
-            val response = when {
-                request.path.endsWith("/system/identity") -> buildJsonObject {
-                    put("server_instance_id", serverIdentity); put("sync_epoch", epochIdentity); put("protocol_version", 4)
-                    put("capabilities", buildJsonArray { add("sync_v2"); add("device_capabilities") }); put("server_time", time)
-                }
-                request.path.endsWith("/devices/register") -> buildJsonObject {
-                    put("device_id", deviceIdentity); put("installation_id", requireNotNull(body).getValue("installation_id")); put("platform", "android")
-                    put("capabilities", JsonArray(legacyCaps.sorted().map(::JsonPrimitive))); put("is_primary_editor", true); put("capability_revision", 1)
-                }
-                request.path.endsWith("/sync/push") -> {
-                    val sent = requireNotNull(body); pushes += sent
-                    buildJsonObject { put("results", JsonArray(sent.getValue("operations").jsonArray.map { value ->
-                        val operation = value.jsonObject
-                        buildJsonObject {
-                            put("operation_id", operation.getValue("operation_id")); put("entity_type", operation.getValue("entity_type"))
-                            put("entity_uuid", operation.getValue("entity_uuid")); put("status", "applied"); put("revision", 1)
-                            put("entity", operation.getValue("payload"))
-                        }
-                    })) }
-                }
-                request.path.substringBefore('?').endsWith("/sync/changes") -> buildJsonObject {
-                    put("changes", JsonArray(emptyList())); put("next_cursor", 0); put("has_more", false); put("server_time", time)
-                }
-                else -> error("UNEXPECTED_LEGACY_COMMAND_REQUEST")
-            }
-            MaterialSocketServer.Reply(response.toString().toByteArray())
-        }
-        servers += server
-        preferences.setServerUrl(server.origin.toString())
-        val monitor = NetworkMonitor(app.getSystemService(ConnectivityManager::class.java)); networkMonitors += monitor
-        val retrofit = Retrofit.Builder().baseUrl(server.origin).client(client)
-            .addConverterFactory(json.asConverterFactory("application/json".toMediaType())).build()
-        val api = retrofit.create(SyncV2Api::class.java)
-        val merger = SyncV2Merger(db, db.habitDao(), db.completionDao(), db.timeLogDao(), db.metricDao(), db.metricLogDao(),
-            db.habitMetricLinkDao(), db.syncOutboxDao(), db.syncConflictDao())
-        return IncrementalSyncRepository(api, EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport()),
-            retrofit.create(AuthApi::class.java), tokens, preferences, db.habitDao(), db.completionDao(), db.timeLogDao(), db.metricDao(),
-            db.metricLogDao(), db.habitMetricLinkDao(), db.syncOutboxDao(), db.syncConflictDao(), TimerSyncRepository(api, db.timeLogDao()),
-            merger, json, sessions)
+    private suspend fun assertHistoricalRowsCannotEnterRounds() {
+        val before = image()
+        val failure = rejected { db.withTransaction { NextProtocolAdmission.requireRoundsOrEmpty(db, tokens.localSyncAccess()) } }
+        assertEquals("SYNC_CONTROLLED_REBUILD_REQUIRED", failure.message)
+        assertEquals(before, image())
     }
 
-    @Test(timeout = 150_000) fun actualUnsentAddDeleteFoldLeavesBothHistoricalCommandsRecoverable() = runBlocking<Unit> {
+    @Test(timeout = 150_000) fun unsentAddAndDeleteStayIsolatedWithBothHistoricalCommandsRecoverable() = runBlocking<Unit> {
         legacy(); val repository = creatingHabits()
         val added = repository.logCompletionWithReceipt(app, habit.id, countIdentity = identity())
         val add = requireNotNull(added.command); assertTrue(add.recorded)
@@ -124,9 +73,8 @@ class CountCommandLegacyLifecycleTest : NextObjectEditorFixture() {
         val historical = listOf(add, undo).map { commands().resolve(it.reference.native()).historical }
         assertEquals(CountCommandOutcome.FactKind.LOCAL_COUNT_DELETE, requireNotNull(historical[1].outcome).effects.single().factKind)
         assertEquals(add.factUuid, undo.factUuid)
-        sender().sync()
-        assertTrue("Original v4 unsent add/delete fold does not send a fake revert", pushes.isEmpty())
-        assertEquals(0, count("sync_outbox")); assertEquals(0, count("completions"))
+        assertHistoricalRowsCannotEnterRounds()
+        assertEquals(2, count("sync_outbox")); assertEquals(0, count("completions"))
         reopen(); val before = image()
         for ((index, receipt) in listOf(add, undo).withIndex()) {
             val restored = creatingHabits().resumeCountCommand(app, receipt.reference) as CountCommandRecovery.HistoricalCommitted
@@ -136,27 +84,6 @@ class CountCommandLegacyLifecycleTest : NextObjectEditorFixture() {
         assertEquals(before, image()); assertEquals(2, count("count_command_results"))
         assertEquals(0, count("next_request_origins")); assertEquals(0, count("count_days"))
         assertEquals(0, creatingHabits().getTodayCompletionCount(habit.id))
-    }
-
-    @Test(timeout = 150_000) fun ackThenOriginalWireRevertNeverRewritesTheLocalDeleteOutcome() = runBlocking<Unit> {
-        legacy(); val repository = creatingHabits(); val sync = sender()
-        val added = repository.logCompletionWithReceipt(app, habit.id, countIdentity = identity())
-        val add = requireNotNull(added.command)
-        sync.sync(); assertEquals(1, pushes.size); assertEquals(0, count("sync_outbox"))
-        val undo = requireNotNull(repository.undoCompletionWithReceipt(app, added.value, countIdentity = identity()).command)
-        val old = requireNotNull(commands().resolve(undo.reference.native()).historical.outcome)
-        assertEquals(CountCommandOutcome.FactKind.LOCAL_COUNT_DELETE, old.effects.single().factKind)
-        assertEquals(add.factUuid, old.primaryFactUuid)
-        sync.sync(); assertEquals(2, pushes.size); assertEquals(0, count("sync_outbox"))
-        val wire = pushes.last().getValue("operations").jsonArray.single().jsonObject
-        assertEquals("revert", wire.getValue("payload").jsonObject.getValue("event_type").jsonPrimitive.content)
-        assertEquals(add.factUuid, wire.getValue("payload").jsonObject.getValue("reverts_event_uuid").jsonPrimitive.content)
-        assertNotEquals(add.factUuid, wire.getValue("entity_uuid").jsonPrimitive.content)
-        reopen(); val before = image()
-        assertEquals(old.text(), commands().resolve(undo.reference.native()).historical.outcome?.text())
-        assertEquals(undo.reference, (creatingHabits().resumeCountCommand(app, undo.reference) as CountCommandRecovery.HistoricalCommitted).receipt.reference)
-        assertEquals(add.reference, (creatingHabits().resumeCountCommand(app, add.reference) as CountCommandRecovery.HistoricalCommitted).receipt.reference)
-        assertEquals(before, image()); assertEquals(0, count("completions")); assertEquals(0, count("next_request_origins"))
     }
 
     @Test(timeout = 150_000) fun actualT0DiskReopenResumesTheSameLegacyFactExactlyOnce() = runBlocking<Unit> {
@@ -196,14 +123,14 @@ class CountCommandLegacyLifecycleTest : NextObjectEditorFixture() {
         assertEquals(1, count("completions")); assertEquals(1, count("sync_outbox")); assertEquals(1, count("count_command_results"))
         assertFalse(requireNotNull(CountTrustRuntime.forDatabase(db)).isRetired)
     }
-    @Test(timeout = 150_000) fun opaqueV4SyncRemainsLegalButOriginalCountCoreRejectionWritesNoCommand() = runBlocking<Unit> {
+    @Test(timeout = 150_000) fun opaqueHistoricalAccountCannotSendOrCreateANewProtectedCommand() = runBlocking<Unit> {
         legacy(opaque = true)
         assertNull(tokens.localCoreWriteAccess()) // Existing COUNT gate, not a new Namespace restriction.
         val repository = creatingHabits()
         val fact = repository.logCompletion(app, habit.id) // Original internal participant has its old contract.
         assertTrue(fact > 0); assertEquals(0, count("count_command_intents")); assertEquals(1, count("sync_outbox"))
-        sender().sync()
-        assertEquals(1, pushes.size); assertEquals(0, count("sync_outbox")); assertEquals(1, count("completions"))
+        assertHistoricalRowsCannotEnterRounds()
+        assertEquals(1, count("sync_outbox")); assertEquals(1, count("completions"))
         assertNull(tokens.localCoreWriteAccess()); assertNotNull(tokens.authenticationSnapshot())
         val before = image()
         val failure = rejected { repository.logCompletionWithReceipt(app, habit.id) }
@@ -279,14 +206,14 @@ class CountCommandLegacyLifecycleTest : NextObjectEditorFixture() {
         assertTrue(accepted.value > 0); assertTrue(requireNotNull(accepted.command).recorded)
     }
 
-    @Test(timeout = 150_000) fun originalDeadLetterRetryRecoversOnlyTheHistoricalCommitBeforeAndAfterAck() = runBlocking<Unit> {
-        legacy(); val repository = creatingHabits(); val sync = sender()
+    @Test(timeout = 150_000) fun existingRetriedRowCannotChangeHistoricalCommandOrUploadAcrossReopen() = runBlocking<Unit> {
+        legacy(); val repository = creatingHabits()
         val result = repository.logCompletionWithReceipt(app, habit.id, countIdentity = identity())
         val receipt = requireNotNull(result.command)
         val oldSource = db.syncOutboxDao().getAll().single()
         val original = requireNotNull(commands().resolve(receipt.reference.native()).historical.outcome)
         db.syncOutboxDao().markDeadLetter(oldSource.id, "INVALID_PAYLOAD", "fixed v4 rejection", millis)
-        sync.retryDeadLetter(oldSource.id) // Real original actor: same rowid, newly allocated operationId.
+        db.syncOutboxDao().retryDeadLetter(oldSource.id, java.util.UUID.randomUUID().toString()) // Model an existing historical rekey.
         val replacement = db.syncOutboxDao().getAll().single()
         assertEquals(oldSource.id, replacement.id); assertNotEquals(oldSource.operationId, replacement.operationId)
         val before = image()
@@ -297,22 +224,23 @@ class CountCommandLegacyLifecycleTest : NextObjectEditorFixture() {
         assertFalse(stillOld.evidence.records.filter { it.role == CountCommandEvidence.Role.ORIGINAL_SOURCE }
             .any { it.text("operationId") == replacement.operationId })
         assertEquals(1, count("completions"))
-        sync.sync()
-        assertEquals(replacement.operationId, pushes.single().getValue("operations").jsonArray.single().jsonObject.getValue("operation_id").jsonPrimitive.content)
-        assertEquals(0, count("sync_outbox")); assertEquals(1, count("completions"))
+        reopen()
+        assertHistoricalRowsCannotEnterRounds()
+        assertEquals(replacement, db.syncOutboxDao().getAll().single())
+        assertEquals(1, count("completions"))
         assertEquals(original.text(), commands().resolve(receipt.reference.native()).historical.outcome?.text())
     }
 
     @Test(timeout = 150_000) fun historicalReceiptDoesNotAuthorizeDamagedCurrentWireOrCreateASecondFact() = runBlocking<Unit> {
-        legacy(); val repository = creatingHabits(); val sync = sender()
+        legacy(); val repository = creatingHabits()
         val receipt = requireNotNull(repository.logCompletionWithReceipt(app, habit.id, countIdentity = identity()).command)
         val source = db.syncOutboxDao().getAll().single()
         db.syncOutboxDao().markPrepared(source.id, source.wireEntityUuid, source.action, "{", null, null, millis)
         val damaged = image()
         val history = repository.resumeCountCommand(app, receipt.reference) as CountCommandRecovery.HistoricalCommitted
         assertEquals(receipt.reference, history.receipt.reference); assertEquals(damaged, image())
-        rejected { sync.sync() } // Original toPrepared parser is still the actual sending gate.
-        assertTrue(pushes.isEmpty()); assertEquals(damaged, image()); assertEquals(1, count("completions"))
+        assertHistoricalRowsCannotEnterRounds()
+        assertEquals(damaged, image()); assertEquals(1, count("completions"))
         assertEquals(1, count("sync_outbox")); assertEquals(1, count("count_command_results"))
     }
 

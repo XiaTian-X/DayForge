@@ -139,7 +139,7 @@ class CountCommandRecoveryIssuerTest : NextObjectEditorFixture() {
     }
 
     private suspend fun image(): List<Pair<String, List<List<Pair<Int, String?>>>>> = db.withTransaction {
-        (CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables + "sqlite_sequence").sorted().map { table ->
+        (CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables + "timer_metric_stops" + "sqlite_sequence").sorted().map { table ->
             table to rows("SELECT * FROM main.`$table` ORDER BY rowid")
         }
     }

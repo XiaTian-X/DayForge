@@ -7,10 +7,17 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -41,6 +48,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -49,6 +61,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
 import com.dayforge.R
+import com.dayforge.ui.companion.onVisibleReceiptDraw
 import com.dayforge.data.model.HabitType
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
@@ -77,7 +90,7 @@ enum class TimerState {
  *   CheckCircle icon shown when accumulated minutes >= target.
  *
  * Animation specs:
- * - Transition: fadeIn/fadeOut 150ms
+ * - Count and timer transitions fade for 150 ms. CHECK replaces its opposite action immediately.
  * - Minimum touch target 48dp height
  *
  * @param completed Whether the habit is completed today
@@ -135,7 +148,9 @@ fun CompletionButton(
     actionsEnabled: Boolean = true,
     countRuleKnown: Boolean = true,
     busy: Boolean = false,
-    countCommandModel: com.dayforge.ui.CountButtonModel? = null
+    countCommandModel: com.dayforge.ui.CountButtonModel? = null,
+    clippedCountName: String? = null,
+    countHabitUuid: String? = null
 ) {
     // Resolve text color: use provided color or fallback to theme default
     val resolvedTextColor = if (textColor != Color.Unspecified) {
@@ -153,46 +168,51 @@ fun CompletionButton(
     }
     val actionState = if (busy && habitType != HabitType.COUNTING)
         stringResource(R.string.metric_submission_processing) else countState
-    AnimatedContent(
-        targetState = when {
-            // 1. TIMER 运行中/暂停中 - 最高优先级，不中断计时
-            habitType == HabitType.TIMER && timerState == TimerState.RUNNING -> "timer_running"
-            habitType == HabitType.TIMER && timerState == TimerState.PAUSED -> "timer_paused"
-            habitType == HabitType.COUNTING && !countRuleKnown -> "count_unknown"
+    val countReceipt = if (countHabitUuid != null && !busy && habitType == HabitType.COUNTING &&
+        countCommandModel?.kind == com.dayforge.ui.CountButtonModel.Kind.SAVED_ADD)
+        com.dayforge.ui.companion.currentCompanionVisit()?.cardStatus(countHabitUuid) else null
+    val receiptDraw = if (countReceipt != null && countCommandModel != null)
+        Modifier.onVisibleReceiptDraw { countReceipt.countButtonDrawn(countCommandModel) } else Modifier
+    val checkReceipt = if (habitType == HabitType.CHECK_IN && countHabitUuid != null)
+        com.dayforge.ui.companion.currentCompanionVisit()?.cardStatus(countHabitUuid) else null
+    val target = when {
+        // 1. TIMER 运行中/暂停中 - 最高优先级，不中断计时
+        habitType == HabitType.TIMER && timerState == TimerState.RUNNING -> "timer_running"
+        habitType == HabitType.TIMER && timerState == TimerState.PAUSED -> "timer_paused"
+        habitType == HabitType.COUNTING && !countRuleKnown -> "count_unknown"
 
-            // 2. 非打卡日 - 禁止新打卡（但不中断运行中的计时）
-            !isCheckInAllowed -> "disabled_checkin"
+        // 2. 非打卡日 - 禁止新打卡（但不中断运行中的计时）
+        !isCheckInAllowed -> "disabled_checkin"
 
-            // 3. 目标习惯已失败 - 禁止打卡
-            hasFailed -> "failed"
+        // 3. 目标习惯已失败 - 禁止打卡
+        hasFailed -> "failed"
 
-            // 4. TIMER 已完成且有 pending metrics（优先于 goal_completed，显示记录按钮）
-            habitType == HabitType.TIMER && completed && showMetricPrompt -> "timer_completed"
+        // 4. TIMER 已完成且有 pending metrics（优先于 goal_completed，显示记录按钮）
+        habitType == HabitType.TIMER && completed && showMetricPrompt -> "timer_completed"
 
-            // 5. 目标习惯已完成（达成且停用）- 禁止打卡，点击触发重新激活
-            isGoalCompleted -> "goal_completed"
+        // 5. 目标习惯已完成（达成且停用）- 禁止打卡，点击触发重新激活
+        isGoalCompleted -> "goal_completed"
 
-            // 6. TIMER 已完成（无 pending metrics）
-            habitType == HabitType.TIMER && completed -> "timer_completed"
+        // 6. TIMER 已完成（无 pending metrics）
+        habitType == HabitType.TIMER && completed -> "timer_completed"
 
-            // 7. TIMER 未开始
-            habitType == HabitType.TIMER -> "timer_static"
+        // 7. TIMER 未开始
+        habitType == HabitType.TIMER -> "timer_static"
 
-            // 8. COUNTING
-            habitType == HabitType.COUNTING -> "counting"
+        // 8. COUNTING
+        habitType == HabitType.COUNTING -> "counting"
 
-            // 9. 已完成/可撤销
-            completed || undoAvailable -> "completed"
+        // 9. 已完成/可撤销
+        completed || undoAvailable -> "completed"
 
-            // 10. 默认打卡
-            else -> "checkin"
-        },
-        transitionSpec = {
-            fadeIn(animationSpec = tween(150)) togetherWith
-            fadeOut(animationSpec = tween(150))
-        },
-        modifier = modifier.animateContentSize().semantics { actionState?.let { stateDescription = it } }
-    ) { state ->
+        // Do not present the old add control beside its own successful receipt.
+        checkReceipt?.awaitingCheckRow == true -> "check_waiting"
+        else -> "checkin"
+    }
+    val bounds = modifier.then(receiptDraw).animateContentSize().semantics {
+        actionState?.let { stateDescription = if (countState != null && clippedCountName != null) "$clippedCountName · $it" else it }
+    }
+    val render: @Composable (String) -> Unit = { state ->
         val content: @Composable () -> Unit = {
             when (state) {
                 "count_unknown" -> Text(stringResource(R.string.count_rule_unknown_quantity, actualCount),
@@ -486,13 +506,20 @@ fun CompletionButton(
                     }
                 }
                 "completed" -> {
-                    // Tappable row for undo (CHECK_IN habits)
+                    // An undo must have its own drawn control. The previous add button
+                    // must never supply a down event to an undo that has not appeared yet.
+                    val drawn = remember { mutableStateOf(false) }
+                    val canUndo = undoAvailable && actionsEnabled && !busy && drawn.value
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .height(48.dp)
-                            .clickable(enabled = undoAvailable && actionsEnabled && !busy) {
-                                if (undoAvailable && actionsEnabled && !busy) onUndo()
+                            .drawWithContent {
+                                drawContent()
+                                if (!drawn.value) drawn.value = true
+                            }
+                            .clickable(enabled = canUndo) {
+                                if (canUndo) onUndo()
                             }
                     ) {
                         Icon(
@@ -612,11 +639,37 @@ fun CompletionButton(
                         }
                     }
                 }
+                "check_waiting" -> {
+                    // Consume a tap in the old button's footprint so it cannot open the parent
+                    // card. The card's existing live region announces the actual write result.
+                    val waiting = stringResource(if (checkReceipt?.phase == com.dayforge.ui.companion.CompanionPhase.ALREADY_RECORDED)
+                        R.string.companion_check_already_recorded else R.string.companion_check_waiting_for_card)
+                    val label = rememberTextMeasurer().measure(stringResource(R.string.action_check_in),
+                        style = MaterialTheme.typography.labelMedium).size
+                    val density = LocalDensity.current
+                    Button(onClick = {}, enabled = false, modifier = Modifier.heightIn(min = 48.dp)
+                        .clearAndSetSemantics {
+                            contentDescription = waiting
+                            disabled()
+                        }.pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false).consume()
+                                waitForUpOrCancellation()?.consume()
+                            }
+                        }) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Spacer(with(density) { Modifier.size(label.width.toDp(), label.height.toDp()) })
+                            Box(Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.CheckCircle, null)
+                            }
+                        }
+                    }
+                }
                 "checkin" -> {
                     Button(
                         onClick = { if (actionsEnabled && !busy) onCheckIn(1) },
                         enabled = actionsEnabled && !busy,
-                        modifier = Modifier.height(36.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
                         Text(
                             text = stringResource(R.string.action_check_in),
@@ -630,7 +683,7 @@ fun CompletionButton(
             content()
         } else Box(propagateMinConstraints = true) {
             content()
-            if (busy) {
+            if (busy && state != "check_waiting") {
                 // Decoration only: matchParentSize is measured after the retained content.
                 // It adds no minimum size, input handler or duplicate accessibility message.
                 Box(Modifier.matchParentSize().clearAndSetSemantics { }) {
@@ -638,5 +691,14 @@ fun CompletionButton(
                 }
             }
         }
+    }
+    if (habitType == HabitType.CHECK_IN) {
+        // Never compose a fading "check in" over a live undo, or vice versa. Replacing
+        // the input node also cancels any finger that went down on the previous action.
+        Box(bounds) { androidx.compose.runtime.key(target) { render(target) } }
+    } else {
+        AnimatedContent(targetState = target, transitionSpec = {
+            fadeIn(animationSpec = tween(150)) togetherWith fadeOut(animationSpec = tween(150))
+        }, modifier = bounds) { state -> render(state) }
     }
 }

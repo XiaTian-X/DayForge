@@ -1,6 +1,8 @@
 package com.dayforge.ui.screens.settings
 
 import android.content.Context
+import com.dayforge.data.companion.CompanionBinding
+import com.dayforge.data.companion.companionBinding
 import com.dayforge.data.api.NetworkMonitor
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -16,7 +18,6 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.collect
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.SyncConflictEntity
-import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.domain.service.SyncManager
 import com.dayforge.domain.service.AccountSessionCoordinator
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
@@ -232,8 +234,19 @@ class SettingsViewModel private constructor(
     val themeActionError = appearanceWorkflow.themeActionError
 
     internal val countCompanionEnabled = preferencesManager.countCompanionEnabled
-    internal fun setCountCompanionEnabled(enabled: Boolean) {
-        viewModelScope.launch { appearanceWorkflow.setCountCompanionEnabled(enabled) }
+    internal val legacyCompanionSession = tokenManager.ordinaryDisplaySessions.map { session ->
+        session?.takeIf { it.companionBinding() == CompanionBinding.DEVICE_ONLY }
+    }.catch { emit(null) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(0), null)
+
+    internal fun setLegacyCompanion(expected: com.dayforge.data.local.LocalDataSession, enabled: Boolean) {
+        viewModelScope.launch {
+            accountSessionCoordinator.exclusive {
+                appearanceWorkflow.setCountCompanionEnabled(enabled) {
+                    expected.companionBinding() == CompanionBinding.DEVICE_ONLY &&
+                        tokenManager.currentOrdinaryDisplaySession() == expected
+                }
+            }
+        }
     }
 
     // Global notifications enabled state (NOTIFY-04)
@@ -382,19 +395,6 @@ class SettingsViewModel private constructor(
         runSyncIssueAction { syncManager.retryRejectedChange(id) }
     }
 
-    fun retryRejectedTimerCommand(id: Long) {
-        if (databaseHost != null) { rejectProblemInput(); return }
-        runSyncIssueAction { syncManager.retryRejectedTimerCommand(id) }
-    }
-
-    fun cancelRejectedTimerCommandAndUseServer(id: Long) {
-        if (databaseHost != null) { rejectProblemInput(); return }
-        runSyncIssueAction {
-            syncManager.cancelRejectedTimerCommandAndUseServer(id)
-            syncManager.sync().getOrThrow()
-        }
-    }
-
     fun discardRejectedChange(id: Long) {
         if (databaseHost != null) { rejectProblemInput(); return }
         runSyncIssueAction { syncManager.discardRejectedChange(id) }
@@ -442,19 +442,6 @@ class SettingsViewModel private constructor(
         if (databaseHost == null) resolveConflictUseLocal(row.id)
         else runOriginalProblemAction(frame) { syncManager.resolveConflictUseLocal(it, row) }
     }
-    internal fun retryRejectedTimerCommandFrom(frame: SyncProblemFrame?, row: TimerCommandEntity) {
-        if (databaseHost == null) retryRejectedTimerCommand(row.id)
-        else runOriginalProblemAction(frame) { syncManager.retryRejectedTimerCommand(it, row) }
-    }
-    internal fun cancelRejectedTimerCommandAndUseServerFrom(frame: SyncProblemFrame?, row: TimerCommandEntity) {
-        if (databaseHost == null) cancelRejectedTimerCommandAndUseServer(row.id)
-        else runOriginalProblemAction(frame) {
-            syncManager.cancelRejectedTimerCommandAndUseServer(it, row)
-            // Preserve the original follow-up sync, but not after this original input expires.
-            requireNotNull(databaseHost).withSourceGraph(it.business) { syncManager.sync().getOrThrow() }
-        }
-    }
-
     /** A protected/stale action is feedback, not an uncaught coroutine failure; cancellation stays cancellation. */
     private fun runSyncIssueAction(action: suspend () -> Unit) {
         if (_actionBusy.value || _isLoggingOut.value || _manualSyncPending.value) return

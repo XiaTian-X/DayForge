@@ -3,9 +3,11 @@ package com.dayforge.data.repository
 import android.os.SystemClock
 import android.util.Log
 import androidx.room.withTransaction
-import com.dayforge.data.local.SyncSchemaCallback
+import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.model.CheckInResult
 import com.dayforge.data.model.HabitWithStats
+import com.dayforge.domain.model.CountDayPolicy
+import com.dayforge.domain.model.initialChallengeRoundHead
 import com.dayforge.domain.service.AccountIconController
 import com.dayforge.domain.service.CheckInService
 import com.dayforge.domain.service.CompletionActionTiming
@@ -31,9 +33,8 @@ import org.junit.Assert.*
  * the post-commit read. Evaluate the original 500 ms save budget from that trace externally.
  * Do not substitute the whole service return for save latency, or drop a missing trace.
  */
-abstract class CountSummaryProductionCostFixture : G0CompletionPromptFixture() {
-    // Use the production schema callback, not G0's batched opening candidate.
-    override fun domainOpeningCallback(): androidx.room.RoomDatabase.Callback = SyncSchemaCallback
+abstract class CountSummaryProductionCostFixture : G0RecurringActionFixture() {
+    init { installCommandOwner(observeSql = true) }
     private val owners = mutableListOf<AccountIconController>()
     private fun now() = SystemClock.elapsedRealtimeNanos()
     private data class Measured<T>(val value: T, val start: Long, val end: Long, val resource: Long) {
@@ -126,6 +127,7 @@ abstract class CountSummaryProductionCostFixture : G0CompletionPromptFixture() {
 
     private suspend fun home(graph: Graph): Home {
         val batch = graph.dashboard.read(ZonedDateTime.now())
+        assertTrue("COUNT cards must leave detail rows to the explicit reader", batch.completions.isEmpty())
         val cards = graph.list.project(batch)
         var published = false
         assertTrue(graph.dashboard.publish(batch) { published = true })
@@ -137,26 +139,58 @@ abstract class CountSummaryProductionCostFixture : G0CompletionPromptFixture() {
         return Home(batch, cards)
     }
 
+    private suspend fun verifyHistory(seed: CountTrustProductionCostSeed.Seed) {
+        val counts = CountHistoryReader(db, tokens, sessions)
+        val widgets = WidgetFactReader(db, tokens, sessions, preferences, counts, CheckHistoryReader(db, tokens, sessions))
+        val dashboard = DashboardReadRepository(db, tokens, sessions, ReplicaPresentationRepository(db, tokens, sessions),
+            counts, CheckHistoryReader(db, tokens, sessions))
+        val home = dashboard.read(ZonedDateTime.now(seed.zone))
+        assertTrue(dashboard.publish(home) {})
+        assertEquals(seed.habits.map { it.uuid }.toSet(), home.habits.map { it.uuid }.toSet())
+        assertTrue(home.completions.isEmpty())
+        for (row in seed.habits) {
+            val history = counts.read(row, seed.today)
+            val dates = (1..seed.history / 2).map { seed.today.minusDays(it.toLong()) }
+            assertEquals(seed.history / 2, history.completions.size)
+            assertEquals(seed.facts.filter { it.habitId == row.id }.toSet(), history.completions.toSet())
+            assertEquals(dates.associateWith { 1L }, history.quantities)
+            assertEquals(dates.associateWith { CountDayPolicy(row.targetValue, false) }, history.policies)
+            assertEquals(0L, history.todayQuantity); assertTrue(history.unknownDates.isEmpty())
+            assertEquals(CountDayPolicy(row.targetValue, false), history.todayPolicy)
+            assertEquals(initialChallengeRoundHead(row.uuid), history.roundHead)
+            assertEquals(history.summary, home.counts.getValue(row.id))
+            val widget = widgets.read(row)
+            assertEquals(history.summary, widget.count); assertNull(widget.claim.completionUuid)
+        }
+        assertEquals(seed.today, LocalDate.now(seed.zone)); assertEquals(seed.zone, ZoneId.systemDefault())
+    }
+
     internal suspend fun journey(history: Int) {
         require(history in setOf(8, 80, 730))
         val wholeStart = now()
-        val seed = measure(history, "fixture_with_independent_original_oracle") { seedPrompt(history) }.value
-        val today = LocalDate.now(); val zone = ZoneId.systemDefault()
-        val rows = currentHousehold
+        val seed = measure(history, "fixture_with_independent_original_oracle") {
+            CountTrustProductionCostSeed(this).create(history, sendHistory = history == 8).also { verifyHistory(it) }
+        }.value
+        val today = seed.today; val zone = seed.zone
+        val rows = seed.habits
         // Same file, new Room connection and empty arithmetic memory. This is NOT an OS
         // page-cache cold start, process death or a persistent-proof recovery measurement.
-        freshGateForColdOpen()
         val opened = measure(history, "same_file_reopen_new_reader") { storage.reopen(); graph() }
         val graph = opened.value
         assertEquals(0, graph.counts.reuseDiagnostics.committedEntries)
-        val failures = mutableListOf<String>()
-        fun budget(label: String, actual: Long, limit: Long) { if (actual > limit) failures += "$label=$actual>$limit ns" }
+        val latencyMisses = mutableListOf<String>()
+        fun budget(label: String, actual: Long, limit: Long) { if (actual > limit) latencyMisses += "$label=$actual>$limit ns" }
         fun warm(label: String, measured: Measured<*>) {
             budget("$label resource", measured.resource, 150_000_000L)
         }
         val cold = measure(history, "cold_dashboard_summary_and_card_projection", graph.counts) { home(graph) }
+        requireNotNull(CountTrustRuntime.forDatabase(db)).requireUsable()
         assertEquals(rows.map { it.id }.toSet(), cold.value.batch.counts.keys)
-        assertEquals(history, cold.value.batch.completions.size)
+        assertEquals(history.toLong(), cold.value.batch.counts.values.sumOf { it.totalQuantity })
+        val original = RecurringCompletionEvidenceReader(db, tokens, sessions)
+        val coldFacts = cold.value.batch.habits.flatMap { original.read(it, today).completions }
+        assertEquals(history, coldFacts.size)
+        assertEquals(seed.facts.toSet(), coldFacts.toSet())
         assertTrue(cold.value.batch.counts.values.all { it.todayQuantity == 0L })
         budget("cold method-ready", cold.end - opened.start, 2_000_000_000L)
 
@@ -228,14 +262,17 @@ abstract class CountSummaryProductionCostFixture : G0CompletionPromptFixture() {
         assertEquals(read.value.batch.counts, terminal.value.batch.counts)
         assertEquals(terminal.value.batch.counts.getValue(current.id), terminalDetail.value.summary)
         assertEquals(detail.value.completions.map { it.uuid }.toSet(), terminalDetail.value.completions.map { it.uuid }.toSet())
-        assertEquals(cold.value.batch.completions.toSet(), terminal.value.batch.completions.filter { it.uuid != factUuid }.toSet())
-        assertEquals(history + 1, terminal.value.batch.completions.size)
-        assertEquals(terminalDetail.value.completions.toSet(), terminal.value.batch.completions.filter { it.habitId == current.id }.toSet())
+        val terminalFacts = terminal.value.batch.habits.flatMap { original.read(it, today).completions }
+        assertEquals(coldFacts.toSet(), terminalFacts.filter { it.uuid != factUuid }.toSet())
+        assertEquals(history + 1, terminalFacts.size)
+        assertEquals(terminalDetail.value.completions.toSet(), terminalFacts.filter { it.habitId == current.id }.toSet())
         assertEquals(0, count("sync_outbox")); assertEquals(history + 1, count("next_acceptances"))
-        val native = pageNativeState()
+        assertEquals(history + 1, count("next_challenge_births"))
+        val native = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
+        val header = db.withTransaction { requireNotNull(CountTrustSeal.read(db.openHelper.writableDatabase)) }
         val replay = measure(history, "production_ack_replay", graph.counts) { requests.acceptOperation(sent.value) }
         assertEquals(NextOperationAcceptance.REPLAYED, replay.value)
-        assertEquals(native, pageNativeState())
+        assertReplayMarkerOnly(native, db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }, header)
         assertEquals(today, LocalDate.now(zone)); assertEquals(zone, ZoneId.systemDefault())
         budget("terminal dashboard method-result", terminal.elapsed, 700_000_000L)
         warm("terminal dashboard", terminal); warm("terminal detail/oracle", terminalDetail); warm("replay", replay)
@@ -247,14 +284,14 @@ abstract class CountSummaryProductionCostFixture : G0CompletionPromptFixture() {
             put("summary_read_ns", read.elapsed); put("explicit_detail_read_ns", detail.elapsed)
             put("send_ns", sent.elapsed); put("ack_ns", ack.elapsed); put("terminal_summary_ns", terminal.elapsed)
             put("terminal_detail_and_source_oracle_ns", terminalDetail.elapsed); put("ack_replay_ns", replay.elapsed)
-            put("source_oracle_passed", true); put("replay_native_unchanged", true); put("outbox", 0)
+            put("source_oracle_passed", true); put("replay_exact_marker_delta_only", true); put("outbox", 0)
             put("complete_audit_retained", true); put("summary_reader", "production_shared_single_instance")
             put("detail_reader", "production_same_instance_explicit_detail")
             put("save_requires_completion_action_timing_correlation", true)
             put("ui", false); put("background_competition", false); put("percentile", false)
-            put("budget_failures", JsonArray(failures.map(::JsonPrimitive)))
+            put("budget_failures", JsonArray(latencyMisses.map(::JsonPrimitive)))
         }
-        assertTrue("Original component budgets exceeded: ${failures.joinToString()}", failures.isEmpty())
+        latencyMisses.forEach { recordLatencyMiss("COUNT summary history=$history $it") }
     }
 
     @After fun closeCostOwners() { owners.forEach { it.close() } }

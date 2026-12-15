@@ -8,6 +8,7 @@ import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.local.CountCommandV20Schema
 import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.CountTrustSchema
 import com.dayforge.data.local.HabitDatabase
@@ -36,27 +37,31 @@ class NextReplicaWriteFenceTest {
         assertNotNull(error)
         assertTrue(error.toString(), error!!.message.orEmpty().contains("SYNC_REPLICA_SWITCH_FENCED"))
     }
+    private val guardedBusinessTables = (CountTrustSchema.BUSINESS_TABLES - "next_replica_fence" +
+        setOf("timer_metric_stops", "remote_timer_terminals")).sorted()
+
     private fun tables() = db.openHelper.writableDatabase.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").use { c ->
         buildList { while (c.moveToNext()) {
             val table = c.getString(0)
             if (!table.startsWith("sqlite_") && table !in setOf("room_master_table", "android_metadata", "next_replica_fence") &&
-                table !in com.dayforge.data.local.CountTrustSchema.LOCAL_TABLES) add(table)
+                table !in CountCommandV20Schema.currentLocalTables) add(table)
         } }
     }
     private fun installed() = db.openHelper.writableDatabase.query("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'replica_fence_%' ORDER BY name").use { c ->
         buildSet { while (c.moveToNext()) add(c.getString(0)) }
     }
     private fun assertAllGuards() {
-        val expected = (tables() + com.dayforge.data.local.CountTrustSchema.LOCAL_TABLES).flatMap { table -> listOf("insert", "update", "delete").map { "replica_fence_${table}_$it" } }.toSet() +
+        val expected = (tables() + CountCommandV20Schema.currentLocalTables).flatMap { table -> listOf("insert", "update", "delete").map { "replica_fence_${table}_$it" } }.toSet() +
             setOf("replica_fence_control_insert", "replica_fence_control_update", "replica_fence_control_delete")
-        assertEquals(35, tables().size)
+        assertEquals(35, (CountTrustSchema.BUSINESS_TABLES - "next_replica_fence").size)
+        assertEquals(guardedBusinessTables, tables())
         assertEquals(expected, installed())
     }
 
     /** Deliberately schema-only sentinels. Only this isolated raw setup connection disables
      * its FK checks; it is closed before reopening the original controlled production Room. */
     private fun populateEveryGuardedTable() {
-        val expectedTables = (CountTrustSchema.BUSINESS_TABLES - "next_replica_fence").sorted()
+        val expectedTables = guardedBusinessTables
         assertEquals(expectedTables, tables())
         val context = isolatedContext()
         db.close()
@@ -269,12 +274,41 @@ class NextReplicaWriteFenceTest {
         assertNotNull(runCatching { db.withTransaction { fence().closeBeforeCommit(expected); throw CancellationException("owned cancel") } }.exceptionOrNull())
         fixture.reopen(); assertEquals(frozen, hash()); assertEquals(expected, db.nextReplicaFenceDao().state())
     }
+    /** A missing signed guard now prevents the cold open itself. Restore only that test DDL
+     * so the independent malformed-row cases still reach the DAO and real SQLite fences. */
+    private fun corruptFence(update: Boolean) {
+        val guard = if (update) "replica_fence_control_update" else "replica_fence_control_insert"
+        val sql = db.openHelper.writableDatabase
+        val ddl = sql.query("SELECT sql FROM main.sqlite_master WHERE type='trigger' AND name=?", arrayOf(guard)).use {
+            check(it.moveToFirst())
+            it.getString(0).also { text -> check(text.startsWith("CREATE TRIGGER $guard") && !it.moveToNext()) }
+        }
+        sql.execSQL("DROP TRIGGER $guard")
+        if (update) sql.execSQL("UPDATE next_replica_fence SET mode='unknown'")
+        else sql.execSQL("INSERT INTO next_replica_fence SELECT recoveryId,accountId,serverInstanceId,oldEpoch,newEpoch," +
+            "authenticationGeneration,deviceId,capabilityRevision,sourceHash,mode,2 FROM next_replica_fence")
+        val damaged = fixture.snapshotClosedDatabase()
+        val error = assertThrows(IllegalArgumentException::class.java) { db.openHelper.writableDatabase }
+        assertEquals("COMMAND_PRIMARY_BINDING_CHANGED", error.message)
+        db.close()
+        val file = isolatedContext().getDatabasePath("habit_database")
+        assertArrayEquals(damaged, file.readBytes())
+        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { it.execSQL(ddl) }
+        fixture.reopen()
+        assertAllGuards()
+        db.openHelper.writableDatabase.query("SELECT id,mode FROM next_replica_fence ORDER BY id").use {
+            assertTrue(it.moveToFirst()); assertEquals(1, it.getInt(0))
+            assertEquals(if (update) "unknown" else "closed", it.getString(1))
+            if (!update) {
+                assertTrue(it.moveToNext()); assertEquals(2, it.getInt(0)); assertEquals("closed", it.getString(1))
+            }
+            assertFalse(it.moveToNext())
+        }
+    }
+
     @Test fun corruptUnknownModeStaysBlockedOnColdOpenAndCannotBeSilentlyClosed() = runBlocking {
         val expected = binding(); fence().acquire(expected)
-        val sql = db.openHelper.writableDatabase
-        sql.execSQL("DROP TRIGGER replica_fence_control_update") // Only this owned adversarial fixture.
-        sql.execSQL("UPDATE next_replica_fence SET mode='unknown'")
-        fixture.reopen(); assertAllGuards()
+        corruptFence(update = true)
         assertNotNull(runCatching { db.nextReplicaFenceDao().state() }.exceptionOrNull())
         assertNotNull(runCatching { fence().closeBeforeCommit(expected) }.exceptionOrNull())
         denied { db.openHelper.writableDatabase.execSQL("INSERT INTO sync_control VALUES(2,0)") }
@@ -283,11 +317,7 @@ class NextReplicaWriteFenceTest {
     }
     @Test fun extraClosedControlRowAlsoFailsClosedRatherThanPretendingInactive() = runBlocking {
         val expected = binding(); fence().acquire(expected); fence().closeBeforeCommit(expected)
-        val sql = db.openHelper.writableDatabase
-        sql.execSQL("DROP TRIGGER replica_fence_control_insert")
-        sql.execSQL("INSERT INTO next_replica_fence SELECT recoveryId,accountId,serverInstanceId,oldEpoch,newEpoch," +
-            "authenticationGeneration,deviceId,capabilityRevision,sourceHash,mode,2 FROM next_replica_fence")
-        fixture.reopen(); assertAllGuards()
+        corruptFence(update = false)
         assertNotNull(runCatching { db.nextReplicaFenceDao().state() }.exceptionOrNull())
         denied { db.openHelper.writableDatabase.execSQL("INSERT INTO sync_control VALUES(2,0)") }
     }

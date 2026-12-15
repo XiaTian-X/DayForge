@@ -95,6 +95,11 @@ internal class NextCoreLocalIntentStore(
     suspend fun <T> writeRounds(scope: NextRoundWriteScope, writeInTransaction: suspend () -> T): T =
         write(scope.access.session, scope, writeInTransaction).result
 
+    /** STOP follow-up observes the actual original timer intent after its insertion and before final audits. */
+    internal suspend fun <T> writeTimer(session: LocalDataSession, scope: NextRoundWriteScope?,
+        persistStop: suspend () -> Unit, business: suspend () -> T): T =
+        write(session, scope, business, afterTimerOrigins = persistStop).result
+
     /** Optional proof reuse requested only by the real linked-metric COUNT source path. */
     internal suspend fun <T> writeRoundsWithMetricSource(scope: NextRoundWriteScope, writeInTransaction: suspend () -> T): T =
         write(scope.access.session, scope, writeInTransaction, prepareMetricSourceRead = true).result
@@ -112,23 +117,24 @@ internal class NextCoreLocalIntentStore(
 
     private suspend fun <T> write(session: LocalDataSession, scope: NextRoundWriteScope?,
         writeInTransaction: suspend () -> T, prepareMetricSourceRead: Boolean = false,
-        commands: CountCommandStore? = null, ticket: CountCommandStore.ExecutionTicket? = null): CountCommandStore.CommittedWrite<T> {
+        commands: CountCommandStore? = null, ticket: CountCommandStore.ExecutionTicket? = null,
+        afterTimerOrigins: (suspend () -> Unit)? = null): CountCommandStore.CommittedWrite<T> {
         // Reject before acquiring the non-reentrant account lock. A display/read participant
         // must not wrap a writer and accidentally reuse its phase's proof across mutations.
         NextEvidenceReadSession.requireWritePhase()
         require((commands == null) == (ticket == null))
-        return writeWhileUnscoped(session, scope, writeInTransaction, prepareMetricSourceRead, commands, ticket)
+        return writeWhileUnscoped(session, scope, writeInTransaction, prepareMetricSourceRead, commands, ticket, afterTimerOrigins)
     }
 
     private suspend fun <T> writeWhileUnscoped(session: LocalDataSession, scope: NextRoundWriteScope?,
         writeInTransaction: suspend () -> T, prepareMetricSourceRead: Boolean, commands: CountCommandStore?,
-        ticket: CountCommandStore.ExecutionTicket?): CountCommandStore.CommittedWrite<T> = sessions.exclusive(AccountSessionCoordinator.Work.NEXT_WRITE) {
+        ticket: CountCommandStore.ExecutionTicket?, afterTimerOrigins: (suspend () -> Unit)?): CountCommandStore.CommittedWrite<T> = sessions.exclusive(AccountSessionCoordinator.Work.NEXT_WRITE) {
         val timing = WriteTiming(CompletionActionTiming.currentOperationId())
         val access = tokens.localCoreWriteAccess()
         if (access == null || access.session != session) rejectNextRequest(NextRequestException.Reason.STALE_ACCESS)
         timing.mark(WriteStage.ENTRY_AUTH)
         val produce: suspend (CountCommandStore.Participant?) -> CountCommandStore.ProducerValue<T> = { participant ->
-            produceInTransaction(access, scope, writeInTransaction, prepareMetricSourceRead, timing, participant)
+            produceInTransaction(access, scope, writeInTransaction, prepareMetricSourceRead, timing, participant, afterTimerOrigins = afterTimerOrigins)
         }
         val completed = if (commands == null) {
             val value = database.withTransaction { produce(null) }
@@ -139,7 +145,8 @@ internal class NextCoreLocalIntentStore(
 
     private suspend fun <T> produceInTransaction(access: LocalCoreWriteAccess, scope: NextRoundWriteScope?,
         writeInTransaction: suspend () -> T, prepareMetricSourceRead: Boolean, timing: WriteTiming,
-        participant: CountCommandStore.Participant?, constructedFact: com.dayforge.data.local.entity.CompletionEntity? = null): CountCommandStore.ProducerValue<T> {
+        participant: CountCommandStore.Participant?, constructedFact: com.dayforge.data.local.entity.CompletionEntity? = null,
+        afterTimerOrigins: (suspend () -> Unit)? = null): CountCommandStore.ProducerValue<T> {
         check(database.inTransaction())
         return run {
             // Primary native journal and PREPARED membership were captured by the private
@@ -337,6 +344,7 @@ internal class NextCoreLocalIntentStore(
                         requireNotNull(commandSource), requireNotNull(decodedOperation), origin, createdOrigins.getValue(kind to requestId))
                 }
             }
+            afterTimerOrigins?.invoke()
             timing.mark(WriteStage.CAPTURE_ORIGINS)
             if (command != null) {
                 val proof = requireNotNull(command.plan) { "COMMAND_BUSINESS_PLAN_NOT_FROZEN" }

@@ -22,7 +22,11 @@ class G0InteractionScreenTest : G0InteractionFixture() {
     // No Compose test clock or idle synchronization on the measured path.
     @get:Rule val activity = ActivityScenarioRule(ComponentActivity::class.java)
     private var stableFields=false
-    override fun installScreen() { activity.scenario.onActivity { it.setContent { G0InteractionScreen(interaction,observation,stableFields) } } }
+    override fun installScreen() {
+        activity.scenario.onActivity { owner ->
+            owner.setContent { G0InteractionScreen(interaction, observation, stableFields, originWindow = owner.window) }
+        }
+    }
     private fun screenNode(text:String):AccessibilityNodeInfo? {
         val root=InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow ?: return null
         fun find(node:AccessibilityNodeInfo):AccessibilityNodeInfo? {
@@ -54,7 +58,7 @@ class G0InteractionScreenTest : G0InteractionFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(8) { i ->
             val row=editMetric("History $i")
-            val sent=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val sent=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(sent))
         }
         val setupAt=android.os.SystemClock.elapsedRealtimeNanos()

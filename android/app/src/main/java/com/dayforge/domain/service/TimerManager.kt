@@ -184,6 +184,7 @@ class TimerManager private constructor(
         } else {
             val intent = Intent(context, TimerService::class.java).apply {
                 action = TimerService.ACTION_STOP
+                com.dayforge.domain.model.TimerStopOrigin.SCREEN.attach(this)
                 putExtra(TimerService.EXTRA_HABIT_ID, habitId)
                 putExtra(TimerService.EXTRA_TARGET_MINUTES, targetMinutes)
                 authority?.attach(this); legacyClaim?.attach(this)

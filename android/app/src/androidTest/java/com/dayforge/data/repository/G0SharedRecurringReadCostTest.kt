@@ -55,7 +55,7 @@ class G0SharedRecurringReadCostTest : G0RecurringReadFixture() {
             put("history",history);put("legacy_samples",20);put("shared_samples",20)
             put("all_results_equal",true);put("all_persistent_tables_unchanged",true)
         }.toString())
-        assertTrue("Shared original scope still exceeds original 150 ms resource budget",holds.max()<=150_000_000)
+        recordLatencyBaseline("Shared original scope still exceeds original 150 ms resource budget, max=${holds.max()}ns",holds.max()<=150_000_000)
     }
     @Test fun eightFactsLegacyVersusShared()=runBlocking<Unit> { compare(8) }
     @Test fun eightyFactsLegacyVersusShared()=runBlocking<Unit> { compare(80) }

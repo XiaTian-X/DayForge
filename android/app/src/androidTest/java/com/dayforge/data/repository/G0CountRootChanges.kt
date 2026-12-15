@@ -134,7 +134,10 @@ internal object G0CountRootChanges {
                     Cursor.FIELD_TYPE_BLOB -> {
                         val source = cell.value as? List<*> ?: reject()
                         val count = source.size; demand(count >= 0); charge(count.toLong())
-                        Collections.unmodifiableList(List(count) { source[it] as? Byte ?: reject() })
+                        // Charge each occurrence, including both OLD/NEW and actual/expected.
+                        // Only the final, privately copied primitive container can be reused.
+                        if (source is G0DomainJournal.Blob) source else
+                            Collections.unmodifiableList(ByteArray(count) { source[it] as? Byte ?: reject() }.asList())
                     }
                     else -> reject()
                 }

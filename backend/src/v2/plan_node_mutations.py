@@ -18,6 +18,7 @@ from sqlmodel import col, select
 from src.v2.change_log import append_change
 from src.v2.encoding import canonical_json, parse_json
 from src.v2.entity_snapshots import serialize_plan_node
+from src.v2.write_validation import validate_new_payload
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
 from src.v2.models import ActivityDetail, ClientDevice, GoalDetail, PlanNode, utc_now
@@ -211,7 +212,8 @@ async def mutate_plan_node(
             else PlanNodePayload.model_validate(operation.payload)
         )
     except ValidationError as exc:
-        raise DomainError("INVALID_PAYLOAD", str(exc)) from exc
+        raise DomainError("INVALID_PAYLOAD", "Invalid operation payload") from exc
+    validate_new_payload(payload)
 
     parent = await _resolve_parent(
         session,
@@ -363,7 +365,7 @@ async def mutate_plan_node(
         try:
             goal_payload = GoalPayload.model_validate(goal_values)
         except ValidationError as exc:
-            raise DomainError("INVALID_PAYLOAD", str(exc)) from exc
+            raise DomainError("INVALID_PAYLOAD", "Invalid resulting goal") from exc
 
     now = utc_now()
     node_values = {

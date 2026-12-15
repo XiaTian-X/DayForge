@@ -23,7 +23,7 @@ class G0PreparedInteractionCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(80) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase()
@@ -84,7 +84,7 @@ class G0PreparedInteractionCostTest : G0SealedDomainFixture() {
                     put("actual_frame_measured",false);put("success_prompt_measured",false)
                     put("full_history_proofs",cold.count("cold_origin_proof"))
                 }.toString())
-                storage.isolatedBuilder=null;storage.reopen()
+                reopenG0Reference()
                 assertEquals(81,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
                 assertEquals(81,count("next_request_origins"))
             }

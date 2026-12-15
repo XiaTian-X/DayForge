@@ -15,7 +15,7 @@ class G0CountSessionScreenSafetyTest:G0CountJourneyScreenSafetyTest() {
         configureAction();val flow=journey();val seen=G0ScreenObservation();install(flow,seen);seen.await(0)
         seen.tap("increment");val first=phase(flow,G0CountJourney.Phase.RESULT);seen.await(first.version);flow.awaitSettled()
         requireVisiblePageText(setOf("已验证计数：1","目标尚未达到"))
-        val (http,_)=channel { successReply(it) };val requests=sender(http)
+        val (http,_)=channel { successReply(it) };val requests=historicalReference(http)
         val delivery=requireNotNull(requests.sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val started=CompletableDeferred<Unit>()
         val ack=async(Dispatchers.IO) { started.complete(Unit);requests.acceptOperation(delivery) }

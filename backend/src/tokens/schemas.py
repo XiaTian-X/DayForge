@@ -1,48 +1,72 @@
-"""Pydantic schemas for API token endpoints."""
+"""Contracts for single-source metric append credentials."""
 
-from typing import Optional
+from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from src.time_utils import UTCResponseDatetime
+from src.v2.contract_types import ContractModel, PublicId, visible_name
+
+Source = Literal["smart_device", "automation"]
+Scope = Literal["metric_observation.append"]
 
 
-class TokenCreate(BaseModel):
-    """Request schema for creating a new API token."""
+class Target(ContractModel):
+    device_id: PublicId
+    metric_uuid: PublicId
+    source_type: Source
 
+
+class TokenCreate(Target):
     name: str = Field(min_length=1, max_length=100)
-    expires_in_days: Optional[int] = Field(default=None, ge=1, le=365)
+    expires_in_days: int = Field(ge=1, le=90)
 
-
-class TokenResponse(BaseModel):
-    """Response schema for token creation (includes the raw token)."""
-
-    id: int
-    name: str
-    prefix: str
-    token: str
-    last_used_at: Optional[UTCResponseDatetime] = None
-    created_at: UTCResponseDatetime
-    expires_at: Optional[UTCResponseDatetime] = None
-
-    model_config = ConfigDict(from_attributes=True)
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        return visible_name(value, 100)
 
 
 class TokenListResponse(BaseModel):
-    """Response schema for listing tokens (excludes the raw token)."""
+    model_config = ConfigDict(from_attributes=True)
 
     id: int
     name: str
     prefix: str
-    last_used_at: Optional[UTCResponseDatetime] = None
+    revocation_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    last_used_at: UTCResponseDatetime | None = None
     created_at: UTCResponseDatetime
-    expires_at: Optional[UTCResponseDatetime] = None
+    expires_at: UTCResponseDatetime | None = None
+    active: bool = False
+    scope: Scope | None = None
+    device_id: PublicId | None = None
+    metric_uuid: PublicId | None = None
+    source_type: Source | None = None
 
-    model_config = ConfigDict(from_attributes=True)
+
+class TokenResponse(TokenListResponse):
+    token: str
 
 
-__all__ = [
-    "TokenCreate",
-    "TokenResponse",
-    "TokenListResponse",
-]
+class ObservationAppend(ContractModel):
+    external_event_id: str = Field(min_length=1, max_length=200)
+    value: str = Field(min_length=1, max_length=64, pattern=r"^-?[0-9]+(?:\.[0-9]+)?$")
+    unit: str = Field(min_length=1, max_length=50)
+    occurred_at: str = Field(
+        max_length=40,
+        pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$",
+    )
+    local_date: str = Field(pattern=r"^\d{4}-\d\d-\d\d$")
+    timezone: str = Field(min_length=1, max_length=64)
+
+    @field_validator("external_event_id", "unit")
+    @classmethod
+    def valid_text(cls, value: str) -> str:
+        return visible_name(value, 200)
+
+
+class ObservationReceipt(ContractModel):
+    status: Literal["applied", "already_applied"]
+    operation_id: UUID
+    entity_uuid: UUID

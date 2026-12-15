@@ -13,7 +13,7 @@ async def test_cors_headers_present(async_session):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "nonexistent-user", "password": "TestPassword123!"},
             headers={"Origin": "http://localhost:3000"},
         )
@@ -36,7 +36,7 @@ async def test_cors_allowed_origin(async_session, auth_tokens):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.get(
-            "/api/v1/auth/users/me",
+            "/api/v2/me",
             headers={
                 "Origin": "http://localhost:3000",
                 "Authorization": f"Bearer {access_token}",
@@ -58,7 +58,7 @@ async def test_cors_disallowed_origin(async_session):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "nonexistent-user", "password": "TestPassword123!"},
             headers={"Origin": "http://malicious-site.com"},
         )
@@ -75,7 +75,7 @@ async def test_cors_methods_allowed(method):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.options(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             headers={
                 "Origin": "http://localhost:3000",
                 "Access-Control-Request-Method": method,
@@ -106,7 +106,7 @@ async def test_cors_rejects_disallowed_preflight(origin, method):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
         response = await client.options(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             headers={"Origin": origin, "Access-Control-Request-Method": method},
         )
     assert response.status_code == 400

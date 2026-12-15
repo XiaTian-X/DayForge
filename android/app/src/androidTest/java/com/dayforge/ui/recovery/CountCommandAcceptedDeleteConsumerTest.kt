@@ -18,6 +18,7 @@ import com.dayforge.data.local.DatabaseRuntimeHost
 import com.dayforge.data.local.DatabaseEpochGraphFactory
 import com.dayforge.data.local.DatabaseEpochGraph
 import com.dayforge.data.local.PhysicalDatabaseMainProof
+import com.dayforge.data.local.shutdownTestHost
 import androidx.room.withTransaction
 import com.dayforge.data.repository.*
 import com.dayforge.domain.service.CountActionGate
@@ -64,15 +65,15 @@ class CountCommandAcceptedDeleteConsumerTest {
     private var peer: CountFollowUpJourneyServer? = null
     private lateinit var parent: CountCommandReceipt
     private suspend fun setup() {
-        hilt.inject(); epochs.connect(); epochs.login(); consumerHost = epochs.host
+        hilt.inject(); epochs.connect(); consumerHost = epochs.host
         epochs.beforeCleanup = {
             check(consumerHost == null || consumerHost === epochs.host || requireNotNull(consumerHost).lifecycleEnded) {
                 "ACCEPTED_DELETE_COLD_HOST_NOT_CLOSED"
             }
         }
         val server = CountFollowUpJourneyServer(allowActivityDelete = true).also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
-        sync.sync().getOrThrow()
+        epochs.loginAt(server)
+        epochs.confirmPeer(sync)
         epochs.current { graph ->
             assertEquals(1, graph.database.nextSyncStateDao().rows().single().challengeContract)
             val habit = requireNotNull(graph.habitDao.getHabitByUuid(server.selected.uuid))
@@ -101,7 +102,9 @@ class CountCommandAcceptedDeleteConsumerTest {
         server.assertOriginalCountAndAcceptedDeletion()
         // End the original real lifecycle after all commands joined, then open the SAME file
         // through a distinct production Host/factory. No clear/reset/re-sign/provider replacement.
-        epochs.host.shutdownWhenIdle(); assertTrue(epochs.host.lifecycleEnded); assertFalse(old.isOpen)
+        shutdownTestHost(epochs.host)
+        assertTrue(epochs.host.lifecycleEnded)
+        assertFalse(old.isOpen)
         consumerHost = DatabaseRuntimeHost(factory, epochs.tokens)
         val fresh = current { it.database }
         assertNotSame(old, fresh); assertTrue(fresh.isOpen)
@@ -120,7 +123,7 @@ class CountCommandAcceptedDeleteConsumerTest {
             val job = withContext(Dispatchers.Main.immediate) { requireNotNull(vm.viewModelScope.coroutineContext[Job]).also { models.clear() } }
             withTimeout(5_000) { job.join() }
         } }
-        finishOwned { consumerHost?.takeIf { it !== epochs.host }?.let { it.shutdownWhenIdle(); assertTrue(it.lifecycleEnded) } }
+        finishOwned { consumerHost?.takeIf { it !== epochs.host }?.let { shutdownTestHost(it); assertTrue(it.lifecycleEnded) } }
         finishOwned { peer?.close() }
         failure?.let { throw it }
     }

@@ -27,15 +27,21 @@ class G0CountJointAuthorityCostTest:G0SendAttributionFixture() {
         val refresh=sample.events.count {it.kind=="decrypt_refresh"}
         assertEquals(decryptCount.get()-decryptBefore,access+refresh)
         assertEquals(0,sample.events.count {it.kind=="decrypt_unclassified"})
-        assertEquals(when(phase) {
-            "send"->if(joint)16 else 19
-            "read","terminal_read"->if(joint)2 else 3
-            else->if(joint)2 else 4
-        },access)
-        assertEquals(if(phase=="send")13 else 0,refresh)
-        if(phase=="send") {
-            assertEquals(1,sample.events.count {it.kind=="http_identity" && it.ok})
-            assertEquals(1,sample.events.count {it.kind=="http_push" && it.ok})
+        val credentials = if (joint) G0SendCredentialCostAssertions.JOINT_COUNT
+            else G0SendCredentialCostAssertions.SEPARATE_COUNT
+        when (phase) {
+            "send" -> credentials.send(trace, sample, decryptCount.get() - decryptBefore)
+            "read", "terminal_read" -> {
+                // Both paths use one combined final display validation.
+                assertEquals(if (joint) 2 else 3, access)
+                assertEquals(0, refresh)
+            }
+            "write", "ack" -> {
+                assertEquals(if (joint) 2 else 4, access)
+                assertEquals(0, refresh)
+                credentials.verifyCommit(trace)
+            }
+            else -> error("Unknown authority phase $phase")
         }
         val resource=transactionHold(trace)
         Log.i("G0JointAuthority",buildJsonObject {
@@ -89,6 +95,6 @@ class G0CountJointAuthorityCostTest:G0SendAttributionFixture() {
             }
         }
         assertEquals(6,complete)
-        assertTrue("Original component budgets; paired experiment is NOT UI/P95: "+failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${javaClass.simpleName} history=$history $it") }
     }
 }

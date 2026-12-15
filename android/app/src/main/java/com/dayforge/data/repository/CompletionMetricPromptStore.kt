@@ -20,6 +20,7 @@ import com.dayforge.data.local.entity.NextSyncStateEntity
 import com.dayforge.data.api.dto.validateNextSyncOperation
 import com.dayforge.data.api.encodeSyncRequest
 import com.dayforge.data.api.decodeFrozenSyncRequest
+import com.dayforge.domain.model.MetricWriteRules
 import com.dayforge.domain.model.isContractUuid
 import com.dayforge.domain.model.isContractName
 import com.dayforge.domain.service.AccountSessionCoordinator
@@ -436,10 +437,12 @@ internal class CompletionMetricPromptStore(
 
     private fun selected(prompt: CompletionMetricPrompt): List<CompletionMetricDraft> {
         val entries = prompt.entries.filter { it.input.isNotBlank() }
+        // Saved entries rebuild original receipts during retry and replica recovery.
+        val saved = prompt.row.state == "saved"
         if (entries.isEmpty() || entries.any {
-                NumericInputUtils.parseFiniteDouble(it.input) == null ||
-                    it.note.codePointCount(0, it.note.length) > 1000 ||
-                    it.unit.codePointCount(0, it.unit.length) !in 1..50
+                val value = if (saved) NumericInputUtils.parseFiniteDouble(it.input) else MetricWriteRules.parse(it.input)
+                val validUnit = if (saved) it.unit.codePointCount(0, it.unit.length) in 1..50 else isContractName(it.unit, 50)
+                value == null || it.note.codePointCount(0, it.note.length) > 1000 || !validUnit
             }) {
             fail(CompletionMetricPromptException.Reason.INVALID_INPUT)
         }

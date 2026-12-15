@@ -67,6 +67,7 @@ fun EditMetricScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                actions = { com.dayforge.ui.companion.QuietCompanion() },
                 title = { Text(stringResource(R.string.edit_metric_screen_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {

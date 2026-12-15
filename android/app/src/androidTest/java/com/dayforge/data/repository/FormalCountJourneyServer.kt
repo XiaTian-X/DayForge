@@ -15,7 +15,8 @@ import org.junit.Assert.*
 
 /** Fixed synthetic wire peer, adapted from the original formal profile fixture. The real
  * Hilt SyncManager performs discovery/register/bootstrap/SEND/ACK; no database is supplied. */
-internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
+internal class FormalCountJourneyServer(nested: Boolean, private val linkSelectedMetrics: Boolean = true,
+    includeBackgroundMetric: Boolean = false) : AutoCloseable, FirstReleaseJourneyPeer {
     val zone: ZoneId = ZoneId.systemDefault()
     val today: LocalDate = LocalDate.now(zone)
     private val now = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
@@ -25,7 +26,7 @@ internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
     private val births = linkedMapOf<String, ChallengeBirth>()
     private val results = linkedMapOf<String, NextSyncOperationResult>()
     private val caps = listOf("sync.read", "structure.write", "facts.append", "timer.control")
-    fun id(n: Int) = "ac610000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
+    override fun id(n: Int) = "ac610000-0000-4000-8000-${n.toString(16).padStart(12, '0')}"
     val goal = HabitEntity(uuid = id(9), name = "Journey group", habitType = HabitType.GOAL,
         iconResId = 0, colorHex = "#123456", schedule = HabitSchedule.Daily,
         createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(),
@@ -42,6 +43,8 @@ internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
         unit = if (index == 0) "kg" else "cm", decimalPlaces = 3, iconResId = 0, colorHex = "#123456",
         createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli(),
         appearance = ObjectAppearance(IconReference.Role("metric.custom"), "#123456", "object")) }
+    // Only the controlled competition journey opts in. No link or prompt for this metric.
+    val backgroundMetric = if (includeBackgroundMetric) metrics.first().copy(uuid = id(32), name = "Background history") else null
     private val links = metrics.mapIndexed { index, metric -> HabitMetricLinkEntity(habitId = 0,
         habitUuid = selected.uuid, metricId = 0, metricUuid = metric.uuid, promptOnComplete = true,
         uuid = id(40 + index), createdAt = born.toEpochMilli(), updatedAt = born.toEpochMilli()) }
@@ -68,11 +71,11 @@ internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
         ChallengeCheckpoint(record.head, listOf(record))
     }, births.values.toList())
     private fun reply(value: String) = MaterialSocketServer.Reply(value.toByteArray())
-    val server = MaterialSocketServer { input, _ -> synchronized(monitor) {
+    override val server = freshLoginServer { input, _ -> synchronized(monitor) {
         if (input.path.endsWith("/identity")) {
             assertNull(input.headers["authorization"])
             reply(buildJsonObject { put("server_instance_id", id(2)); put("sync_epoch", id(3)); put("protocol_version", 5)
-                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", now) }.toString())
+                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read"), JsonPrimitive(FIRST_RELEASE_CAPABILITY)))); put("server_time", now) }.toString())
         } else {
             assertEquals("5", input.headers["x-dayforge-protocol"])
             assertEquals(id(2), input.headers["x-dayforge-server-instance"]); assertEquals(id(3), input.headers["x-dayforge-sync-epoch"])
@@ -86,8 +89,8 @@ internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
                 "/api/v2/sync/rounds/bootstrap" -> {
                     assertTrue(input.target.contains("challenge_contract=1")); val meta = metadata()
                     val changes = plans.map { canonical("plan_node", it.uuid, NextStructureMapper.writePlan(it), born.toString()) } +
-                        metrics.map { canonical("metric", it.uuid, NextStructureMapper.writeMetric(it), born.toString()) } +
-                        links.map { canonical("activity_metric_link", it.uuid, SyncV2Mapper.link(it), born.toString()) } + historical
+                        (metrics + listOfNotNull(backgroundMetric)).map { canonical("metric", it.uuid, NextStructureMapper.writeMetric(it), born.toString()) } +
+                        links.filter { linkSelectedMetrics }.map { canonical("activity_metric_link", it.uuid, SyncV2Mapper.link(it), born.toString()) } + historical
                     reply(json.encodeToString(RoundSyncBootstrapResponse(changes, 20, now, emptyList(), 1, meta.checkpoints, meta.births)))
                 }
                 "/api/v2/sync/rounds/changes" -> {
@@ -136,9 +139,19 @@ internal class FormalCountJourneyServer(nested: Boolean) : AutoCloseable {
         return reply(json.encodeToString(RoundSyncPushResponse(listOf(value), 1, meta.checkpoints, meta.births)))
     }
     fun acceptedKinds(): Map<String, String> = synchronized(monitor) { results.mapValues { it.value.entityType }.toMap() }
-    fun assertTerminal() = synchronized(monitor) {
-        assertEquals(3, results.size)
-        assertEquals(3, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
+    fun assertTerminal(priorObservations: Map<String, String> = emptyMap()) = synchronized(monitor) {
+        assertEquals(if (backgroundMetric == null) 0 else 2, priorObservations.size)
+        priorObservations.forEach { (request, uuid) ->
+            val result = results.getValue(request)
+            assertEquals("metric_observation", result.entityType)
+            assertEquals(uuid, result.entityUuid)
+            assertEquals(requireNotNull(backgroundMetric).uuid, requireNotNull(result.entity).getValue("metric_uuid").jsonPrimitive.content)
+        }
+        val foreground = results - priorObservations.keys
+        assertEquals(3, foreground.size)
+        assertEquals(1, foreground.values.count { it.entityType == "activity_event" })
+        assertEquals(2, foreground.values.count { it.entityType == "metric_observation" })
+        assertEquals(3 + priorObservations.size, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
         assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
         assertFalse(server.requests.any { it.path == "/api/v2/sync/push" })
         assertEquals(9, births.size); assertEquals(today, LocalDate.now(zone)); assertEquals(zone, ZoneId.systemDefault())

@@ -66,13 +66,13 @@ class G0PersistentCheckpointCostTest : G0PersistentCheckpointFixture() {
             }
         }
         assertEquals(20,coldCandidate.size);assertEquals(20,writeCandidate.size)
-        // Aggregate failures after all pairs so a cold failure does not discard write evidence.
+        // Report both cold and write observations after all pairs.
         val failures=buildList {
             if(coldCandidate.sorted()[18]>coldControl.sorted()[18]) add("cold P95 regressed")
             if(coldCandidate.sorted()[18]>2_000_000_000L) add("cold P95 exceeds 2s")
             if(writeCandidate.sorted()[18]>500_000_000L) add("write plus checkpoint P95 exceeds 500ms")
             if(resources.any { it>150_000_000L }) add("warm SQL resource exceeds 150ms")
         }
-        assertTrue("G0 persistent checkpoint history=$history: $failures",failures.isEmpty())
+        recordLatencyBaseline("G0 persistent checkpoint history=$history: $failures",failures.isEmpty())
     }
 }

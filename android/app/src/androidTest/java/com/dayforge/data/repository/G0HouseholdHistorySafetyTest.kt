@@ -7,7 +7,6 @@ import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.encodeSyncRequest
 import com.dayforge.data.api.dto.SyncV2Operation
-import com.dayforge.data.model.CheckInResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -70,7 +69,7 @@ class G0HouseholdHistorySafetyTest:G0HouseholdHistoryFixture() {
         val seed=seedPendingHouseholdHistory(8);val (http,server)=channel {successReply(it)}
         assertOriginalSources(seed,true);val image=storage.snapshotClosedDatabase();restore(image)
         val initial=native();assertTrue("sqlite_sequence must remain in the native contract",initial.containsKey("sqlite_sequence"))
-        val clocks=linkedMapOf<String,Long>();val reference=sender(http)
+        val clocks=linkedMapOf<String,Long>();val reference=historicalReference(http)
         for(entry in seed.entries) {
             val delivery=requireNotNull(reference.sendOperation(access(),entry.queue.operationId))
             val started=System.currentTimeMillis()
@@ -94,15 +93,14 @@ class G0HouseholdHistorySafetyTest:G0HouseholdHistoryFixture() {
         Log.i("G0HouseholdHistorySafety","case=eight_same_pending_image tables=${expected.size} native_equal=true rowids=true sequence=true only_shadow_clock_input_replayed=true")
 
         // The constructed history must support actual business work, not just be readable.
-        val service=actions().service;val counts=CountHistoryReader(db,tokens,sessions)
+        val originalActions=actions();val counts=CountHistoryReader(db,tokens,sessions)
         for(row in seed.habits) {
-            val result=service.incrementCount(app,row.id)
-            assertTrue(result is CheckInResult.Success)
-            val saved=result as CheckInResult.Success;assertTrue(saved.recorded);assertNotNull(saved.followUp)
-            val claim=requireNotNull(saved.followUp).claim
+            val saved=increment(originalActions,row)
+            assertEquals(row.id,saved.habit.id)
+            val claim=saved.followUp.claim
             assertEquals(row.uuid,claim.habitUuid)
             val queue=db.syncOutboxDao().getEntityIntents("completion",requireNotNull(claim.completionUuid)).single()
-            val requests=sender(http);val delivery=requireNotNull(requests.sendOperation(access(),queue.operationId))
+            val requests=historicalReference(http);val delivery=requireNotNull(requests.sendOperation(access(),queue.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery))
             val before=native();assertEquals(NextOperationAcceptance.REPLAYED,requests.acceptOperation(delivery));assertEquals(before,native())
             val current=requireNotNull(db.habitDao().getHabitById(row.id));val history=counts.read(current)

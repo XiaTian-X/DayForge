@@ -59,11 +59,11 @@ internal class RetainedJourneyServer : AutoCloseable {
         ChallengeCheckpoint(record.head, listOf(record))
     }, births.values.toList())
     private fun reply(value: String) = MaterialSocketServer.Reply(value.toByteArray())
-    val server = MaterialSocketServer { input, _ -> synchronized(monitor) {
+    val server = MaterialSocketServer(tls = true) { input, _ -> synchronized(monitor) {
         if (input.path.endsWith("/identity")) {
             assertNull(input.headers["authorization"])
             reply(buildJsonObject { put("server_instance_id", id(2)); put("sync_epoch", id(3)); put("protocol_version", 5)
-                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", now) }.toString())
+                put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read"), JsonPrimitive(FIRST_RELEASE_CAPABILITY)))); put("server_time", now) }.toString())
         } else {
             assertEquals("Bearer synthetic-legacy-access", input.headers["authorization"])
             assertEquals("5", input.headers["x-dayforge-protocol"])

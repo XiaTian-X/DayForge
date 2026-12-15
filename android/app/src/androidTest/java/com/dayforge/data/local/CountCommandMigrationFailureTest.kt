@@ -31,7 +31,7 @@ class CountCommandMigrationFailureTest : CountCommandMigrationFixture() {
             assertEquals(19, sql.version); assertEquals(before.contents, snapshot(sql).contents)
         }
         val retried = openCurrent(); val after = retried.withTransaction { NextReplicaStorageProof(retried).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(after)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(after)).contents)
     }
     @Test(timeout = 150_000) fun failureAfterRealFrameworkMigrationReopenRetainsOneRootAndRecoversOnNewOwner() = runBlocking<Unit> {
         val before = source(); val fault = CountCommandMigrationNativeFault(CountCommandMigrationNativeFault.Fault.AFTER_COMMITTED_REOPEN)
@@ -43,7 +43,7 @@ class CountCommandMigrationFailureTest : CountCommandMigrationFixture() {
         assertTrue(generateSequence(failure) { it.cause }.any { it.message == "FIXED_AFTER_COMMITTED_MIGRATION_REOPEN" })
         room?.close(); HabitDatabaseProvider.clearInstanceForTesting()
         val current = openCurrent(); val first = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(first)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(first)).contents)
         val root = CountCommandNativeRows(current.openHelper.writableDatabase) {}.root()
         assertEquals(1L, root.revision); assertEquals("MIGRATION_19_20", root.initializationSource)
         val reopened = openCurrent(); val next = reopened.withTransaction { NextReplicaStorageProof(reopened).readInTransaction() }
@@ -59,7 +59,7 @@ class CountCommandMigrationFailureTest : CountCommandMigrationFixture() {
         assertTrue(current.openHelper.writableDatabase.isOpen)
         assertEquals(1, fault.hits); assertTrue(fault.observedOriginalFailure); assertEquals(0, fault.retryRejections)
         val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(after)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(after)).contents)
         val sql = current.openHelper.writableDatabase
         val root = CountCommandNativeRows(sql) {}.root()
         assertEquals(1L, root.revision); assertEquals("MIGRATION_19_20", root.initializationSource)

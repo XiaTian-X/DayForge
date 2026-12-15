@@ -180,10 +180,10 @@ class CountAutoSyncBacklogTest {
     private suspend fun prepare(gated: Boolean) {
         at("prepare")
         val directory = output(gated)
-        hilt.inject(); epochs.connect(); epochs.login()
+        hilt.inject(); epochs.connect()
         val server = CountBacklogServer().also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
-        sync.sync().getOrThrow() // Sole foreground bootstrap, before Worker/UI observations.
+        epochs.loginAt(server)
+        epochs.confirmPeer(sync) // Sole foreground bootstrap, before Worker/UI observations.
         epochs.current { graph ->
             originalPublication = epochs.host.currentPublication()
             a = requireNotNull(graph.habitDao.getHabitByUuid(server.counts[0].uuid))

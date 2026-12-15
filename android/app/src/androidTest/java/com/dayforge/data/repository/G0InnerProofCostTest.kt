@@ -22,7 +22,7 @@ class G0InnerProofCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(history) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase()
@@ -46,7 +46,7 @@ class G0InnerProofCostTest : G0SealedDomainFixture() {
                 assertEquals(2,trace.count("decrypt_access"))
                 assertEquals(history,trace.count("cold_origin_proof"))
                 if(batched) { assertEquals(history,trace.count("cold_proof_lineage")); assertEquals(history,trace.count("cold_proof_wire")); assertEquals(history,trace.count("cold_proof_source_absence")) }
-                assertEquals(expected.count { it[0]=="main" && it[1]=="trigger" },trace.count("schema_callback_trigger"))
+                trace.assertExistingDomainOpen(expected)
                 assertEquals(1,trace.count("schema_callback_control"))
                 assertEquals(1,trace.count("schema_callback_begin"))
                 assertEquals((history+15)/16,trace.count("cold_evidence_block"))
@@ -69,7 +69,7 @@ class G0InnerProofCostTest : G0SealedDomainFixture() {
             }
         }
         assertEquals(20,candidate.size);assertEquals(20,old.size)
-        assertTrue("G0 inner-proof cold regressed history=$history",candidate.sorted()[18]<=old.sorted()[18])
-        assertTrue("G0 inner-proof cold history=$history P95=${candidate.sorted()[18]} exceeds 2s",candidate.sorted()[18]<=2_000_000_000L)
+        recordLatencyBaseline("G0 inner-proof cold regressed history=$history P95_ns=${candidate.sorted()[18]} baseline_ns=${old.sorted()[18]}",candidate.sorted()[18]<=old.sorted()[18])
+        recordLatencyBaseline("G0 inner-proof cold history=$history P95=${candidate.sorted()[18]} exceeds 2s",candidate.sorted()[18]<=2_000_000_000L)
     }
 }

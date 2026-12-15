@@ -199,7 +199,9 @@ class FocusWidget : GlanceAppWidget() {
             val pendingMetricUuids = publication.session?.let { session ->
                 preferencesManager.pendingMetricHabitUuids(session, allActiveHabits.map { it.uuid }.toSet()).first()
             }.orEmpty()
-            val pendingMetricHabits = allActiveHabits.filter { it.uuid in pendingMetricUuids }.map { it.id }.toSet()
+            val timerStops = com.dayforge.di.WidgetEntryPoint.from(appContext).timerWriter().pendingMetricStops()
+            val pendingMetricHabits = allActiveHabits.filter { it.uuid in pendingMetricUuids }.map { it.id }.toSet() +
+                timerStops.filterNot { it.goalPending }.map { it.habitId }
 
             // Get active timer (if any) for real-time TIMER habit progress
             val activeTimeLog = database.timeLogDao().getActiveTimeLog()

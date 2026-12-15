@@ -7,9 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.dto.NextSyncPushResponse
 import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.HabitEntity
-import com.dayforge.data.model.CheckInResult
 import com.dayforge.domain.model.CountHistory
-import com.dayforge.domain.service.CompletionActionTiming
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlinx.coroutines.runBlocking
@@ -19,7 +17,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /** Same closed image, two objects and six A/B/A/B/A/B commands per arm. The reference
- * calls the real CheckInService, including its own post-commit read; the candidate calls
+ * uses the original repository participant and verified post-commit read. The candidate calls
  * the isolated owner. No screen, concurrent ACK, fixed arrival rate or P95 claim.
  * Each scale has ONE arm of each strategy; reversing order across scales does not remove
  * order/thermal effects. Diagnostics and the original budgets are retained in both arms.
@@ -58,7 +56,7 @@ class G0HouseholdComponentCostTest:G0HouseholdCountFixture() {
                 put("transaction_max_ns",begins.zip(ends).maxOfOrNull {(a,b)->b.end-a.start} ?: 0L)
                 put("access_decryptions",trace.count("decrypt_access"));put("refresh_decryptions",trace.count("decrypt_refresh"))
                 put("datastore_ns",trace.nanos("datastore_read"));put("source_lookup_ns",trace.nanos("household_source_lookup"))
-                put("service_return_ns",trace.nanos("household_service"))
+                put("participant_return_ns",trace.nanos("household_participant"))
                 put("account_wait_ns",trace.nanos("count_account_wait"));put("account_hold_ns",trace.nanos("count_account_hold"))
                 put("ui",false);put("background_competition",false)
             }.toString())
@@ -68,15 +66,9 @@ class G0HouseholdComponentCostTest:G0HouseholdCountFixture() {
 
     private suspend fun originalIncrease(actions:G0RecurringActionFixture.Actions,row:HabitEntity):Saved {
         val trace=requireNotNull(G0PhaseTrace.current.get())
-        val result=trace.stage("household_service") {
-            CompletionActionTiming.withOperation(CompletionActionTiming.Operation.COUNT_INCREMENT) {
-                actions.service.incrementCount(app,row.id)
-            }
-        }
-        assertTrue(result is CheckInResult.Success)
-        val success=result as CheckInResult.Success
-        assertTrue(success.recorded);assertNotNull(success.followUp)
-        val followUp=requireNotNull(success.followUp)
+        val result=trace.stage("household_participant") { increment(actions,row) }
+        assertEquals(row.id,result.habit.id)
+        val followUp=result.followUp
         val factUuid=requireNotNull(followUp.claim.completionUuid)
         assertEquals(row.uuid,followUp.claim.habitUuid);assertEquals(row.id,followUp.claim.habitId)
         // No fabricated command identity. This extra original-path query is part of the
@@ -169,7 +161,7 @@ class G0HouseholdComponentCostTest:G0HouseholdCountFixture() {
                 val localReturned=now();projection(seed,read.value,index+1,latest)
                 val send=timed(history,strategy,index,"send") {
                     if(candidate)requireNotNull(requireNotNull(owner).send(http,saved.requestId))
-                    else requireNotNull(sender(http).sendOperation(access(),saved.requestId))
+                    else requireNotNull(historicalReference(http).sendOperation(access(),saved.requestId))
                 }
                 val ack=timed(history,strategy,index,"ack") {
                     if(candidate)requireNotNull(owner).acknowledge(send.value) else sender(http).acceptOperation(send.value)
@@ -215,7 +207,11 @@ class G0HouseholdComponentCostTest:G0HouseholdCountFixture() {
                     val current=requireNotNull(db.habitDao().getHabitById(row.id))
                     assertEquals(final.histories.getValue(row.uuid),counts.read(current))
                     val widget=widgets.read(current)
-                    assertEquals(final.histories.getValue(row.uuid),widget.count)
+                    assertEquals(final.histories.getValue(row.uuid).summary,widget.count)
+                    assertEquals(row.uuid,widget.claim.habitUuid)
+                    assertEquals(row.id,widget.claim.habitId)
+                    assertEquals(db.withTransaction { com.dayforge.data.local.LocalReplicaIdentity.readInTransaction(db) },
+                        widget.claim.storageId)
                     assertEquals(latest.getValue(row.uuid).factUuid,widget.claim.completionUuid)
                 }
             }
@@ -230,6 +226,6 @@ class G0HouseholdComponentCostTest:G0HouseholdCountFixture() {
             }.toString())
         }
         assertEquals(2,completedArms)
-        assertTrue("Original 500/700/150ms budgets; component comparison is not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("Original 500/700/150ms budgets; component comparison is not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
     }
 }

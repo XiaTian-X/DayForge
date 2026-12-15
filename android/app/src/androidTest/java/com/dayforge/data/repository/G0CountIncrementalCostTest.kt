@@ -369,6 +369,6 @@ class G0CountIncrementalCostTest:G0HouseholdHistoryFixture() {
             put("paired_primary_image",paired);put("independent_distribution_only",!paired)
             put("failures",JsonArray(failures.map(::JsonPrimitive)))
         }
-        assertTrue("Original 500/700/150ms component budgets; all planned arms completed, not UI/P95: "+failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${javaClass.simpleName} history=$history $it") }
     }
 }

@@ -35,6 +35,26 @@ class HabitGoalEpochIdentityTest {
     @Test fun oldCompleteGoalCannotDeactivateSameIdReplacementAndFreshGoalSucceeds() = runBlocking<Unit> { verify(true) }
     @Test fun oldDismissGoalCannotChangeSameIdReplacementModeAndFreshGoalSucceeds() = runBlocking<Unit> { verify(false) }
 
+    @Test fun sameDayReplacementFactCannotAuthorizeTheOriginalLegacyGoalChoice() = runBlocking<Unit> {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        epochs.host.withGraph { graph ->
+            val habitId = graph.habitRepository.createHabit("Legacy reading", "", HabitType.CHECK_IN,
+                1, "#123456", HabitSchedule.Daily, targetValue = 1, targetCycles = 1, failMode = FailMode.STRICT)
+            val habit = requireNotNull(graph.habitDao.getHabitById(habitId))
+            val first = graph.habitRepository.logCompletion(context, habitId, expectedHabitUuid = habit.uuid)
+            coordinator.showLegacyGoalCompletion(habit, 1, first, null, { true }) { fail("Removed original fact") }
+            val displayed = requireNotNull(coordinator.goalFrames.value)
+            val apply = coordinator.captureGoalCompletion(true, displayed)
+            graph.habitRepository.undoCompletion(context, first)
+            val second = graph.habitRepository.logCompletion(context, habitId, expectedHabitUuid = habit.uuid)
+            assertNotEquals(first, second)
+            val rejected = runCatching { apply() }.exceptionOrNull()
+            assertEquals("COMPLETION_GOAL_CHANGED", rejected?.message)
+            assertTrue(requireNotNull(graph.habitDao.getHabitById(habitId)).isActive)
+            assertEquals(1, graph.completionDao.getDistinctDayCount(habitId))
+        }
+    }
+
     private suspend fun verify(complete: Boolean) {
         val original = HabitEntity(id = 43, uuid = "bc197000-0000-4000-8000-000000000001", name = "Original goal",
             habitType = HabitType.COUNTING, iconResId = 1, colorHex = "#123456", schedule = HabitSchedule.Daily,

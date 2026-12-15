@@ -68,7 +68,7 @@ class TimerActionCallback : ActionCallback {
                     } else {
                         TimerServiceController.stopTimer(context, habitId, habit.targetValue, legacyWidget = claim)
                         writer.afterLegacyWidgetCompletion(claim) { goalReached ->
-                            if (!goalReached) MetricPromptHelper.checkAndShowMetricPrompt(context, habitId, legacyIdentity = claim.identity)
+                            if (!goalReached) MetricPromptHelper.checkAndShowMetricPrompt(context, habitId, legacyIdentity = claim.identity, stopSessionUuid = claim.sessionUuid)
                         }
                     }
                 }

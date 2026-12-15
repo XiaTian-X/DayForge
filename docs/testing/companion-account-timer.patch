@@ -1,0 +1,1453 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionAccountBoundaryPhysicalTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionAccountBoundaryPhysicalTest.kt
+new file mode 100644
+index 00000000..b6026b62
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionAccountBoundaryPhysicalTest.kt
+@@ -0,0 +1,774 @@
++package com.dayforge.ui
++
++import android.content.ComponentName
++import android.content.Intent
++import android.content.res.AssetFileDescriptor
++import android.graphics.Bitmap
++import android.net.Uri
++import android.os.ParcelFileDescriptor
++import android.os.SystemClock
++import android.view.MotionEvent
++import android.view.Window
++import androidx.activity.compose.LocalActivityResultRegistryOwner
++import androidx.activity.compose.setContent
++import androidx.activity.result.ActivityResultRegistry
++import androidx.activity.result.ActivityResultRegistryOwner
++import androidx.activity.result.contract.ActivityResultContract
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.runtime.CompositionLocalProvider
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.geometry.Rect
++import androidx.compose.ui.graphics.asAndroidBitmap
++import androidx.compose.ui.semantics.SemanticsActions
++import androidx.compose.ui.test.*
++import androidx.compose.ui.test.junit4.createEmptyComposeRule
++import androidx.core.app.ActivityOptionsCompat
++import androidx.lifecycle.ViewModelProvider
++import androidx.navigation.compose.NavHost
++import androidx.navigation.compose.composable
++import androidx.navigation.compose.rememberNavController
++import androidx.room.withTransaction
++import androidx.test.core.app.ActivityScenario
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.MainActivity
++import com.dayforge.R
++import com.dayforge.data.companion.*
++import com.dayforge.data.local.PhysicalDatabaseEpochFixture
++import com.dayforge.data.local.PreferencesManager
++import com.dayforge.data.model.HabitSchedule
++import com.dayforge.data.model.HabitType
++import com.dayforge.domain.model.IconReference
++import com.dayforge.domain.model.ObjectAppearance
++import com.dayforge.domain.service.DeviceThemeController
++import com.dayforge.domain.service.ReplicaPresentationController
++import com.dayforge.sync.AutoSyncCoordinator
++import com.dayforge.ui.navigation.ReplicaPresentationGate
++import com.dayforge.ui.screens.settings.SettingsViewModel
++import com.dayforge.ui.screens.settings.companion.*
++import com.dayforge.widget.IsolatedWidgetRefreshRule
++import dagger.hilt.android.testing.BindValue
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import io.mockk.mockk
++import java.io.File
++import java.nio.file.Files
++import java.util.UUID
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import javax.inject.Inject
++import kotlin.math.abs
++import kotlin.math.roundToInt
++import kotlinx.coroutines.*
++import kotlinx.coroutines.flow.first
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TestName
++import org.junit.runner.RunWith
++
++/** Keep the Activity alive through both real local logouts. Synthetic login writes use the
++ * ordinary authenticated test fixture. Nothing migrates a business row or reissues old input.
++ * The fresh row on return is intentionally distinct from the one cleared at logout. */
++@HiltAndroidTest
++@RunWith(AndroidJUnit4::class)
++class CompanionAccountBoundaryPhysicalTest {
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val app get() = instrumentation.targetContext
++    private fun id() = UUID.randomUUID().toString()
++    private val a = id()
++    private val b = id()
++    private val server = id()
++    private val epoch = id()
++    private val target = id()
++    private val original = "Apricot journal"
++    private val other = "Blue notebook"
++    private val returned = "New journal"
++    private val firstPosition = CompanionPosition(.19f, .67f)
++    private val otherPosition = CompanionPosition(.81f, .59f)
++    private val fault = CollapsedCheckNativeRollback()
++    @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
++    @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = fault }
++    @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
++    @get:Rule(order = 3) val compose = createEmptyComposeRule()
++    @get:Rule(order = 4) val method = TestName()
++    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
++    @Inject lateinit var preferences: PreferencesManager
++    @Inject internal lateinit var library: CompanionLibrary
++    @Inject lateinit var themes: DeviceThemeController
++    @Inject lateinit var presentation: ReplicaPresentationController
++    private var scenario: ActivityScenario<MainActivity>? = null
++    private lateinit var activity: MainActivity
++    private lateinit var settings: SettingsViewModel
++    private lateinit var output: File
++    private val owned = mutableSetOf<File>()
++    private var originalFilter: String? = null
++    private var originalExpanded: Set<String>? = null
++    private lateinit var first: CompanionLibraryAccess
++    private lateinit var selected: CompanionCatalog
++    private var confirmedArt: Art? = null
++    private val avatar get() = hasTestTag("companion-character")
++    private val problems get() = hasText(activity.getString(R.string.companion_problems, 1))
++
++    private fun node(matcher: SemanticsMatcher, unmerged: Boolean = false): SemanticsNodeInteraction {
++        try { compose.waitUntil(15_000) {
++            compose.onAllNodes(matcher, unmerged).fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
++        } } catch (e: ComposeTimeoutException) { throw AssertionError("Waiting for ${matcher.description}", e) }
++        return compose.onNode(matcher, unmerged)
++    }
++
++    private fun tap(matcher: SemanticsMatcher) =
++        node(matcher and hasClickAction()).assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
++
++    private fun record(message: String) {
++        File(output, "observations.txt").appendText("${SystemClock.elapsedRealtimeNanos()} $message\n")
++    }
++
++    @Suppress("DEPRECATION")
++    private suspend fun start(withCat: Boolean = true): Long {
++        check(app.packageName == "com.dayforge.testbed")
++        val root = File(requireNotNull(InstrumentationRegistry.getArguments().getString("additionalTestOutputDir"))).canonicalFile
++        check(app.externalMediaDirs.filterNotNull().any { root == File(it, "additional_test_output").canonicalFile })
++        output = File(root, "companion-accounts/${method.methodName}-$a").also { check(it.mkdirs()) }
++        hilt.inject()
++        themes.current()
++        epochs.connect()
++        epochs.sessions.exclusive { epochs.tokens.clearTokens() }
++        originalFilter = preferences.filterMode.first()
++        originalExpanded = preferences.expandedParentUuids.first()
++        preferences.setFilterMode("all")
++        first = login(a)
++        suspend fun install(kind: CompanionKind, file: String): CompanionEntry {
++            val bytes = instrumentation.context.assets.open("check-in-companion-v2/$file").use { it.readBytes() }
++            return library.install(first, CompanionCandidate.parse(first, kind, bytes, first::checkLive))
++        }
++        val image = if (withCat) install(CompanionKind.APPEARANCE, "cat-clerk-r2.zip") else null
++        val speech = if (withCat) install(CompanionKind.PERSONALITY, "playful-r2.json") else null
++        library.apply(first, 0, image, speech, CompanionMode.FULL)
++        library.savePosition(first, "habits", firstPosition)
++        selected = library.catalog(first)
++        val row = seed(original, target)
++        scenario = ActivityScenario.launch<MainActivity>(Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
++        requireNotNull(scenario).onActivity {
++            activity = it
++            // Keep the logout request alive independently of the navigation graph it retires.
++            settings = ViewModelProvider(it)[SettingsViewModel::class.java]
++        }
++        home(original, firstPosition)
++        if (withCat) idleCat(first)
++        capture("a-confirmed", withCat)
++        return row
++    }
++
++    private suspend fun login(user: String): CompanionLibraryAccess {
++        // The live home may open the new owner's empty directory as soon as credentials
++        // are saved. Establish absence before login, then match only the authenticated owner.
++        val root = File(app.noBackupFilesDir, "companion-library-v1")
++        val existing = if (root.exists()) checkNotNull(root.list()).toSet() else emptySet()
++        epochs.sessions.exclusive {
++            epochs.tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", user, false)
++            epochs.tokens.saveServerIdentity(server, epoch)
++            epochs.tokens.getOrCreateInstallationId()
++            epochs.tokens.saveDeviceRegistration(id(), setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
++        }
++        val session = withTimeout(30_000) {
++            epochs.host.snapshot { requireNotNull(epochs.tokens.localFactAccess()).session }.value
++        }
++        assertEquals(user, session.authentication.userId)
++        val access = library.capture(session) { true }
++        val directory = File(root, access.owner)
++        if (directory !in owned) {
++            check(access.owner !in existing) { "The fixture cannot adopt a pre-existing owner directory" }
++            owned += directory
++            record("new owner absent before login, opened by capture time=${directory.exists()}")
++            assertEquals(CompanionCatalog(emptyList(), null, emptySet()), library.catalog(access))
++            assertNull(library.position(access, "habits"))
++            assertTrue(checkNotNull(directory.list()).isEmpty())
++        }
++        record("authenticated user=$user generation=${session.authentication.generation}")
++        return access
++    }
++
++    private suspend fun seed(name: String, uuid: String = id()) = epochs.current { graph ->
++        graph.habitRepository.createHabit(name, "", HabitType.CHECK_IN, 0, "#476476", HabitSchedule.Daily,
++            predefinedUuid = uuid, appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#476476", "object"),
++            completionPolicy = "recurring", creationAuthority = graph.nextObjectCreator.capture())
++    }
++
++    private suspend fun logout(access: CompanionLibraryAccess) {
++        check(access.isLive())
++        val ended = CompletableDeferred<Unit>()
++        withContext(Dispatchers.Main.immediate) { settings.directLogout { ended.complete(Unit) } }
++        withTimeout(30_000) { ended.await() }
++        assertFalse(access.isLive())
++        assertNull(epochs.tokens.currentOrdinaryDisplaySession())
++        record("logout completed and original access expired")
++    }
++
++    private suspend fun toB(): CompanionLibraryAccess {
++        logout(first)
++        val access = login(b)
++        assertNotEquals(first.owner, access.owner)
++        assertTrue(library.catalog(access).entries.isEmpty())
++        assertNull(library.selection(access))
++        assertNull(library.position(access, "habits"))
++        library.savePosition(access, "habits", otherPosition)
++        library.apply(access, 0, null, null, CompanionMode.FULL)
++        seed(other)
++        return access
++    }
++
++    private suspend fun toA(previous: CompanionLibraryAccess): CompanionLibraryAccess {
++        logout(previous)
++        val access = login(a)
++        assertEquals(first.owner, access.owner)
++        assertNotEquals(first.session.authentication.generation, access.session.authentication.generation)
++        assertFalse(first.isLive())
++        seed(returned)
++        return access
++    }
++
++    private fun bounds(tag: String) = node(hasTestTag(tag), true).assertIsDisplayed().fetchSemanticsNode().boundsInWindow
++
++    private fun home(name: String, position: CompanionPosition) {
++        node(hasText(name)).assertIsDisplayed()
++        node(hasText(activity.getString(R.string.action_check_in)) and isEnabled()).assertIsDisplayed()
++        node(avatar, true).assertIsDisplayed()
++        compose.waitUntil(15_000) {
++            val view = compose.onNodeWithTag("companion-viewport", true).fetchSemanticsNode().boundsInWindow
++            val art = compose.onNode(avatar, true).fetchSemanticsNode().boundsInWindow
++            abs(art.left - view.left - position.x * (view.width - art.width)) <= 2f &&
++                abs(art.top - view.top - position.y * (view.height - art.height)) <= 2f
++        }
++        record("visible home=$name character=${bounds("companion-character")}")
++    }
++
++    /** Compare opaque pixels against the installed idle pose. A return to the worried
++     * pose, a default replacement, or an empty drawing cannot stand in for the original. */
++    private suspend fun idleCat(access: CompanionLibraryAccess) {
++        val image = library.read(access, requireNotNull(selected.selection?.appearance))
++        val node = node(avatar, true)
++        val width = node.captureToImage().width
++        val expected = requireNotNull(image.raster("idle", false, width))
++        val previous = requireNotNull(image.raster("concerned", false, width))
++        try {
++            compose.waitUntil(12_000) {
++                val actual = node.captureToImage().asAndroidBitmap()
++                var matches = 0
++                var total = 0
++                for (y in 2 until width - 2 step 3) for (x in 2 until width - 2 step 3) {
++                    val color = expected.getPixel(x, y)
++                    if (android.graphics.Color.alpha(color) == 255 && color != previous.getPixel(x, y)) {
++                        total++
++                        if (actual.getPixel(x, y) == color) matches++
++                    }
++                }
++                total >= 24 && matches >= .9 * total
++            }
++        } finally { expected.recycle(); previous.recycle() }
++    }
++
++    private data class Art(val width: Int, val height: Int, val pixels: IntArray)
++
++    private fun art(bitmap: Bitmap, root: SemanticsNodeInteraction, box: Rect = bounds("companion-character")): Art {
++        val origin = root.fetchSemanticsNode().boundsInWindow.topLeft
++        val width = box.width.roundToInt()
++        val height = box.height.roundToInt()
++        val pixels = IntArray(width * height)
++        bitmap.getPixels(pixels, 0, width, (box.left - origin.x).roundToInt(), (box.top - origin.y).roundToInt(), width, height)
++        return Art(width, height, pixels)
++    }
++
++    // The pressed surface overlays the moving node. The overlay's opacity depends on
++    // the sampled frame. Fit one source-over operation to the entire original rectangle,
++    // including the background and antialiased edges. Every output byte must match.
++    private val normal = intArrayOf(0xffeeaa60.toInt(), 0xffffe5b3.toInt(), 0xffd76353.toInt())
++    private val dragColors = linkedSetOf<Int>()
++
++    private data class Overlay(val alpha: Int, val red: Int, val green: Int, val blue: Int) {
++        fun apply(pixel: Int): Int {
++            val r = red + retained(pixel, 16, alpha)
++            val g = green + retained(pixel, 8, alpha)
++            val b = blue + retained(pixel, 0, alpha)
++            return (255 shl 24) or (r shl 16) or (g shl 8) or b
++        }
++
++        companion object {
++            private fun channel(pixel: Int, shift: Int) = (pixel ushr shift) and 255
++            private fun retained(pixel: Int, shift: Int, alpha: Int) =
++                (channel(pixel, shift) * (255 - alpha) + 127) / 255
++
++            // For a given alpha one corresponding pixel fixes all three premultiplied
++            // source channels. Reject a fully covering layer and impossible channel values.
++            fun fit(before: Int, after: Int, alpha: Int): Overlay? {
++                fun source(shift: Int) = channel(after, shift) - retained(before, shift, alpha)
++                val candidate = Overlay(alpha, source(16), source(8), source(0))
++                return candidate.takeIf { it.red in 0..alpha && it.green in 0..alpha && it.blue in 0..alpha }
++            }
++        }
++    }
++
++    private fun overlays(current: Art): List<Overlay> {
++        val original = requireNotNull(confirmedArt)
++        assertEquals(original.width, current.width)
++        assertEquals(original.height, current.height)
++        val before = original.pixels
++        val after = current.pixels
++        check(before.all { (it ushr 24) == 255 })
++        val anchors = normal.map { color -> before.indexOf(color).also { check(it >= 0) } }
++        return (0 until 255).mapNotNull { alpha ->
++            Overlay.fit(before.first(), after.first(), alpha)?.takeIf { overlay ->
++                anchors.all { i -> overlay.apply(before[i]) == after[i] } &&
++                    before.indices.all { i -> overlay.apply(before[i]) == after[i] }
++            }
++        }
++    }
++
++    private fun verifyDrag(current: Art): IntArray {
++        val before = requireNotNull(confirmedArt).pixels
++        val after = current.pixels
++        val matches = overlays(current)
++        record("drag dimensions=${current.width}x${current.height} exact_overlay_matches=$matches")
++        val overlay = matches.single()
++        val mapped = normal.map(overlay::apply).toIntArray()
++        check(mapped.distinct().size == normal.size)
++        for (k in normal.indices) {
++            val mask = before.indices.filter { before[it] == normal[k] }
++            check(mask.size > 100 && mask.all { after[it] == mapped[k] })
++            // Rounding can also map a neighboring edge color to the same RGB. The
++            // full-rectangle equality above checks those locations individually too.
++            record("mask=${normal[k].toUInt().toString(16)} mapped=${mapped[k].toUInt().toString(16)} exact_positions=${mask.size}")
++        }
++        return mapped
++    }
++
++    private fun saveFrame(label: String, bitmap: Bitmap) {
++        File(output, "$label.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++    }
++
++    /** A moved semantics node can precede the end of the Android press ripple. Keep the
++     * finger down, advance Compose and request separate committed window draws. The original
++     * five-second move budget covers both arrival and stability. Save the accepted buffer
++     * itself. A later screenshot could show a different part of the animation. */
++    private fun captureStableDrag(window: Window, target: Offset) {
++        val start = SystemClock.elapsedRealtimeNanos()
++        val deadline = start + TimeUnit.SECONDS.toNanos(5)
++        val root = compose.onNode(isRoot() and hasAnyDescendant(avatar), true)
++        val actor = compose.onNode(avatar, true)
++        val original = requireNotNull(confirmedArt)
++        val masks = normal.map { color -> original.pixels.indices.filter { original.pixels[it] == color } }
++        var firstFrame: Bitmap? = null
++        var lastFrame: Bitmap? = null
++        var previous: Art? = null
++        var previousBox: Rect? = null
++        var unchangedSince = 0L
++        var same = 0
++        var sample = 0
++        var accepted = false
++        try {
++            while (SystemClock.elapsedRealtimeNanos() < deadline) {
++                if (sample == 0) compose.mainClock.advanceTimeByFrame() else compose.mainClock.advanceTimeBy(96L)
++                val drawn = CountDownLatch(1)
++                compose.runOnUiThread {
++                    check(first.isLive() && activity.window === window && window.decorView.hasWindowFocus())
++                    check(window.decorView.isHardwareAccelerated)
++                    window.decorView.viewTreeObserver.registerFrameCommitCallback { drawn.countDown() }
++                    window.decorView.invalidate()
++                }
++                if (!drawn.await(deadline - SystemClock.elapsedRealtimeNanos(), TimeUnit.NANOSECONDS)) break
++                val committed = SystemClock.elapsedRealtimeNanos()
++                val box = actor.fetchSemanticsNode().boundsInWindow
++                val distance = (box.center - target).getDistance()
++                sample++
++                if (distance >= 8f) {
++                    same = 0
++                    record("drag sample=$sample commit_ns=$committed box=$box distance=$distance")
++                    continue
++                }
++                val bitmap = root.captureToImage().asAndroidBitmap()
++                if (lastFrame !== firstFrame && lastFrame !== bitmap) lastFrame?.recycle()
++                lastFrame = bitmap
++                if (firstFrame == null) firstFrame = bitmap
++                val current = art(bitmap, root, box)
++                val after = actor.fetchSemanticsNode().boundsInWindow
++                val observed = SystemClock.elapsedRealtimeNanos()
++                check(current.width == original.width && current.height == original.height)
++                // Also reject earlier transient press colors on B when a reference fill
++                // has one distinct, uniform color throughout its original mask.
++                val fills = masks.map { mask ->
++                    val color = current.pixels[mask.first()]
++                    color.takeIf { mask.all { i -> current.pixels[i] == color } }
++                }
++                if (fills.filterNotNull().distinct().size == normal.size) dragColors.addAll(fills.filterNotNull())
++                if (same == 0 || box != previousBox || previous?.pixels?.contentEquals(current.pixels) != true) {
++                    unchangedSince = observed
++                    same = 0
++                }
++                same = if (box == after) same + 1 else 0
++                previous = current
++                previousBox = box
++                val stableMs = TimeUnit.NANOSECONDS.toMillis(observed - unchangedSince)
++                val stable = same >= 3 && stableMs >= 200
++                val matches = if (stable) overlays(current) else null
++                record("drag sample=$sample commit_ns=$committed observed_ns=$observed compose_ms=${compose.mainClock.currentTime} " +
++                    "box=$box after=$after distance=$distance equal_frames=$same stable_ms=$stableMs " +
++                    "fills=${fills.map { it?.toUInt()?.toString(16) }} overlays=$matches")
++                if (observed > deadline || matches?.size != 1) continue
++                captureFrame("a-dragging", true, root, bitmap, current)
++                check((actor.fetchSemanticsNode().boundsInWindow.center - target).getDistance() < 8f)
++                accepted = true
++                return
++            }
++            error("No stable, pixel-verified drag frame within the original 5 seconds")
++        } finally {
++            firstFrame?.let { saveFrame("a-dragging-first", it) }
++            if (!accepted) lastFrame?.let { saveFrame("a-dragging-last", it) }
++            if (lastFrame !== firstFrame) lastFrame?.recycle()
++            firstFrame?.recycle()
++        }
++    }
++
++    private fun capture(label: String, cat: Boolean, trial: Boolean = false) {
++        val marker = if (trial) hasTestTag("companion-trial-fact") else avatar
++        val root = node(isRoot() and hasAnyDescendant(marker), true)
++        captureFrame(label, cat, root, root.captureToImage().asAndroidBitmap(), null)
++    }
++
++    /** Check the entire app surface, including the old drop site. Only the held finger
++     * frame can use this draw's overlay. Other positive frames require the original. */
++    private fun captureFrame(label: String, cat: Boolean, root: SemanticsNodeInteraction, bitmap: Bitmap, moving: Art?) {
++        saveFrame(label, bitmap)
++        File(output, "$label.txt").writeText(root.printToString(maxDepth = 32))
++        if (moving != null) {
++            check(cat && first.isLive())
++            dragColors.addAll(verifyDrag(moving).toList())
++        }
++        val colors = (normal.toList() + dragColors).distinct().toIntArray()
++        val counts = IntArray(colors.size)
++        val row = IntArray(bitmap.width)
++        var panda = 0
++        for (y in 0 until bitmap.height) {
++            bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
++            for (pixel in row) {
++                val index = colors.indexOf(pixel)
++                if (index >= 0) counts[index]++
++                if (pixel == 0xffca613c.toInt()) panda++
++            }
++        }
++        val totals = colors.indices.associate { colors[it].toUInt().toString(16) to counts[it] }
++        record("frame=$label whole-frame-cat-pixels=$totals builtin-idle-color-pixels=$panda")
++        if (moving != null) {
++            // No second copy at the old position, including when the overlay has faded.
++            for (i in colors.indices) assertEquals(moving.pixels.count { it == colors[i] }, counts[i])
++        } else if (cat) {
++            assertTrue("Expected original cat pixels in $label", counts[0] > 100)
++            if (label == "a-confirmed") confirmedArt = art(bitmap, root)
++        } else {
++            assertTrue("Unexpected original or pressed cat pixels in $label: $totals", counts.all { it == 0 })
++            assertTrue("Expected the built-in idle panda", panda > 100)
++        }
++    }
++
++    private fun absent(value: String) {
++        compose.onAllNodes(hasText(value, substring = true) or hasContentDescription(value, substring = true), true)
++            .assertCountEquals(0)
++    }
++
++    private suspend fun verifyHome(access: CompanionLibraryAccess, back: Boolean, label: String) {
++        val position = if (back) firstPosition else otherPosition
++        home(if (back) returned else other, position)
++        absent(original)
++        absent(activity.getString(R.string.companion_verify))
++        compose.onNode(problems).assertDoesNotExist()
++        compose.onNodeWithTag("companion-bubble", true).assertDoesNotExist()
++        compose.onNodeWithTag("companion-header-receipt", true).assertDoesNotExist()
++        assertEquals(position, library.position(access, "habits"))
++        val choice = library.selection(access)
++        record("frame=$label selection=${choice?.generation} image=${choice?.appearance?.digest} " +
++            "speech=${choice?.personality?.digest} stored-position=$position")
++        if (back) {
++            assertEquals(selected, library.catalog(access))
++            idleCat(access)
++        } else {
++            absent("小猫记录员"); absent("小小感叹号")
++            assertEquals(CompanionSelection(1, null, null, CompanionMode.FULL), library.selection(access))
++            assertTrue(library.catalog(access).entries.isEmpty())
++        }
++        epochs.current { graph -> graph.database.withTransaction {
++            assertNull(graph.habitDao.getHabitByUuid(target))
++            assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
++            assertTrue(graph.syncOutboxDao.getAll().none { it.recordType == "completion" })
++        } }
++        capture(label, back)
++    }
++
++    @Test(timeout = 150_000) fun switchingDuringARealDragRetiresTheFingerAndOriginalMoveAction() = runBlocking<Unit> {
++        start()
++        val observer = CountJourneyWindows(output, inspectTags = true)
++        val window = activity.window
++        val windowId = compose.runOnUiThread {
++            observer.observeInput(window) { false }
++            System.identityHashCode(window.decorView)
++        }
++        val oldMove = node(avatar, true).fetchSemanticsNode().config[SemanticsActions.CustomActions].single {
++            it.label == activity.getString(R.string.companion_right)
++        }.action
++        try {
++            observer.preparePointerWindow(windowId)
++            val from = bounds("companion-character").center
++            val viewport = bounds("companion-viewport")
++            val to = Offset(viewport.left + viewport.width * .62f, viewport.top + viewport.height * .77f)
++            val time = SystemClock.uptimeMillis()
++            val down = journeyFinger(time, MotionEvent.ACTION_DOWN, from.x, from.y)
++            val started = SystemClock.elapsedRealtimeNanos()
++            val (second, input) = try {
++                observer.withPointer(windowId, down, "drag-across-logout") { send ->
++                    fun sample(action: Int, point: Offset) {
++                        val event = journeyFinger(time, action, point.x, point.y)
++                        try { send(event) } finally { event.recycle() }
++                    }
++                    send(down)
++                    val downReturned = SystemClock.elapsedRealtimeNanos()
++                    for (step in 1..8) {
++                        SystemClock.sleep(20)
++                        sample(MotionEvent.ACTION_MOVE, from + (to - from) * (step / 8f))
++                    }
++                    captureStableDrag(window, to)
++                    val current = runBlocking {
++                        assertEquals(firstPosition, library.position(first, "habits"))
++                        record("holding original finger across logout window=$windowId downTime=$time")
++                        toB().also { verifyHome(it, false, "b-before-up") }
++                    }
++                    compose.runOnUiThread {
++                        check(!first.isLive() && current.isLive())
++                        check(activity.window === window && window.decorView.hasWindowFocus())
++                    }
++                    record("B live, releasing original finger window=$windowId downTime=$time")
++                    sample(MotionEvent.ACTION_UP, to)
++                    current to CountJourneyWindows.Input(time, started, downReturned, SystemClock.elapsedRealtimeNanos())
++                }
++            } finally {
++                down.recycle()
++                // Include unsolicited system cancellation and any cleanup dispatch even
++                // when the original-window receipt check fails before returning Input.
++                val trace = observer.dispatches(CountJourneyWindows.Input(time, started, 0L, SystemClock.elapsedRealtimeNanos()))
++                File(output, "drag-window-dispatches.txt").writeText(trace.joinToString("\n"))
++            }
++            // The old Compose recognizer must lose authority. At the Android window we still
++            // require the original finger through UP, without an intervening CANCEL or new DOWN.
++            val events = observer.dispatches(input)
++            record("window=$windowId downTime=$time actions=${events.map { it.action }} handled=${events.map { it.handled }}")
++            check(events.all { it.window == windowId })
++            check(events.size >= 10 && events.first().action == MotionEvent.ACTION_DOWN && events.first().handled &&
++                events.drop(1).dropLast(1).all { it.action == MotionEvent.ACTION_MOVE } &&
++                events.last().action == MotionEvent.ACTION_UP)
++            verifyHome(second, false, "b-after-up")
++            compose.runOnUiThread { oldMove() }
++            verifyHome(second, false, "b-after-up-and-old-move")
++            val again = toA(second)
++            verifyHome(again, true, "a-returned")
++            compose.runOnUiThread { oldMove() }
++            verifyHome(again, true, "a-after-old-move")
++        } finally { observer.close() }
++    }
++
++    @Test(timeout = 150_000) fun pendingUnknownCheckCannotInspectOrReplayAcrossAba() = runBlocking<Unit> {
++        val habitId = start()
++        val source = CollapsedCheckNativeRollback.Source(a, server, epoch, habitId, target)
++        fault.arm(source)
++        fault.release()
++        tap(hasText(activity.getString(R.string.action_check_in)))
++        val attempted = withTimeout(35_000) { fault.entered.await() }
++        assertEquals(source, attempted.source)
++        assertEquals(attempted, withTimeout(10_000) { fault.rolledBack.await() })
++        epochs.current { graph -> graph.database.withTransaction {
++            assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
++            assertTrue(graph.syncOutboxDao.getAll().none { it.recordType == "completion" })
++        } }
++        record("native rollback fact=${attempted.factUuid} request=${attempted.requestId}")
++        node(problems).assertIsDisplayed()
++        capture("a-waiting-for-review", true)
++        tap(problems)
++        val review = "$original · ${activity.getString(R.string.companion_verify)} · ${activity.getString(R.string.companion_inspect)}"
++        val button = node(hasText(review) and hasClickAction()).assertIsDisplayed().assertIsEnabled()
++        File(output, "original-question.txt").writeText(button.printToString())
++        val oldInspect = requireNotNull(button.fetchSemanticsNode().config[SemanticsActions.OnClick].action)
++        val second = toB()
++        verifyHome(second, false, "b-before-old-inspect")
++        compose.runOnUiThread { oldInspect() }
++        record("replayed original named inspection on B")
++        verifyHome(second, false, "b-after-old-inspect")
++        val again = toA(second)
++        verifyHome(again, true, "a-returned")
++        compose.runOnUiThread { oldInspect() }
++        record("replayed original named inspection on a new A login")
++        verifyHome(again, true, "a-after-old-inspect")
++    }
++
++    /** Only this case hosts the production settings destination in a one-route graph.
++     * The picker supplies two local sample documents without opening another application.
++     * Both candidates have already been parsed and are visible before logout begins. */
++    @Test(timeout = 150_000) fun twoVisibleUninstalledCandidatesAndTheirOldInstallActionExpireAcrossAba() = runBlocking<Unit> {
++        start(withCat = false)
++        val files = Files.createTempDirectory(app.cacheDir.toPath(), "account-preview-").toFile().also { owned += it }
++        val samples = listOf("cat-clerk-r2.zip", "playful-r2.json")
++        samples.forEach { file ->
++            instrumentation.context.assets.open("check-in-companion-v2/$file").use { input ->
++                File(files, file).outputStream().use { input.copyTo(it) }
++            }
++        }
++        val opened = java.util.concurrent.CopyOnWriteArrayList<String>()
++        val source = CompanionLibrary(app.noBackupFilesDir, epochs.tokens, epochs.sessions) { uri, _ ->
++            val file = File(files, samples.single { it == uri.lastPathSegment })
++            opened.add(file.name)
++            AssetFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), 0, file.length())
++        }
++        val picker = object : ActivityResultRegistryOwner {
++            override val activityResultRegistry = object : ActivityResultRegistry() {
++                override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
++                    input: I, options: ActivityOptionsCompat?) {
++                    check(contract is ActivityResultContracts.OpenDocument)
++                    val types = (input as Array<*>).toList()
++                    val file = when {
++                        "application/zip" in types -> samples.first()
++                        "application/json" in types -> samples.last()
++                        else -> error("Unexpected document kind")
++                    }
++                    check(dispatchResult(requestCode, android.app.Activity.RESULT_OK,
++                        Intent().setData(Uri.parse("content://companion.test/$file"))))
++                }
++            }
++        }
++        val model = compose.runOnUiThread {
++            val settingsModel = CompanionSettingsViewModel(source, epochs.tokens, preferences, epochs.host)
++            activity.viewModelStore.put("account-preview", settingsModel)
++            activity.setContent {
++                MaterialTheme {
++                    CompositionLocalProvider(LocalActivityResultRegistryOwner provides picker) {
++                        ReplicaPresentationGate(presentation) { permit ->
++                            val nav = rememberNavController()
++                            NavHost(nav, startDestination = "preview") {
++                                composable("preview") { entry ->
++                                    CompanionSettingsScreen(nav, entry, permit, {}, settingsModel)
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++            settingsModel
++        }
++        fun form(step: String, owner: CompanionLibraryAccess, ready: (CompanionForm) -> Boolean = { true }): CompanionForm {
++            // The destination enters in DisposableEffect and OpenDocument starts in a later
++            // LaunchedEffect. Waiting only on the flow cannot advance those Compose test frames.
++            var accepted: CompanionForm? = null
++            record("waiting for $step")
++            try {
++                compose.waitUntil(20_000) {
++                    val current = (model.screen.value as? CompanionSettingsState.Editing)?.form
++                    accepted = current?.takeIf {
++                        it.access.isLive() && it.access.session == owner.session && !it.busy && ready(it)
++                    }
++                    accepted != null
++                }
++            } catch (timeout: ComposeTimeoutException) {
++                val state = model.screen.value
++                val current = (state as? CompanionSettingsState.Editing)?.form
++                val detail = "$step state=${state.javaClass.simpleName} live=${current?.access?.isLive()} " +
++                    "same_session=${current?.access?.session == owner.session} busy=${current?.busy} " +
++                    "picker=${current?.picker?.kind} launched=${current?.picker?.launched} opened=$opened " +
++                    "image=${current?.appearance?.frozen != null} speech=${current?.personality?.frozen != null} " +
++                    "notice=${current?.notice} permit=${presentation.state.value.javaClass.simpleName}"
++                record(detail)
++                try {
++                    File(output, "timeout-$step.txt").writeText(compose.onAllNodes(isRoot(), true).printToString(maxDepth = 32))
++                } catch (diagnostic: Exception) { timeout.addSuppressed(diagnostic) }
++                throw AssertionError(detail, timeout)
++            }
++            record("confirmed $step opened=$opened")
++            return requireNotNull(accepted)
++        }
++        fun select(tag: String) {
++            node(hasTestTag(tag)).performScrollTo().assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
++        }
++        fun top() {
++            node(hasText(activity.getString(R.string.companion_current))).performScrollTo().assertIsDisplayed()
++            node(hasTestTag("companion-trial-fact")).assertIsDisplayed()
++        }
++        form("initial-settings", first)
++        select("companion-pick-appearance")
++        form("first-candidate", first) { it.appearance.frozen != null }
++        select("companion-pick-personality")
++        val draft = form("both-candidates", first) { it.appearance.frozen != null && it.personality.frozen != null }
++        assertEquals(samples, opened.toList())
++        assertEquals(selected, library.catalog(first))
++        val image = requireNotNull(draft.appearance.frozen)
++        val speech = requireNotNull(draft.personality.frozen)
++        for (candidate in listOf(image, speech)) {
++            node(hasText(candidate.name, substring = true)).performScrollTo().assertIsDisplayed()
++            record("visible uninstalled candidate=${candidate.name} digest=${candidate.digest}")
++        }
++        val install = hasText(activity.getString(R.string.companion_install)) and hasClickAction()
++        compose.onAllNodes(install).assertCountEquals(2)
++        val oldInstall = requireNotNull(compose.onAllNodes(install).onFirst().performScrollTo()
++            .assertIsDisplayed().assertIsEnabled().fetchSemanticsNode().config[SemanticsActions.OnClick].action)
++        node(hasTestTag("companion-apply")).assertIsNotEnabled()
++        top()
++        repeat(3) { select("companion-trial-next") }
++        val language = if (activity.resources.configuration.locales[0].language == "zh") "zh" else "en"
++        val phrase = requireNotNull(speech.line("check_saved", language, false))
++        node(hasText(phrase)).performScrollTo().assertIsDisplayed()
++        capture("a-both-in-preview", true, trial = true)
++        files.listFiles()!!.forEach { check(it.delete()) }
++
++        suspend fun verify(access: CompanionLibraryAccess, label: String, catalog: CompanionCatalog) {
++            val current = form(label, access)
++            assertNull(current.appearance.frozen)
++            assertNull(current.personality.frozen)
++            assertNull(current.picker)
++            assertEquals(catalog, current.catalog)
++            assertEquals(catalog, library.catalog(access))
++            assertEquals(samples, opened.toList())
++            absent(image.name)
++            absent(speech.name)
++            absent(phrase)
++            assertNull(speech.line("check_saved", language, false))
++            try {
++                image.raster("idle", false, 64)?.recycle()
++                fail("Expired preview returned artwork")
++            } catch (expired: IllegalStateException) {
++                assertEquals("COMPANION_ACCESS_CHANGED", expired.message)
++            }
++            compose.onAllNodes(install).assertCountEquals(0)
++            node(hasTestTag("companion-apply")).assertIsEnabled()
++            top()
++            capture(label, false, trial = true)
++        }
++        logout(first)
++        assertFalse(draft.access.isLive())
++        val second = login(b)
++        val empty = CompanionCatalog(emptyList(), null, emptySet())
++        verify(second, "b-no-candidates", empty)
++        compose.runOnUiThread { oldInstall(); model.install(draft, CompanionKind.PERSONALITY) }
++        verify(second, "b-after-stale-install", empty)
++        val again = toA(second)
++        verify(again, "a-only-confirmed-choice", selected)
++        compose.runOnUiThread { oldInstall(); model.install(draft, CompanionKind.PERSONALITY) }
++        verify(again, "a-after-stale-install", selected)
++        assertEquals(firstPosition, library.position(again, "habits"))
++    }
++
++    @After fun close() = runBlocking<Unit> {
++        fault.release()
++        try { scenario?.close() } finally {
++            try {
++                originalFilter?.let { preferences.setFilterMode(it) }
++                originalExpanded?.let { preferences.setExpandedParentUuids(it) }
++                if (::themes.isInitialized) withTimeout(5_000) { themes.close() }
++            } finally { owned.forEach { assertTrue(it.deleteRecursively()) } }
++        }
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionQuietTimerTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionQuietTimerTest.kt
+new file mode 100644
+index 00000000..bba7169f
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionQuietTimerTest.kt
+@@ -0,0 +1,303 @@
++@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
++
++package com.dayforge.ui
++
++import android.Manifest
++import android.app.NotificationManager
++import android.content.Intent
++import android.graphics.Bitmap
++import android.graphics.Color
++import android.os.Build
++import android.os.ParcelFileDescriptor
++import android.os.SystemClock
++import android.view.MotionEvent
++import androidx.annotation.RequiresApi
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.semantics.getOrNull
++import androidx.room.withTransaction
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SdkSuppress
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.MainActivity
++import com.dayforge.R
++import com.dayforge.data.companion.*
++import com.dayforge.data.local.entity.TimeLogEntity
++import com.dayforge.data.model.HabitSchedule
++import com.dayforge.data.model.HabitType
++import com.dayforge.data.repository.CheckHouseholdNativeTrace
++import com.dayforge.data.repository.NEXT_TIMER
++import com.dayforge.domain.model.IconReference
++import com.dayforge.domain.model.ObjectAppearance
++import com.dayforge.domain.service.TimerService
++import com.dayforge.sync.AutoSyncCoordinator
++import dagger.hilt.android.testing.BindValue
++import dagger.hilt.android.testing.HiltAndroidTest
++import io.mockk.mockk
++import java.io.File
++import java.util.UUID
++import kotlin.math.roundToInt
++import kotlinx.coroutines.*
++import kotlinx.serialization.json.*
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.junit.runners.model.MultipleFailureException
++
++/** Same one-minute countdown and imported artwork as the navigation journey. This separate
++ * instrumentation uses the Activity's own frame clock, not a Compose test clock. */
++@HiltAndroidTest
++@RequiresApi(31)
++@SdkSuppress(minSdkVersion = 31)
++@RunWith(AndroidJUnit4::class)
++class CompanionQuietTimerTest : CompanionWindowJourneyFixture() {
++    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val app get() = instrumentation.targetContext
++    private val uuid = UUID.randomUUID().toString()
++    private val tag = "dashboard-habit-$uuid"
++    private lateinit var owner: MainActivity
++    private lateinit var art: CompanionCandidate
++    private var account = ""
++    private var id = 0L
++    private var previousAlert: Long? = null
++    private var started = false
++    private val steps = mutableListOf<JsonObject>()
++    private var observation: QuietTimerObservation? = null
++    private var session: String? = null
++    private var terminalVerified = false
++    private var quietVerified = false
++    private var stage = "setup"
++    private var report: File? = null
++
++    private fun save() {
++        report?.writeText(buildJsonObject {
++            put("format", "companion-quiet-timer/v1"); put("stage", stage)
++            put("habit_uuid", uuid); put("session_uuid", session)
++            put("timer_terminal_verified", terminalVerified); put("quiet_witness_verified", quietVerified)
++            put("steps", JsonArray(steps)); put("observation", observation?.evidence() ?: JsonNull)
++            put("native_failures", JsonArray(native.observationFailures.map(::JsonPrimitive)))
++            put("timer_transactions", JsonArray(native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.TIMER }.map {
++                buildJsonObject {
++                    put("begin_ns", it.beginAt); put("end_ns", it.endAt)
++                    put("commands", JsonArray(it.timerCommands.map(::JsonPrimitive)))
++                    put("requests", JsonArray(it.originRequests.map(::JsonPrimitive)))
++                }
++            }))
++        }.toString())
++    }
++
++    private suspend fun prepare(access: CompanionLibraryAccess) {
++        report = File(evidence, "quiet-timer.json")
++        account = access.session.authentication.userId
++        id = epochs.current { graph ->
++            graph.habitRepository.createHabit("Quiet study", "", HabitType.TIMER, 0, "#476476",
++                HabitSchedule.Daily, targetValue = 1, isCountdown = true, predefinedUuid = uuid,
++                appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#476476", "object"),
++                completionPolicy = "recurring", creationAuthority = graph.nextObjectCreator.capture())
++        }
++        val bytes = instrumentation.context.assets.open("check-in-companion-v2/cat-clerk-r2.zip").use { it.readBytes() }
++        val entry = library.install(access, CompanionCandidate.parse(access, CompanionKind.APPEARANCE, bytes, access::checkLive))
++        library.apply(access, library.catalog(access).generation, entry, null, CompanionMode.FULL)
++        art = library.read(access, entry)
++    }
++
++    private suspend fun <T : Any> await(read: suspend () -> T?): T = withTimeout(15_000) {
++        var value = read()
++        while (value == null) { delay(120); value = read() }
++        value
++    }
++
++    private suspend fun snapshot() = withContext(Dispatchers.Main.immediate) {
++        val s = state(owner) ?: return@withContext null
++        windows.focusedSnapshot()?.takeIf { it.window == s.windowId }
++    }
++
++    private suspend fun button(label: Int): CountJourneyWindows.Node = await {
++        withContext(Dispatchers.Main.immediate) {
++            val tree = snapshot() ?: return@withContext null
++            val name = owner.getString(label)
++            val eligible = owner.window.decorView.originalNodes().filter {
++                it.inBranch(tag) && it.isButton() && it.hasLabel(name)
++            }.map { it.id }.toSet()
++            tree.nodes.filter { it.id in eligible && it.click && it.enabled && it.fullyVisible &&
++                it.descendants.none { child -> child != it.id && child in eligible } }.singleOrNull()
++        }
++    }
++
++    private suspend fun press(type: String, label: Int, sequence: Int): TimeLogEntity {
++        stage = type
++        save()
++        val node = button(label)
++        val events = windows.dispatches(windows.tap(node))
++        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), events.map { it.action })
++        assertTrue(events.all { it.window == node.window && it.handled && node.bounds.contains(Offset(it.rawX, it.rawY)) })
++        val row = await { epochs.current { it.timeLogDao.getActiveTimeLogForHabit(id)?.takeIf { timer ->
++            timer.timerNextCommandSequence == sequence + 1 && timer.isPaused == (type == "pause")
++        } } }
++        assertEquals(id, row.habitId)
++        if (session == null) session = row.uuid
++        assertEquals(session, row.uuid)
++        val command = epochs.current { it.timeLogDao.getPendingTimerCommands().single { cmd -> cmd.sequence == sequence } }
++        assertEquals(type, command.commandType); assertEquals(session, command.sessionUuid)
++        val end = await { native.ends.singleOrNull { command.commandId in it.timerCommands } }
++        assertTrue(events.first().enteredAt <= end.beginAt && end.beginAt <= end.endAt)
++        val next = if (row.isPaused) R.string.action_resume else R.string.action_pause
++        val control = button(next)
++        steps += buildJsonObject {
++            put("action", type); put("window", node.window); put("source_button", node.id)
++            put("down_ns", events.first().enteredAt); put("up_ns", events.last().enteredAt)
++            put("command", command.commandId); put("next_enabled_button", owner.getString(next))
++            put("next_button_id", control.id); put("observed_ns", SystemClock.elapsedRealtimeNanos())
++        }
++        return row
++    }
++
++    /** Compare only distinguishing opaque pixels, as in the existing journey. All captures are outside
++     * the quiet interval. Full-display crops use the window witness's physical screen coordinates. */
++    private suspend fun pixels(name: String, pose: String, other: String) {
++        stage = name
++        suspend fun actor() = snapshot()?.nodes?.singleOrNull { it.tag == "companion-character" && it.fullyVisible }
++        val width = await { actor() }.bounds.width.roundToInt()
++        val refs = listOf(false, true).map { dark ->
++            requireNotNull(art.raster(pose, dark, width)) to requireNotNull(art.raster(other, dark, width))
++        }
++        try {
++            await {
++                val before = actor() ?: return@await null
++                val left = before.bounds.left.roundToInt()
++                val top = before.bounds.top.roundToInt()
++                val captured = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
++                val image = if (captured.config == Bitmap.Config.HARDWARE) {
++                    try { requireNotNull(captured.copy(Bitmap.Config.ARGB_8888, false)) }
++                    finally { captured.recycle() }
++                } else captured
++                try {
++                    val after = actor() ?: return@await null
++                    if (before.id != after.id || before.bounds != after.bounds) return@await null
++                    refs.firstNotNullOfOrNull { (expected, previous) ->
++                        var compared = 0
++                        var matched = 0
++                        for (y in 2 until expected.height - 2 step 4) for (x in 2 until expected.width - 2 step 4) {
++                            val color = expected.getPixel(x, y)
++                            if (Color.alpha(color) == 255 && color != previous.getPixel(x, y)) {
++                                compared++
++                                if (image.getPixel(left + x, top + y) == color) matched++
++                            }
++                        }
++                        if (compared < 24 || matched < compared * .90) null else {
++                            File(evidence, "$name.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++                            steps += buildJsonObject {
++                                put("image", "$name.png"); put("pose", pose); put("previous_reference", other)
++                                put("node", before.id); put("left_px", left); put("top_px", top)
++                                put("size_px", width); put("compared", compared); put("matched", matched)
++                            }
++                            true
++                        }
++                    }
++                } finally { image.recycle() }
++            }
++        } finally { refs.forEach { (a, b) -> a.recycle(); b.recycle() } }
++    }
++
++    private fun alert() = app.getSystemService(NotificationManager::class.java).activeNotifications
++        .singleOrNull { it.packageName == app.packageName && it.id == TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID }
++
++    private suspend fun terminal(resumed: TimeLogEntity) {
++        stage = "automatic_stop"
++        val due = requireNotNull(resumed.timerElapsedRealtimeAnchor) + 60_000L - resumed.timerActiveElapsedMillis
++        delay((due - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
++        await { epochs.current { it.timeLogDao.getTimeLogByUuid(resumed.uuid)?.endTime } }
++        val posted = await { alert()?.takeIf { it.postTime != previousAlert } }
++        epochs.current { graph -> graph.database.withTransaction {
++            val done = graph.timeLogDao.getAllTimeLogsForHabit(id).single()
++            assertEquals(session, done.uuid); assertEquals(60_000L, done.timerActiveElapsedMillis)
++            assertEquals(60, done.durationSeconds); assertNull(graph.timeLogDao.getActiveTimeLog())
++            val commands = graph.timeLogDao.getPendingTimerCommands()
++            assertEquals(listOf("start", "pause", "resume", "stop"), commands.map { it.commandType })
++            assertEquals((1..4).toList(), commands.map { it.sequence })
++            assertEquals(4, commands.map { it.commandId }.distinct().size)
++            val ends = native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.TIMER }
++            assertEquals(commands.map { it.commandId }, ends.map { it.timerCommands.single() })
++            commands.zip(ends).forEach { (cmd, end) ->
++                assertEquals(session, cmd.sessionUuid)
++                val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_TIMER, cmd.commandId))
++                assertEquals(account, origin.accountId); assertEquals(cmd.id, origin.queueId)
++                assertEquals(listOf(cmd.commandId), end.originRequests)
++            }
++            assertTrue(ends.last().beginAt / 1_000_000 >= due)
++            val stop = requireNotNull(graph.database.timerMetricStopDao().get(done.uuid))
++            assertEquals("AUTOMATIC", stop.origin); assertEquals(account, stop.accountId)
++            assertEquals(uuid, stop.habitUuid); assertEquals(commands.last().commandId, stop.stopCommandId)
++            assertEquals(done.endTime, stop.stoppedAt)
++            assertEquals(listOf(1, 3), graph.timeLogDao.getTimerSegments(done.uuid).map { it.sequence })
++            assertEquals(60_000L, graph.timeLogDao.getDayAllocations(done.uuid).sumOf { it.durationMillis })
++            steps += buildJsonObject {
++                put("action", "automatic_stop"); put("due_elapsed_ms", due); put("notification_posted_epoch_ms", posted.postTime)
++                put("active_ms", done.timerActiveElapsedMillis); put("stop_command", stop.stopCommandId)
++            }
++        } }
++        assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
++        terminalVerified = true
++    }
++
++    @Test(timeout = 150_000) fun originalCountdownAdvancesWhileTheImportedCharacterIsQuiet() = runBlocking<Unit> {
++        check(app.packageName == "com.dayforge.testbed")
++        if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
++        startWindowJourney("quiet-timer", ::prepare)
++        scenario.onActivity { owner = it }
++        previousAlert = alert()?.postTime
++        pixels("idle", "idle", "timer_focus")
++        started = true
++        press("start", R.string.action_start_timer, 1)
++        pixels("running", "timer_focus", "idle")
++        // Wait for the ordinary short receipt to retire before measuring the uninterrupted countdown.
++        await { withContext(Dispatchers.Main.immediate) {
++            owner.window.decorView.originalNodes().none { n ->
++                n.config.getOrNull(SemanticsProperties.TestTag) == "companion-bubble" ||
++                    n.inBranch(tag) && n.config.contains(SemanticsProperties.LiveRegion)
++            }.takeIf { it }
++        } }
++        val clocks = (0..60).associateBy { owner.getString(R.string.timer_remaining_format, it / 60, it % 60, 1) }
++        val probe = QuietTimerObservation(owner.window.decorView, instrumentation.uiAutomation, tag, app.packageName, clocks)
++        observation = probe
++        stage = "quiet"
++        save()
++        probe.measure()
++        save()
++        pixels("still_running", "timer_focus", "timer_pause")
++        press("pause", R.string.action_pause, 2)
++        pixels("paused", "timer_pause", "timer_focus")
++        val resumed = press("resume", R.string.action_resume, 3)
++        pixels("resumed", "timer_focus", "timer_pause")
++        terminal(resumed)
++        stage = "verify_quiet_witness"
++        save()
++        probe.requireQuiet()
++        quietVerified = true
++        stage = "verified"
++    }
++
++    @After fun finishTimerEvidence() = runBlocking<Unit> {
++        val failures = mutableListOf<Throwable>()
++        try { save() } catch (failure: Throwable) { failures += failure }
++        if (started) {
++            try {
++                app.stopService(Intent(app, TimerService::class.java))
++                withTimeout(15_000) {
++                    do {
++                        val fd = instrumentation.uiAutomation.executeShellCommand("dumpsys activity services ${app.packageName}/com.dayforge.domain.service.TimerService")
++                        val active = ParcelFileDescriptor.AutoCloseInputStream(fd).bufferedReader().use { it.readText().contains("ServiceRecord{") }
++                        if (active) delay(150)
++                    } while (active)
++                }
++            } catch (failure: Throwable) { failures += failure }
++            try {
++                if (alert()?.postTime?.let { it != previousAlert } == true)
++                    app.getSystemService(NotificationManager::class.java).cancel(TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID)
++            } catch (failure: Throwable) { failures += failure }
++        }
++        MultipleFailureException.assertEmpty(failures)
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt
+index 9fb5e022..9835d005 100644
+--- a/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionWindowJourneyFixture.kt
+@@ -65,7 +65,7 @@ internal data class WindowFrame(val state: WindowState, val character: CountJour
+ /** Both physical window changes use the original business Activity, card and account library. */
+ @RequiresApi(31)
+ abstract class CompanionWindowJourneyFixture {
+-    private val native = CheckHouseholdNativeTrace(observeCompanionJourney = true)
++    internal val native = CheckHouseholdNativeTrace(observeCompanionJourney = true)
+     @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
+     @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = native }
+     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
+@@ -91,7 +91,10 @@ abstract class CompanionWindowJourneyFixture {
+     internal lateinit var windows: CountJourneyWindows
+
+     @Suppress("DEPRECATION")
+-    internal suspend fun startWindowJourney(label: String) {
++    internal suspend fun startWindowJourney(
++        label: String,
++        prepareInsteadOfCheck: (suspend (CompanionLibraryAccess) -> Unit)? = null
++    ) {
+         check(app.packageName == "com.dayforge.testbed" && label.matches(Regex("[a-z-]+")))
+         val root = File(requireNotNull(InstrumentationRegistry.getArguments().getString("additionalTestOutputDir"))).canonicalFile
+         check(app.externalMediaDirs.filterNotNull().any { root == File(it, "additional_test_output").canonicalFile })
+@@ -107,7 +110,7 @@ abstract class CompanionWindowJourneyFixture {
+             epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
+                 setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
+         }
+-        epochs.current { graph ->
++        if (prepareInsteadOfCheck == null) epochs.current { graph ->
+             graph.habitRepository.createHabit(checkName, "", HabitType.CHECK_IN, 0, "#476476", HabitSchedule.Daily,
+                 predefinedUuid = checkUuid, appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#476476", "object"),
+                 completionPolicy = "recurring", creationAuthority = graph.nextObjectCreator.capture())
+@@ -119,7 +122,8 @@ abstract class CompanionWindowJourneyFixture {
+         preferences.setBatteryGuidanceShown()
+         access = library.capture(requireNotNull(epochs.tokens.localFactAccess()).session) { true }
+         ownerDirectory = File(File(app.noBackupFilesDir, "companion-library-v1"), access.owner).also { check(!it.exists()) }
+-        library.apply(access, 0, null, null, CompanionMode.FULL)
++        if (prepareInsteadOfCheck == null) library.apply(access, 0, null, null, CompanionMode.FULL)
++        else prepareInsteadOfCheck(access)
+         assertNull(position())
+         windows = CountJourneyWindows(evidence, inspectTags = true)
+         native.arm()
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/QuietTimerObservation.kt b/android/app/src/androidTest/java/com/dayforge/ui/QuietTimerObservation.kt
+new file mode 100644
+index 00000000..13b91941
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/QuietTimerObservation.kt
+@@ -0,0 +1,314 @@
++@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
++
++package com.dayforge.ui
++
++import android.app.UiAutomation
++import android.os.Looper
++import android.os.SystemClock
++import android.view.View
++import android.view.ViewGroup
++import android.view.ViewTreeObserver
++import android.view.accessibility.AccessibilityEvent
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.graphics.drawscope.ContentDrawScope
++import androidx.compose.ui.node.DrawModifierNode
++import androidx.compose.ui.node.invalidateDraw
++import androidx.compose.ui.platform.ViewRootForTest
++import androidx.compose.ui.semantics.SemanticsActions
++import androidx.compose.ui.semantics.SemanticsNode
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.semantics.getOrNull
++import java.util.UUID
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeout
++import kotlinx.serialization.json.*
++
++/** Reads the actual Activity tree on its UI thread. No test frame clock, scrolling or accessibility actions. */
++internal fun View.originalNodes(): List<SemanticsNode> = buildList {
++    fun collect(node: SemanticsNode) {
++        add(node)
++        node.children.forEach(::collect)
++    }
++    fun visit(view: View) {
++        if (view is ViewRootForTest) collect(view.semanticsOwner.unmergedRootSemanticsNode)
++        if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
++    }
++    check(Looper.myLooper() === Looper.getMainLooper())
++    visit(this@originalNodes)
++}
++
++internal fun SemanticsNode.inBranch(tag: String): Boolean =
++    generateSequence(this) { it.parent }.any { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
++
++internal fun SemanticsNode.hasLabel(label: String): Boolean =
++    label in config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() || children.any { it.hasLabel(label) }
++
++internal fun SemanticsNode.isButton(): Boolean =
++    config.contains(SemanticsActions.OnClick) && !config.contains(SemanticsProperties.Disabled)
++
++private fun now() = SystemClock.elapsedRealtimeNanos()
++
++/**
++ * Compose 1.7.6. Wrap just the installed imported Image's last drawWithContent before PainterNode.
++ * Its original visibility guard still runs exactly once with the original scope. Nothing inserts a
++ * modifier, layer or clipping boundary. A changed implementation, detached node or replaced callback
++ * invalidates the observation. We never silently reattach and count an unobserved interval as quiet.
++ */
++private class LocalDraw(actor: SemanticsNode) {
++    private fun Any.internalGetter(name: String): Any? =
++        javaClass.getMethod("get${name}\$ui_release").invoke(this)
++
++    private fun locate(subject: SemanticsNode): Modifier.Node {
++        val layout = requireNotNull(subject.internalGetter("LayoutNode"))
++        val nodes = requireNotNull(layout.internalGetter("Nodes"))
++        val first = nodes.internalGetter("Head") as Modifier.Node
++        val chain = generateSequence(first) { it.internalGetter("Child") as? Modifier.Node }.toList()
++        val painter = chain.single { it.javaClass.name == "androidx.compose.ui.draw.PainterNode" }
++        return chain.takeWhile { it !== painter }.last {
++            it.javaClass.name == "androidx.compose.ui.draw.DrawWithContentModifier"
++        }
++    }
++
++    private val installed = locate(actor)
++    private val field = installed.javaClass.getDeclaredField("onDraw").apply { isAccessible = true }
++    @Suppress("UNCHECKED_CAST")
++    private val original = field.get(installed) as (ContentDrawScope) -> Unit
++    val delegateName: String = original.javaClass.name
++    val calls = mutableListOf<Long>()
++    private val observe: (ContentDrawScope) -> Unit = { scope ->
++        calls.add(now())
++        original.invoke(scope)
++    }
++
++    fun attach() {
++        check(delegateName.startsWith("com.dayforge.ui.companion.CompanionArtKt")) {
++            "Unexpected image draw delegate $delegateName"
++        }
++        check(field.get(installed) === original && installed.isAttached)
++        field.set(installed, observe)
++    }
++
++    fun current(): Boolean = installed.isAttached && field.get(installed) === observe
++
++    fun matches(actor: SemanticsNode): Boolean = current() && locate(actor) === installed
++
++    fun control() {
++        check(current())
++        (installed as DrawModifierNode).invalidateDraw()
++    }
++
++    fun restore() {
++        // Never overwrite a newer production callback. A replacement is an observation failure.
++        val intact = current()
++        if (field.get(installed) === observe) field.set(installed, original)
++        check(intact && field.get(installed) === original) { "Imported image draw callback changed" }
++    }
++}
++
++/** Explicit probes run on either side of the sample, never inside it. Event timestamps are uptime. */
++@Suppress("DEPRECATION")
++internal class QuietTimerObservation(
++    private val decor: View,
++    private val automation: UiAutomation,
++    private val card: String,
++    private val ownerPackage: String,
++    private val timers: Map<String, Int>
++) {
++    private data class Event(val uptime: Long, val received: Long, val type: Int, val window: Int,
++        val changes: Int, val control: String?)
++    private val events = mutableListOf<Event>()
++    private val marker = "DayForge test ${UUID.randomUUID().toString().take(6)}"
++    private var hook: LocalDraw? = null
++    private val samples = mutableListOf<JsonObject>()
++    private val traversalChecks = mutableListOf<Long>()
++    private var lostAt: Long? = null
++    private val checks = mutableListOf<JsonObject>()
++    private val remaining = mutableListOf<Int>()
++    private val changes = mutableListOf<JsonObject>()
++    private val actorFacts = mutableSetOf<String>()
++    private var actorId = -1
++    private var unsafeLiveRegion = false
++    private var begin = 0L
++    private var end = 0L
++    private var fromUptime = 0L
++    private var untilUptime = 0L
++    private var restored = false
++    private var listenerRemoved = false
++
++    private fun eventCopy(): List<Event> = synchronized(events) { events.toList() }
++
++    private fun actor(nodes: List<SemanticsNode>): SemanticsNode = nodes.single {
++        it.config.getOrNull(SemanticsProperties.TestTag) == "companion-character"
++    }.also { check(!it.boundsInWindow.isEmpty) }
++
++    private fun sample(local: LocalDraw) {
++        val nodes = decor.originalNodes()
++        val actor = actor(nodes)
++        check(decor.isShown && decor.hasWindowFocus() && actor.id == actorId && local.matches(actor))
++        val (clock, text) = nodes.filter { it.inBranch(card) }.flatMap { n ->
++            n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { n to it.text }
++        }.single { it.second in timers && !it.first.boundsInWindow.isEmpty }
++        val bubble = nodes.filter { it.config.getOrNull(SemanticsProperties.TestTag) == "companion-bubble" }
++        fun live(n: SemanticsNode) = generateSequence(n) { it.parent }.any { it.config.contains(SemanticsProperties.LiveRegion) }
++        fun spoken(n: SemanticsNode) = buildJsonObject {
++            put("descriptions", JsonArray(n.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().map(::JsonPrimitive)))
++            put("state", n.config.getOrNull(SemanticsProperties.StateDescription))
++            put("text", JsonArray(n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { JsonPrimitive(it.text) }))
++            put("live_in_path", live(n))
++        }
++        val fact = buildJsonObject {
++            put("character", spoken(actor)); put("bubbles", JsonArray(bubble.map(::spoken)))
++        }
++        val liveClock = live(clock)
++        unsafeLiveRegion = unsafeLiveRegion || liveClock || live(actor) || bubble.any(::live)
++        actorFacts += fact.toString()
++        val at = now()
++        val seconds = timers.getValue(text)
++        if (remaining.lastOrNull() != seconds) changes += buildJsonObject {
++            put("first_observed_ns", at); put("remaining_seconds", seconds)
++            put("quiet_local_draws_to_observation", local.calls.count(::during))
++        }
++        remaining += seconds
++        samples += buildJsonObject {
++            put("observed_ns", at); put("timer_node", clock.id); put("timer_text", text)
++            put("remaining_seconds", remaining.last()); put("timer_live_in_path", liveClock)
++            put("character_node", actor.id); put("spoken_semantics", fact)
++            put("delegate_attached", true); put("local_draws_so_far", local.calls.size)
++        }
++    }
++
++    private suspend fun control(local: LocalDraw, name: String) {
++        val label = "$marker $name"
++        val (at, count) = withContext(Dispatchers.Main.immediate) {
++            check(local.matches(actor(decor.originalNodes())))
++            val before = now() to local.calls.size
++            local.control()
++            decor.announceForAccessibility(label)
++            before
++        }
++        withTimeout(4_000) {
++            while (eventCopy().none { it.control == label } ||
++                !withContext(Dispatchers.Main.immediate) { local.current() && local.calls.size > count }) delay(50)
++        }
++        val draw = withContext(Dispatchers.Main.immediate) {
++            check(local.matches(actor(decor.originalNodes())))
++            local.calls[count]
++        }
++        checks += buildJsonObject {
++            put("control", name); put("requested_ns", at); put("confirmed_ns", now())
++            put("draw_ns", draw); put("announcement", label)
++        }
++    }
++
++    suspend fun measure() {
++        check(automation.serviceInfo.eventTypes and AccessibilityEvent.TYPE_ANNOUNCEMENT != 0)
++        // This standalone instrumentation owns UiAutomation's listener slot. Collect only this
++        // test application's event metadata, never another package's contents or a spoken transcript.
++        automation.setOnAccessibilityEventListener { event ->
++            if (event.packageName?.toString() == ownerPackage) {
++                val label = if (event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT)
++                    event.text.firstOrNull { it.startsWith(marker) }?.toString() else null
++                val observed = Event(event.eventTime, now(), event.eventType, event.windowId, event.contentChangeTypes, label)
++                synchronized(events) { events += observed }
++            }
++        }
++        try {
++            val local = withContext(Dispatchers.Main.immediate) {
++                val node = actor(decor.originalNodes())
++                actorId = node.id
++                LocalDraw(node).also { hook = it }
++            }
++            // Verify attachment on every window draw, including traversals between semantic snapshots.
++            // A window draw is never counted as a character draw.
++            val guard = ViewTreeObserver.OnDrawListener {
++                val at = now()
++                traversalChecks += at
++                if (!local.current() && lostAt == null) lostAt = at
++            }
++            val tree = withContext(Dispatchers.Main.immediate) { decor.viewTreeObserver }
++            var attached = false
++            try {
++                withContext(Dispatchers.Main.immediate) {
++                    local.attach()
++                    attached = true
++                    tree.addOnDrawListener(guard)
++                }
++                control(local, "before")
++                delay(500)
++                withContext(Dispatchers.Main.immediate) {
++                    fromUptime = SystemClock.uptimeMillis()
++                    begin = now()
++                    sample(local)
++                }
++                // No requests for drawing, screenshots, input, manual frame advances or announcements.
++                do {
++                    delay(180)
++                    withContext(Dispatchers.Main.immediate) { sample(local) }
++                } while (now() - begin < 12_000_000_000L)
++                withContext(Dispatchers.Main.immediate) {
++                    end = now()
++                    untilUptime = SystemClock.uptimeMillis()
++                }
++                control(local, "after")
++            } finally {
++                withContext(NonCancellable + Dispatchers.Main.immediate) {
++                    try {
++                        if (tree.isAlive) tree.removeOnDrawListener(guard)
++                    } finally {
++                        if (attached) {
++                            local.restore()
++                            restored = true
++                        }
++                    }
++                    check(tree.isAlive && tree === decor.viewTreeObserver)
++                }
++            }
++        } finally {
++            automation.setOnAccessibilityEventListener(null)
++            listenerRemoved = true
++        }
++    }
++
++    private fun during(t: Long) = begin != 0L && t >= begin && (end == 0L || t < end)
++    private fun inQuietWindow(e: Event) = fromUptime != 0L && e.uptime >= fromUptime &&
++        (untilUptime == 0L || e.uptime <= untilUptime) && e.control == null
++    private fun announcements() = eventCopy().count { inQuietWindow(it) && it.type == AccessibilityEvent.TYPE_ANNOUNCEMENT }
++    private fun quietDraws() = hook?.calls.orEmpty().count(::during)
++
++    fun evidence() = buildJsonObject {
++        put("scope", "Imported character drawWithContent callback, sampled Compose semantics, app events delivered to UiAutomation. No GPU, pixel presentation or TalkBack inference.")
++        put("clock", "elapsedRealtimeNanos for observation, uptimeMillis for Android eventTime")
++        put("delegate_class", hook?.delegateName); put("restored", restored); put("listener_removed", listenerRemoved)
++        put("controls_outside_quiet_interval", JsonArray(checks))
++        put("start_ns", begin); put("end_ns", end); put("start_uptime_ms", fromUptime); put("end_uptime_ms", untilUptime)
++        put("first_lost_callback_ns", lostAt?.let(::JsonPrimitive) ?: JsonNull)
++        put("window_draw_integrity_checks_ns", JsonArray(traversalChecks.map(::JsonPrimitive)))
++        put("all_imported_image_draw_calls_ns", JsonArray(hook?.calls.orEmpty().map(::JsonPrimitive)))
++        put("quiet_local_draws", quietDraws()); put("quiet_explicit_announcement_events", announcements())
++        put("timer_changes_including_initial_reading", JsonArray(changes))
++        put("distinct_character_semantics", actorFacts.size); put("live_region_in_character_or_clock_path", unsafeLiveRegion)
++        put("samples", JsonArray(samples))
++        put("app_events", JsonArray(eventCopy().map { e -> buildJsonObject {
++            put("event_uptime_ms", e.uptime); put("observed_ns", e.received); put("type", e.type)
++            put("window", e.window); put("content_changes", e.changes); put("control", e.control)
++            put("inside_quiet_interval", inQuietWindow(e))
++        } }))
++    }
++
++    fun requireQuiet() {
++        check(restored && listenerRemoved && checks.size == 2 && lostAt == null && end > begin)
++        check(traversalChecks.any(::during)) { "No natural traversal verified during the sample" }
++        check(remaining.distinct().size >= 9 && remaining.zipWithNext().all { (a, b) -> b <= a }) {
++            "Insufficient evidence of an advancing original countdown: $remaining"
++        }
++        check(actorFacts.size == 1 && !unsafeLiveRegion && announcements() == 0) {
++            "Review the unmodified semantics and app accessibility events"
++        }
++        // Strict zero-call witness. If a call occurs, keep its time and the full original journey.
++        // One unrelated call alone cannot identify periodic redraw or establish causality.
++        check(quietDraws() == 0) { "Observed ${quietDraws()} local draw calls. Inspect the tick and draw timeline." }
++    }
++}

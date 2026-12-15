@@ -1,4 +1,4 @@
-"""Tests for POST /api/v1/auth/refresh endpoint."""
+"""Tests for POST /api/v2/auth/refresh endpoint."""
 
 from src.auth.models import User
 from src.auth.service import (
@@ -11,7 +11,7 @@ from src.auth.service import (
 
 
 class TestRefreshTokenEndpoint:
-    """Test POST /api/v1/auth/refresh endpoint."""
+    """Test POST /api/v2/auth/refresh endpoint."""
 
     async def test_refresh_token_valid_returns_new_tokens(
         self, async_session, test_client
@@ -34,7 +34,7 @@ class TestRefreshTokenEndpoint:
 
         # Call refresh endpoint
         response = await test_client.post(
-            "/api/v1/auth/refresh", json={"refresh_token": refresh_token}
+            "/api/v2/auth/refresh", json={"refresh_token": refresh_token}
         )
 
         assert response.status_code == 200
@@ -57,7 +57,7 @@ class TestRefreshTokenEndpoint:
     async def test_refresh_token_invalid_returns_401(self, test_client):
         """Test 2: Invalid refresh token returns 401."""
         response = await test_client.post(
-            "/api/v1/auth/refresh", json={"refresh_token": "invalid-token-string"}
+            "/api/v2/auth/refresh", json={"refresh_token": "invalid-token-string"}
         )
 
         assert response.status_code == 401
@@ -85,7 +85,7 @@ class TestRefreshTokenEndpoint:
 
         # Try to use access token for refresh
         response = await test_client.post(
-            "/api/v1/auth/refresh", json={"refresh_token": access_token}
+            "/api/v2/auth/refresh", json={"refresh_token": access_token}
         )
 
         assert response.status_code == 401
@@ -104,7 +104,7 @@ class TestRefreshTokenEndpoint:
         )
 
         response = await test_client.post(
-            "/api/v1/auth/refresh", json={"refresh_token": refresh_token}
+            "/api/v2/auth/refresh", json={"refresh_token": refresh_token}
         )
 
         assert response.status_code == 401

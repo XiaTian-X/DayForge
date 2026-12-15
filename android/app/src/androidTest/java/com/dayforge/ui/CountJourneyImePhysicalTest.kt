@@ -91,6 +91,43 @@ class CountJourneyImePhysicalTest {
     }
 
     @Test
+    fun showAfterTwoHiddenSamplesStillGetsOneBackPair() = runBlocking {
+        var shown = false
+        val result = observer.dismissImeIfVisible { observation ->
+            observations += observation
+            if (!shown && observation.getValue("phase").jsonPrimitive.content == "waiting_hidden") {
+                assertFalse(observation.getValue("visible_before").jsonPrimitive.boolean)
+                assertFalse(observation.getValue("visible_after").jsonPrimitive.boolean)
+                assertEquals(0, observation.getValue("bottom_after").jsonPrimitive.int)
+                shown = true
+                runBlocking { showImeAndAwait() }
+            }
+        }
+        assertTrue(shown)
+        assertTrue(observations.any { it["visible_after"]?.jsonPrimitive?.content == "true" })
+        assertOneAcceptedBackAndPreservedEditor(result)
+    }
+
+    @Test
+    fun continuouslyHiddenImeDoesNotSendBackToTheEditorWindow() = runBlocking {
+        val result = observer.dismissImeIfVisible { observations += it }
+        assertFalse(result.getValue("back_injected").jsonPrimitive.boolean)
+        assertTrue(observations.none { it.getValue("phase").jsonPrimitive.content.startsWith("back_") })
+        assertEquals("hidden_observed", result.getValue("phase").jsonPrimitive.content)
+        assertEquals(awaitIme(false), result.getValue("window").jsonPrimitive.int)
+        assertHiddenInterval(result)
+        withContext(Dispatchers.Main.immediate) {
+            assertTrue(editor.hasFocus())
+            assertEquals("41.125", editor.text.toString())
+        }
+    }
+
+    private fun assertHiddenInterval(result: JsonObject) {
+        assertTrue(result.getValue("hidden_observed_ns").jsonPrimitive.long -
+            result.getValue("hidden_since_ns").jsonPrimitive.long >= 1_000_000_000L)
+    }
+
+    @Test
     fun initiallyVisibleImeGetsOneBackPair() = runBlocking {
         showImeAndAwait()
         val result = observer.dismissImeIfVisible { observations += it }
@@ -145,6 +182,7 @@ class CountJourneyImePhysicalTest {
         assertTrue(ordered.zipWithNext().all { (before, after) -> before <= after })
         assertTrue(ordered.last() <= SystemClock.elapsedRealtimeNanos())
         assertEquals("hidden_observed", result.getValue("phase").jsonPrimitive.content)
+        assertHiddenInterval(result)
         assertFalse(result.getValue("visible_after").jsonPrimitive.boolean)
         assertEquals(0, result.getValue("bottom_after").jsonPrimitive.int)
         assertTrue(result.getValue("hidden_condition_checked").jsonPrimitive.boolean)

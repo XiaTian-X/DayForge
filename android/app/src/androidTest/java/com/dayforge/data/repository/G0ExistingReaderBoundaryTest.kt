@@ -14,7 +14,7 @@ class G0ExistingReaderBoundaryTest : G0SealedDomainFixture() {
         ReplicaPresentationRepository(db,tokens,sessions),CountHistoryReader(db,tokens,sessions),CheckHistoryReader(db,tokens,sessions))
     private fun rawMetricReads()=MetricRepository(db,db.metricDao(),db.metricLogDao(),db.habitDao(),db.habitMetricLinkDao())
     private suspend fun unchanged() {
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(metric.name,db.metricDao().getMetricById(metric.id)!!.name)
         assertEquals(0,count("sync_outbox"));assertEquals(0,count("next_request_origins"));assertEquals(0,count("next_acceptances"))
     }

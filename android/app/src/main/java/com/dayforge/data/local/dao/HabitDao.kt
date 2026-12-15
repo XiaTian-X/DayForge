@@ -5,7 +5,6 @@ import com.dayforge.data.local.entity.HabitEntity
 import kotlinx.coroutines.flow.Flow
 
 // Raw one-shot queries remain available to authenticated sync/ACK and retained fact readers.
-private const val VISIBLE_HABIT = " NOT EXISTS (SELECT 1 FROM sync_outbox q JOIN next_request_origins o ON o.kind='sync_operation' AND o.requestId=q.operationId AND o.queueId=q.id AND o.protocol=5 WHERE q.recordType='habit' AND q.action='delete' AND q.entityUuid=habits.uuid) "
 
 @Dao
 interface HabitDao {
@@ -60,6 +59,9 @@ interface HabitDao {
 
     @Query("SELECT * FROM habits WHERE uuid = :uuid LIMIT 1")
     suspend fun getHabitByUuid(uuid: String): HabitEntity?
+
+    @Query("SELECT * FROM habits WHERE uuid=:uuid AND" + VISIBLE_HABIT)
+    suspend fun getVisibleHabitByUuid(uuid: String): HabitEntity?
 
     @Query("SELECT * FROM habits WHERE name = :name LIMIT 1")
     suspend fun getHabitByName(name: String): HabitEntity?

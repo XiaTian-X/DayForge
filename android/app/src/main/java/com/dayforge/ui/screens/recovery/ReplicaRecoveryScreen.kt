@@ -25,8 +25,9 @@ internal val LocalReplicaRecoveryEntry = staticCompositionLocalOf<(() -> Unit)?>
 /** No account theme/pixels/business navigation are composed while this neutral host is visible. */
 @Composable
 internal fun ReplicaRecoveryRoot(controller: ReplicaPresentationController, model: ReplicaRecoveryViewModel,
-    content: @Composable () -> Unit) {
-    val presentation by controller.state.collectAsStateWithLifecycle()
+    content: @Composable (ReplicaPresentationState) -> Unit) {
+    // The recovery screen and the business gate use the same lifecycle observation.
+    val presentation = controller.state.collectAsStateWithLifecycle().value
     val state = model.state.collectAsStateWithLifecycle().value
     val pending = presentation as? ReplicaPresentationState.Pending
     if (state.visible || pending != null) {
@@ -48,7 +49,9 @@ internal fun ReplicaRecoveryRoot(controller: ReplicaPresentationController, mode
         val open: (() -> Unit)? = if (state.entryAvailable && model.canRender(state)) {
             { if (model.canRender(state) && model.state.value.entryAvailable) model.show() }
         } else null
-        CompositionLocalProvider(LocalReplicaRecoveryEntry provides open, content = content)
+        CompositionLocalProvider(LocalReplicaRecoveryEntry provides open) {
+            content(presentation)
+        }
     }
 }
 

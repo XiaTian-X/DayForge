@@ -102,7 +102,5 @@ def replay_context_error(
         if previous != incoming:
             return "CHALLENGE_SOURCE_REUSED"
     elif incoming is not None:
-        value, _ = validate_receipt_context(incoming, request_hash)
-        if not value.source.legacy_initial:
-            return "CHALLENGE_LEGACY_SOURCE_REQUIRED"
+        return "CHALLENGE_RECEIPT_INVALID"
     return None

@@ -2,7 +2,7 @@ package com.dayforge.data.repository
 
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.dayforge.data.local.CountCommandV20Schema
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -16,7 +16,7 @@ import org.junit.runner.RunWith
 class CountCommandGcTest : CountNodeGcFixture() {
     private suspend fun prepared(): CountCommandStore.Reference {
         ready()
-        assertEquals(CountCommandV20Schema.VERSION, sql.version)
+        assertEquals(CURRENT_HABIT_VERSION, sql.version)
         val commands = CountCommandStore(db, tokens, sessions)
         commands.bindEmptyNamespace()
         val access = requireNotNull(tokens.localCoreWriteAccess())

@@ -43,6 +43,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -117,13 +118,21 @@ class DashboardViewModelMetricTest {
             LinkedMetricCoordinator(context, mockPreferencesManager, metricRepository, repository)
         val completionCoordinator =
             HabitCompletionCoordinator(context, checkInService, repository, metricRepository)
+        // Room reads and the ticker's midnight deadline both use real time.
+        // Skipping every midnight delay in runTest repeatedly cancels the
+        // in-flight mapLatest. Keep the real ticker, filters and cancellation.
+        val ticks = DashboardTimeWindowTicker(repository, mockPreferencesManager)
+            .observe().flowOn(Dispatchers.Default)
+        val wallClockTicker = mockk<DashboardTimeWindowTicker> {
+            every { observe() } returns ticks
+        }
         viewModel = DashboardViewModel(
             context,
             repository,
             completionCoordinator,
             HabitDeletionCoordinator(context, repository),
             DashboardHabitListBuilder(habitStatusCalculator),
-            DashboardTimeWindowTicker(repository, mockPreferencesManager),
+            wallClockTicker,
             HabitLifecycleCoordinator(context, repository),
             HabitTimerCoordinator(
                 TimerManager(context, habitDao, timeLogDao),
@@ -378,6 +387,7 @@ class DashboardViewModelMetricTest {
         val updated = awaitLinkedMetrics {
             it[habitId]?.singleOrNull()?.latestValue == 71.3
         }
+        assertEquals(visibleMetricId, updated.getValue(habitId).single().metricId)
         assertEquals(71.3, updated.getValue(habitId).single().latestValue ?: Double.NaN, 0.0)
         assertEquals("", updated.getValue(habitId).single().latestUnit)
         assertEquals(visibleMetric.unit, updated.getValue(habitId).single().unit)

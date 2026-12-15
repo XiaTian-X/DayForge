@@ -34,7 +34,19 @@ class G0ProductionWitnessTest : G0SealedDomainFixture() {
 
     @Test fun noDirectWriteOrReadIsGrantedForAnyWitnessTable() = runBlocking<Unit> {
         sealDomain()
+        val presence = G0ProductionWitnessColumns.presenceSql
+        domainGate.transaction(db, G0DomainSqlGate.Phase.READ) {
+            sql().query(presence).use {
+                assertTrue(it.moveToFirst())
+                assertEquals(1, it.columnCount)
+                assertEquals(Cursor.FIELD_TYPE_INTEGER, it.getType(0))
+                assertEquals(0L, it.getLong(0))
+                assertFalse(it.moveToNext())
+            }
+            assertTrue(rejected { sql().query("$presence, 1").close() } is G0DomainSqlGate.Denied)
+        }
         domainGate.transaction(db, G0DomainSqlGate.Phase.BUSINESS) {
+            assertTrue(rejected { sql().query(presence).close() } is G0DomainSqlGate.Denied)
             for (table in G0ProductionWitnessColumns.tableNames) {
                 for (statement in listOf("INSERT INTO `$table` DEFAULT VALUES", "UPDATE `$table` SET rowid=rowid", "DELETE FROM `$table`")) {
                     assertTrue(rejected { sql().execSQL(statement) } is G0DomainSqlGate.Denied)
@@ -55,11 +67,13 @@ class G0ProductionWitnessTest : G0SealedDomainFixture() {
         }
     }
 
-    @Test fun triggerSideEffectsOnAllNineTablesAreCapturedAndCannotBeCertified() = runBlocking<Unit> {
+    @Test fun triggerSideEffectsOnAllLocalWitnessTablesAreCapturedAndCannotBeCertified() = runBlocking<Unit> {
         val originalMetric = requireNotNull(db.metricDao().getMetricById(metric.id))
         val originalOutbox = db.syncOutboxDao().getAll()
         val tables = G0ProductionWitnessColumns.tableNames
-        assertEquals(9, tables.size)
+        assertEquals(11, tables.size)
+        assertTrue(com.dayforge.data.local.RemoteTimerTerminalMigration.TABLE in tables)
+        assertTrue(com.dayforge.data.local.TimerMetricStopMigration.TABLE in tables)
         val handle = sql()
         val fields = tables.associateWith { table ->
             handle.query("PRAGMA main.table_info(`$table`)").use { cursor -> buildList {

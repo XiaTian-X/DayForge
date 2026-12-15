@@ -16,7 +16,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -228,30 +227,23 @@ fun TrendChart(
             return@Column
         }
 
-        // Chart
-        val modelProducer = remember { CartesianChartModelProducer() }
         val chartColor = appearance.line
 
-        // Filter and aggregate logs
-        val chartData by remember(logs, selectedTimeRange, selectedAggregation) {
-            derivedStateOf {
-                val now = System.currentTimeMillis()
-                val startTime = now - (selectedTimeRange.days * 24 * 60 * 60 * 1000L)
-                val filteredLogs = logs.filter { it.date >= startTime }
-
-                aggregateLogs(filteredLogs, selectedAggregation.value)
-            }
-        }
-
-        LaunchedEffect(chartData) {
-            modelProducer.runTransaction {
-                lineSeries {
-                    series(chartData.map { it.x }, chartData.map { it.y })
-                }
-            }
+        val chartData = remember(logs, selectedTimeRange, selectedAggregation) {
+            val startTime = System.currentTimeMillis() - selectedTimeRange.days * 86_400_000L
+            aggregateLogs(logs.filter { it.date >= startTime }, selectedAggregation.value)
         }
 
         if (chartData.isNotEmpty()) {
+            // Vico completes a pending series when the host subscribes. An empty window
+            // must retire both, so a later first reading cannot subscribe to an empty series.
+            val modelProducer = remember { CartesianChartModelProducer() }
+            LaunchedEffect(chartData) {
+                modelProducer.runTransaction {
+                    lineSeries { series(chartData.map { it.x }, chartData.map { it.y }) }
+                }
+            }
+
             val decimalFormat = remember(metric.decimalPlaces) {
                 val pattern = if (metric.decimalPlaces > 0) {
                     "#." + "#".repeat(metric.decimalPlaces)

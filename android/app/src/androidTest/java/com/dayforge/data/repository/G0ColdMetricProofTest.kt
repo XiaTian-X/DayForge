@@ -15,7 +15,7 @@ class G0ColdMetricProofTest : G0SealedDomainFixture() {
     override fun domainOpeningCallback() = G0SchemaOpeningCallback(true)
     private suspend fun seed(): SyncOutboxEntity {
         register();val row=editMetric("Proof")
-        val (http,_)=channel { successReply(it) };val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val (http,_)=channel { successReply(it) };val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         return row
     }

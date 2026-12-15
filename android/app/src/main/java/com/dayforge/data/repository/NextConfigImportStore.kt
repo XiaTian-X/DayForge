@@ -11,6 +11,7 @@ import com.dayforge.data.export.ConfigImportIdentities
 import com.dayforge.data.export.ConfigImportTarget
 import com.dayforge.data.export.NextConfigImportPlan
 import com.dayforge.data.local.HabitDatabase
+import com.dayforge.data.local.entity.NextRequestOriginEntity
 import com.dayforge.data.local.LocalSyncAccess
 import com.dayforge.domain.model.isContractUuid
 import java.io.ByteArrayOutputStream
@@ -43,7 +44,14 @@ internal class NextConfigImportStore(private val database: HabitDatabase) {
     internal data class Entry(val plan: NextConfigImportPlan, val committed: Boolean,
         val sources: Map<String, ConfigImportedSource>, val network: ConfigNetworkPlan? = null)
     internal data class NetworkEntry(val plan: ConfigNetworkPlan, val receipt: ConfigNetworkReceipt,
-        val accepted: Map<String, String>?, val proof: String, val sourceProof: String, val fixedAssets: Set<String>)
+        val accepted: Map<String, String>?, val proof: String, val sourceProof: String, val fixedAssets: Set<String>) {
+        fun requireTarget(access: LocalSyncAccess) {
+            val target = plan.target
+            check(target.accountId == access.session.authentication.userId && target.serverInstanceId == access.session.serverInstanceId &&
+                target.syncEpoch == access.session.syncEpoch && target.deviceId == access.deviceId) { "CONFIG_IMPORT_TARGET_CHANGED" }
+            if ("structure.write" !in access.capabilities) rejectNextRequest(NextRequestException.Reason.PERMISSION_DENIED)
+        }
+    }
     private val sql get() = database.openHelper.writableDatabase
 
     /** SELECT-only ALL retained journals, including completed groups ignored by scheduling.
@@ -320,8 +328,65 @@ internal class NextConfigImportStore(private val database: HabitDatabase) {
         }
     }
 
+    private data class AuditedOrigin(val rawHash: String, val row: NextRequestOriginEntity) {
+        // All variable text retained by this entry, in UTF-16 code units. Row count also bounds map overhead.
+        fun textLength(): Long = rawHash.length.toLong() + row.kind.length + row.requestId.length +
+            row.accountId.length + (row.serverInstanceId?.length ?: 0) + (row.syncEpoch?.length ?: 0) +
+            row.sourceHash.length + row.intentJson.length
+    }
+
+    private suspend fun readOrigin(kind: String, id: String): AuditedOrigin {
+        val hash = requireNotNull(NextRequestSql.rowHash(sql, "next_request_origins", "kind=? AND requestId=?", arrayOf(kind, id)))
+        val row = requireNotNull(database.nextRequestDao().origin(kind, id))
+        require(row.kind == kind && row.requestId == id) { "SYNC_REQUEST_ORIGIN_KEY_CHANGED" }
+        return AuditedOrigin(hash, row)
+    }
+
+    /** A phase is only an ordering hint; exact send and ACK checks still prove their own prerequisites.
+     * Only this SELECT-only scheduling call can supply previously audited rows. Missing rows are
+     * never remembered, and each call reads its original evidence again. */
+    suspend fun schedulingPhases(originals: List<Pair<String, String>>, access: LocalSyncAccess): Map<String, Int> {
+        check(database.inTransaction())
+        val entry = auditQueueAndReadActiveNetwork(originals, access) ?: return emptyMap()
+        entry.requireTarget(access)
+        return entry.plan.steps.associate { it.operationId to it.phase }
+    }
+
+    private suspend fun auditQueueAndReadActiveNetwork(originals: List<Pair<String, String>>, access: LocalSyncAccess): NetworkEntry? {
+        var structural: MutableMap<String, AuditedOrigin>? = null
+        var textLeft = 128L * 1024
+        for ((kind, id) in originals.distinct()) {
+            val audited = readOrigin(kind, id)
+            val origin = audited.row
+            require(origin.protocol == 5 && origin.accountId == access.session.authentication.userId &&
+                origin.serverInstanceId == access.session.serverInstanceId && origin.syncEpoch == access.session.syncEpoch)
+            var structuralOperation = false
+            val device = if (kind == NEXT_OPERATION) restartProposal(origin.intentJson)?.let {
+                NextRestartStore(database).original(access, id); it.deviceId
+            } ?: roundOperationIntent(origin.intentJson)?.let { intent ->
+                structuralOperation = when (intent.operation.entityType) {
+                    "plan_node", "metric", "activity_metric_link" -> true
+                    else -> false
+                }
+                intent.capturedDeviceId
+            } else roundTimerIntent(origin.intentJson)?.capturedDeviceId
+            require(device == access.deviceId) { "SYNC_CHALLENGE_SOURCE_REQUIRED" }
+            if (structuralOperation && (structural?.size ?: 0) < 64) {
+                val size = audited.textLength()
+                if (size <= textLeft) {
+                    val retained = structural ?: mutableMapOf<String, AuditedOrigin>().also { structural = it }
+                    retained[origin.requestId] = audited
+                    textLeft -= size
+                }
+            }
+        }
+        return activeNetwork(structural ?: emptyMap())
+    }
+
     /** Source-only audit also works after ACK; never infers acceptance from absent outbox rows. */
-    suspend fun network(importId: String): NetworkEntry {
+    suspend fun network(importId: String): NetworkEntry = network(importId, emptyMap())
+
+    private suspend fun network(importId: String, queueOrigins: Map<String, AuditedOrigin>): NetworkEntry {
         check(database.inTransaction())
         val head = header(importId)
         require(head[7] == "replacement" && head[8] in setOf("local_committed", "operations_accepted"))
@@ -344,8 +409,9 @@ internal class NextConfigImportStore(private val database: HabitDatabase) {
         val fixedAssets = linkedSetOf<String>()
         for (step in network.steps) {
             currentCoroutineContext().ensureActive()
-            origins += requireNotNull(NextRequestSql.rowHash(sql, "next_request_origins", "kind=? AND requestId=?", arrayOf(NEXT_OPERATION, step.operationId)))
-            val origin = requireNotNull(database.nextRequestDao().origin(NEXT_OPERATION, step.operationId))
+            val audited = queueOrigins[step.operationId] ?: readOrigin(NEXT_OPERATION, step.operationId)
+            origins += audited.rawHash
+            val origin = audited.row
             val saved = receipt.sources.getValue(step.operationId)
             require(origin.protocol == 5 && origin.queueId == saved.queueId && origin.sourceHash == saved.sourceHash &&
                 origin.accountId == network.target.accountId && origin.serverInstanceId == network.target.serverInstanceId &&
@@ -380,7 +446,9 @@ internal class NextConfigImportStore(private val database: HabitDatabase) {
     }
 
     /** Only one live group; finished journals remain recoverable without loading all old graphs. */
-    suspend fun activeNetwork(): NetworkEntry? {
+    suspend fun activeNetwork(): NetworkEntry? = activeNetwork(emptyMap())
+
+    private suspend fun activeNetwork(queueOrigins: Map<String, AuditedOrigin>): NetworkEntry? {
         check(database.inTransaction())
         // A forged terminal marker without its atomic receipt is not permission to bypass phases.
         sql.query("SELECT 1 FROM next_config_imports j WHERE mode NOT IN ('empty_replica','replacement') OR " +
@@ -397,10 +465,10 @@ internal class NextConfigImportStore(private val database: HabitDatabase) {
             }
         } }
         require(ids.size <= 1) { "CONFIG_IMPORT_STATE_CHANGED" }
-        return ids.singleOrNull()?.let { network(it) }
+        return ids.singleOrNull()?.let { network(it, queueOrigins) }
     }
 
-    suspend fun accepted(entry: NetworkEntry, hashes: Map<String, String>) {
+    suspend fun accepted(entry: NetworkEntry, hashes: Map<String, String>): NetworkEntry {
         check(database.inTransaction()); require(entry.accepted == null && hashes.keys == entry.receipt.sources.keys)
         require(network(entry.plan.importId) == entry) { "CONFIG_IMPORT_JOURNAL_CHANGED" }
         for ((id, hash) in hashes) require(NextRequestSql.rowHash(sql, "next_acceptances", "kind=? AND requestId=?",
@@ -418,6 +486,7 @@ internal class NextConfigImportStore(private val database: HabitDatabase) {
         val saved = network(entry.plan.importId)
         require(saved.plan == entry.plan && saved.receipt == entry.receipt.copy(acceptanceHash = nextRequestHash(accepted)) &&
             saved.accepted == hashes && saved.sourceProof == entry.sourceProof)
+        return saved
     }
 
     /** Must run inside the original producer callback, before it seals all newly created origins. */

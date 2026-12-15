@@ -52,6 +52,7 @@ fun CreateMetricScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                actions = { com.dayforge.ui.companion.QuietCompanion() },
                 title = {
                     Text(
                         if (uiState.currentStep == 1) stringResource(R.string.create_metric_screen_title) else stringResource(R.string.create_metric_appearance_step)

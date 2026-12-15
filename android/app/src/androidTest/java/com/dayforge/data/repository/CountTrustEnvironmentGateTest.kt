@@ -4,6 +4,7 @@ import android.database.sqlite.SQLiteDatabase
 import androidx.room.RoomDatabase
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.history.CountTrustIndex
 import com.dayforge.data.local.*
 import com.dayforge.data.local.entity.CompletionEntity
@@ -66,14 +67,16 @@ class CountTrustEnvironmentGateTest : NextCoreRequestFixture() {
         val fact = CompletionEntity(habitId=habit.id, habitUuid=habit.uuid, uuid=id(80_000 + number),
             date=date.atStartOfDay(zone).toInstant().toEpochMilli(), actualCompletedAt=instant,
             recordedTimezone=zone.id, recordedLocalDate=date.toString(), createdAt=instant)
-        producer().write(local()) {
+        writeFixtureSource {
             NextCountDayStore(db).capture(habit, fact); db.completionDao().insertForSync(fact)
         }
         return db.syncOutboxDao().getAll().single { it.entityUuid == fact.uuid }
     }
 
-    private suspend fun ready() {
-        register(); append(1, DateTimeUtils.today().minusMonths(13))
+    private suspend fun ready(http: NextSyncHttp? = null) {
+        register()
+        if (http != null) establishFixtureRounds(http)
+        append(1, DateTimeUtils.today().minusMonths(13))
         reader().readSummary(currentHabit())
         assertEquals("The real kernel must qualify: " + CountTrustKernel.lastQualificationFailure, 0L, dirty())
         assertEquals(CountTrustSeal.VALIDATOR, root().validator)
@@ -180,7 +183,8 @@ class CountTrustEnvironmentGateTest : NextCoreRequestFixture() {
     }
 
     @Test fun sameEnvironmentReopenAndWarmWriteSendAckRetainIncrementalQualification() = runBlocking<Unit> {
-        ready()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        ready(http)
         val expectedEnvironment = requireNotNull(CountTrustValidationEnvironment.current())
         val before = root()
         storage.reopen().openHelper.writableDatabase
@@ -189,13 +193,18 @@ class CountTrustEnvironmentGateTest : NextCoreRequestFixture() {
         assertEquals(before, root()); assertEquals(0, completeProofReads.get())
         val request = append(2)
         val written = root(); assertTrue(written.revision > before.revision); assertEquals(0L, dirty())
-        val (http, _) = channel { successReply(it) }
         val store = sender(http)
         val delivery = requireNotNull(store.sendOperation(access(), request.operationId))
         val sent = root(); assertTrue(sent.revision > written.revision)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         val accepted = root(); assertTrue(accepted.revision > sent.revision); assertEquals(0L, dirty())
-        assertEquals(NextOperationAcceptance.REPLAYED, store.acceptOperation(delivery)); assertEquals(accepted, root())
+        val receipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, request.operationId))
+        assertEquals(NextOperationAcceptance.REPLAYED, store.acceptOperation(delivery))
+        assertEquals(receipt, db.nextRequestDao().acceptance(NEXT_OPERATION, request.operationId))
+        assertEquals(1, count("next_challenge_births"))
+        val expectedReplay = CountTrustSeal().prepareWithExistingKey(accepted.binding, accepted.schemaHash, accepted.root,
+            Math.addExact(accepted.revision, 1L), Math.addExact(accepted.generation, 1L), accepted.validator)
+        assertEquals(expectedReplay, root()); assertEquals(0L, dirty())
         assertEquals(0, completeProofReads.get()); assertEquals(expectedEnvironment, environment())
         assertSame(expectedEnvironment, CountTrustValidationEnvironment.current())
         val actual = reader().read(currentHabit())

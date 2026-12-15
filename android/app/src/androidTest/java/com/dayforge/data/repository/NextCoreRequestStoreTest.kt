@@ -30,6 +30,30 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
         storage.isolatedBuilder = { context -> HabitDatabaseProvider.build(context, storage.queryCallback, nativeFactory = native) }
     }
 
+    private var baseline = emptyList<SyncEntityStateEntity>()
+
+    private suspend fun establishRounds(type: HabitType = HabitType.COUNTING, countdown: Boolean = false, revision: Long = 1) {
+        register()
+        if (habit.habitType != type || habit.isCountdown != countdown) db.withTransaction {
+            val sql = db.openHelper.writableDatabase
+            sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
+            habit = habit.copy(habitType = type, isCountdown = countdown,
+                targetValue = if (type == HabitType.CHECK_IN) 1 else 10)
+            db.habitDao().update(habit)
+            sql.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
+        }
+        val (http, _) = channel()
+        establishFixtureRounds(http, cursor = 0, revision = revision)
+        val states = db.syncOutboxDao()
+        baseline = states.getStatesForType("plan_node") + states.getStatesForType("metric")
+        assertEquals(3, baseline.size)
+    }
+
+    private suspend fun assertOriginalShadows() {
+        assertEquals(baseline.size, count("sync_entity_state"))
+        baseline.forEach { assertEquals(it, db.syncOutboxDao().getState(it.entityType, it.entityUuid)) }
+    }
+
     /** Current formal entry, independent of the low-level producer fault/batch cases below. */
     private suspend fun <T> typedMetric(block: suspend (MetricRepository, NextObjectEditor) -> T): T {
         assertFalse("The actual editor owns its producer transaction", db.inTransaction())
@@ -53,7 +77,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
             val selected = editor.metric(metric.id)
             val actual = requireNotNull(selected.value); val authority = requireNotNull(selected.authority)
             assertEquals(metric.uuid, actual.uuid); assertNotNull(actual.appearance)
-            assertNull("This fixture's original protocol is plain, not inferred from appearance", authority.rounds)
+            assertEquals(fixtureRoundMetadata != null, authority.rounds != null)
             repository.recordValue(actual.id, 21.125, "captured\nvalue", millis,
                 authority = authority, expectedMetricUuid = actual.uuid)
         }
@@ -67,7 +91,8 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
         assertEquals("metric_log", source.recordType); assertEquals(saved.uuid, source.entityUuid)
         val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, source.operationId))
         assertEquals(source.operationId, origin.requestId); assertEquals(source.id, origin.queueId)
-        assertEquals(5, origin.protocol); assertNull(roundOperationIntent(origin.intentJson))
+        assertEquals(5, origin.protocol)
+        assertEquals(fixtureRoundMetadata != null, roundOperationIntent(origin.intentJson) != null)
         val operation = decodeNextOperationIntent(origin.intentJson)
         assertEquals("metric_observation", operation.entityType); assertEquals(saved.uuid, operation.entityUuid)
         assertEquals(SyncV2Mapper.metricObservation(saved, metric.uuid), operation.payload)
@@ -104,21 +129,22 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     private suspend fun coreLink() = typedMetric { repository, editor ->
         val selected = editor.metric(metric.id)
         val actual = requireNotNull(selected.value); val authority = requireNotNull(selected.authority)
-        assertEquals(metric.uuid, actual.uuid); assertNull(authority.rounds)
+        assertEquals(metric.uuid, actual.uuid); assertNotNull(authority.rounds)
         repository.linkHabits(actual, setOf(habit.id), authority, mapOf(habit.id to habit.uuid))
     }
 
     private suspend fun coreDelete() = typedMetric { repository, editor ->
         val selected = editor.metric(metric.id)
         val actual = requireNotNull(selected.value); val authority = requireNotNull(selected.authority)
-        assertEquals(metric.uuid, actual.uuid); assertNull(authority.rounds)
+        assertEquals(metric.uuid, actual.uuid); assertNotNull(authority.rounds)
         repository.deleteMetric(actual, authority)
     }
 
     @Test fun rootStructuralAcceptanceRejectsRevisionBelowFrozenBaseWithoutConsumingIntent() = runBlocking<Unit> {
+        establishRounds()
         val revision = AtomicLong(5)
         val seed = editMetric("Seed"); register()
-        val (http, server) = channel { successReply(it, revision.get()) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it, revision.get()) }
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), seed.operationId))
         val seedReceipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, seed.operationId))
         val shadow = requireNotNull(db.syncOutboxDao().getState("metric", metric.uuid))
@@ -126,7 +152,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
 
         val row = editMetric("Desired")
         val origin = originalIntent(row)
-        assertEquals(JsonPrimitive(5), Json.parseToJsonElement(origin.intentJson).jsonObject["base_revision"])
+        assertEquals(5L, decodeNextOperationIntent(origin.intentJson).baseRevision)
         assertNull(requireNotNull(db.nextStructuralCausalDao().dependency(row.operationId)).predecessorId)
         val current = requireNotNull(db.metricDao().getMetricById(metric.id))
         assertEquals("Desired", current.name)
@@ -249,6 +275,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun lostResponseThenColdReopenReplaysWholeOriginalEnvelopeAndNeverConsumesTheQueue() = runBlocking<Unit> {
+        establishRounds()
         val observation = coreObservation(); val timer = start(); register()
         val captured = access(); var drop = true
         val (http, server) = channel { if (!it.path.endsWith("/identity") && drop) null else reply(it) }
@@ -270,11 +297,12 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(JsonPrimitive("captured\nvalue"), payload["note"])
         assertEquals(observation, db.syncOutboxDao().getById(observation.id))
         assertEquals(timer, db.timeLogDao().getTimerCommand(timer.id)); assertEquals(0L, tokens.syncCursor.first())
-        assertNull(requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, observation.operationId)).serverInstanceId)
+        assertEquals(id(2), requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, observation.operationId)).serverInstanceId)
     }
 
     @Test fun allFiveOrdinaryKindsFreezeAtLocalWriteNotFromLaterMutableBusinessState() = runBlocking<Unit> {
-        val session = local()
+        establishRounds()
+        val scope = producer().captureRounds()
         native.beginProducerObservation()
         // Deterministic non-target transactions exercise both sides of the actual producer.
         // They must not claim its identity or inflate its exact one-BEGIN/one-END contract.
@@ -282,7 +310,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
             assertEquals(0, count("metric_logs"))
             native.observeProducerCalibration(NextCoreRequestNativeFault.ProducerCalibration.BEFORE_TARGET)
         }
-        producer().write(session) {
+        producer().writeRounds(scope) {
             // This method verifies the generic producer's one-transaction five-kind contract.
             val firstHabit = habit.copy(name = "First name", updatedAt = System.currentTimeMillis())
             val firstMetric = metric.copy(name = "First metric", updatedAt = System.currentTimeMillis())
@@ -310,11 +338,11 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
         native.requireProducerCalibrations()
         native.requireProducerCommitted()
         val rows = db.syncOutboxDao().getAll(); assertEquals(5, rows.size)
-        producer().write(session) {
+        producer().writeRounds(scope) {
             habits().updateHabit(requireNotNull(db.habitDao().getHabitById(habit.id)).copy(name = "Later name"))
             metrics().updateMetric(requireNotNull(db.metricDao().getMetricById(metric.id)).copy(name = "Later metric"))
         }
-        register(); val captured = access(); val (http, server) = channel { successReply(it) }
+        register(); val captured = access(); val (http, server) = channel { fixtureRoundSuccessReply(it) }
         // A dependent first count cannot pass an unacknowledged structural predecessor.
         rows.forEach { assertNotNull(sender(http).sendAndAcceptOperation(captured, it.operationId)) }
         val sent = server.requests.filter { it.path.endsWith("/push") }.map {
@@ -330,6 +358,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun sameAccountReauthenticationUsesCurrentCredentialsButOriginalDurableIdentity() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register(); var drop = true
         val (http, server) = channel { if (!it.path.endsWith("/identity") && drop) null else reply(it) }
         val originalAccess = access()
@@ -346,25 +375,25 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun changedDeviceReplicaAndOwnerCannotRebindTheOriginalTransmission() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register(); val (http, server) = channel { if (it.path.endsWith("/identity")) reply(it) else null }
         assertTrue(rejected { sender(http).sendOperation(access(), row.operationId) } is IOException)
         val wire = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
         register(device = id(80))
-        assertEquals(NextRequestException.Reason.TRANSMISSION_CONTEXT_CHANGED,
-            (rejected { sender(http).sendOperation(access(), row.operationId) } as NextRequestException).reason)
+        assertEquals("SYNC_CHALLENGE_CONTEXT_CHANGED", rejected { sender(http).sendOperation(access(), row.operationId) }.message)
         tokens.saveServerIdentity(id(2), id(81))
         val error = rejected { sender(http).sendOperation(access(), row.operationId) }
         assertTrue(error is com.dayforge.data.api.NextSyncHttpFailure)
         tokens.saveLoginSession("synthetic-other", "synthetic-other-refresh", "other", id(82), false)
         register()
-        assertEquals(NextRequestException.Reason.TRANSMISSION_CONTEXT_CHANGED,
-            (rejected { sender(http).sendOperation(access(), row.operationId) } as NextRequestException).reason)
+        assertEquals("SYNC_CHALLENGE_CONTEXT_CHANGED", rejected { sender(http).sendOperation(access(), row.operationId) }.message)
         assertEquals(1, server.requests.count { it.path.endsWith("/push") })
         assertArrayEquals(wire, transmission(NEXT_OPERATION, row.operationId).wireBytes)
         assertEquals(row, db.syncOutboxDao().getById(row.id))
     }
 
     @Test fun publicV4OrUnknownVersionCannotCreateFirstSendJournalsOrPrivateTraffic() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val command = start(); register()
         for (version in listOf(4, 6)) {
             val (http, server) = channel { reply(it, version) }
@@ -376,6 +405,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun failedOriginInsertRollsBackRealRepositoryWriteAndQueue() = runBlocking<Unit> {
+        establishRounds()
         native.arm(NextCoreRequestNativeFault.Kind.ORIGIN_ABORT,
             NextCoreRequestNativeFault.Targets(metricId = metric.id, metricUuid = metric.uuid, accountId = id(1),
                 expectedDate = millis, expectedValue = 21.125, expectedNote = "captured\nvalue", expectedUnit = metric.unit))
@@ -390,6 +420,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun failedFirstJournalInsertLeavesOriginalIntentAndSendsNoBusinessRequest() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register()
         val origin = db.nextRequestDao().origin(NEXT_OPERATION, row.operationId)
         val (http, server) = channel()
@@ -406,6 +437,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun failedFinalCommitNeverSendsAndColdReopenHasNoCommittedJournal() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register()
         val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, row.operationId))
         val (http, server) = channel()
@@ -427,13 +459,9 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun appliedDeliveryStillRequiresSeparateAcceptanceBeforeQueueOrCursorChanges() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register()
-        val (http, server) = channel { input ->
-            if (input.path.endsWith("/identity")) reply(input)
-            else MaterialSocketServer.Reply(reply(input).bytes.toString(Charsets.UTF_8)
-                .replace("\"status\":\"rejected\",\"error_code\":\"INVALID_PAYLOAD\"",
-                    "\"status\":\"applied\",\"revision\":9007199254740993").toByteArray())
-        }
+        val (http, server) = channel { fixtureRoundSuccessReply(it, 9_007_199_254_740_993L) }
         val result = requireNotNull(sender(http).sendOperation(access(), row.operationId)).result.results.single()
         assertEquals("applied", result.status); assertNull(result.errorCode)
         assertEquals(9_007_199_254_740_993L, result.revision)
@@ -441,10 +469,11 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
         storage.reopen()
         assertEquals(row, db.syncOutboxDao().getById(row.id)); assertEquals(0L, tokens.syncCursor.first())
         assertEquals(1, count("next_request_origins")); assertEquals(1, count("next_transmissions"))
-        assertEquals(0, count("sync_entity_state"))
+        assertOriginalShadows()
     }
 
     @Test fun retiredTimerIdentityCannotBeReusedForAnotherNewSession() = runBlocking<Unit> {
+        establishRounds()
         val old = start()
         db.timeLogDao().deleteTimerCommand(old.id) // Model later explicit consumption, not implicit delivery.
         val logCount = count("timelogs")
@@ -455,30 +484,30 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun exactHighRevisionIsCapturedAndNonIntegerStoredRevisionCannotBeCoerced() = runBlocking<Unit> {
-        db.syncOutboxDao().upsertState(SyncEntityStateEntity("metric", metric.uuid, 9_007_199_254_740_993L, payloadJson = "{}"))
-        producer().write(local()) { metrics().updateMetric(metric.copy(name = "Precise revision")) }
+        establishRounds(revision = 9_007_199_254_740_993L)
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(metric.copy(name = "Precise revision")) }
         val row = db.syncOutboxDao().getAll().single(); register(); val (http, server) = channel()
         assertNotNull(sender(http).sendOperation(access(), row.operationId))
         val wire = server.requests.single { it.path.endsWith("/push") }.body.toString(Charsets.UTF_8)
         assertTrue(wire.contains("\"base_revision\":9007199254740993"))
         val previous = requireNotNull(db.metricDao().getMetricById(metric.id))
-        db.openHelper.writableDatabase.execSQL("UPDATE sync_entity_state SET revision=1.5")
+        db.openHelper.writableDatabase.execSQL("UPDATE sync_entity_state SET revision=1.5 WHERE entityType='metric' AND entityUuid=?", arrayOf(metric.uuid))
         assertEquals(NextRequestException.Reason.INVALID_LOCAL_STATE,
-            (rejected { producer().write(local()) { metrics().updateMetric(previous.copy(name = "Must rollback")) } } as NextRequestException).reason)
+            (rejected { producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(previous.copy(name = "Must rollback")) } } as NextRequestException).reason)
         assertEquals(previous, db.metricDao().getMetricById(metric.id)); assertEquals(1, count("next_request_origins"))
     }
 
     @Test fun newEpochEvenWithMatchingPublicDiscoveryCannotClaimAnOldFrozenRequest() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register(); var epoch = id(3)
         val (http, server) = channel {
-            if (it.path.endsWith("/identity")) MaterialSocketServer.Reply("""{"server_instance_id":"${id(2)}","sync_epoch":"$epoch","protocol_version":5,"capabilities":["sync.read"],"server_time":"$time"}""".toByteArray())
+            if (it.path.endsWith("/identity")) MaterialSocketServer.Reply("""{"server_instance_id":"${id(2)}","sync_epoch":"$epoch","protocol_version":5,"capabilities":["sync.read","dayforge_first_release_v1"],"server_time":"$time"}""".toByteArray())
             else null
         }
         assertTrue(rejected { sender(http).sendOperation(access(), row.operationId) } is IOException)
         val original = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
         epoch = id(130); tokens.saveServerIdentity(id(2), epoch)
-        assertEquals(NextRequestException.Reason.TRANSMISSION_CONTEXT_CHANGED,
-            (rejected { sender(http).sendOperation(access(), row.operationId) } as NextRequestException).reason)
+        assertEquals("SYNC_CHALLENGE_CONTEXT_CHANGED", rejected { sender(http).sendOperation(access(), row.operationId) }.message)
         assertEquals(1, server.requests.count { it.path.endsWith("/push") })
         assertArrayEquals(original, transmission(NEXT_OPERATION, row.operationId).wireBytes)
         assertEquals(id(3), transmission(NEXT_OPERATION, row.operationId).syncEpoch)
@@ -553,6 +582,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun rawSqlIntegerWidthAndTypeCorruptionFailBeforeRoomCanCoerceTheOrigin() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register(); val (http, server) = channel()
         for (value in listOf("4294967301", "5.5", "'bad'")) {
             db.openHelper.writableDatabase.execSQL("UPDATE next_request_origins SET protocol=$value")
@@ -566,6 +596,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun persistedMalformedWireCannotBecomeAValidRequestByReencoding() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register(); val (http, server) = channel()
         assertNotNull(sender(http).sendOperation(access(), row.operationId))
         val original = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
@@ -579,6 +610,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun blockedResponseDoesNotHoldDatabaseOrAccountLocksAndOldAccountCannotReturnDelivery() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); register(); val captured = access()
         val entered = CountDownLatch(1); val release = CountDownLatch(1); val owner = SupervisorJob()
         val taskScope = CoroutineScope(owner + Dispatchers.IO)
@@ -599,20 +631,21 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun offlineFullTimerTransitionCommandsSurviveReopenWithExactElapsedAndSequence() = runBlocking<Unit> {
+        establishRounds()
         val start = start(); val dao = db.timeLogDao()
         val log = requireNotNull(dao.getTimeLogByUuid(start.sessionUuid))
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             dao.updatePauseAndQueue(log.id, true, millis + 30000, 0, 3, millis + 30000, 30000, null, null,
                 TimerCommandEntity(commandId = id(22), sessionUuid = start.sessionUuid, sequence = 2, commandType = "pause",
                     occurredAt = millis + 30000, expectedControlGeneration = 1, activeElapsedMillis = 30000))
         }
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             dao.updatePauseAndQueue(log.id, false, null, 10000, 4, millis + 40000, 30000, null, null,
                 TimerCommandEntity(commandId = id(23), sessionUuid = start.sessionUuid, sequence = 3, commandType = "resume",
                     occurredAt = millis + 40000, expectedControlGeneration = 1, activeElapsedMillis = 30000),
                 TimerSegmentEntity(sessionUuid = start.sessionUuid, sequence = 2, startedAt = millis + 40000))
         }
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             dao.finishTimerAndQueue(log.id, millis + 70000, 60, 10000, 5, 60000,
                 TimerCommandEntity(commandId = id(24), sessionUuid = start.sessionUuid, sequence = 4, commandType = "stop",
                     occurredAt = millis + 70000, expectedControlGeneration = 1, activeElapsedMillis = 60000), false)
@@ -631,22 +664,23 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun undoGetsStableNewEventIdentityAndCapturedTimeWithoutRewritingOldQueue() = runBlocking<Unit> {
-        val session = local()
-        producer().write(session) {
+        establishRounds()
+        val scope = producer().captureRounds()
+        producer().writeRounds(scope) {
             val fact = CompletionEntity(habitId = habit.id, habitUuid = habit.uuid,
                 uuid = id(100), date = millis, actualCompletedAt = millis, value = 3, recordedTimezone = "Asia/Shanghai")
             NextCountDayStore(db).capture(habit, fact)
             db.completionDao().insertForSync(fact)
         }
         val before = db.syncOutboxDao().getAll().single()
-        producer().write(session) { db.completionDao().deleteByHabitId(habit.id) }
+        producer().writeRounds(scope) { db.completionDao().deleteByHabitId(habit.id) }
         val undo = db.syncOutboxDao().getAll().last()
         val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, undo.operationId))
-        val intent = Json.parseToJsonElement(origin.intentJson).jsonObject
-        assertNotEquals(undo.entityUuid, intent.getValue("entity_uuid").jsonPrimitive.content)
-        assertEquals(JsonPrimitive("upsert"), intent["action"])
-        assertEquals(JsonPrimitive(undo.entityUuid), intent.getValue("payload").jsonObject["reverts_event_uuid"])
-        assertEquals(JsonPrimitive(Instant.ofEpochMilli(undo.createdAt).toString()), intent.getValue("payload").jsonObject["occurred_at"])
+        val intent = decodeNextOperationIntent(origin.intentJson)
+        assertNotEquals(undo.entityUuid, intent.entityUuid)
+        assertEquals("upsert", intent.action)
+        assertEquals(JsonPrimitive(undo.entityUuid), intent.payload["reverts_event_uuid"])
+        assertEquals(JsonPrimitive(Instant.ofEpochMilli(undo.createdAt).toString()), intent.payload["occurred_at"])
         storage.reopen(); register(); val (http, _) = channel()
         assertNotNull(sender(http).sendOperation(access(), undo.operationId))
         assertEquals(origin, db.nextRequestDao().origin(NEXT_OPERATION, undo.operationId))
@@ -654,8 +688,9 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun cancelledOfflineTimerRetainsCommandsWithoutNeedingADeletedLocalSessionForReplay() = runBlocking<Unit> {
+        establishRounds()
         val start = start(); val log = requireNotNull(db.timeLogDao().getTimeLogByUuid(start.sessionUuid))
-        producer().write(local()) {
+        producer().writeRounds(producer().captureRounds()) {
             db.timeLogDao().deleteTimerAndQueue(log, TimerCommandEntity(commandId = id(25), sessionUuid = start.sessionUuid,
                 sequence = 2, commandType = "cancel", occurredAt = millis + 10000, expectedControlGeneration = 1,
                 activeElapsedMillis = 10000))
@@ -698,6 +733,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun ordinaryObservationSuccessAtomicallyAcceptsCanonicalTimeShadowQueueAndReceipt() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val oldLog = requireNotNull(db.metricLogDao().getLogByUuid(row.entityUuid))
         val (store, delivery) = success(row)
         val original = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
@@ -719,13 +755,14 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun actualSendAndAcceptCommitsAndColdReplayNeedsNoSecondHttpOrOverwrite() = runBlocking<Unit> {
-        producer().write(local()) { metrics().updateMetric(metric.copy(name = "First intent")) }
+        establishRounds()
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(metric.copy(name = "First intent")) }
         val row = db.syncOutboxDao().getAll().single(); register()
-        val (http, server) = channel { successReply(it) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
         val first = requireNotNull(db.metricDao().getMetricById(metric.id))
-        assertEquals("First intent", first.name); assertEquals(millis + 1000, first.createdAt)
-        producer().write(local()) { metrics().updateMetric(first.copy(name = "Later offline edit")) }
+        assertEquals("First intent", first.name); assertEquals(millis, first.createdAt)
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(first.copy(name = "Later offline edit")) }
         val suffix = db.syncOutboxDao().getAll().single()
         val current = db.metricDao().getMetricById(metric.id)
         storage.reopen()
@@ -735,6 +772,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun exactAppliedAndAlreadyAppliedCallbacksAreEquivalentButChangedResultIsNot() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         val repeated = delivery.copy(result = delivery.result.copy(results = listOf(delivery.result.results.single().copy(status = "already_applied"))))
@@ -747,6 +785,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun concurrentCallbacksConsumeExactlyOnce() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         val outcomes = coroutineScope { listOf(async(Dispatchers.IO) { store.acceptOperation(delivery) },
             async(Dispatchers.IO) { store.acceptOperation(delivery) }).awaitAll() }
@@ -755,39 +794,42 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun acceptanceOfFirstMetricEditPreservesLaterEditableFieldsAndOriginalSuffix() = runBlocking<Unit> {
-        producer().write(local()) { metrics().updateMetric(metric.copy(name = "Sent name")) }
+        establishRounds()
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(metric.copy(name = "Sent name")) }
         val row = db.syncOutboxDao().getAll().single(); val (store, delivery) = success(row)
-        producer().write(local()) { metrics().updateMetric(db.metricDao().getMetricById(metric.id)!!.copy(name = "Offline suffix", decimalPlaces = 6)) }
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(db.metricDao().getMetricById(metric.id)!!.copy(name = "Offline suffix", decimalPlaces = 6)) }
         val suffix = db.syncOutboxDao().getAll().last()
         val origin = db.nextRequestDao().origin(NEXT_OPERATION, suffix.operationId)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         val current = requireNotNull(db.metricDao().getMetricById(metric.id))
         assertEquals("Offline suffix", current.name); assertEquals(6, current.decimalPlaces)
-        assertEquals(millis + 1000, current.createdAt)
+        assertEquals(millis, current.createdAt)
         assertEquals("Sent name", Json.parseToJsonElement(db.syncOutboxDao().getState("metric", metric.uuid)!!.payloadJson!!).jsonObject["name"]!!.jsonPrimitive.content)
         assertEquals(suffix, db.syncOutboxDao().getById(suffix.id)); assertEquals(origin, db.nextRequestDao().origin(NEXT_OPERATION, suffix.operationId))
     }
 
     @Test fun outOfOrderMetricCallbackCannotJumpAnUnacceptedPredecessor() = runBlocking<Unit> {
-        producer().write(local()) { metrics().updateMetric(metric.copy(name = "Earlier")) }
-        producer().write(local()) { metrics().updateMetric(db.metricDao().getMetricById(metric.id)!!.copy(name = "Later")) }
+        establishRounds()
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(metric.copy(name = "Earlier")) }
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(db.metricDao().getMetricById(metric.id)!!.copy(name = "Later")) }
         val rows = db.syncOutboxDao().getAll()
         register()
-        val (http, server) = channel { successReply(it) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
         assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,
             (rejected { sender(http).sendOperation(access(), rows.last().operationId) } as NextRequestException).reason)
         assertTrue(server.requests.all { it.path.endsWith("/identity") })
         assertEquals(0, count("next_transmissions"))
-        assertUnaccepted(rows.last()); assertUnaccepted(rows.first()); assertEquals(0, count("sync_entity_state"))
+        assertUnaccepted(rows.last()); assertUnaccepted(rows.first()); assertOriginalShadows()
     }
 
     @Test fun recurringHabitAndGoalSuccessRetainUiFieldsAndCanonicalSingleParent() = runBlocking<Unit> {
+        establishRounds()
         val goal = habit.copy(uuid = id(200), id = 0, name = "Goal", habitType = HabitType.GOAL,
             completionPolicy = null, targetValue = 1, planMetadata = PlanStructureMetadata(time, 0, null, null, null, null, null, null))
-        producer().write(local()) { db.habitDao().insert(goal) }
+        producer().writeRounds(producer().captureRounds()) { db.habitDao().insert(goal) }
         val goalRow = db.syncOutboxDao().getAll().single(); val (goalStore, goalDelivery) = success(goalRow)
         assertEquals(NextOperationAcceptance.COMMITTED, goalStore.acceptOperation(goalDelivery))
-        producer().write(local()) { habits().updateHabit(habit.copy(name = "Nested", parentHabitId = goal.uuid)) }
+        producer().writeRounds(producer().captureRounds()) { habits().updateHabit(habit.copy(name = "Nested", parentHabitId = goal.uuid)) }
         val childRow = db.syncOutboxDao().getAll().single(); val (childStore, childDelivery) = success(childRow)
         assertEquals(NextOperationAcceptance.COMMITTED, childStore.acceptOperation(childDelivery))
         val current = requireNotNull(db.habitDao().getHabitById(habit.id))
@@ -797,9 +839,10 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun pendingHabitRenameIsNotOverwrittenByOlderAcceptedStructure() = runBlocking<Unit> {
-        producer().write(local()) { habits().updateHabit(habit.copy(name = "Sent habit")) }
+        establishRounds()
+        producer().writeRounds(producer().captureRounds()) { habits().updateHabit(habit.copy(name = "Sent habit")) }
         val row = db.syncOutboxDao().getAll().single(); val (store, delivery) = success(row)
-        producer().write(local()) { habits().updateHabit(db.habitDao().getHabitById(habit.id)!!.copy(name = "Later habit")) }
+        producer().writeRounds(producer().captureRounds()) { habits().updateHabit(db.habitDao().getHabitById(habit.id)!!.copy(name = "Later habit")) }
         val suffix = db.syncOutboxDao().getAll().last()
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         assertEquals("Later habit", db.habitDao().getHabitById(habit.id)!!.name)
@@ -808,6 +851,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun positiveCountingSnapshotSuccessIsConfirmedWithoutASecondLocalRecord() = runBlocking<Unit> {
+        establishRounds()
         val row = completion(); val (store, delivery) = success(row)
         // Android records the cumulative value in both counting modes, never a fabricated delta.
         assertEquals("count_snapshot", delivery.result.results.single().entity!!["event_type"]!!.jsonPrimitive.content)
@@ -817,6 +861,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun countdownCountingSnapshotIsConfirmedWithoutChangingCompletionMeaning() = runBlocking<Unit> {
+        establishRounds(countdown = true)
         val row = completion(countdown = true); val (store, delivery) = success(row)
         assertEquals("count_snapshot", delivery.result.results.single().entity!!["event_type"]!!.jsonPrimitive.content)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
@@ -825,9 +870,10 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun checkInSuccessAndUndoUseDistinctImmutableWireEvents() = runBlocking<Unit> {
+        establishRounds(HabitType.CHECK_IN)
         val first = completion(HabitType.CHECK_IN); val (store, delivery) = success(first)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
-        producer().write(local()) { db.completionDao().delete(db.completionDao().getCompletionByUuid(first.entityUuid)!!) }
+        producer().writeRounds(producer().captureRounds()) { db.completionDao().delete(db.completionDao().getCompletionByUuid(first.entityUuid)!!) }
         val undo = db.syncOutboxDao().getAll().single(); val (undoStore, undoDelivery) = success(undo)
         val fact = undoDelivery.result.results.single().entity!!
         assertNotEquals(first.entityUuid, fact["public_id"]!!.jsonPrimitive.content)
@@ -839,8 +885,9 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun eventAcceptedAfterOfflineUndoDoesNotResurrectDeletedLocalCompletion() = runBlocking<Unit> {
+        establishRounds(HabitType.CHECK_IN)
         val row = completion(); val (store, delivery) = success(row)
-        producer().write(local()) { db.completionDao().delete(db.completionDao().getCompletionByUuid(row.entityUuid)!!) }
+        producer().writeRounds(producer().captureRounds()) { db.completionDao().delete(db.completionDao().getCompletionByUuid(row.entityUuid)!!) }
         val undo = db.syncOutboxDao().getAll().last()
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         assertEquals(0, count("completions")); assertEquals(undo, db.syncOutboxDao().getById(undo.id))
@@ -848,10 +895,11 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun linkSuccessPreservesEndpointsAndLaterLocalFlags() = runBlocking<Unit> {
+        establishRounds()
         coreLink()
         val row = db.syncOutboxDao().getAll().single(); val (store, delivery) = success(row)
         val link = db.habitMetricLinkDao().getLinkByUuid(row.entityUuid)!!
-        producer().write(local()) { db.habitMetricLinkDao().upsert(link.copy(promptOnComplete = false)) }
+        producer().writeRounds(producer().captureRounds()) { db.habitMetricLinkDao().upsert(link.copy(promptOnComplete = false)) }
         val suffix = db.syncOutboxDao().getAll().last()
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         val saved = db.habitMetricLinkDao().getLinkByUuid(row.entityUuid)!!
@@ -860,6 +908,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun missingOrMalformedCanonicalFactProofNeverAcknowledgesSuccess() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         val result = delivery.result.results.single()
         val invalid = listOf(result.copy(entity = null), result.copy(revision = null), result.copy(revision = 0),
@@ -870,22 +919,24 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
             result.copy(errorCode = "INVALID_PAYLOAD"), result.copy(baseEntity = buildJsonObject {}))
         for (bad in invalid) {
             assertNotNull(rejected { store.acceptOperation(delivery.copy(result = delivery.result.copy(results = listOf(bad)))) })
-            assertUnaccepted(row); assertEquals(0, count("sync_entity_state")); assertEquals(1, count("metric_logs"))
+            assertUnaccepted(row); assertOriginalShadows(); assertEquals(1, count("metric_logs"))
         }
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
     }
 
     @Test fun changedSourceOrRemovedQueueWithoutReceiptCannotBecomeAnAcknowledgement() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         db.openHelper.writableDatabase.execSQL("UPDATE sync_outbox SET lastError='changed' WHERE id=?", arrayOf<Any>(row.id))
         assertEquals(NextRequestException.Reason.SOURCE_CHANGED, (rejected { store.acceptOperation(delivery) } as NextRequestException).reason)
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
         db.syncOutboxDao().deleteById(row.id)
         assertEquals(NextRequestException.Reason.SOURCE_CHANGED, (rejected { store.acceptOperation(delivery) } as NextRequestException).reason)
-        assertEquals(0, count("sync_entity_state")); assertEquals(0, count("next_acceptances"))
+        assertOriginalShadows(); assertEquals(0, count("next_acceptances"))
     }
 
     @Test fun changedDevicePermissionRevisionAndAuthenticationRejectLateAcceptance() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         register(device = id(99))
         assertEquals(NextRequestException.Reason.STALE_ACCESS, (rejected { store.acceptOperation(delivery) } as NextRequestException).reason)
@@ -896,7 +947,8 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun receiptAndQueueTriggerFailuresRollbackCanonicalProjectionAndCanRetry() = runBlocking<Unit> {
-        producer().write(local()) { metrics().updateMetric(metric.copy(name = "Sent")) }
+        establishRounds()
+        producer().writeRounds(producer().captureRounds()) { metrics().updateMetric(metric.copy(name = "Sent")) }
         val row = db.syncOutboxDao().getAll().single(); val (store, delivery) = success(row)
         val before = db.metricDao().getMetricById(metric.id)
         val faults = listOf(
@@ -914,7 +966,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
             native.arm(fault, NextCoreRequestNativeFault.Targets(row.operationId, row.id, metric.id, metric.uuid, id(1)))
             val failure = rejected { store.acceptOperation(delivery) }
             assertNotNull(failure); native.requireTriggered(failure); native.requireWarmRollback()
-            assertUnaccepted(row); assertEquals(before, db.metricDao().getMetricById(metric.id)); assertEquals(0, count("sync_entity_state"))
+            assertUnaccepted(row); assertEquals(before, db.metricDao().getMetricById(metric.id)); assertOriginalShadows()
         }
         native.expectWarmRetry()
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
@@ -922,6 +974,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun acceptanceFinalCommitFailureIsNotSuccessAndColdRetryPreservesOriginalRequest() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         val original = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
         native.arm(NextCoreRequestNativeFault.Kind.ACCEPTANCE_END,
@@ -930,15 +983,16 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
         assertTrue(failure is SQLiteConstraintException); native.requireTriggered(failure)
         storage.reopen(); assertTrue(db.openHelper.writableDatabase.isOpen)
         native.requireColdFaultAbsent()
-        assertUnaccepted(row); assertEquals(0, count("sync_entity_state"))
+        assertUnaccepted(row); assertOriginalShadows()
         assertArrayEquals(original, transmission(NEXT_OPERATION, row.operationId).wireBytes)
-        val (http, _) = channel { successReply(it) }
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
         storage.reopen()
         assertEquals(1, count("next_acceptances")); assertNull(db.syncOutboxDao().getById(row.id))
     }
 
     @Test fun corruptReceiptCannotAuthorizeReplayOrReinsertConsumedWork() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
         val receipt = db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId)!!
@@ -955,6 +1009,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun rejectedDeleteResultKeepsPendingWorkAndNoCursor() = runBlocking<Unit> {
+        establishRounds()
         coreDelete()
         val row = db.syncOutboxDao().getAll().single(); register(); val (http, _) = channel()
         val store = sender(http); val delivery = requireNotNull(store.sendOperation(access(), row.operationId))
@@ -964,6 +1019,7 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun acceptanceLeavesUnrelatedOfflineTimerCommandsAndOriginalOnceProofUntouched() = runBlocking<Unit> {
+        establishRounds()
         val timer = start()
         val timerOrigin = db.nextRequestDao().origin(NEXT_TIMER, timer.commandId)
         val once = OneTimeTransmissionEntity(id(230), id(1), id(2), id(3), id(4), "original-once-bytes")
@@ -978,16 +1034,18 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
     }
 
     @Test fun cancelledQueuedAcceptanceNeverCommitsBusinessShadowOrReceipt() = runBlocking<Unit> {
+        establishRounds()
         val row = coreObservation(); val (store, delivery) = success(row)
         sessions.exclusive {
             val task = launch(start = CoroutineStart.UNDISPATCHED) { store.acceptOperation(delivery) }
             task.cancelAndJoin()
         }
-        assertUnaccepted(row); assertEquals(0, count("sync_entity_state"))
+        assertUnaccepted(row); assertOriginalShadows()
         assertEquals(NextOperationAcceptance.COMMITTED, store.acceptOperation(delivery))
     }
 
     @Test fun ordinaryCheckCannotConsumeAResultCarryingAnUnrelatedOneTimeProof() = runBlocking<Unit> {
+        establishRounds(HabitType.CHECK_IN)
         val row = completion(HabitType.CHECK_IN); val (store, delivery) = success(row)
         val result = delivery.result.results.single()
         val payload = JsonObject(result.entity!! + mapOf(
@@ -1000,6 +1058,6 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
             }))
         val changed = delivery.copy(result = delivery.result.copy(results = listOf(result.copy(entity = payload))))
         assertTrue(rejected { store.acceptOperation(changed) } is IllegalArgumentException)
-        assertUnaccepted(row); assertEquals(0, count("sync_entity_state")); assertEquals(1, count("completions"))
+        assertUnaccepted(row); assertOriginalShadows(); assertEquals(1, count("completions"))
     }
 }

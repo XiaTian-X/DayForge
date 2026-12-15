@@ -19,13 +19,13 @@ internal class MaterialHttpRoute private constructor(val origin: HttpUrl, privat
 
     fun matches(url: HttpUrl) = origin.scheme == url.scheme && origin.host == url.host && origin.port == url.port
 
+    internal fun select(transport: SelectedNetworkTransport) = transport.select(network)
+
     fun bind(builder: OkHttpClient.Builder): OkHttpClient.Builder = builder
         .socketFactory(network?.socketFactory ?: SocketFactory.getDefault())
         .dns(network?.let { captured -> object : Dns {
             override fun lookup(hostname: String) = captured.getAllByName(hostname).toList()
         } } ?: Dns.SYSTEM)
-
-    fun authBaseUrl() = origin.newBuilder().encodedPath("/api/v1/").build()
 
     companion object { const val IDENTITY_PATH = "/api/v2/system/identity" }
 }

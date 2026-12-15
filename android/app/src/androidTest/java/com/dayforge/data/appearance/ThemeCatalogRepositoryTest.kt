@@ -497,6 +497,8 @@ class ThemeCatalogRepositoryTest {
         try {
             for (locale in listOf(Locale.US, Locale.forLanguageTag("ar"))) {
                 Locale.setDefault(locale)
+                val fresh = ValidatedTheme.parse(theme.exportBytes())
+                assertEquals(expected, fresh.definitionDigest())
                 assertEquals(expected, theme.definitionDigest())
             }
         } finally { Locale.setDefault(original) }

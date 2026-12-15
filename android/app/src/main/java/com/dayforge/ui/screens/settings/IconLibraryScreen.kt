@@ -46,7 +46,7 @@ fun IconLibraryScreen(onNavigateBack: () -> Unit, viewModel: IconLibraryViewMode
     // Unconditional registration; restored results without a live ViewModel ticket fail closed.
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), viewModel::pickerResult)
     Scaffold(topBar = {
-        TopAppBar(title = { Text(stringResource(R.string.icon_library_title)) },
+        TopAppBar(actions = { com.dayforge.ui.companion.QuietCompanion() }, title = { Text(stringResource(R.string.icon_library_title)) },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.primary,
                 titleContentColor = MaterialTheme.colorScheme.onPrimary,
                 navigationIconContentColor = MaterialTheme.colorScheme.onPrimary), navigationIcon = {

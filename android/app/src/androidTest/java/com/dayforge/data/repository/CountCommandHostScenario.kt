@@ -106,7 +106,9 @@ internal class CountCommandHostScenario {
             tokens.saveDeviceRegistration(uuid(4), setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
         }
         requireNotNull(tokens.localCoreWriteAccess()) { "COMMAND_HOST_ORIGINAL_KEY_OR_SESSION_MISSING" }
+        val boundV20 = BoundCountV20Upgrade.original(app, protocol)
         db = native.build(app).also(HabitDatabaseProvider::setInstanceForTesting)
+        if (boundV20 != null) BoundCountV20Upgrade.verify(db, boundV20)
         iconDatabase = AccountIconDatabase.open(app)
         check(iconDatabase.openHelper.writableDatabase.isOpen)
         val metadata = AccountIconRepository(iconDatabase, tokens, sessions)

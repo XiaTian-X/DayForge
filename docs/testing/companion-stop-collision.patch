@@ -1,0 +1,833 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt
+index 7cbffc548f7a7b3c6426a96c31067c34485c71d0..16492bb099067c5e8971b9e385bb1f637b146419 100644
+--- a/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionColdArtStartupTest.kt
+@@ -43,6 +43,10 @@ import org.junit.runner.RunWith
+ @SdkSuppress(minSdkVersion = 31)
+ @RunWith(AndroidJUnit4::class)
+ class CompanionColdArtStartupTest : CompanionWindowJourneyFixture() {
++    // The ordinary AGP runner provides its own per-run directory. Both arms in that
++    // process share one child identity. The standalone runner supplies its own.
++    private companion object { val processRun = UUID.randomUUID().toString() }
++
+     @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
+     private val inst = InstrumentationRegistry.getInstrumentation()
+     private val values = linkedMapOf<String, JsonElement>()
+@@ -219,7 +223,7 @@ class CompanionColdArtStartupTest : CompanionWindowJourneyFixture() {
+     @Suppress("DEPRECATION")
+     private fun runJourney(block: Boolean) = runBlocking<Unit> {
+         val args = InstrumentationRegistry.getArguments()
+-        val nonce = requireNotNull(args.getString("dfColdArtRun"))
++        val nonce = args.getString("dfColdArtRun") ?: processRun
+         check(UUID.fromString(nonce).toString() == nonce)
+         val app = inst.targetContext
+         val root = File(requireNotNull(args.getString("additionalTestOutputDir"))).canonicalFile
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionStopCollisionTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionStopCollisionTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..629b389aefbdf384a9ed2279b0e65cde0a0161ea
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionStopCollisionTest.kt
+@@ -0,0 +1,590 @@
++package com.dayforge.ui
++
++import android.Manifest
++import android.app.Activity
++import android.app.NotificationManager
++import android.content.ComponentName
++import android.content.Intent
++import android.content.res.Resources
++import android.graphics.Bitmap
++import android.os.Build
++import android.os.ParcelFileDescriptor
++import android.os.SystemClock
++import android.view.MotionEvent
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.test.*
++import androidx.compose.ui.test.junit4.createEmptyComposeRule
++import androidx.datastore.preferences.core.booleanPreferencesKey
++import androidx.datastore.preferences.core.edit
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.lifecycleScope
++import androidx.room.withTransaction
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SdkSuppress
++import androidx.test.platform.app.InstrumentationRegistry
++import androidx.test.runner.lifecycle.ActivityLifecycleCallback
++import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
++import androidx.test.runner.lifecycle.Stage
++import com.dayforge.MainActivity
++import com.dayforge.R
++import com.dayforge.data.companion.*
++import com.dayforge.data.local.*
++import com.dayforge.data.local.entity.MetricEntity
++import com.dayforge.data.local.entity.TimeLogEntity
++import com.dayforge.data.model.*
++import com.dayforge.data.repository.CheckHouseholdNativeTrace
++import com.dayforge.data.repository.NEXT_OPERATION
++import com.dayforge.data.repository.NEXT_TIMER
++import com.dayforge.data.repository.TimerCompletionFollowUpClaim
++import com.dayforge.data.repository.TimerTerminalFeedback
++import com.dayforge.domain.model.IconReference
++import com.dayforge.domain.model.ObjectAppearance
++import com.dayforge.domain.model.TimerStopOrigin
++import com.dayforge.domain.service.DeviceThemeController
++import com.dayforge.domain.service.TimerService
++import com.dayforge.sync.AutoSyncCoordinator
++import com.dayforge.widget.IsolatedWidgetRefreshRule
++import com.dayforge.widget.WidgetRefreshScheduler
++import com.dayforge.widget.checkin.GoalCompletionActivity
++import com.dayforge.widget.checkin.MetricPromptActivity
++import com.dayforge.widget.timer.CountdownDiscardActivity
++import dagger.hilt.android.testing.BindValue
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import io.mockk.every
++import io.mockk.mockk
++import java.io.File
++import java.util.UUID
++import java.util.concurrent.CopyOnWriteArrayList
++import javax.inject.Inject
++import kotlinx.coroutines.*
++import kotlinx.coroutines.flow.collect
++import kotlinx.coroutines.flow.first
++import kotlinx.serialization.json.*
++import org.junit.After
++import org.junit.Assert.*
++import org.junit.Rule
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.junit.runners.model.MultipleFailureException
++
++/** Same real window input and outer SQLite END observer as CompanionNavigationJourneyTest.
++ * Only network/widget delivery is isolated. The countdown, two producers, owner checks,
++ * foreground goal decision, named invitation and persisted metric are production operations.
++ */
++@HiltAndroidTest
++@SdkSuppress(minSdkVersion = 29)
++@RunWith(AndroidJUnit4::class)
++class CompanionStopCollisionTest {
++    private val native = CheckHouseholdNativeTrace(observeCompanionJourney = true)
++    @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
++    @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = native }
++    @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
++    @get:Rule(order = 3) val compose = createEmptyComposeRule()
++    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
++    @Inject lateinit var preferences: PreferencesManager
++    @Inject lateinit var themes: DeviceThemeController
++    @Inject internal lateinit var library: CompanionLibrary
++
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val app get() = instrumentation.targetContext
++    private val account = UUID.randomUUID().toString()
++    private val timerName = "One minute"
++    private var timerId = 0L
++    private var metricId = 0L
++    private lateinit var timerHabitUuid: String
++    private lateinit var output: File
++    private val timings = linkedMapOf<String, JsonElement>()
++    private val businessInputs = linkedMapOf<String, Long>()
++    private var lastStep = "prepare"
++    private var complete = false
++    private var beforeGoalRequests: Set<String>? = null
++    private var ownerDirectory: File? = null
++    private var originalPreferences: Pair<Boolean, String>? = null
++    private var originalBattery: Boolean? = null
++    private var activity: MainActivity? = null
++    private lateinit var uiResources: Resources
++    private var windows: CountJourneyWindows? = null
++    private var noticesArmed = false
++    private var goalLaunch: android.app.Instrumentation.ActivityMonitor? = null
++    private var metricLaunch: android.app.Instrumentation.ActivityMonitor? = null
++    private var oldAlertAt: Long? = null
++    private var probe: StopArrivalProbe? = null
++    private val service = CompletableDeferred<TimerService>()
++    private val services = mutableSetOf<TimerService>()
++    private val terminal = CopyOnWriteArrayList<Pair<Long, TimerTerminalFeedback>>()
++    private val opened = mutableSetOf<Activity>()
++    private val monitor get() = ActivityLifecycleMonitorRegistry.getInstance()
++    private var observing = false
++    private val track = ActivityLifecycleCallback { owner, _ ->
++        if (owner is GoalCompletionActivity || owner is MetricPromptActivity || owner is CountdownDiscardActivity)
++            opened.add(owner)
++    }
++    private fun label(id: Int, vararg args: Any): String = uiResources.getString(id, *args)
++
++    @Suppress("DEPRECATION")
++    private fun outputDirectory(): File {
++        val supplied = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir")
++        val root = if (supplied == null) app.filesDir else File(supplied).canonicalFile.also { target ->
++            require(app.externalMediaDirs.filterNotNull().any { target == File(it, "additional_test_output").canonicalFile })
++        }
++        return File(root, "stop-collision/$account").also { check(it.mkdirs()) }
++    }
++
++    private fun alert() = app.getSystemService(NotificationManager::class.java).activeNotifications
++        .singleOrNull { it.packageName == app.packageName && it.id == TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID }
++
++    private suspend fun prepare() {
++        check(app.packageName == "com.dayforge.testbed")
++        output = outputDirectory()
++        hilt.inject()
++        themes.current()
++        epochs.connect()
++        epochs.sessions.exclusive {
++            epochs.tokens.clearTokens()
++            epochs.tokens.saveLoginSession("synthetic-journey-access", "synthetic-journey-refresh", "member", account, false)
++            epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString())
++            epochs.tokens.getOrCreateInstallationId()
++            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
++                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
++        }
++        epochs.current { graph ->
++            val create = graph.nextObjectCreator.capture()
++            fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#476476", "object")
++            timerId = graph.habitRepository.createHabit(timerName, "", HabitType.TIMER, 0, "#476476",
++                HabitSchedule.Daily, targetValue = 1, isCountdown = true, appearance = art("habit.custom"),
++                completionPolicy = "recurring", creationAuthority = create)
++            val edit = graph.habitRepository.getHabitForEditing(timerId)
++            val goal = requireNotNull(edit.value).copy(targetCycles = 1, failMode = FailMode.LOOSE)
++            graph.habitRepository.updateHabit(goal, editAuthority = edit.authority)
++            timerHabitUuid = goal.uuid
++            metricId = graph.metricRepository.createMetric(MetricEntity(name = "Quality", unit = "points",
++                iconResId = 0, colorHex = "#476476", appearance = art("metric.custom")), creationAuthority = graph.nextObjectCreator.capture())
++            graph.metricRepository.linkHabits(requireNotNull(graph.metricDao.getMetricById(metricId)), setOf(timerId))
++            assertTrue(graph.timeLogDao.getAllTimeLogsForHabit(timerId).isEmpty())
++            assertTrue(graph.timeLogDao.getPendingTimerCommands().isEmpty())
++            assertEquals(0, graph.metricLogDao.countAll())
++        }
++        originalPreferences = preferences.countCompanionEnabled.first() to preferences.filterMode.first()
++        originalBattery = DataStoreProvider.get(app).data.first()[booleanPreferencesKey("battery_guidance_shown")]
++        preferences.setCountCompanionEnabled(true)
++        preferences.setFilterMode("all")
++        preferences.setBatteryGuidanceShown()
++        val access = library.capture(requireNotNull(epochs.tokens.localFactAccess()).session) { true }
++        val directory = File(File(app.noBackupFilesDir, "companion-library-v1"), access.owner)
++        check(!directory.exists()); ownerDirectory = directory
++        assertNull(library.catalog(access).selection)
++        library.apply(access, library.catalog(access).generation, null, null, CompanionMode.FULL)
++        // Keep the surrounding IsolatedWidgetRefreshRule's scheduling outcome. Retain only
++        // the real Service reference passed by notifyWidgetUpdate, never construct a Service.
++        every { WidgetRefreshScheduler.request(any()) } answers {
++            val caller = firstArg<android.content.Context>()
++            if (caller is TimerService) {
++                synchronized(services) { services.add(caller) }
++                service.complete(caller)
++            }
++            null
++        }
++        oldAlertAt = alert()?.postTime
++        noticesArmed = true
++        goalLaunch = instrumentation.addMonitor(GoalCompletionActivity::class.java.name, null, false)
++        metricLaunch = instrumentation.addMonitor(MetricPromptActivity::class.java.name, null, false)
++        instrumentation.runOnMainSync { monitor.addLifecycleCallback(track); observing = true }
++        windows = CountJourneyWindows(output, inspectTags = true)
++        if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
++        val launcher = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
++        val owner = instrumentation.startActivitySync(launcher) as MainActivity
++        activity = owner
++        withContext(Dispatchers.Main.immediate) {
++            uiResources = owner.resources
++            requireNotNull(windows).observeInput(owner.window) { false }
++        }
++        native.arm()
++    }
++
++    private fun waitFor(matcher: SemanticsMatcher, timeoutMs: Long = 12_000): SemanticsNodeInteraction {
++        waitForScreen(matcher.description, timeoutMs) { compose.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
++        return compose.onNode(matcher)
++    }
++    private fun waitForScreen(description: String, timeoutMs: Long, visible: () -> Boolean) {
++        try {
++            compose.waitUntil(timeoutMs, visible)
++        } catch (failure: ComposeTimeoutException) {
++            android.util.Log.e("CompanionJourney", "Timed out waiting for $description")
++            try {
++                File(output, "failed_screen.txt").writeText(description + "\n" +
++                    compose.onAllNodes(isRoot()).printToString(maxDepth = 12))
++            } catch (diagnostic: Exception) {
++                failure.addSuppressed(diagnostic)
++            }
++            throw failure
++        }
++    }
++    private fun text(id: Int) = hasText(label(id))
++    private fun click(matcher: SemanticsMatcher) = waitFor(matcher and hasClickAction()).performClick()
++    private fun tab(id: Int) {
++        val tab = text(id) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
++        click(tab)
++        waitFor(tab and isSelected()).assertIsDisplayed()
++    }
++    private fun row(name: String) {
++        waitFor(hasScrollToIndexAction()).performScrollToNode(hasText(name))
++    }
++    private suspend fun hit(stage: String, icon: Int) {
++        lastStep = stage
++        val observer = requireNotNull(windows)
++        val controlId = waitFor(hasContentDescription(label(icon)) and hasClickAction()).fetchSemanticsNode().id
++        val button = awaitResult {
++            withContext(Dispatchers.Main.immediate) {
++                observer.focusedSnapshot()?.nodes?.singleOrNull { it.id == controlId && it.click && it.enabled && it.fullyVisible }
++            }
++        }
++        val press = observer.tap(button)
++        val dispatch = observer.dispatches(press)
++        assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), dispatch.map { it.action })
++        assertTrue(dispatch.all { it.handled && button.bounds.contains(Offset(it.rawX, it.rawY)) })
++        businessInputs[stage] = dispatch.first().enteredAt
++        timings["${stage}_touch"] = buildJsonObject {
++            put("injection_requested_ns", press.started); put("down_entered_ns", dispatch.first().enteredAt)
++            put("up_entered_ns", dispatch.last().enteredAt); put("up_returned_ns", dispatch.last().returnedAt)
++        }
++    }
++
++    private suspend fun screenshot(name: String) = withContext(Dispatchers.Main.immediate) {
++        val window = requireNotNull(requireNotNull(windows).focusedOwnedWindow(monitor.getActivitiesInStage(Stage.RESUMED)))
++        val root = window.decorView
++        check(root.hasWindowFocus())
++        val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
++        val result = CompletableDeferred<Int>()
++        android.view.PixelCopy.request(window, image, { result.complete(it) }, android.os.Handler(android.os.Looper.getMainLooper()))
++        val status = withTimeout(5_000) { result.await() }
++        try {
++            check(status == android.view.PixelCopy.SUCCESS)
++            check(root.isAttachedToWindow && root.hasWindowFocus())
++            File(output, name + ".png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++        } finally { image.recycle() }
++    }
++
++    private suspend fun <T : Any> awaitResult(read: suspend () -> T?): T = withTimeout(15_000) {
++        var result = read()
++        while (result == null) { delay(150); result = read() }
++        result
++    }
++
++    private fun awaitMain() {
++        val owner = requireNotNull(activity)
++        compose.waitUntil(15_000) {
++            compose.runOnUiThread { owner.lifecycle.currentState == Lifecycle.State.RESUMED && owner.window.decorView.hasWindowFocus() }
++        }
++    }
++
++    private suspend fun timer(): TimeLogEntity? = epochs.current { it.timeLogDao.getActiveTimeLogForHabit(timerId) }
++
++    @Test(timeout = 150_000) fun screenStopWaitsFirstAndOnlyItsReceiptOwnsTheGoal() =
++        runBlocking<Unit> { exercise(screenFirst = true) }
++
++    @Test(timeout = 150_000) fun automaticStopWaitsFirstAndOnlyItsReceiptOwnsTheGoal() =
++        runBlocking<Unit> { exercise(screenFirst = false) }
++
++    private suspend fun exercise(screenFirst: Boolean) = coroutineScope {
++        val expected = if (screenFirst) TimerStopOrigin.SCREEN else TimerStopOrigin.AUTOMATIC
++        timings["expected"] = JsonPrimitive(expected.name)
++        prepare()
++        tab(R.string.dashboard_tab_habits)
++        row(timerName)
++        hit("start", R.string.action_start_timer)
++        val started = awaitResult { timer() }
++        val authority = epochs.current { requireNotNull(it.nextTimerWriter.capture(timerId)) }
++        check(authority.sessionUuid == started.uuid && authority.nextSequence == 2)
++        check(authority.habitUuid == timerHabitUuid)
++        val due = requireNotNull(started.timerElapsedRealtimeAnchor) + 60_000L - started.timerActiveElapsedMillis
++        timings["session"] = JsonPrimitive(started.uuid)
++        timings["due_ms"] = JsonPrimitive(due)
++        // One real session must qualify its own day. Avoid silently turning midnight
++        // allocation into a "missing goal" failure. No synthetic prior Stop is used.
++        val zone = java.time.ZoneId.of(requireNotNull(started.timerTimezone))
++        fun day(ms: Long) = java.time.Instant.ofEpochMilli(ms).atZone(zone).toLocalDate()
++        check(day(started.startTime) == day(started.startTime + 60_000)) { "Run outside a local midnight boundary" }
++
++        val actual = withTimeout(5_000) { service.await() }
++        val witness = StopArrivalProbe(actual, screenFirst)
++        probe = witness
++        val results = epochs.current { it.nextTimerWriter.terminalResults }
++        val observer = launch(start = CoroutineStart.UNDISPATCHED) {
++            results.collect { terminal.add(SystemClock.elapsedRealtimeNanos() to it) }
++        }
++        try {
++            witness.install()
++            waitFor(hasContentDescription(label(R.string.action_stop)) and hasClickAction()).assertIsEnabled()
++            lastStep = "wait_for_both_real_stops"
++            witness.collide(due, timerId, authority) { hit("stop", R.string.action_stop) }
++            check(businessInputs.getValue("stop") in witness.time("zero")..witness.time("delivered"))
++            witness.requireRetired()
++            awaitTimerServiceStopped()
++            check(synchronized(services) { services.single() === actual })
++            val notice = awaitResult { alert()?.takeIf { it.postTime != oldAlertAt && it.postTime >= started.startTime } }
++            assertEquals(app.getString(R.string.timer_notification_countdown_complete_title),
++                notice.notification.extras.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString())
++            timings["actual_alert_post_epoch_ms"] = JsonPrimitive(notice.postTime)
++
++            val result = awaitResult { terminal.firstOrNull() }.second
++            check(result.source == authority && result.legacy == null)
++            check(result.sessionUuid == started.uuid && result.sequence == 2)
++            assertEquals(TimerTerminalFeedback.Saved(60), result.outcome)
++            val stop = verifySession(started, expected, witness.time("release"), beforeDecision = true)
++            val claim = Json.decodeFromString<TimerCompletionFollowUpClaim>(requireNotNull(stop.goalClaim))
++            check(claim.habitId == timerId && claim.source == authority)
++            check(Json.decodeFromString<com.dayforge.domain.model.TimerActionAuthority>(requireNotNull(stop.typedClaim)) == authority)
++            check(stop.legacyClaim == null)
++            handleGoal(expected, claim)
++            val final = verifySession(started, expected, witness.time("release"), beforeDecision = false)
++            check(final.stopCommandId == stop.stopCommandId && final.goalClaim == stop.goalClaim)
++            check(terminal.single().second === result)
++            assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
++            lastStep = "verified"
++            complete = true
++        } finally {
++            withContext(NonCancellable) { observer.cancelAndJoin() }
++        }
++    }
++
++    private suspend fun verifySession(started: TimeLogEntity, expected: TimerStopOrigin, releasedAt: Long,
++        beforeDecision: Boolean) = epochs.current { graph -> graph.database.withTransaction {
++        val commands = graph.timeLogDao.getPendingTimerCommands()
++        assertEquals(listOf("start", "stop"), commands.map { it.commandType })
++        assertEquals(listOf(1, 2), commands.map { it.sequence })
++        assertTrue(commands.all { it.sessionUuid == started.uuid })
++        assertEquals(2, commands.map { it.commandId }.distinct().size)
++        val stop = commands.last()
++        commands.forEach { command ->
++            val request = requireNotNull(graph.database.nextRequestDao().origin(NEXT_TIMER, command.commandId))
++            assertEquals(account, request.accountId)
++            assertEquals(command.id, request.queueId)
++        }
++        val receipt = requireNotNull(graph.database.timerMetricStopDao().get(started.uuid))
++        assertEquals(account, receipt.accountId)
++        assertEquals(timerHabitUuid, receipt.habitUuid)
++        assertEquals(expected.name, receipt.origin)
++        assertEquals(stop.commandId, receipt.stopCommandId)
++        assertEquals(stop.sequence, receipt.stopSequence)
++        val done = graph.timeLogDao.getAllTimeLogsForHabit(timerId).single()
++        assertEquals(started.uuid, done.uuid)
++        assertEquals(started.id, done.id)
++        assertEquals(60, done.durationSeconds)
++        assertEquals(60_000L, done.timerActiveElapsedMillis)
++        assertEquals(done.timerActiveElapsedMillis, stop.activeElapsedMillis)
++        assertEquals(done.endTime, receipt.stoppedAt)
++        assertEquals(done.endTime, stop.occurredAt)
++        assertNull(graph.timeLogDao.getActiveTimeLog())
++        val segment = graph.timeLogDao.getTimerSegments(started.uuid).single()
++        assertEquals(commands.first().occurredAt, segment.startedAt)
++        assertEquals(stop.occurredAt, segment.endedAt)
++        assertEquals(60_000L, requireNotNull(segment.endedAt) - segment.startedAt)
++        assertEquals(60_000L, graph.timeLogDao.getDayAllocations(started.uuid).sumOf { it.durationMillis })
++        assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
++        val ends = native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.TIMER }
++        assertEquals(commands.map { it.commandId }, ends.map { it.timerCommands.single() })
++        assertEquals(commands.map { it.commandId }, ends.map { it.originRequests.single() })
++        val end = ends.last()
++        check(releasedAt <= end.beginAt && end.beginAt <= end.acquiredAt && end.acquiredAt <= end.endAt)
++        check(end.endAt <= terminal.single().first)
++        requireNotNull(probe).requireOrderAcrossCommit(end.endAt)
++        val pending = graph.database.timerMetricStopDao().outstanding(timerHabitUuid)
++        val goalWrites = graph.syncOutboxDao.getAll().filter { it.entityUuid == timerHabitUuid }
++        if (beforeDecision) {
++            assertEquals("pending", receipt.goalStage)
++            assertEquals("pending", receipt.metricStage)
++            beforeGoalRequests = goalWrites.map { it.operationId }.toSet()
++            assertEquals(receipt, pending.single())
++            assertEquals(0, graph.metricLogDao.countAll())
++        } else {
++            assertEquals("resolved", receipt.goalStage)
++            assertEquals("delivered", receipt.metricStage)
++            assertTrue(pending.isEmpty())
++            assertFalse(requireNotNull(graph.habitDao.getHabitById(timerId)).isActive)
++            val goalWrite = goalWrites.single { it.operationId !in requireNotNull(beforeGoalRequests) }
++            val goalRequest = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, goalWrite.operationId))
++            assertEquals(account, goalRequest.accountId)
++            assertEquals(goalWrite.id, goalRequest.queueId)
++            val goalEnd = native.ends.single { goalWrite.operationId in it.originRequests }
++            assertEquals(CheckHouseholdNativeTrace.Kind.PLAN, goalEnd.kind)
++            assertEquals(listOf(goalWrite.operationId), goalEnd.originRequests)
++            timings["goal_request"] = JsonPrimitive(goalWrite.operationId)
++            assertEquals(1, graph.metricLogDao.countAll())
++            val metric = graph.metricLogDao.getAllLogsForMetric(metricId).single()
++            assertEquals(7.0, metric.value, 0.0)
++            val write = graph.syncOutboxDao.getAll().single { it.recordType == "metric_log" }
++            assertEquals(metric.uuid, write.entityUuid)
++            assertEquals("upsert", write.action)
++            val request = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, write.operationId))
++            assertEquals(account, request.accountId)
++            assertEquals(write.id, request.queueId)
++            val saved = native.ends.single { metric.uuid in it.metricUuids }
++            check(end.endAt <= goalEnd.beginAt && goalEnd.endAt <= saved.beginAt)
++            assertEquals(listOf(write.operationId), saved.originRequests)
++            timings["metric_uuid"] = JsonPrimitive(metric.uuid)
++            timings["metric_request"] = JsonPrimitive(write.operationId)
++        }
++        timings[if (beforeDecision) "before_decision" else "after_delivery"] = buildJsonObject {
++            put("origin", receipt.origin); put("goal", receipt.goalStage); put("metric", receipt.metricStage)
++            put("session", done.uuid); put("stop", stop.commandId); put("sequence", stop.sequence)
++            put("duration_seconds", done.durationSeconds); put("allocated_ms", 60_000L)
++            put("native_begin_ns", end.beginAt); put("native_end_ns", end.endAt)
++            put("terminal_observed_ns", terminal.single().first); put("outstanding", pending.size)
++        }
++        receipt
++    } }
++
++    private suspend fun handleGoal(expected: TimerStopOrigin, claim: TimerCompletionFollowUpClaim) {
++        lastStep = "goal"
++        val confirm = text(R.string.action_confirm_complete) and hasClickAction()
++        waitFor(confirm).assertIsDisplayed()
++        val owner = withContext(Dispatchers.Main.immediate) {
++            val goal = opened.single() as GoalCompletionActivity
++            check(goal.lifecycle.currentState == Lifecycle.State.RESUMED)
++            check(TimerCompletionFollowUpClaim.read(goal.intent) == claim)
++            check(TimerStopOrigin.read(goal.intent) == expected)
++            goal
++        }
++        val field = hasSetTextAction() and hasText("Quality (points)")
++        val invitation = hasText(label(R.string.followup_fill_metric, timerName), substring = true) and hasClickAction()
++        val oldGoal = hasText(label(R.string.followup_timer_goal, timerName), substring = true) and hasClickAction()
++        compose.onAllNodes(field).assertCountEquals(0)
++        screenshot("goal")
++        click(confirm)
++        awaitMain()
++        lastStep = "invitation"
++        waitFor(invitation).assertIsDisplayed()
++        withTimeout(5_000) {
++            while (!withContext(Dispatchers.Main.immediate) { owner.isDestroyed }) delay(50)
++        }
++        withContext(Dispatchers.Main.immediate) { check(opened.single() === owner) }
++        compose.onAllNodes(oldGoal).assertCountEquals(0)
++        compose.onAllNodes(field).assertCountEquals(0)
++        screenshot("named_invitation")
++        click(invitation)
++        lastStep = "record"
++        waitFor(field).assertIsDisplayed().performClick()
++        waitFor(field).performTextReplacement("7")
++        waitFor(field).assertTextContains("7")
++        screenshot("metric")
++        click(text(R.string.post_checkin_record))
++        awaitResult { epochs.current { graph ->
++            graph.database.timerMetricStopDao().get(requireNotNull(claim.source.sessionUuid))?.takeIf { it.metricStage == "delivered" }
++        } }
++        awaitMain()
++        compose.waitUntil(5_000) {
++            listOf(oldGoal, invitation, field, confirm).all { compose.onAllNodes(it).fetchSemanticsNodes().isEmpty() }
++        }
++        withContext(Dispatchers.Main.immediate) {
++            check(opened.single() === owner)
++            val goals = requireNotNull(goalLaunch).hits
++            val metrics = requireNotNull(metricLaunch).hits
++            timings["goal_activity_launches"] = JsonPrimitive(goals)
++            timings["metric_activity_launches"] = JsonPrimitive(metrics)
++            assertEquals(1, goals)
++            assertEquals(0, metrics)
++        }
++        screenshot("settled")
++    }
++
++    private fun writeEvidence(clean: Boolean) {
++        if (!::output.isInitialized) return
++        File(output, "collision.json").writeText(buildJsonObject {
++            put("format", "real-stop-collision/1"); put("pid", android.os.Process.myPid())
++            put("clock", "elapsedRealtimeNanos"); put("account", account)
++            put("assertions_reached", complete); put("local_cleanup", clean); put("last_step", lastStep)
++            put("timings", JsonObject(timings.toMap()))
++            put("service_events", probe?.evidence() ?: JsonArray(emptyList()))
++            put("feedback", buildJsonArray {
++                terminal.forEach { (at, result) -> add(buildJsonObject {
++                    put("at_ns", at); put("session", result.sessionUuid); put("sequence", result.sequence)
++                    put("result", result.outcome.javaClass.simpleName)
++                    put("seconds", (result.outcome as? TimerTerminalFeedback.Saved)?.seconds)
++                }) }
++            })
++            put("native_observation_failures", JsonArray(native.observationFailures.map(::JsonPrimitive)))
++            put("observed_native_ends", JsonArray(native.ends.map { end -> buildJsonObject {
++                put("kind", end.kind.name); put("sequence", end.sequence); put("ended_ns", end.endAt)
++                put("observations", JsonArray(end.metricUuids.map(::JsonPrimitive)))
++                put("timer_commands", JsonArray(end.timerCommands.map(::JsonPrimitive)))
++                put("origin_requests", JsonArray(end.originRequests.map(::JsonPrimitive)))
++            } }))
++        }.toString())
++    }
++
++    private suspend fun finishActivity() {
++        activity?.let { owner ->
++            val lifecycle = withContext(Dispatchers.Main.immediate) {
++                val job = requireNotNull(owner.lifecycleScope.coroutineContext[Job])
++                if (!owner.isDestroyed && !owner.isFinishing) owner.finish()
++                job
++            }
++            withTimeout(5_000) { lifecycle.join() }
++            withContext(Dispatchers.Main.immediate) { assertEquals(Lifecycle.State.DESTROYED, owner.lifecycle.currentState) }
++        }
++    }
++
++    private suspend fun stopTimerService() {
++        app.stopService(Intent(app, TimerService::class.java))
++        awaitTimerServiceStopped()
++    }
++
++    private suspend fun awaitTimerServiceStopped() {
++        withTimeout(15_000) {
++            do {
++                val descriptor = instrumentation.uiAutomation.executeShellCommand("dumpsys activity services ${app.packageName}/com.dayforge.domain.service.TimerService")
++                val active = ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText().contains("ServiceRecord{") }
++                if (active) delay(150)
++            } while (active)
++        }
++    }
++
++    private suspend fun restorePreferences() {
++        originalPreferences?.let { (flag, filter) ->
++            preferences.setCountCompanionEnabled(flag); preferences.setFilterMode(filter)
++            DataStoreProvider.get(app).edit {
++                val key = booleanPreferencesKey("battery_guidance_shown")
++                originalBattery?.let { previous -> it[key] = previous } ?: it.remove(key)
++            }
++        }
++    }
++
++    @After fun cleanup() = runBlocking<Unit> {
++        val failures = mutableListOf<Throwable>()
++        suspend fun clean(action: suspend () -> Unit) {
++            try { action() } catch (failure: Throwable) { failures += failure }
++        }
++        // Join the actual service before unhooking. On the success path it must already
++        // have retired naturally. No cleanup action is allowed to establish that assertion.
++        clean { probe?.releaseForCleanup() }
++        clean { stopTimerService() }
++        clean { probe?.awaitRetirementForCleanup() }
++        clean { probe?.remove() }
++        clean {
++            withContext(Dispatchers.Main.immediate) {
++                opened.filter { !it.isDestroyed && !it.isFinishing }.forEach { it.finish() }
++            }
++            withTimeout(5_000) {
++                while (!withContext(Dispatchers.Main.immediate) { opened.all { it.isDestroyed } }) delay(50)
++            }
++        }
++        clean { if (observing) instrumentation.runOnMainSync { monitor.removeLifecycleCallback(track) } }
++        clean { goalLaunch?.let(instrumentation::removeMonitor) }
++        clean { metricLaunch?.let(instrumentation::removeMonitor) }
++        clean { finishActivity() }
++        clean { windows?.close() }
++        clean {
++            if (noticesArmed && alert()?.let { it.postTime != oldAlertAt } == true)
++                app.getSystemService(NotificationManager::class.java).cancel(TimerService.COUNTDOWN_COMPLETE_NOTIFICATION_ID)
++        }
++        clean { restorePreferences() }
++        clean { if (::themes.isInitialized) withTimeout(5_000) { themes.close() } }
++        clean { ownerDirectory?.let { assertTrue(it.deleteRecursively()) } }
++        clean { writeEvidence(failures.isEmpty()) }
++        MultipleFailureException.assertEmpty(failures)
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/StopArrivalProbe.kt b/android/app/src/androidTest/java/com/dayforge/ui/StopArrivalProbe.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6adb8f263238815ca808aaa8d67daceb2aa7cb96
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/StopArrivalProbe.kt
+@@ -0,0 +1,207 @@
++package com.dayforge.ui
++
++import android.content.Intent
++import android.os.Looper
++import android.os.SystemClock
++import com.dayforge.domain.model.TimerActionAuthority
++import com.dayforge.domain.model.TimerStopOrigin
++import com.dayforge.domain.service.TimerNotificationFactory
++import com.dayforge.domain.service.TimerService
++import io.mockk.every
++import io.mockk.mockkObject
++import io.mockk.unmockkObject
++import java.util.concurrent.CopyOnWriteArrayList
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
++import kotlin.coroutines.intrinsics.startCoroutineUninterceptedOrReturn
++import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
++import kotlinx.coroutines.*
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.serialization.json.*
++
++/**
++ * Only this test service instance is observed. Both producers still suspend on its original
++ * mutex with their original jobs. We never enter a command body, synthesize a command or
++ * supply a result. An unrecognised compiler frame, missing hook or early cancellation fails
++ * the proof. Record suspension only AFTER lock itself reports COROUTINE_SUSPENDED.
++ */
++internal class StopArrivalProbe(private val service: TimerService, private val screenFirst: Boolean) {
++    private fun field(name: String) = TimerService::class.java.getDeclaredField(name).apply { isAccessible = true }
++    private val slot = field("commandMutex")
++    private val original = slot.get(service) as Mutex
++    private val factory = field("notificationFactory").get(service) as TimerNotificationFactory
++    private val lifetime = requireNotNull((field("serviceScope").get(service) as CoroutineScope).coroutineContext[Job])
++    private val owner = Any()
++    private val releaseAlert = CountDownLatch(1)
++    private val expected = if (screenFirst) listOf("SCREEN", "AUTOMATIC") else listOf("AUTOMATIC", "SCREEN")
++    private data class Mark(val source: String, val event: String, val at: Long, val thread: String, val frame: String)
++    private val log = CopyOnWriteArrayList<Mark>()
++    private val intents = CopyOnWriteArrayList<Intent>()
++    private val waiting = mapOf("SCREEN" to CompletableDeferred<Unit>(), "AUTOMATIC" to CompletableDeferred<Unit>())
++    private val zero = CompletableDeferred<Unit>()
++    private var hooked = false
++    private var factoryObserved = false
++    private var inputsObserved = false
++
++    private fun mark(source: String, event: String, frame: String = "") {
++        val m = Mark(source, event, SystemClock.elapsedRealtimeNanos(), Thread.currentThread().name, frame)
++        log.add(m)
++        android.util.Log.i("StopCollision", m.toString())
++    }
++
++    private fun events(event: String) = log.filter { it.event == event }
++    fun time(event: String) = events(event).single().at
++    fun evidence() = buildJsonArray {
++        for (m in log) add(buildJsonObject {
++            put("source", m.source); put("event", m.event); put("at_ns", m.at)
++            put("thread", m.thread); put("caller", m.frame)
++        })
++    }
++
++    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
++    private inner class Observed(delegate: Mutex) : Mutex by delegate {
++        override suspend fun lock(owner: Any?) {
++            val prefix = TimerService::class.java.name + "$"
++            val caller = Throwable().stackTrace.firstOrNull {
++                it.methodName == "invokeSuspend" && (it.className.startsWith(prefix + "onStartCommand$") ||
++                    it.className.startsWith(prefix + "launchTerminalStop$"))
++            }
++            if (caller == null) {
++                original.lock(owner)
++                return
++            }
++            val source = if (caller.className.startsWith(prefix + "onStartCommand$")) "SCREEN" else "AUTOMATIC"
++            mark(source, "attempt", caller.toString())
++            try {
++                suspendCoroutineUninterceptedOrReturn<Unit> { continuation ->
++                    // This is a direct call on the original continuation. No child, dispatcher,
++                    // extra lock, cancellation handler or simulated suspension is inserted.
++                    val acquire: suspend () -> Unit = { original.lock(owner) }
++                    val result = acquire.startCoroutineUninterceptedOrReturn(continuation)
++                    if (result === COROUTINE_SUSPENDED) {
++                        mark(source, "suspended")
++                        waiting.getValue(source).complete(Unit)
++                    }
++                    result
++                }
++            } catch (failure: Throwable) {
++                mark(source, if (failure is CancellationException) "cancelled" else "failed", failure.javaClass.name)
++                throw failure
++            }
++            mark(source, "acquired")
++        }
++    }
++
++    private val observed: Mutex = Observed(original)
++
++    fun install() {
++        // Only delay publication of the real alert for the SCREEN-first arm. This callback
++        // runs on the ticker's IO thread, after it measured zero, before launchTerminalStop.
++        mockkObject(factory)
++        factoryObserved = true
++        every { factory.createCountdownCompleteNotification() } answers {
++            val real = callOriginal()
++            mark("AUTOMATIC", "zero")
++            zero.complete(Unit)
++            if (screenFirst) {
++                if (Looper.myLooper() == Looper.getMainLooper() || !releaseAlert.await(18, TimeUnit.SECONDS))
++                    mark("AUTOMATIC", "gate_error")
++            }
++            mark("AUTOMATIC", "return_alert")
++            real
++        }
++        // Observe the copied, real service Intent before onStartCommand launches its command.
++        // The original parser and all its checks still run on their original call path.
++        mockkObject(TimerActionAuthority.Companion)
++        inputsObserved = true
++        every { TimerActionAuthority.isPresent(any()) } answers {
++            val value = firstArg<Intent?>()
++            if (value?.action == TimerService.ACTION_STOP && Throwable().stackTrace.any {
++                    it.className == TimerService::class.java.name && it.methodName == "onStartCommand"
++                }) {
++                intents.add(Intent(value))
++                mark("SCREEN", "delivered")
++            }
++            callOriginal()
++        }
++        check(slot.get(service) === original)
++        slot.set(service, observed)
++        hooked = true
++        check(slot.get(service) === observed)
++    }
++
++    suspend fun collide(due: Long, habitId: Long, authority: TimerActionAuthority, tapStop: suspend () -> Unit) {
++        delay((due - SystemClock.elapsedRealtime() - 4_000L).coerceAtLeast(0L))
++        try {
++            withTimeout(5_000) { original.lock(owner) }
++            mark("TEST", "hold")
++            check(SystemClock.elapsedRealtime() < due && slot.get(service) === observed)
++            withTimeout(12_000) { zero.await() }
++            check(time("zero") / 1_000_000 >= due)
++            check(field("timerSessionUuid").get(service) == authority.sessionUuid)
++            check(field("activeAuthority").get(service) == authority)
++            check(field("currentLogId").getLong(service) > 0L)
++            if (!screenFirst) withTimeout(5_000) { waiting.getValue("AUTOMATIC").await() }
++            tapStop()
++            withTimeout(12_000) { waiting.getValue("SCREEN").await() }
++            releaseAlert.countDown()
++            withTimeout(5_000) { waiting.getValue("AUTOMATIC").await() }
++            check(original.holdsLock(owner) && slot.get(service) === observed && lifetime.isActive)
++            check(events("attempt").map { it.source } == expected)
++            check(events("suspended").map { it.source } == expected)
++            check(log.none { it.event in setOf("acquired", "failed", "cancelled", "gate_error") })
++            val input = intents.single()
++            check(TimerStopOrigin.read(input) == TimerStopOrigin.SCREEN)
++            check(TimerActionAuthority.read(input) == authority)
++            check(input.getLongExtra(TimerService.EXTRA_HABIT_ID, -1L) == habitId)
++            check(time("delivered") >= time("zero"))
++            mark("SCREEN", "identity_verified", authority.sessionUuid + "/" + authority.nextSequence)
++        } finally {
++            releaseAlert.countDown()
++            if (original.holdsLock(owner)) {
++                mark("TEST", "release")
++                original.unlock(owner)
++            }
++        }
++    }
++
++    suspend fun requireRetired() {
++        // No forced stop or cleanup may count as loser rejection. On Android the service
++        // can be destroyed while the loser is still queued, cancelling its real service job.
++        withTimeout(15_000) { lifetime.join() }
++        check(lifetime.isCancelled && slot.get(service) === observed && !original.isLocked)
++        check(events("attempt").map { it.source } == expected && events("suspended").map { it.source } == expected)
++        check(events("suspended").last().at <= time("release"))
++        val entered = events("acquired")
++        check(entered.first().source == expected.first() && entered.first().at >= time("release"))
++        check((entered + events("cancelled")).map { it.source } == expected)
++        check(events("failed").isEmpty() && events("gate_error").isEmpty())
++        check(intents.size == 1 && time("return_alert") >= time("zero"))
++        mark("TEST", "service_retired")
++    }
++
++    fun requireOrderAcrossCommit(endAt: Long) {
++        val winner = events("acquired").first()
++        val loser = log.single { it.source == expected.last() && it.event in setOf("acquired", "cancelled") }
++        check(winner.at in time("release")..endAt && loser.at >= endAt)
++    }
++
++    fun releaseForCleanup() { releaseAlert.countDown() }
++    suspend fun awaitRetirementForCleanup() { withTimeout(5_000) { lifetime.join() } }
++
++    fun remove() {
++        releaseAlert.countDown()
++        try {
++            if (hooked) {
++                val stillObserved = slot.get(service) === observed
++                slot.set(service, original)
++                check(stillObserved && slot.get(service) === original && !original.holdsLock(owner))
++                mark("TEST", "restored")
++            }
++        } finally {
++            try { if (inputsObserved) unmockkObject(TimerActionAuthority.Companion) }
++            finally { if (factoryObserved) unmockkObject(factory) }
++        }
++    }
++}
