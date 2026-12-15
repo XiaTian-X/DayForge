@@ -913,9 +913,9 @@ class NextCoreRequestStoreTest : NextCoreRequestFixture() {
         val result = delivery.result.results.single()
         val invalid = listOf(result.copy(entity = null), result.copy(revision = null), result.copy(revision = 0),
             result.copy(entity = JsonObject(result.entity!! - "received_at")),
-            result.copy(entity = JsonObject(result.entity!! + ("value" to JsonPrimitive(999)))),
-            result.copy(entity = JsonObject(result.entity!! + ("source_device_id" to JsonPrimitive(id(99))))),
-            result.copy(entity = JsonObject(result.entity!! + ("deleted_at" to JsonPrimitive(time)))),
+            result.copy(entity = JsonObject(result.entity + ("value" to JsonPrimitive(999)))),
+            result.copy(entity = JsonObject(result.entity + ("source_device_id" to JsonPrimitive(id(99))))),
+            result.copy(entity = JsonObject(result.entity + ("deleted_at" to JsonPrimitive(time)))),
             result.copy(errorCode = "INVALID_PAYLOAD"), result.copy(baseEntity = buildJsonObject {}))
         for (bad in invalid) {
             assertNotNull(rejected { store.acceptOperation(delivery.copy(result = delivery.result.copy(results = listOf(bad)))) })

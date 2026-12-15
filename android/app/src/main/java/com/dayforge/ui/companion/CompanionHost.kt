@@ -311,8 +311,8 @@ private fun CompanionOverlay(model: CompanionDisplayModel, state: CompanionDispl
                     } finally { places.cancelDrag() }
                 }.clickable(onClickLabel = moveLabel) { moving = !moving }
                 .semantics { contentDescription = moveLabel; customActions = listOf(
-                    CustomAccessibilityAction(leftLabel) { drop(Offset(viewport.left, resting?.y ?: desired.y), false); true },
-                    CustomAccessibilityAction(rightLabel) { drop(Offset(viewport.right - side, resting?.y ?: desired.y), false); true }) }
+                    CustomAccessibilityAction(leftLabel) { drop(Offset(viewport.left, resting.y), false); true },
+                    CustomAccessibilityAction(rightLabel) { drop(Offset(viewport.right - side, resting.y), false); true }) }
             val pose = if (offCardSave) visit.timerPose ?: "idle" else phase?.pose ?: visit.timerPose ?: "idle"
             CompanionArt(pose, state.appearance, 64.dp, artModifier)
         }

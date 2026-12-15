@@ -347,7 +347,7 @@ class CompletionPromptEpochTest {
         epochs.host.withGraph { coordinator.showCompletionPrompt(source, coordinator.captureCompletionPrompt()) }
         val frame = requireNotNull(coordinator.postCheckInFrames.value)
         val proof = requireNotNull(frame.value?.factPrompt)
-        assertEquals(metricId, frame.value?.linkedMetrics?.single()?.metricId)
+        assertEquals(metricId, frame.value.linkedMetrics.single().metricId)
         assertTrue(coordinator.publishPromptFrame(frame) { })
         epochs.clearAndAwaitReplacement()
         val before = epochs.exactMain()

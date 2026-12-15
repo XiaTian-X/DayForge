@@ -126,7 +126,7 @@ object FocusWidgetAlarmScheduler {
             val habit = active?.let { database.habitDao().getVisibleHabitById(it.habitId) }
             if (habit != null && (habit.appearance == null ||
                     com.dayforge.di.WidgetEntryPoint.from(appContext).timerWriter().widgetSnapshot(habit)
-                        ?.activeLog?.uuid == active?.uuid)) {
+                        ?.activeLog?.uuid == active.uuid)) {
                 return currentTime.plusMinutes(1).withSecond(0).withNano(0)
             }
             Log.d(TAG, "No habits with bestTime - cancel scheduling")

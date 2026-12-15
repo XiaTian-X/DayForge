@@ -32,7 +32,7 @@ class NextConfigImportPlanTest {
         assertEquals(HabitType.GOAL, prepared.habits.first().habitType)
         val goal = prepared.habits.single { it.habitType == HabitType.GOAL }
         assertEquals("2026-09-01", goal.planMetadata!!.startDate)
-        assertEquals("2026-12-31", goal.planMetadata!!.goalDueDate)
+        assertEquals("2026-12-31", goal.planMetadata.goalDueDate)
         assertNull(goal.goalSuccess)
         for (row in prepared.habits) {
             val original = value.nodes.single { it.name == row.name }
@@ -45,7 +45,7 @@ class NextConfigImportPlanTest {
                 assertEquals(activity.targetValue, if (row.habitType == HabitType.TIMER) row.targetValue * 60 else row.targetValue)
                 assertEquals(activity.isCountdown, row.isCountdown); assertEquals(activity.targetCycles, row.targetCycles)
                 assertEquals(activity.preferredMinute?.toLong(), row.bestTime)
-                assertEquals(activity.timezone, row.planMetadata!!.timezone)
+                assertEquals(activity.timezone, row.planMetadata.timezone)
             }
         }
         assertEquals(0, prepared.habits.single { it.completionPolicy == "one_and_done" }.oneTimeConfirmedVersion)
@@ -96,21 +96,21 @@ class NextConfigImportPlanTest {
 
     @Test fun allForeignAssetPackThemeIdsAreRemappedButRolesColorsBytesAndPalettesArePreserved() = runBlocking<Unit> {
         val input = ConfigFileFixture.manifest(); val prepared = plan(input)
-        val foreign = input.iconPack!!.assets.map { it.assetId } + input.iconPack!!.packId + input.themes.map { it.themeId }
+        val foreign = input.iconPack!!.assets.map { it.assetId } + input.iconPack.packId + input.themes.map { it.themeId }
         assertTrue(prepared.identities.ids.values.none { it in foreign })
         val pack = prepared.iconPack!!; assertEquals(1, pack.revision)
         for (asset in pack.assets) {
-            val old = input.iconPack!!.assets.single { it.name == asset.name }
+            val old = input.iconPack.assets.single { it.name == asset.name }
             assertEquals(old.light, asset.light); assertEquals(old.dark, asset.dark)
             assertEquals(old.colorMode, asset.colorMode); assertEquals(old.purpose, asset.purpose)
         }
-        for ((role, old) in input.iconPack!!.roles) assertEquals(prepared.identities.ids.getValue("asset:$old"), pack.roles[role])
+        for ((role, old) in input.iconPack.roles) assertEquals(prepared.identities.ids.getValue("asset:$old"), pack.roles[role])
         for (row in prepared.habits) {
             val old = input.nodes.single { it.name == row.name }.appearance
-            assertEquals(old.accentColor, row.appearance!!.accentColor); assertEquals(old.iconTint, row.appearance!!.iconTint)
+            assertEquals(old.accentColor, row.appearance!!.accentColor); assertEquals(old.iconTint, row.appearance.iconTint)
             when (val icon = old.icon) {
-                is IconReference.Role -> assertEquals(icon, row.appearance!!.icon)
-                is IconReference.Asset -> assertEquals(IconReference.Asset(prepared.identities.ids.getValue("asset:${icon.assetId}")), row.appearance!!.icon)
+                is IconReference.Role -> assertEquals(icon, row.appearance.icon)
+                is IconReference.Asset -> assertEquals(IconReference.Asset(prepared.identities.ids.getValue("asset:${icon.assetId}")), row.appearance.icon)
             }
         }
         for ((old, theme) in input.themes.zip(prepared.themes)) {

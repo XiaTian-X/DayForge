@@ -81,7 +81,7 @@ class ActiveTimerStateProvider private constructor(
             // Find the habit to get targetMinutes
             val habit = habits.find { it.id == activeLog.habitId }
             if (habit == null || habit.appearance != null && access == null) return@combine null
-            val binding = Triple(activeLog, habit?.uuid, access)
+            val binding = Triple(activeLog, habit.uuid, access)
             if (binding != lastBinding) {
                 lastBinding = binding
                 authority = null
@@ -104,7 +104,7 @@ class ActiveTimerStateProvider private constructor(
             }
             if (habit.appearance != null && (authority?.sessionUuid != activeLog.uuid ||
                 authority?.session() != access?.session || policy == null)) return@combine null
-            val targetMinutes = policy?.targetSeconds?.div(60) ?: (habit?.targetValue ?: 0)
+            val targetMinutes = policy?.targetSeconds?.div(60) ?: habit.targetValue
 
             // Calculate elapsed seconds based on pause state
             // startTime is stored as System.currentTimeMillis() (epoch millis)
@@ -115,7 +115,7 @@ class ActiveTimerStateProvider private constructor(
                 elapsedSeconds = elapsedSeconds,
                 isPaused = activeLog.isPaused,
                 targetMinutes = targetMinutes,
-                isCountdown = policy?.isCountdown ?: habit?.isCountdown,
+                isCountdown = policy?.isCountdown ?: habit.isCountdown,
                 authority = authority,
                 legacyClaim = legacyClaim
             )

@@ -51,7 +51,7 @@ class WidgetTimerActionTest : NextCoreRequestFixture() {
         assertEquals(WidgetTimerActionActivity::class.java.name, intent.component!!.className)
         assertEquals(before, WidgetTimerAction.read(intent))
         producer().write(local()) { db.habitDao().update(timerHabit.copy(targetValue = 2)) }
-        rejected { writer().requireWidgetStart(before.habitId, before.authority, before.startGuard!!) }
+        rejected { writer().requireWidgetStart(before.habitId, before.authority, before.startGuard) }
         timerHabit = requireNotNull(db.habitDao().getHabitById(timerHabit.id))
         assertFalse(intent.filterEquals(claim().intent(app, "start")))
         assertNull(db.timeLogDao().getActiveTimeLog())

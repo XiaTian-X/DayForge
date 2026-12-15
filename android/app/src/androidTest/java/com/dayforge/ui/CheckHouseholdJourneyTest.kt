@@ -161,7 +161,7 @@ class CheckHouseholdJourneyTest {
     @After fun finish() = runBlocking<Unit> {
         var error: Throwable? = null
         suspend fun clean(block: suspend () -> Unit): Boolean = try { block(); true } catch (failure: Throwable) {
-            if (error == null) error = failure else error!!.addSuppressed(failure)
+            if (error == null) error = failure else error.addSuppressed(failure)
             false
         }
         peer?.releaseHeldResponse()

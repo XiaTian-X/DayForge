@@ -51,7 +51,7 @@ internal class G0CommitScheduler(private val clock: () -> Long = SystemClock::el
             fun fits(ticket: Ticket) = active.none {
                 (ticket.resources.connection && it.resources.connection) || (ticket.resources.auth && it.resources.auth)
             }
-            val next = if (reserve) ack?.takeIf(::fits) else waiting.firstOrNull(::fits)
+            val next = if (reserve) ack.takeIf(::fits) else waiting.firstOrNull(::fits)
             if (next == null) break
             waiting.remove(next)
             next.admitted = clock()

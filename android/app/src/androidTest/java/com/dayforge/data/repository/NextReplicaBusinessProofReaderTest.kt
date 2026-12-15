@@ -419,7 +419,7 @@ class NextReplicaBusinessProofReaderTest : NextCoreRequestFixture() {
         unchanged { val proof = reader().read(local)
             assertFalse(proof.hasProjectionReview); assertTrue(proof.projectionGaps.isEmpty()); assertFalse(proof.activationAuthorized)
             assertEquals(0, count("completions")); assertNotNull(db.syncOutboxDao().getState("activity_event", first.entityUuid))
-            assertNotNull(db.syncOutboxDao().getState("activity_event", undo.wireEntityUuid!!)) }
+            assertNotNull(db.syncOutboxDao().getState("activity_event", undo.wireEntityUuid)) }
     }
     @Test fun actualParentTombstoneExplainsCascadedHistoryWithoutDemandingCurrentParent() = runBlocking<Unit> {
         initialize(); val row = countFact()

@@ -122,7 +122,7 @@ class AccountIconBackgroundTest {
     @After fun cleanup() = runBlocking<Unit> {
         var failure: Throwable?=null
         suspend fun finish(block: suspend () -> Unit) { try { block() } catch (error: Throwable) {
-            if (failure==null) failure=error else failure!!.addSuppressed(error)
+            if (failure==null) failure=error else failure.addSuppressed(error)
         } }
         servers.forEach { finish { it.close() } }
         finish { if (::client.isInitialized) { client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown() } }

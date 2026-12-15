@@ -228,7 +228,7 @@ internal sealed interface TimerTransition {
                         edits.putAll(TimerDisplayBlocks.advance(changes, context.index::get))
                     }
                     is Cancel -> {
-                        check(old == transition.log && old?.endTime == null)
+                        check(old == transition.log && old.endTime == null)
                         next = null; segments = emptyList()
                         add(requireNotNull(oldLog), null); oldSegments.forEach { add(it, null) }; oldAllocations.forEach { add(it, null) }
                         edits[TimerTrustEvidence.birthKey(command.sessionUuid)] = null

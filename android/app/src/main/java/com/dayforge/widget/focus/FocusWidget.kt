@@ -264,10 +264,10 @@ class FocusWidget : GlanceAppWidget() {
                 check(view.completed == stats.completedToday && (view.count == null ||
                     (view.count.todayQuantity == stats.actualTodayCount &&
                         view.count.todayPolicy?.targetValue == stats.displayTargetValue &&
-                        view.count.todayPolicy?.isCountdown == stats.displayIsCountdown))) { "FACT_WIDGET_STALE_DISPLAY" }
+                        view.count.todayPolicy.isCountdown == stats.displayIsCountdown))) { "FACT_WIDGET_STALE_DISPLAY" }
             }
             val legacyIdentity = primaryOriginal?.let { publication.legacyRestartClaim(it) }
-            val legacyFact = legacyIdentity?.takeIf { primaryOriginal?.habitType in setOf(HabitType.CHECK_IN, HabitType.COUNTING) }
+            val legacyFact = legacyIdentity?.takeIf { primaryOriginal.habitType in setOf(HabitType.CHECK_IN, HabitType.COUNTING) }
                 ?.let { com.dayforge.di.WidgetEntryPoint.from(appContext).legacyFactWorkflow().capture(it) }
             legacyFact?.let {
                 check(it.todayQuantity == requireNotNull(primaryStats).actualTodayCount &&
@@ -275,7 +275,7 @@ class FocusWidget : GlanceAppWidget() {
                     "LEGACY_WIDGET_STALE_DISPLAY"
                 }
             }
-            val legacyTimer = legacyIdentity?.takeIf { primaryOriginal?.habitType == HabitType.TIMER }
+            val legacyTimer = legacyIdentity?.takeIf { primaryOriginal.habitType == HabitType.TIMER }
                 ?.let { com.dayforge.di.WidgetEntryPoint.from(appContext).timerWriter().captureLegacyWidget(
                     it, activeTimeLog?.takeIf { log -> log.habitId == it.habitId }) }
             val legacyProof = legacyIdentity?.encode()
@@ -307,7 +307,7 @@ class FocusWidget : GlanceAppWidget() {
                         prefs[PRIMARY_HABIT_NAME_KEY] = primaryHabit.name
                         prefs[PRIMARY_COLOR_HEX_KEY] = primaryHabit.colorHex
                         prefs[PRIMARY_HABIT_TYPE_KEY] = primaryHabit.habitType.name
-                        val primaryTimerPolicy = activePolicy?.takeIf { activeTimeLog?.habitId == primaryHabit.id }
+                        val primaryTimerPolicy = activePolicy?.takeIf { activeTimeLog.habitId == primaryHabit.id }
                         prefs[PRIMARY_TARGET_VALUE_KEY] = primaryTimerPolicy?.targetMinutes ?: primaryHabit.targetValue
                         prefs[PRIMARY_IS_ACTIVE_KEY] = primaryHabit.isActive
                         prefs[PRIMARY_SLOT_INDEX_KEY] = primary.slotIndex ?: -1
@@ -323,10 +323,10 @@ class FocusWidget : GlanceAppWidget() {
                         }
                         when (primary.matchResult) {
                             is TimeMatchResult.BeforeWindow -> {
-                                prefs[PRIMARY_MINUTES_UNTIL_WINDOW_KEY] = (primary.matchResult as TimeMatchResult.BeforeWindow).minutesUntilWindow
+                                prefs[PRIMARY_MINUTES_UNTIL_WINDOW_KEY] = primary.matchResult.minutesUntilWindow
                             }
                             is TimeMatchResult.AfterWindow -> {
-                                prefs[PRIMARY_MINUTES_SINCE_WINDOW_KEY] = (primary.matchResult as TimeMatchResult.AfterWindow).minutesSinceWindowEnd
+                                prefs[PRIMARY_MINUTES_SINCE_WINDOW_KEY] = primary.matchResult.minutesSinceWindowEnd
                             }
                             else -> { /* No timing info needed for InWindow or NoBestTime */ }
                         }
@@ -340,7 +340,7 @@ class FocusWidget : GlanceAppWidget() {
                         val isTimerActive = primaryHabit.habitType == HabitType.TIMER && activeTimeLog?.habitId == primaryHabit.id
                         val activeElapsedSeconds = if (isTimerActive) {
                             requireNotNull(primaryTimerPolicy).elapsed(TimerElapsedCalculator.elapsedSeconds(
-                                activeSnapshot?.activeLog ?: activeTimeLog!!, appContext))
+                                activeSnapshot?.activeLog ?: activeTimeLog, appContext))
                         } else 0
                         val totalTodayCount = baseTodayCount + activeElapsedSeconds
 
@@ -381,7 +381,7 @@ class FocusWidget : GlanceAppWidget() {
                             }
                             when (preview.matchResult) {
                                 is TimeMatchResult.BeforeWindow -> {
-                                    prefs[PREVIEW_MINUTES_UNTIL_WINDOW_KEY] = (preview.matchResult as TimeMatchResult.BeforeWindow).minutesUntilWindow
+                                    prefs[PREVIEW_MINUTES_UNTIL_WINDOW_KEY] = preview.matchResult.minutesUntilWindow
                                 }
                                 else -> { /* No timing info needed for other match types */ }
                             }

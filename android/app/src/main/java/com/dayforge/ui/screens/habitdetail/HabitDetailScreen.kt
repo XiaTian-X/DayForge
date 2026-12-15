@@ -249,7 +249,7 @@ fun HabitDetailScreen(
                             Text(
                                 text = stringResource(
                                     R.string.habit_notification_toggle_desc,
-                                    formatBestTime(state.habit!!.bestTime!!)
+                                    formatBestTime(state.habit.bestTime)
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -58,7 +58,7 @@ class CountGoalPendingDeliveryTest {
     private val callbacks = object : Application.ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, state: Bundle?) {
             if (activity is GoalCompletionActivity || activity is MetricPromptActivity) {
-                val component = activity as androidx.activity.ComponentActivity
+                val component: androidx.activity.ComponentActivity = activity
                 seen += Seen(component, requireNotNull(component.lifecycleScope.coroutineContext[Job]))
             }
         }

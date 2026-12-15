@@ -30,6 +30,7 @@ import com.dayforge.ui.components.LinkedMetricInfo
 fun KanbanColumn(
     title: String,
     habits: List<HabitWithStats>,
+    modifier: Modifier = Modifier,
     width: Dp = 420.dp,  // KANBAN-10: Fixed width (increased for better card display)
     activeTimer: ActiveTimerState?,
     cardColorStyle: CardColorStyle,
@@ -50,8 +51,7 @@ fun KanbanColumn(
     onMetricClick: (Long) -> Unit,
     onReactivation: (Long) -> Unit,
     emptyTitleResId: Int,
-    emptyHintResId: Int,
-    modifier: Modifier = Modifier
+    emptyHintResId: Int
 ) {
     Card(
         modifier = modifier.width(width),  // KANBAN-10: Fixed width per column

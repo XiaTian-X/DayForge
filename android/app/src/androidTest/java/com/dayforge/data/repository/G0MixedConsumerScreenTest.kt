@@ -71,7 +71,7 @@ open class G0MixedConsumerScreenTest : G0InteractionContentionScreenTest() {
         val elapsed=observed.observed-saveAt;summaryResults+=elapsed
         Log.i("G0MixedSummary",buildJsonObject {
             put("sample",sample);put("mode",sampleMode(sample));put("save_to_summary_observed_ns",elapsed)
-            put("pending",fresh.publication!!.value.pending);put("builds",builds)
+            put("pending",fresh.publication.value.pending);put("builds",builds)
             put("exact_first_presentation",false)
         }.toString())
     }

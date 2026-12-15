@@ -278,7 +278,7 @@ internal fun G0InteractionScreen(session:G0InteractionSession, observation:G0Scr
                         enabled=showPersonal && state.phase==G0InteractionSession.Phase.EDITING,modifier=Modifier.fillMaxWidth())
                     OutlinedTextField(if(showPersonal) state.description else "",{session.draft(state.name,it)},label={Text("描述")},
                         enabled=showPersonal && state.phase==G0InteractionSession.Phase.EDITING,modifier=Modifier.fillMaxWidth())
-                    Text(if(showPersonal) "待同步：${state.publication!!.value.pending}" else "待同步：—")
+                    Text(if(showPersonal) "待同步：${state.publication.value.pending}" else "待同步：—")
                 }
                 Spacer(Modifier.height(12.dp))
                 Row {

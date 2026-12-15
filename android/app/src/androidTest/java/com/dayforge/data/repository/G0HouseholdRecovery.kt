@@ -383,7 +383,7 @@ internal class G0RecoveryCommitFactory(private val delegate:SupportSQLiteOpenHel
                                 else if(ended) {check(frame.depth>1);frame.depth--}
                             } catch(inspection:Throwable) {
                                 poisoned.set(true)
-                                if(failure!=null)failure!!.addSuppressed(inspection) else throw inspection
+                                if(failure!=null)failure.addSuppressed(inspection) else throw inspection
                             }
                         }
                     }

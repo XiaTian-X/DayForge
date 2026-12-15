@@ -291,7 +291,7 @@ open class G0ShortCountBacklogSafetyTest:G0SendAttributionFixture() {
         assertSendAuthority(attempt.send, entries, sample.events, received.get())
         assertEquals(3,pageRowCount("completions"));assertEquals(1,pageRowCount("sync_outbox"))
         val next=G0ShortCountSyncWorker(store,http,this);next.offer(requireNotNull(second).requestId);next.finish()
-        assertEquals(0,pageRowCount("sync_outbox"));val result=view(store,second!!.factId);reopenReference();sameAsOriginal(result)
+        assertEquals(0,pageRowCount("sync_outbox"));val result=view(store,second.factId);reopenReference();sameAsOriginal(result)
     }
     private fun assertSendAuthority(trace: G0PhaseTrace, entries: List<Long>,
         events: List<G0SendWindowTrace.Event>, received: Long) {

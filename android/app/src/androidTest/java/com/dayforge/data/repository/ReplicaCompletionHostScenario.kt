@@ -499,7 +499,7 @@ internal class ReplicaCompletionHostScenario(private val protocol: ReplicaComple
         check(!closeAttempted); closeAttempted = true
         var failure: Throwable? = null
         suspend fun finish(block: suspend () -> Unit) {
-            try { block() } catch (error: Throwable) { if (failure == null) failure = error else if (failure !== error) failure!!.addSuppressed(error) }
+            try { block() } catch (error: Throwable) { if (failure == null) failure = error else if (failure !== error) failure.addSuppressed(error) }
         }
         finish { if (::client.isInitialized) stopHttp() }
         finish { if (::peer.isInitialized) peer.close() }

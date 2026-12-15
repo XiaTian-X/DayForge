@@ -134,7 +134,7 @@ class CountingWidget : GlanceAppWidget() {
                     (habit.targetCycles == null || view.targetProgress == stats.targetProgress) &&
                     view.hasFailed == stats.hasFailed && count.todayQuantity == stats.actualTodayCount &&
                     count.todayPolicy?.targetValue == stats.displayTargetValue &&
-                    count.todayPolicy?.isCountdown == stats.displayIsCountdown) { "FACT_WIDGET_STALE_DISPLAY" }
+                    count.todayPolicy.isCountdown == stats.displayIsCountdown) { "FACT_WIDGET_STALE_DISPLAY" }
             }
             val completedToday = typed?.count?.todayQuantity?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt() ?: stats.todayCount
             val isCompleted = typed?.completed ?: stats.completedToday

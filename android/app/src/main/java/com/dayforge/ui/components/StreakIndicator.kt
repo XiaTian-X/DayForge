@@ -25,16 +25,16 @@ import androidx.compose.ui.unit.sp
  * with colorScheme.tertiary for accent color.
  *
  * @param activityRate Activity rate 0-100
+ * @param modifier Modifier for custom styling
  * @param textColor Optional text color override
  * @param textSize Optional text size override
- * @param modifier Modifier for custom styling
  */
 @Composable
 fun StreakIndicator(
     activityRate: Int,
+    modifier: Modifier = Modifier,
     textColor: Color? = null,
-    textSize: TextUnit? = null,
-    modifier: Modifier = Modifier
+    textSize: TextUnit? = null
 ) {
     val resolvedColor = textColor ?: MaterialTheme.colorScheme.onSurface
     val resolvedTextSize = textSize ?: 14.sp

@@ -191,7 +191,7 @@ class PhysicalDatabaseRule internal constructor(private val cleanupFence: Cleanu
             for (host in created) try {
                 shutdownTestHost(host)
             } catch (error: Throwable) {
-                if (failure == null) failure = error else if (failure !== error) failure!!.addSuppressed(error)
+                if (failure == null) failure = error else if (failure !== error) failure.addSuppressed(error)
             }
             failure?.let { throw it }
             if (::database.isInitialized) {

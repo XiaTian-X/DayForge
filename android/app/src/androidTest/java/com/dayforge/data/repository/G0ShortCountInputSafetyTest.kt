@@ -33,7 +33,7 @@ open class G0ShortCountInputSafetyTest:G0ShortCountScreenFixture() {
             assertEquals(1,page.events.count {it.phase==G0ShortCountPage.Phase.SAVING})
             assertEquals(4,pageRowCount("completions"));assertEquals(1,pageRowCount("sync_outbox"))
             assertEquals(command.factUuid,result.view!!.followUp.claim.completionUuid)
-            reopenReference();sameAsOriginal(result.view!!)
+            reopenReference();sameAsOriginal(result.view)
         } finally {release.complete(Unit);page.close();page.settled()}
     }
 

@@ -131,7 +131,7 @@ class NextReplicaCandidateLifecycleTest : NextCoreRequestFixture() {
                     if (trace.original.get() != null) check(!requireNotNull(trace.original.get()).isOpen)
                 } catch (cleanup: Throwable) {
                     PhysicalDatabaseRule.preserveProcessCleanupFailure(cleanup)
-                    if (primary == null) throw cleanup else if (primary !== cleanup) primary!!.addSuppressed(cleanup)
+                    if (primary == null) throw cleanup else if (primary !== cleanup) primary.addSuppressed(cleanup)
                 }
             }
         }

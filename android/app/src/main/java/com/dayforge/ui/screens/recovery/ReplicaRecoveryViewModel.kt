@@ -234,7 +234,7 @@ internal class ReplicaRecoveryViewModel internal constructor(private val actions
                                     material = if (valid) (problem as? ReplicaMaterialUnavailable)?.diagnostics else null)
                             mutable.value = view.copy(stamp = revision, visible = mutable.value.visible,
                                 busy = false, stage = control?.stage, approved = false, isolateDefault = null,
-                                entryAvailable = valid && control?.entryAvailable == true)
+                                entryAvailable = valid && control.entryAvailable)
                             entryReload.trySend(Unit)
                         }
                     }

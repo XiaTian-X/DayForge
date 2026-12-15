@@ -248,7 +248,7 @@ class CheckInService @Inject constructor(
             val recordedId = CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
                 if (captureChange) {
                     change = habitRepository.applyCheckChange(context, habit, captured.edit.authority, identity, lastId)
-                    change?.factId?.takeIf { lastId == null }
+                    change.factId?.takeIf { lastId == null }
                 } else if (lastId != null) {
                     habitRepository.undoCompletion(context, lastId, authority = captured.edit.authority, checkIdentity = identity)
                     null

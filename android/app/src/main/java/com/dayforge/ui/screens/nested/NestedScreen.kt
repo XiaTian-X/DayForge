@@ -88,7 +88,7 @@ fun NestedScreen(
     val fixedActiveTimer by viewModel.activeTimerState.collectAsStateWithLifecycle()
     val activeTimerFrameValue by viewModel.activeTimerFrame.collectAsStateWithLifecycle()
     val renderedActiveTimerFrame = activeTimerFrameValue
-    val activeTimer = if (viewModel.fixedGraphConstruction) fixedActiveTimer else renderedActiveTimerFrame?.value ?: null
+    val activeTimer = if (viewModel.fixedGraphConstruction) fixedActiveTimer else renderedActiveTimerFrame?.value
     val pendingMetricHabits by viewModel.pendingMetricHabits.collectAsStateWithLifecycle()
     val fixedLinkedMetricsByHabit by viewModel.linkedMetricsByHabit.collectAsStateWithLifecycle()
     val linkedMetricFrameValue by viewModel.linkedMetricFrame.collectAsStateWithLifecycle()
@@ -97,7 +97,7 @@ fun NestedScreen(
     val fixedPostCheckInState by viewModel.postCheckInState.collectAsStateWithLifecycle()
     val postCheckInFrameValue by viewModel.postCheckInFrame.collectAsStateWithLifecycle()
     val renderedPostCheckInFrame = postCheckInFrameValue
-    val postCheckInState = if (viewModel.fixedGraphConstruction) fixedPostCheckInState else renderedPostCheckInFrame?.value ?: null
+    val postCheckInState = if (viewModel.fixedGraphConstruction) fixedPostCheckInState else renderedPostCheckInFrame?.value
     val expandedParentUuids by viewModel.expandedParentUuids.collectAsStateWithLifecycle()
     // Card color style for reactive card rendering (CARD-09)
     val cardColorStyle = com.dayforge.ui.theme.LocalDeviceCardStyle.current
@@ -123,7 +123,7 @@ fun NestedScreen(
     val fixedShowGoalDialog by viewModel.showGoalDialog.collectAsStateWithLifecycle()
     val showGoalDialog = if (viewModel.fixedGraphConstruction) fixedShowGoalDialog else renderedGoalDialogFrame?.value?.show ?: false
     val fixedGoalHabitId by viewModel.goalHabitId.collectAsStateWithLifecycle()
-    val goalHabitId = if (viewModel.fixedGraphConstruction) fixedGoalHabitId else renderedGoalDialogFrame?.value?.habitId ?: null
+    val goalHabitId = if (viewModel.fixedGraphConstruction) fixedGoalHabitId else renderedGoalDialogFrame?.value?.habitId
     val fixedGoalProgress by viewModel.goalProgress.collectAsStateWithLifecycle()
     val goalProgress = if (viewModel.fixedGraphConstruction) fixedGoalProgress else renderedGoalDialogFrame?.value?.progress ?: 0
     val fixedGoalTarget by viewModel.goalTarget.collectAsStateWithLifecycle()
@@ -132,14 +132,14 @@ fun NestedScreen(
     val fixedShowReactivationDialog by viewModel.showReactivationDialog.collectAsStateWithLifecycle()
     val showReactivationDialog = if (viewModel.fixedGraphConstruction) fixedShowReactivationDialog else renderedReactivationDialogFrame?.value?.show ?: false
     val fixedReactivationHabitId by viewModel.reactivationHabitId.collectAsStateWithLifecycle()
-    val reactivationHabitId = if (viewModel.fixedGraphConstruction) fixedReactivationHabitId else renderedReactivationDialogFrame?.value?.habitId ?: null
+    val reactivationHabitId = if (viewModel.fixedGraphConstruction) fixedReactivationHabitId else renderedReactivationDialogFrame?.value?.habitId
     val fixedReactivationHabitName by viewModel.reactivationHabitName.collectAsStateWithLifecycle()
     val reactivationHabitName = if (viewModel.fixedGraphConstruction) fixedReactivationHabitName else renderedReactivationDialogFrame?.value?.habitName ?: ""
     val fixedReactivationPreservesHistory by viewModel.reactivationPreservesHistory.collectAsStateWithLifecycle()
     val reactivationPreservesHistory = if (viewModel.fixedGraphConstruction) fixedReactivationPreservesHistory else renderedReactivationDialogFrame?.value?.preservesHistory ?: false
     // Children deletion dialog state
     val fixedShowChildrenDialog by viewModel.showChildrenDialog.collectAsStateWithLifecycle()
-    val showChildrenDialog = if (viewModel.fixedGraphConstruction) fixedShowChildrenDialog else renderedDeletionDialogFrame?.value ?: null
+    val showChildrenDialog = if (viewModel.fixedGraphConstruction) fixedShowChildrenDialog else renderedDeletionDialogFrame?.value
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -542,7 +542,7 @@ fun NestedScreen(
                 if (pendingTimer !== renderedPendingTimer || renderedPendingTimer?.isCurrentFor(viewModel.fixedGraphConstruction) != true) return@dismissBattery
                 showBatteryGuidanceDialog = false
                 scope.launch {
-                    viewModel.markBatteryGuidanceShown(renderedPendingTimer?.selection)
+                    viewModel.markBatteryGuidanceShown(renderedPendingTimer.selection)
                 }
             },
             title = { Text(stringResource(R.string.dialog_battery_optimization_title)) },
@@ -555,7 +555,7 @@ fun NestedScreen(
                         if (pendingTimer !== renderedPendingTimer || renderedPendingTimer?.isCurrentFor(viewModel.fixedGraphConstruction) != true) { rejectTimerInput(); return@timerAction }
                         showBatteryGuidanceDialog = false
                         scope.launch {
-                            viewModel.markBatteryGuidanceShown(renderedPendingTimer?.selection)
+                            viewModel.markBatteryGuidanceShown(renderedPendingTimer.selection)
                         }
                         try {
                             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
@@ -584,7 +584,7 @@ fun NestedScreen(
                         if (pendingTimer !== renderedPendingTimer || renderedPendingTimer?.isCurrentFor(viewModel.fixedGraphConstruction) != true) { rejectTimerInput(); return@timerAction }
                         showBatteryGuidanceDialog = false
                         scope.launch {
-                            viewModel.markBatteryGuidanceShown(renderedPendingTimer?.selection)
+                            viewModel.markBatteryGuidanceShown(renderedPendingTimer.selection)
                         }
                         continuePendingTimer()
                     }

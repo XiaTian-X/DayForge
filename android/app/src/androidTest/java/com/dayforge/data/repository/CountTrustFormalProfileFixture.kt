@@ -891,7 +891,7 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         editor = NextObjectEditor(db, tokens, sessions, icons); creator = NextObjectCreator(db, tokens, sessions, icons)
         val fresh = CountCommandStore(db, tokens, sessions)
         assertEquals(p.historical.outcome?.text(), fresh.resolve(parent.committed.reference).historical.outcome?.text())
-        assertEquals(m.historical.outcome?.text(), fresh.resolve(child.committed.reference).historical.outcome?.text())
+        assertEquals(m.historical.outcome.text(), fresh.resolve(child.committed.reference).historical.outcome?.text())
         val pending = fresh.discover(8); assertTrue(pending.complete); assertTrue(pending.commands.isEmpty())
         assertTrue("Recovery reads must not resign or repair any command row", primaryBeforeOracle == commandNativeImage())
         assertEquals(terminal.batch.counts, home(graph()).batch.counts)

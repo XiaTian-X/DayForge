@@ -373,7 +373,7 @@ class AccountIconRendererTest {
             assertTrue(queued.await(5, TimeUnit.SECONDS)); write.cancel(); assertFalse(write.isCompleted)
             assertEquals(1 to 256, renderer.memoryUsage())
         } finally { release.countDown() }
-        occupied.await(); write!!.join(); assertTrue(write.isCancelled)
+        occupied.await(); write.join(); assertTrue(write.isCancelled)
         assertEquals(context.access, tokens.localIconAccess()); assertEquals(1 to 256, renderer.memoryUsage())
         assertSame(first, draw(renderer, context))
     }
@@ -423,7 +423,7 @@ class AccountIconRendererTest {
             assertFalse(first.isCompleted); assertEquals(0, secondDraws.get())
         } finally { release.countDown() }
         first.join(); assertTrue(first.isCancelled)
-        assertEquals(blue, second!!.await().bitmap.getPixel(4, 4)); assertEquals(1, secondDraws.get())
+        assertEquals(blue, second.await().bitmap.getPixel(4, 4)); assertEquals(1, secondDraws.get())
     }
 
     @Test fun reauthenticationAfterIoBeforeCallerResumeRejectsAlreadyDrawnResult() = runBlocking<Unit> {

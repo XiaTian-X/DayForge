@@ -177,7 +177,10 @@ class G0HouseholdCountImageTest:G0HouseholdCountFixture() {
         val weekly=exported.objects.getValue(key).habit.schedule as HabitSchedule.Weekly
         assertTrue(runCatching {(weekly.daysOfWeek as MutableList<*>).clear()}.isFailure)
         assertTrue(runCatching {(exported.daySources.values.single() as MutableSet<*>).clear()}.isFailure)
-        assertTrue(runCatching {(exported.operations.getValue(request).payload as MutableMap<*,*>).clear()}.isFailure)
+        assertTrue(runCatching {
+            val exportedPayload: Map<String, JsonElement> = exported.operations.getValue(request).payload
+            (exportedPayload as MutableMap<*, *>).clear()
+        }.isFailure)
         assertArrayEquals(expected,encoded.encode())
         assertArrayEquals(byteArrayOf(0,4,-1),encoded.copyForInstall().sent.values.single().wireBytes)
     }

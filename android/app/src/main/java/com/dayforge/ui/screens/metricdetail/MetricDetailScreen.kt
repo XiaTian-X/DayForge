@@ -257,7 +257,7 @@ fun MetricDetailScreen(
                 Column(
                     modifier = Modifier.padding(16.dp)
                 ) {
-                    uiState.metric?.let { metric ->
+                    uiState.metric.let { metric ->
 
                     // Hero Section
                     val metricColor = try {

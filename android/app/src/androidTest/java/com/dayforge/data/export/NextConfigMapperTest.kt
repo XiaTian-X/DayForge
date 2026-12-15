@@ -129,7 +129,7 @@ class NextConfigMapperTest {
         val row = habit(1)
         for (bad in listOf(row.copy(appearance = null), row.copy(completionPolicy = null), row.copy(planMetadata = null),
             row.copy(planMetadata = row.planMetadata!!.copy(preferredLocalTime = "09:30:45.123456")),
-            row.copy(planMetadata = row.planMetadata!!.copy(originAssignmentId = uuid(99))))) {
+            row.copy(planMetadata = row.planMetadata.copy(originAssignmentId = uuid(99))))) {
             assertTrue(runCatching { bundle(listOf(bad)) }.isFailure)
         }
         assertThrows(ArithmeticException::class.java) { bundle(listOf(habit(2, HabitType.TIMER).copy(targetValue = Int.MAX_VALUE))) }

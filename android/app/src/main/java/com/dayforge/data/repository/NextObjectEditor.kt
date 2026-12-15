@@ -208,8 +208,8 @@ class NextObjectEditor @Inject constructor(
                     } else {
                         val selected = habit(CountCommandRecords.integer(input, "habit_id"))
                         require(selected.value?.uuid == CountCommandRecords.uuid(input, "habit_uuid") &&
-                            selected.value?.habitType == com.dayforge.data.model.HabitType.COUNTING &&
-                            selected.value?.completionPolicy == "recurring") { "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED" }
+                            selected.value.habitType == com.dayforge.data.model.HabitType.COUNTING &&
+                            selected.value.completionPolicy == "recurring") { "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED" }
                         requireNotNull(selected.authority).also { CountCommandInputs.requireOriginalSelection(frozen, it) }
                     }
                     RecoveryAttempt.Execute(IssuedCountAttempt(this, frozen, authority, recovery.ticket))

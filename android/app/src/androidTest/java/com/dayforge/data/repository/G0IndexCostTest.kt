@@ -95,7 +95,7 @@ class G0IndexCostTest:G0IndexFixture() {
                 val elapsed=SystemClock.elapsedRealtimeNanos()-start
                 val state=pageNativeState();assertEquals(NextOperationAcceptance.REPLAYED,request.acceptOperation(send.value));assertEquals(state,pageNativeState())
                 assertEquals(total+1,count("completions"));assertEquals(acceptedBefore+1,count("next_acceptances"));assertEquals(total+1,count("next_request_origins"));assertEquals(backlog,db.syncOutboxDao().getAll())
-                for((stage,m) in listOf("read" to read,"command" to command,"send" to send,"ack" to ack!!,"competing" to competing!!,"final" to final)) {
+                for((stage,m) in listOf("read" to read,"command" to command,"send" to send,"ack" to ack,"competing" to competing,"final" to final)) {
                     when (stage) {
                         "send" -> credentials.send(m.trace, sendTrace.snapshot(), sendDecryptions)
                         "ack" -> credentials.verifyCommit(m.trace)
@@ -106,12 +106,12 @@ class G0IndexCostTest:G0IndexFixture() {
                 }
                 if(read.elapsed>300_000_000)failures+="$label home read >300ms"
                 if(command.elapsed>700_000_000)failures+="$label verified command >700ms"
-                if(ack!!.elapsed>500_000_000)failures+="$label ACK >500ms"
+                if(ack.elapsed>500_000_000)failures+="$label ACK >500ms"
                 Log.i("G0IndexNet",buildJsonObject {
                     put("history",history);put("objects",objects);put("pending",pending);put("pair",pair);put("mode",mode.name);put("maintenance_ns",installNanos)
                     put("pages_before",pagesBefore);put("pages_after",pagesAfter);put("chain_ns",elapsed)
                     put("read_ns",read.elapsed);put("command_ns",command.elapsed);put("send_ns",send.elapsed)
-                    put("ack_ns",ack!!.elapsed);put("competing_read_ns",competing!!.elapsed);put("final_read_ns",final.elapsed)
+                    put("ack_ns",ack.elapsed);put("competing_read_ns",competing.elapsed);put("final_read_ns",final.elapsed)
                     put("facts",total+1);put("acceptances",acceptedBefore+1);put("outbox",backlog.size)
                 }.toString())
             }

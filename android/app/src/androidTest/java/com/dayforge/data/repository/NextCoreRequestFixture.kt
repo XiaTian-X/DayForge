@@ -136,7 +136,7 @@ abstract class NextCoreRequestFixture internal constructor(
             var failure: Throwable? = null
             suspend fun finish(block: suspend () -> Unit) {
                 try { block() } catch (error: Throwable) {
-                    if (failure == null) failure = error else if (failure !== error) failure!!.addSuppressed(error)
+                    if (failure == null) failure = error else if (failure !== error) failure.addSuppressed(error)
                 }
             }
             servers.forEach { server -> finish { server.closeAndCheckDrain()?.let { rejectedPeers.add(it) } } }

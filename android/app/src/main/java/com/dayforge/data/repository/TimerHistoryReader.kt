@@ -361,7 +361,7 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
                 else acceptedBirth ?: run {
                     requireNotNull(source) { "TIMER_ROUND_SOURCE_REQUIRED" }
                     require(source.capturedDeviceId == scope.access.deviceId && source.context.head?.activityUuid == habit.uuid)
-                    require(database.nextRequestDao().acceptance(NEXT_TIMER, original!!.first.requestId) == null) {
+                    require(database.nextRequestDao().acceptance(NEXT_TIMER, original.first.requestId) == null) {
                         "TIMER_ROUND_BIRTH_REQUIRED"
                     }
                     requireNotNull(source.context.head)

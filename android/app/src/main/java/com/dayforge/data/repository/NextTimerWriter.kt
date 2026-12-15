@@ -707,7 +707,7 @@ class NextTimerWriter @Inject constructor(
         check(replica.isOpenWhileAccountLocked()) { com.dayforge.data.local.ReplicaSwitchGuard.PENDING }
         if (ticket != null) {
             val access = tokens.localCoreWriteAccess()
-            check(access?.session == ticket.session() && access?.capturedDeviceId == ticket.deviceId) { "TIMER_FOLLOW_UP_STALE_ACCOUNT" }
+            check(access?.session == ticket.session() && access.capturedDeviceId == ticket.deviceId) { "TIMER_FOLLOW_UP_STALE_ACCOUNT" }
         }
         val habit = database.habitDao().getHabitById(habitId)
         if (ticket != null) {

@@ -164,7 +164,7 @@ abstract class G0CompletionPromptScreenFixture:G0CompletionPromptFixture() {
                 h.runtime.acceptsInput(outer,page) && page.live() && page.command===command &&
                 page.saved===saved && page.state.value===state &&
                 state.phase==G0HouseholdCountPage.Phase.RESULT && state.view===view && view?.valid()==true &&
-                state.intent?.command===command && state.commitNotice===notice
+                state.intent.command===command && state.commitNotice===notice
             passes++
             val reason=if(!current())PageTextRetry.INVALID_VIEW else {
                 val currentView=requireNotNull(view)

@@ -229,7 +229,7 @@ class CompletionActionSnapshotTest : NextObjectEditorFixture() {
         val captured = repo.prepareCompletion(habit.id)
         assertNull(captured.edit.authority!!.capturedDeviceId)
         repo.readCompletionAfter(captured, false) // Explicitly captured null is legitimate offline identity.
-        val old = captured.edit.authority!!
+        val old = captured.edit.authority
         val uncaptured = ObjectEditAuthority(old.session, old.uuid, old.type, old.original, old.rounds)
         val absent = CompletionActionSnapshot(ObjectEditSnapshot(captured.edit.value, uncaptured))
         assertEquals("COMPLETION_DEVICE_NOT_CAPTURED", rejected { repo.readCompletionAfter(absent, false) }.message)
@@ -325,7 +325,7 @@ class CompletionActionSnapshotTest : NextObjectEditorFixture() {
         val before = proof()
         assertEquals("COMPLETION_ROUND_CHANGED", rejected { repo.readCompletionAfter(captured, false) }.message)
         rejected { repo.logCompletion(app, habit.id, authority = captured.edit.authority,
-            expectedHabitUuid = habit.uuid, checkIdentity = requireNotNull(captured.evidence!!.checkHistory!!.actionIdentity)) }
+            expectedHabitUuid = habit.uuid, checkIdentity = requireNotNull(captured.evidence.checkHistory!!.actionIdentity)) }
         assertEquals(before, proof())
     }
 

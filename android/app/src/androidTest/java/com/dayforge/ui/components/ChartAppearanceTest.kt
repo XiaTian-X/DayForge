@@ -185,10 +185,10 @@ class ChartAppearanceTest {
         painted(Color(0xff800080)); painted(blue)
         compose.runOnIdle {
             assertEquals(Color(0xff800080), observed!!.line)
-            assertEquals(blue, observed!!.target)
+            assertEquals(blue, observed.target)
             override.value = white
         }
-        compose.runOnIdle { assertEquals(black, observed!!.line); assertEquals(blue, observed!!.target) }
+        compose.runOnIdle { assertEquals(black, observed!!.line); assertEquals(blue, observed.target) }
         painted(black, plotOnly = true); assertEquals(0, pixels(Color(0xff800080)))
         compose.runOnIdle { override.value = Color.Unspecified }
         painted(red)
@@ -205,19 +205,19 @@ class ChartAppearanceTest {
         } }
         compose.runOnIdle {
             assertEquals(black, observed!!.line)
-            assertEquals(black, observed!!.targetLabel)
-            assertTrue(AppearanceContrast.ratio(observed!!.label.toArgb(), 0xff808080.toInt()) >= 4.5)
+            assertEquals(black, observed.targetLabel)
+            assertTrue(AppearanceContrast.ratio(observed.label.toArgb(), 0xff808080.toInt()) >= 4.5)
             base.value = white
         }
         compose.runOnIdle {
             // #777777 on white passes 3:1 for graphics but not 4.5:1 for normal text.
             assertEquals(Color(0xff777777), observed!!.line)
-            assertEquals(black, observed!!.targetLabel)
+            assertEquals(black, observed.targetLabel)
             background.value = black
         }
         compose.runOnIdle {
             assertEquals(Color(0xff777777), observed!!.line)
-            assertEquals(Color(0xff777777), observed!!.targetLabel)
+            assertEquals(Color(0xff777777), observed.targetLabel)
             override.value = black
         }
         compose.runOnIdle { assertEquals(white, observed!!.line) }

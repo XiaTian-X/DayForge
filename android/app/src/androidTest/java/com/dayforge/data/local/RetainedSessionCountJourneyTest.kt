@@ -62,7 +62,7 @@ class RetainedSessionCountJourneyTest : RetainedSessionJourneyFixture() {
         }
         compose.onNode(hasText(app.getString(R.string.post_checkin_record)) and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
         assertTrue(withTimeout(45_000) { submitted.await() })
-        val child = requireNotNull(state.habitPrompt?.submittedCommand)
+        val child = requireNotNull(state.habitPrompt.submittedCommand)
         assertEquals(CountCommandRecords.Delivery.DELIVERED, row(saved.reference).status.delivery)
         assertEquals(CountCommandRecords.Delivery.DELIVERED, row(child.reference).status.delivery)
         assertEquals(parent.intent.text(), row(saved.reference).intent.text())

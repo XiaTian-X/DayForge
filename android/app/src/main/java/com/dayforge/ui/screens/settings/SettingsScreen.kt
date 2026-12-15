@@ -372,7 +372,7 @@ fun SettingsScreen(
                         !configFileState.pickerPending && configFileState.preview == null && configFileState.exportChoices == null,
                     importEnabled = configFileState.businessAvailable && (configFileState.profile == ConfigFileProfile.LEGACY || configFileState.canImport) &&
                         !configFileState.pickerPending && configFileState.preview == null && configFileState.exportChoices == null &&
-                        (configFileState.progress == null || configFileState.progress?.phase == com.dayforge.data.repository.ConfigImportPhase.OPERATIONS_ACCEPTED),
+                        (configFileState.progress == null || configFileState.progress.phase == com.dayforge.data.repository.ConfigImportPhase.OPERATIONS_ACCEPTED),
                     showLegacyHint = configFileState.profile == ConfigFileProfile.LEGACY,
                     footer = { ConfigV2Status(configFileState, { launchConfigImport(true) }, viewModel::refreshConfigState) }
                 )

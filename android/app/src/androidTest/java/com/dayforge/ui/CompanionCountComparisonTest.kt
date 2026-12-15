@@ -114,7 +114,7 @@ class CompanionCountComparisonTest {
     @After fun finish() = runBlocking<Unit> {
         var failure: Throwable? = null
         suspend fun clean(action: suspend () -> Unit): Boolean = try { action(); true } catch (error: Throwable) {
-            if (failure == null) failure = error else failure!!.addSuppressed(error)
+            if (failure == null) failure = error else failure.addSuppressed(error)
             false
         }
         clean { dragFrames?.let {
