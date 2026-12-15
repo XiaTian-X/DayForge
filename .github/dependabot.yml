@@ -6,8 +6,28 @@ updates:
       interval: monthly
     open-pull-requests-limit: 1
     groups:
-      android-compatible-updates:
-        patterns: ["*"]
+      # Leave the Wrapper, AGP, Compose BOM and other unmatched updates
+      # as individual proposals. Their version numbers do not imply compatibility.
+      android-kotlin:
+        patterns: ["org.jetbrains.kotlin.android", "org.jetbrains.kotlin.plugin.*", "com.google.devtools.ksp"]
+        update-types: ["minor", "patch"]
+      android-hilt:
+        patterns: ["com.google.dagger.hilt.android", "com.google.dagger:hilt-*"]
+        update-types: ["minor", "patch"]
+      android-room:
+        patterns: ["androidx.room:*"]
+        update-types: ["minor", "patch"]
+      android-navigation:
+        patterns: ["androidx.navigation:*", "androidx.hilt:hilt-navigation-*"]
+        update-types: ["minor", "patch"]
+      android-coroutines:
+        patterns: ["org.jetbrains.kotlinx:kotlinx-coroutines-*"]
+        update-types: ["minor", "patch"]
+      android-network:
+        patterns: ["com.squareup.retrofit2:*", "com.squareup.okhttp3:*"]
+        update-types: ["minor", "patch"]
+      android-vico:
+        patterns: ["com.patrykandpatrick.vico:*"]
         update-types: ["minor", "patch"]
     ignore:
       - dependency-name: "*"
@@ -22,8 +42,9 @@ updates:
       backend-framework:
         patterns: ["fastapi", "starlette", "pydantic", "pydantic-settings"]
         update-types: ["minor", "patch"]
+      # uv reports extras as part of the dependency name, e.g. sqlalchemy[asyncio].
       backend-database:
-        patterns: ["sqlmodel", "sqlalchemy", "alembic"]
+        patterns: ["sqlmodel", "sqlalchemy*", "alembic"]
         update-types: ["minor", "patch"]
       backend-compatible-updates:
         patterns: ["*"]
@@ -33,7 +54,7 @@ updates:
           - "pydantic"
           - "pydantic-settings"
           - "sqlmodel"
-          - "sqlalchemy"
+          - "sqlalchemy*"
           - "alembic"
         update-types: ["minor", "patch"]
     ignore:

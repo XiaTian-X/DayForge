@@ -14,8 +14,10 @@ dependencies = [
     "pydantic-settings==2.16.3",
     "pyjwt[crypto]==2.15.1",
     "python-multipart==0.0.34",
-    "sqlalchemy[asyncio]==2.0.54",
+    # Dependabot resolves each group in declaration order. Update SQLModel
+    # before the SQLAlchemy version constrained by its current upper bound.
     "sqlmodel==0.0.42",
+    "sqlalchemy[asyncio]==2.0.54",
     "uvicorn[standard]==0.54.0",
 ]
 
