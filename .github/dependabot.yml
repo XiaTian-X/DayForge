@@ -33,7 +33,7 @@ updates:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
 
-  - package-ecosystem: pip
+  - package-ecosystem: uv
     directory: /backend
     schedule:
       interval: monthly
@@ -42,9 +42,19 @@ updates:
       backend-framework:
         patterns: ["fastapi", "starlette", "pydantic", "pydantic-settings"]
         update-types: ["minor", "patch"]
+      backend-database:
+        patterns: ["sqlmodel", "sqlalchemy", "alembic"]
+        update-types: ["minor", "patch"]
       backend-compatible-updates:
         patterns: ["*"]
-        exclude-patterns: ["fastapi", "starlette", "pydantic", "pydantic-settings"]
+        exclude-patterns:
+          - "fastapi"
+          - "starlette"
+          - "pydantic"
+          - "pydantic-settings"
+          - "sqlmodel"
+          - "sqlalchemy"
+          - "alembic"
         update-types: ["minor", "patch"]
     ignore:
       - dependency-name: "*"
