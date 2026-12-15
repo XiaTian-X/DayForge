@@ -31,7 +31,11 @@ from src.v2.models import (
     PlanNode,
     TrackedMetric,
 )
-from src.v2.object_appearance import set_metric_appearance, set_node_appearance
+from src.v2.object_appearance import (
+    read_object_appearance,
+    set_metric_appearance,
+    set_node_appearance,
+)
 from tests.test_alembic_migration import alembic_config
 from tests.test_asset_declarations import ASSET, asset, setup, write_asset
 from tests.test_http_commit_boundary import database_state
@@ -59,6 +63,24 @@ def appearance(*, role="habit.water", asset_id=None):
             icon_tint="object",
         )
     )
+
+
+@pytest.mark.parametrize("metric", [False, True])
+async def test_appearance_read_does_not_flush_the_callers_pending_write(
+    async_session, metric
+):
+    pending = User(username="pending", password_hash="unused")
+    async_session.add(pending)
+    assert async_session.autoflush
+
+    with pytest.raises(DomainError) as error:
+        await read_object_appearance(async_session, 1, 999, metric=metric)
+
+    assert error.value.code == "APPEARANCE_STATE_UNINITIALIZED"
+    assert pending in async_session.new and pending.id is None
+    assert async_session.autoflush
+    await async_session.flush()
+    assert pending.id is not None
 
 
 async def populated(engine):

@@ -68,6 +68,7 @@ async def test_household_sort_tiebreaker_and_member_join_remain_scoped(async_ses
     other = User(username="a_member", password_hash=account_password_hash())
     async_session.add_all([owner, other])
     await async_session.flush()
+    assert owner.id is not None and other.id is not None
     households = [
         Household(id=30, name="Z", created_by_user_id=owner.id),
         Household(id=20, name="A", created_by_user_id=owner.id),

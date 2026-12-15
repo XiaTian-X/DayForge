@@ -126,20 +126,20 @@ async def pull_changes(
     next_protocol: bool = False,
     round_profile: bool = False,
 ) -> SyncPullResponse:
-    device = await require_device(
-        require_internal(user.id, "User.id"), device_public_id, session
-    )
+    user_id = require_internal(user.id, "User.id")
+    device = await require_device(user_id, device_public_id, session)
+    device_id = require_internal(device.id, "ClientDevice.id")
     if round_profile and not next_protocol:
         raise DomainError(
             "CLIENT_UPGRADE_REQUIRED", "Challenge profile requires protocol 5"
         )
     if not round_profile:
-        await require_roundless_view(session, require_internal(user.id, "User.id"))
+        await require_roundless_view(session, user_id)
     if next_protocol:
-        await require_challenge_history(session, require_internal(user.id, "User.id"))
-    max_result: Result[tuple[int]] = await session.execute(
+        await require_challenge_history(session, user_id)
+    max_result: Result[int] = await session.execute(
         select(func.coalesce(func.max(col(SyncChange.sequence)), 0)).where(
-            col(SyncChange.recipient_user_id) == user.id
+            col(SyncChange.recipient_user_id) == user_id
         )
     )
     max_sequence = int(max_result.scalar_one())
@@ -152,7 +152,7 @@ async def pull_changes(
             ClientDevice, col(SyncChange.origin_device_id) == col(ClientDevice.id)
         )
         .where(
-            col(SyncChange.recipient_user_id) == user.id,
+            col(SyncChange.recipient_user_id) == user_id,
             col(SyncChange.sequence) > cursor_value,
         )
         .order_by(col(SyncChange.sequence))
@@ -166,13 +166,13 @@ async def pull_changes(
 
     cursor_result = await session.execute(
         select(SyncCursor).where(
-            SyncCursor.user_id == user.id,
-            SyncCursor.device_id == device.id,
+            SyncCursor.user_id == user_id,
+            SyncCursor.device_id == device_id,
         )
     )
     cursor_row = cursor_result.scalar_one_or_none()
     if cursor_row is None:
-        cursor_row = SyncCursor(user_id=user.id, device_id=device.id)
+        cursor_row = SyncCursor(user_id=user_id, device_id=device_id)
         session.add(cursor_row)
     # Never move a server-side observation cursor backwards.
     cursor_row.last_pulled_sequence = max(cursor_row.last_pulled_sequence, next_cursor)
@@ -216,21 +216,21 @@ async def bootstrap(
     next_protocol: bool = False,
     round_profile: bool = False,
 ) -> SyncBootstrapResponse:
-    device = await require_device(
-        require_internal(user.id, "User.id"), device_public_id, session
-    )
+    user_id = require_internal(user.id, "User.id")
+    device = await require_device(user_id, device_public_id, session)
+    device_id = require_internal(device.id, "ClientDevice.id")
     response = await read_bootstrap_snapshot(
         user, session, next_protocol=next_protocol, round_profile=round_profile
     )
     cursor_result = await session.execute(
         select(SyncCursor).where(
-            SyncCursor.user_id == user.id,
-            SyncCursor.device_id == device.id,
+            SyncCursor.user_id == user_id,
+            SyncCursor.device_id == device_id,
         )
     )
     cursor = cursor_result.scalar_one_or_none()
     if cursor is None:
-        cursor = SyncCursor(user_id=user.id, device_id=device.id)
+        cursor = SyncCursor(user_id=user_id, device_id=device_id)
         session.add(cursor)
     cursor.last_pulled_sequence = response.next_cursor
     cursor.last_pull_at = utc_now()
@@ -258,7 +258,7 @@ async def read_bootstrap_snapshot(
         )
     if not round_profile:
         await require_roundless_view(session, require_internal(user.id, "User.id"))
-    max_result: Result[tuple[int]] = await session.execute(
+    max_result: Result[int] = await session.execute(
         select(func.coalesce(func.max(col(SyncChange.sequence)), 0)).where(
             col(SyncChange.recipient_user_id) == user.id
         )

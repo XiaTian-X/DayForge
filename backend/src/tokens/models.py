@@ -3,6 +3,7 @@
 from datetime import datetime
 import hashlib
 from typing import Optional
+from sqlalchemy import DateTime
 from sqlmodel import Field, SQLModel
 
 from src.time_utils import utc_now
@@ -19,9 +20,9 @@ class ApiToken(SQLModel, table=True):
     # Versioned verifier (tokens.grants). Legacy bare hashes are inert.
     token_hash: str = Field(unique=True, index=True)
     prefix: str = Field(max_length=11)
-    last_used_at: Optional[datetime] = Field(default=None)
-    expires_at: Optional[datetime] = Field(default=None)
-    created_at: datetime = Field(default_factory=utc_now)
+    last_used_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
+    expires_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
     @property
     def revocation_id(self) -> str:

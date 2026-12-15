@@ -117,6 +117,7 @@ async def test_sqlite_round_trip_and_onupdate_preserve_utc(
     ).scalar_one()
     assert datetime.fromisoformat(raw) == created_at.replace(tzinfo=None)
 
+    assert user.id is not None
     token = ApiToken(
         user_id=user.id,
         name="utc",
@@ -253,6 +254,7 @@ async def test_legacy_naive_rows_are_rendered_without_rewrite(
     )
     async_session.add(user)
     await async_session.flush()
+    assert user.id is not None
     token = ApiToken(
         user_id=user.id,
         name="legacy",

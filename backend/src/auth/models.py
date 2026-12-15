@@ -1,5 +1,6 @@
 """Authentication database models."""
 
+from sqlalchemy import DateTime
 from sqlmodel import Field, SQLModel
 from datetime import datetime
 from typing import Optional
@@ -29,7 +30,9 @@ class User(SQLModel, table=True):
     is_verified: bool = Field(default=False)
     is_admin: bool = Field(default=False)
     auth_version: int = Field(default=1)
-    created_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
     updated_at: datetime = Field(
-        default_factory=utc_now, sa_column_kwargs={"onupdate": utc_now}
+        sa_type=DateTime,
+        default_factory=utc_now,
+        sa_column_kwargs={"onupdate": utc_now},
     )

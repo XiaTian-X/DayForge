@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -343,7 +344,7 @@ async def test_legacy_unknown_day_cannot_be_adopted_even_after_undo(
                 owner_user_id=owner,
                 activity_node_id=node_id,
                 event_type="count_delta",
-                value=1,
+                value=Decimal(1),
                 occurred_at=datetime(2026, 10, 8, 1, tzinfo=UTC),
                 local_date=date(2026, 10, 8),
                 timezone="Asia/Shanghai",

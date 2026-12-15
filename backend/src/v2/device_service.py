@@ -6,6 +6,7 @@ from sqlmodel import col, select
 
 from src.auth.models import User
 from src.v2.errors import DomainError
+from src.v2.invariants import require_internal
 from src.v2.models import ClientDevice, UserSyncPolicy, utc_now
 from src.v2.schemas import DeviceRegisterRequest, DeviceResponse
 
@@ -24,9 +25,10 @@ async def register_device(
     request: DeviceRegisterRequest,
     session: AsyncSession,
 ) -> DeviceResponse:
+    user_id = require_internal(user.id, "User.id")
     result = await session.execute(
         select(ClientDevice).where(
-            ClientDevice.user_id == user.id,
+            ClientDevice.user_id == user_id,
             ClientDevice.installation_id == request.installation_id,
         )
     )
@@ -39,7 +41,7 @@ async def register_device(
                 "Hardware and automation devices must be provisioned by an administrator",
             )
         device = ClientDevice(
-            user_id=user.id,
+            user_id=user_id,
             installation_id=request.installation_id,
             platform=request.platform,
             device_class=request.device_class,

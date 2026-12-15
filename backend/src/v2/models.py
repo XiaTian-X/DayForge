@@ -12,6 +12,7 @@ import uuid
 
 from sqlalchemy import (
     CheckConstraint,
+    DateTime,
     ForeignKeyConstraint,
     Index,
     UniqueConstraint,
@@ -32,14 +33,16 @@ def new_uuid() -> str:
     return str(uuid.uuid4())
 
 
+# The existing SQLite schema stores UTC without offsets. Keep the SQL type
+# explicit so SQLModel does not change binding or attach tzinfo on reads.
 class SyncableFields(SQLModel):
     """Fields shared by records that participate in v2 synchronization."""
 
     public_id: str = Field(default_factory=new_uuid, max_length=36, index=True)
     revision: int = Field(default=1, ge=1)
-    created_at: datetime = Field(default_factory=utc_now)
-    updated_at: datetime = Field(default_factory=utc_now)
-    deleted_at: Optional[datetime] = Field(default=None, index=True)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    updated_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    deleted_at: Optional[datetime] = Field(default=None, index=True, sa_type=DateTime)
 
 
 class NodeKind(str, Enum):
@@ -99,7 +102,7 @@ class ServerInstance(SQLModel, table=True):
     instance_uuid: str = Field(default_factory=new_uuid, max_length=36, unique=True)
     sync_epoch: str = Field(default_factory=new_uuid, max_length=36, unique=True)
     protocol_version: int = Field(default=5, ge=1)
-    created_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class UserProfile(SQLModel, table=True):
@@ -112,8 +115,8 @@ class UserProfile(SQLModel, table=True):
     avatar_url: Optional[str] = Field(default=None, max_length=500)
     timezone: str = Field(default="UTC", max_length=64)
     locale: str = Field(default="zh-CN", max_length=20)
-    created_at: datetime = Field(default_factory=utc_now)
-    updated_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    updated_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class Household(SyncableFields, table=True):
@@ -146,7 +149,7 @@ class HouseholdMembership(SyncableFields, table=True):
     user_id: int = Field(foreign_key="users.id", nullable=False, index=True)
     role: str = Field(default="member", max_length=20)
     status: str = Field(default="active", max_length=20)
-    joined_at: Optional[datetime] = Field(default=None)
+    joined_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
 
 
 class ClientDevice(SQLModel, table=True):
@@ -190,9 +193,9 @@ class ClientDevice(SQLModel, table=True):
     registered_protocol_version: Optional[int] = Field(
         default=None, ge=1, le=2_147_483_647
     )
-    created_at: datetime = Field(default_factory=utc_now)
-    last_seen_at: datetime = Field(default_factory=utc_now)
-    revoked_at: Optional[datetime] = Field(default=None, index=True)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    last_seen_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    revoked_at: Optional[datetime] = Field(default=None, index=True, sa_type=DateTime)
 
 
 class UserSyncPolicy(SQLModel, table=True):
@@ -210,7 +213,7 @@ class UserSyncPolicy(SQLModel, table=True):
         index=True,
     )
     revision: int = Field(default=1, ge=1)
-    updated_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class PlanNode(SyncableFields, table=True):
@@ -368,9 +371,9 @@ class ActivityEvent(SyncableFields, table=True):
     value: Optional[Decimal] = Field(default=None, decimal_places=4, max_digits=18)
     duration_seconds: Optional[int] = Field(default=None)
     duration_milliseconds: Optional[int] = Field(default=None)
-    started_at: Optional[datetime] = Field(default=None)
-    ended_at: Optional[datetime] = Field(default=None)
-    occurred_at: datetime = Field(default_factory=utc_now, index=True)
+    started_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
+    ended_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
+    occurred_at: datetime = Field(default_factory=utc_now, index=True, sa_type=DateTime)
     local_date: date = Field(index=True)
     timezone: str = Field(default="UTC", max_length=64)
     note: str = Field(default="", max_length=1000)
@@ -386,7 +389,7 @@ class ActivityEvent(SyncableFields, table=True):
         default=None, foreign_key="activity_events.id", index=True
     )
     payload_json: str = Field(default="{}")
-    received_at: datetime = Field(default_factory=utc_now)
+    received_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
     # Immutable proof: action/revert are existing event columns; state_after is
     # derived from these captured preconditions, never from the activity's head.
     one_time_expected_version: Optional[int] = Field(default=None)
@@ -476,7 +479,7 @@ class MetricObservation(SyncableFields, table=True):
     metric_id: int = Field(foreign_key="tracked_metrics.id", nullable=False, index=True)
     value: Decimal = Field(decimal_places=6, max_digits=20)
     unit: str = Field(max_length=50)
-    occurred_at: datetime = Field(default_factory=utc_now, index=True)
+    occurred_at: datetime = Field(default_factory=utc_now, index=True, sa_type=DateTime)
     local_date: date = Field(index=True)
     timezone: str = Field(default="UTC", max_length=64)
     note: str = Field(default="", max_length=1000)
@@ -489,7 +492,7 @@ class MetricObservation(SyncableFields, table=True):
         default=None, foreign_key="users.id", index=True
     )
     payload_json: str = Field(default="{}")
-    received_at: datetime = Field(default_factory=utc_now)
+    received_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class ActivityMetricLinkV2(SyncableFields, table=True):
@@ -568,20 +571,20 @@ class TimerSession(SQLModel, table=True):
     control_generation: int = Field(default=1)
     revision: int = Field(default=1)
     next_command_sequence: int = Field(default=2)
-    started_at: datetime
-    state_changed_at: datetime
-    ended_at: Optional[datetime] = Field(default=None)
+    started_at: datetime = Field(sa_type=DateTime)
+    state_changed_at: datetime = Field(sa_type=DateTime)
+    ended_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
     timezone: str = Field(max_length=64)
     is_countdown: bool = Field(default=False)
     target_seconds: int = Field(default=0, ge=0)
     max_duration_seconds: int = Field(default=86_400, gt=0)
     active_elapsed_ms: int = Field(default=0, ge=0)
-    last_heartbeat_at: Optional[datetime] = Field(default=None)
+    last_heartbeat_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
     completed_event_id: Optional[int] = Field(
         default=None, foreign_key="activity_events.id", index=True
     )
-    created_at: datetime = Field(default_factory=utc_now)
-    updated_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    updated_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class TimerSegment(SQLModel, table=True):
@@ -606,8 +609,8 @@ class TimerSegment(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     session_id: int = Field(foreign_key="timer_sessions.id", nullable=False, index=True)
     sequence: int = Field(ge=1)
-    started_at: datetime
-    ended_at: Optional[datetime] = Field(default=None)
+    started_at: datetime = Field(sa_type=DateTime)
+    ended_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
     duration_ms: Optional[int] = Field(default=None, ge=0)
 
 
@@ -634,8 +637,8 @@ class TimerCommand(SQLModel, table=True):
     status: str = Field(max_length=30, index=True)
     result_json: str = Field(default="{}")
     error_code: Optional[str] = Field(default=None, max_length=100)
-    received_at: datetime = Field(default_factory=utc_now)
-    completed_at: Optional[datetime] = Field(default=None)
+    received_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    completed_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
     challenge_context_json: Optional[str] = Field(default=None)
 
 
@@ -677,8 +680,8 @@ class SyncOperation(SQLModel, table=True):
     base_revision: Optional[int] = Field(default=None)
     result_json: str = Field(default="{}")
     error_code: Optional[str] = Field(default=None, max_length=100)
-    received_at: datetime = Field(default_factory=utc_now)
-    completed_at: Optional[datetime] = Field(default=None)
+    received_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
+    completed_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
     challenge_context_json: Optional[str] = Field(default=None)
 
 
@@ -713,7 +716,7 @@ class EntityRevisionSnapshot(SQLModel, table=True):
         default=None, foreign_key="client_devices.id", index=True
     )
     origin_operation_id: Optional[str] = Field(default=None, max_length=36, index=True)
-    created_at: datetime = Field(default_factory=utc_now, index=True)
+    created_at: datetime = Field(default_factory=utc_now, index=True, sa_type=DateTime)
 
 
 class SyncChange(SQLModel, table=True):
@@ -735,7 +738,7 @@ class SyncChange(SQLModel, table=True):
         default=None, foreign_key="client_devices.id", index=True
     )
     origin_operation_id: Optional[str] = Field(default=None, max_length=36, index=True)
-    changed_at: datetime = Field(default_factory=utc_now, index=True)
+    changed_at: datetime = Field(default_factory=utc_now, index=True, sa_type=DateTime)
 
 
 class SyncCursor(SQLModel, table=True):
@@ -748,8 +751,8 @@ class SyncCursor(SQLModel, table=True):
     user_id: int = Field(foreign_key="users.id", nullable=False, index=True)
     device_id: int = Field(foreign_key="client_devices.id", nullable=False, index=True)
     last_pulled_sequence: int = Field(default=0, ge=0)
-    last_pull_at: Optional[datetime] = Field(default=None)
-    last_push_at: Optional[datetime] = Field(default=None)
+    last_pull_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
+    last_push_at: Optional[datetime] = Field(default=None, sa_type=DateTime)
 
 
 __all__ = [

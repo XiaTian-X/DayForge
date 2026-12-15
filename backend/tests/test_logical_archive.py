@@ -103,6 +103,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         session.add(owner)
         session.add(member)
         session.flush()
+        assert owner.id is not None and member.id is not None
         session.add(
             UserProfile(
                 user_id=owner.id, display_name="家庭管理员", timezone="Asia/Shanghai"
@@ -123,6 +124,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         )
         session.add(household)
         session.flush()
+        assert household.id is not None
         session.add_all(
             [
                 HouseholdMembership(
@@ -148,6 +150,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         )
         session.add(device)
         session.flush()
+        assert device.id is not None
         session.add(
             UserSyncPolicy(user_id=owner.id, primary_editor_device_id=device.id)
         )
@@ -160,6 +163,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         )
         session.add(goal)
         session.flush()
+        assert goal.id is not None
         session.add(GoalDetail(node_id=goal.id, target_cycles=30))
         activity = PlanNode(
             public_id="30000000-0000-4000-8000-000000000002",
@@ -179,6 +183,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         )
         session.add_all([activity, deleted_activity])
         session.flush()
+        assert activity.id is not None and deleted_activity.id is not None
         session.add_all(
             [
                 ActivityDetail(
@@ -206,6 +211,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         )
         session.add(metric)
         session.flush()
+        assert metric.id is not None
         session.add(
             ActivityMetricLinkV2(
                 public_id="41000000-0000-4000-8000-000000000001",
@@ -231,6 +237,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         )
         session.add(event)
         session.flush()
+        assert event.id is not None
         session.add(
             MetricObservation(
                 public_id="60000000-0000-4000-8000-000000000001",
@@ -260,6 +267,7 @@ def seed_source(database_url: str) -> tuple[str, str]:
         )
         session.add(timer)
         session.flush()
+        assert timer.id is not None
         session.add(
             TimerSegment(
                 session_id=timer.id,

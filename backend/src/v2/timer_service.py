@@ -131,7 +131,7 @@ def _validate_command_time(command: TimerCommandRequest) -> datetime:
 
 
 async def _next_segment_sequence(db: AsyncSession, timer_id: int) -> int:
-    result: Result[tuple[int]] = await db.execute(
+    result: Result[int] = await db.execute(
         select(func.coalesce(func.max(col(TimerSegment.sequence)), 0)).where(
             col(TimerSegment.session_id) == timer_id
         )
@@ -142,12 +142,11 @@ async def _next_segment_sequence(db: AsyncSession, timer_id: int) -> int:
 async def _open_segment(
     db: AsyncSession, timer: TimerSession, started_at: datetime
 ) -> None:
+    timer_id = require_internal(timer.id, "TimerSession.id")
     db.add(
         TimerSegment(
-            session_id=timer.id,
-            sequence=await _next_segment_sequence(
-                db, require_internal(timer.id, "TimerSession.id")
-            ),
+            session_id=timer_id,
+            sequence=await _next_segment_sequence(db, timer_id),
             started_at=started_at,
         )
     )
@@ -210,18 +209,14 @@ async def _start(
     command: TimerCommandRequest,
     occurred_at: datetime,
 ) -> TimerSession:
-    if command.timezone is not None:
-        require_portable_zone(command.timezone)
-    if (
-        await _get_session(
-            db, require_internal(user.id, "User.id"), str(command.session_id)
-        )
-        is not None
-    ):
+    timezone = require_internal(command.timezone, "validated start timezone")
+    require_portable_zone(timezone)
+    user_id = require_internal(user.id, "User.id")
+    if await _get_session(db, user_id, str(command.session_id)) is not None:
         raise DomainError(
             "TIMER_SESSION_EXISTS", "Timer session UUID already exists", conflict=True
         )
-    active = await _get_active_session(db, require_internal(user.id, "User.id"))
+    active = await _get_active_session(db, user_id)
     if active is not None:
         raise DomainError(
             "ACTIVE_TIMER_EXISTS",
@@ -232,7 +227,7 @@ async def _start(
         select(PlanNode, ActivityDetail)
         .join(ActivityDetail, col(ActivityDetail.node_id) == col(PlanNode.id))
         .where(
-            col(PlanNode.owner_user_id) == user.id,
+            col(PlanNode.owner_user_id) == user_id,
             col(PlanNode.public_id) == str(command.activity_uuid),
             col(PlanNode.deleted_at).is_(None),
             col(PlanNode.status) == "active",
@@ -259,16 +254,16 @@ async def _start(
         )
     timer = TimerSession(
         public_id=str(command.session_id),
-        owner_user_id=user.id,
-        activity_node_id=node.id,
+        owner_user_id=user_id,
+        activity_node_id=require_internal(node.id, "PlanNode.id"),
         state="running",
-        controller_device_id=device.id,
+        controller_device_id=require_internal(device.id, "ClientDevice.id"),
         control_generation=1,
         revision=1,
         next_command_sequence=2,
         started_at=occurred_at,
         state_changed_at=occurred_at,
-        timezone=command.timezone,
+        timezone=timezone,
         is_countdown=activity.is_countdown,
         target_seconds=target_seconds,
         max_duration_seconds=max_seconds,
@@ -364,7 +359,7 @@ async def _create_allocations(
     for local_day, duration_ms in totals.items():
         db.add(
             DurationDayAllocation(
-                activity_event_id=event.id,
+                activity_event_id=require_internal(event.id, "ActivityEvent.id"),
                 local_date=local_day,
                 timezone=timer.timezone,
                 duration_ms=duration_ms,
@@ -400,7 +395,7 @@ async def _complete(
 
     event = ActivityEvent(
         public_id=timer.public_id,
-        owner_user_id=user.id,
+        owner_user_id=require_internal(user.id, "User.id"),
         activity_node_id=timer.activity_node_id,
         event_type="duration_session",
         duration_seconds=timer.active_elapsed_ms // 1000,
@@ -548,9 +543,9 @@ async def process_timer_commands(
             "CLIENT_UPGRADE_REQUIRED", "Challenge profile requires protocol 5"
         )
     replay_scope = await replay_replica(db, next_protocol, replica)
-    device = await require_device(
-        require_internal(user.id, "User.id"), str(request.device_id), db
-    )
+    user_id = require_internal(user.id, "User.id")
+    device = await require_device(user_id, str(request.device_id), db)
+    device_id = require_internal(device.id, "ClientDevice.id")
     results: list[TimerCommandResult] = []
 
     for command in request.commands:
@@ -567,7 +562,7 @@ async def process_timer_commands(
         )
         previous_result = await db.execute(
             select(TimerCommand).where(
-                col(TimerCommand.device_id) == device.id,
+                col(TimerCommand.device_id) == device_id,
                 col(TimerCommand.command_id) == str(command.command_id),
             )
         )
@@ -613,8 +608,8 @@ async def process_timer_commands(
             continue
 
         record = TimerCommand(
-            user_id=user.id,
-            device_id=device.id,
+            user_id=user_id,
+            device_id=device_id,
             command_id=str(command.command_id),
             session_public_id=str(command.session_id),
             command_sequence=command.sequence,
