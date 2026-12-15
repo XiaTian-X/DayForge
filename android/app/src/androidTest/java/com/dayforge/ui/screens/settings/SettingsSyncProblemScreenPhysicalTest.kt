@@ -26,6 +26,7 @@ import com.dayforge.data.api.NetworkMonitor
 import com.dayforge.data.local.DatabaseRuntimeHost
 import com.dayforge.data.local.PhysicalDatabaseEpochFixture
 import com.dayforge.data.local.PreferencesManager
+import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.model.SyncProblemFrame
 import com.dayforge.data.model.SyncProblems
@@ -149,6 +150,26 @@ class SettingsSyncProblemScreenPhysicalTest {
         try { runBlocking { withTimeout(5_000) { created.joinAll() } } }
         catch (failure: Throwable) { immediate?.let { failure.addSuppressed(it) }; throw failure }
         immediate?.let { throw it }; compose.waitForIdle()
+    }
+
+    @Test fun historicalTimerShowsItsReasonAndOnlyAllowsClosingTheDialog() {
+        val row = TimerCommandEntity(id = 103, commandId = uuid(41), sessionUuid = uuid(42),
+            sequence = 2, commandType = "stop", occurredAt = 1_000, expectedControlGeneration = 1,
+            errorCode = "CONTROL_LOST", deadLetteredAt = 2_000)
+        runBlocking { epochs.current { graph -> graph.timeLogDao.insertTimerCommand(row) } }
+        startScreen()
+        compose.waitUntil(10_000) { (model.syncProblemFrame.value?.value as? SyncProblems.Legacy)?.timers == listOf(row) }
+        val before = mainProof()
+        val prefs = preferenceProof()
+        openProblems()
+        compose.onNodeWithText(context.getString(R.string.sync_rejected_timer_command, row.commandType,
+            row.sessionUuid.take(8))).assertIsDisplayed()
+        compose.onNodeWithText("CONTROL_LOST").assertIsDisplayed()
+        compose.onNodeWithText(label(R.string.sync_historical_timer_read_only)).assertIsDisplayed()
+        compose.onAllNodes(hasClickAction() and hasAnyAncestor(isDialog())).assertCountEquals(1)
+        compose.onNode(inDialog(R.string.action_close)).performClick()
+        assertEquals(before, mainProof())
+        assertPreferences(prefs)
     }
 
     @Test fun oldActualDiscardConfirmationCannotConsumeReopenedRequestButFreshConfirmationCommits() {

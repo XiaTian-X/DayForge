@@ -2,6 +2,8 @@
 
 DayForge 是面向家庭自托管场景的习惯与目标管理系统。Android 是当前主要终端，后端负责账户隔离、同步协调、冲突处理和数据持久化。
 
+首次在手机上连接家庭 NAS，可按[家庭手机设置](docs/DEPLOYMENT.md#家庭手机设置)完成登记、首次同步，并了解离线重开的条件。
+
 当前仓库是从旧的多仓库结构迁移而来的模块化单仓库。现阶段包含：
 
 - `android/`：Android 客户端。
@@ -23,4 +25,4 @@ DayForge 是面向家庭自托管场景的习惯与目标管理系统。Android 
 - [同步协议](docs/SYNC_PROTOCOL.md)
 - [部署与恢复](docs/DEPLOYMENT.md)
 
-新仓库的可复现构建与首个生产数据库基线已经建立；这不等同于正式发布，计时真机、外网代理、NAS 和发布镜像仍需按对应 Issue 验收。迁移证据和已知豁免见 [MIGRATION.md](MIGRATION.md)。
+首次正式安装使用独立的新库和新的 Android 应用空间。现有开发环境和测试数据保留在原处。具体步骤见[部署指南](docs/DEPLOYMENT.md)，验收进度见[首发业务验收记录](docs/reviews/2026-12-06-first-release-business-gates.md)。2026 年 9 月旧仓库建立开发基线的经过见[历史迁移记录](MIGRATION.md)。

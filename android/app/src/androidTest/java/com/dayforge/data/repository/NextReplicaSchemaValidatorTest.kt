@@ -311,7 +311,7 @@ class NextReplicaSchemaValidatorTest : NextCoreRequestFixture() {
         fun assertIdentities(rows: Cursor) = rows.use {
             assertTrue(it.moveToFirst())
             assertEquals(Cursor.FIELD_TYPE_INTEGER, it.getType(0)); assertEquals(42L, it.getLong(0))
-            assertEquals(Cursor.FIELD_TYPE_STRING, it.getType(1)); assertEquals(NextReplicaV20StorageView.ROOM_IDENTITY, it.getString(1))
+            assertEquals(Cursor.FIELD_TYPE_STRING, it.getType(1)); assertEquals(com.dayforge.data.local.currentHabitIdentity(), it.getString(1))
             assertTrue("The original extra-identity fault is present", it.moveToNext())
             assertEquals(Cursor.FIELD_TYPE_INTEGER, it.getType(0)); assertEquals(43L, it.getLong(0))
             assertEquals(Cursor.FIELD_TYPE_STRING, it.getType(1)); assertEquals("unreviewed", it.getString(1))

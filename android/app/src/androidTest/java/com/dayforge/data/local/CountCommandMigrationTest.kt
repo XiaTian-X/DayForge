@@ -16,7 +16,7 @@ class CountCommandMigrationTest : CountCommandMigrationFixture() {
     @Test(timeout = 150_000) fun real19To20PreservesEveryOldNativeCellAndDoesNotReinitializeOnReopen() = runBlocking<Unit> {
         val before = source()
         val current = openCurrent()
-        assertEquals(21, current.openHelper.writableDatabase.version)
+        assertEquals(CURRENT_HABIT_VERSION, current.openHelper.writableDatabase.version)
         val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
         val projected = requireNotNull(projectCountFixtureToV19(after))
         assertEquals(before.contents, projected.contents); assertEquals(before.hash, projected.hash)
@@ -38,7 +38,7 @@ class CountCommandMigrationTest : CountCommandMigrationFixture() {
         val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
         val previous = NextReplicaCompatibilityViews.projected(after).single { it.contents.getValue("user_version") == JsonPrimitive(18) }
         assertEquals(before.contents, previous.contents); assertEquals(before.hash, previous.hash)
-        assertEquals(21, current.openHelper.writableDatabase.version)
+        assertEquals(CURRENT_HABIT_VERSION, current.openHelper.writableDatabase.version)
         current.openHelper.writableDatabase.query("SELECT wireBytes FROM next_transmissions WHERE requestId='old-request'").use {
             assertTrue(it.moveToFirst()); assertArrayEquals(byteArrayOf(0, 127, -1), it.getBlob(0)); assertFalse(it.moveToNext())
         }
@@ -121,7 +121,7 @@ class CountCommandMigrationTest : CountCommandMigrationFixture() {
             assertEquals(CountCommandV20Schema.definitions.getValue(name).declaredSql, ddl)
         }
         val current = openCurrent(); val sql = current.openHelper.writableDatabase
-        assertEquals(21, sql.version)
+        assertEquals(CURRENT_HABIT_VERSION, sql.version)
         sql.query("PRAGMA main.table_info(count_trust_control)").use { cursor ->
             var found = 0
             while (cursor.moveToNext()) if (cursor.getString(1) == "commandRootHash") {
@@ -133,8 +133,9 @@ class CountCommandMigrationTest : CountCommandMigrationFixture() {
         }
         sql.query("SELECT identity_hash FROM room_master_table WHERE id=42").use { assertTrue(it.moveToFirst()); assertEquals(currentHabitIdentity(), it.getString(0)); assertFalse(it.moveToNext()) }
         sql.query("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'replica_fence_%'").use {
-            assertTrue(it.moveToFirst()); assertEquals(138, it.getInt(0)); assertFalse(it.moveToNext())
+            assertTrue(it.moveToFirst()); assertEquals(141, it.getInt(0)); assertFalse(it.moveToNext())
         }
+        assertCurrentHabitSchema(sql)
         CountCommandStorageInitialization.verifyMandatory(sql); CountTrustSchema.validate(sql)
     }
 }

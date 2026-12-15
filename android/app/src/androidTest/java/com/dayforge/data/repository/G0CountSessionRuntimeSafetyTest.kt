@@ -1,6 +1,12 @@
 package com.dayforge.data.repository
 
+import android.util.Log
+import android.view.WindowManager
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.ui.Modifier
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -117,40 +123,79 @@ class G0CountSessionRuntimeSafetyTest:G0CountSessionRuntimeFixture() {
     }
 
     @Test fun actualSaveHandsOffBeforePageExitThenAckAndFreshReentryShareOneColdOwner()=runBlocking<Unit> {
+        activity.scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         seedAccepted(1);val (http,server)=channel {successReply(it)}
         withRuntime(http) {h->
             val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
             val seen=G0ScreenObservation();val observations=ConcurrentHashMap<G0ShortCountPage,G0ScreenObservation>()
             fun pageSeen(page:G0ShortCountPage)=observations.computeIfAbsent(page) {G0ScreenObservation()}
+            fun tap(screen:G0ScreenObservation,key:String) {
+                lateinit var unbind:()->Unit
+                activity.scenario.onActivity { host ->
+                    unbind=screen.bindInteractionWindow(host.window.decorView,host.window)
+                }
+                try {screen.tap(key)} finally {unbind()}
+            }
+            var stage="install"
             try {
-                installRuntime(h.runtime,seen,::pageSeen);seen.await(h.runtime.state.value.version);seen.tap("open")
-                val page=runtimePage(h.runtime);pageSeen(page).awaitAny {listOf(page.state.value.version)}
+                activity.scenario.onActivity { host -> host.setContent {
+                    Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                        G0CountSessionScreen(h.runtime,seen,::pageSeen)
+                    }
+                } }
+                stage="initial_pixels"
+                seen.await(h.runtime.state.value.version)
+                stage="open"
+                tap(seen,"open")
+                val page=runtimePage(h.runtime)
+                stage="first_page_pixels"
+                pageSeen(page).awaitAny {listOf(page.state.value.version)}
                 page.afterCommitForTest={entered.complete(Unit);release.await()}
-                pageSeen(page).tap("increment");withTimeout(20_000) {entered.await()}
+                stage="increment_to_commit"
+                tap(pageSeen(page),"increment");withTimeout(20_000) {entered.await()}
                 val committed=requireNotNull(page.saved);assertTrue(page.commandTiming!!.knownCommitAt>0)
                 assertEquals(2,pageRowCount("completions"))
                 // This screen exit occurs after the real commit but before its result read.
-                seen.tap("leave")
+                stage="leave_after_commit"
+                tap(seen,"leave")
+                assertEquals(listOf("open","leave"),seen.clicks.map {it.key})
+                assertEquals(listOf("increment"),pageSeen(page).clicks.map {it.key})
                 assertFalse(page.live());assertNull(page.state.value.view)
                 assertEquals(G0CountSessionRuntime.Phase.LEAVING,h.runtime.state.value.phase)
                 assertTrue(h.connection.busy());assertEquals(0,h.closes.get())
                 release.complete(Unit);h.runtime.awaitPageTransition()
                 assertEquals(G0CountSessionRuntime.Phase.AWAY,h.runtime.state.value.phase)
+                stage="background_ack"
                 h.idle();assertEquals(0,pageRowCount("sync_outbox"))
                 assertEquals(listOf(committed.requestId),h.runtime.workerAttempts.map {it.requestId})
+                stage="reopen"
                 val before=decryptCount.get();val again=h.open()
                 assertNotSame(page,again)
                 assertTrue(decryptCount.get()-before>=2);assertEquals(1,h.runtime.coldStarts)
+                stage="reopened_page_pixels"
                 pageSeen(again).awaitAny {listOf(again.state.value.version)}
+                stage="reopened_page_text"
                 requireVisiblePageText(setOf("卡片：2","首页：2 / 1000000"))
                 val result=requireNotNull(again.state.value.view)
                 assertEquals(2L,result.history.todayQuantity);assertNull(page.state.value.view)
                 val terminal=pageNativeState();val delivery=requireNotNull(h.runtime.workerAttempts.single().delivery)
                 assertEquals(1,server.requests.count {it.path.endsWith("/push")})
+                stage="close_and_replay"
                 assertTrue(h.runtime.shutdown());assertEquals(1,h.closes.get());assertFalse(h.connection.busy())
                 reopenReference();sameAsOriginal(result)
                 assertEquals(NextOperationAcceptance.REPLAYED,sender(http).acceptOperation(delivery))
                 assertEquals(terminal,pageNativeState())
+            } catch(failure:Throwable) {
+                // Include the failed stage in runner-only logs before cleanup retires the page.
+                val state=h.runtime.state.value
+                val detail="G0_SESSION_SCREEN stage=$stage phase=${state.phase} version=${state.version} " +
+                    "draws=${seen.draws.map {it.version}} clicks=${seen.clicks.map {it.key}} " +
+                    "pages=${observations.entries.map { (page,screen) ->
+                        "${page.state.value.phase}/${page.state.value.version} draws=${screen.draws.map {it.version}} clicks=${screen.clicks.map {it.key}}"
+                    }}"
+                Log.e("G0SessionFailure",detail)
+                failure.addSuppressed(IllegalStateException(detail))
+                throw failure
             } finally {release.complete(Unit)}
         }
     }
@@ -457,10 +502,23 @@ class G0CountSessionRuntimeSafetyTest:G0CountSessionRuntimeFixture() {
     @Test fun failedRuntimeCloseQuarantinesSharedConnectionAndBlocksTheNextFactory()=runBlocking<Unit> {
         seedAccepted(1);val (http,_)=channel {successReply(it)};val before=pageNativeState()
         withRuntime(http) {h->
+            val selecting=CompletableDeferred<Unit>()
+            val observedClose=CompletableDeferred<Unit>()
+            // Hold the initial empty wake after its lifetime check. Shutdown must join
+            // this actor before the connection can report the injected close failure.
+            h.runtime.beforeSyncSelectionForTest={
+                withContext(NonCancellable) {
+                    selecting.complete(Unit)
+                    withTimeout(15_000) {h.runtime.state.first {it.phase==G0CountSessionRuntime.Phase.CLOSED}}
+                    observedClose.complete(Unit)
+                }
+            }
             val page=h.open();val attempts=AtomicInteger();val nextFactories=AtomicInteger()
+            withTimeout(15_000) {selecting.await()}
             val failure=IOException("G0_COUNT_SESSION_CLOSE_FAILED")
             h.beforeClose={
                 attempts.incrementAndGet();assertFalse(page.live())
+                assertTrue(observedClose.isCompleted)
                 assertTrue(h.runtime.workerAttempts.isEmpty());throw failure
             }
             val next=G0CountSessionRuntime(h.control,h.connection,authority,tokens,{domainGate.changeSequence},http) {

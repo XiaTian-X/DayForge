@@ -98,12 +98,14 @@ class NextReplicaFenceInstallTest {
         }
         assertEquals(135, owners20.size)
         val stopOwners = actions.associate { "replica_fence_timer_metric_stops_$it" to "timer_metric_stops" }
-        val expected = owners20 + stopOwners
+        val terminalOwners = actions.associate { "replica_fence_remote_timer_terminals_$it" to "remote_timer_terminals" }
+        val expected = owners20 + stopOwners + terminalOwners
+        assertEquals(141, expected.size)
         assertEquals(expected, guards.associate { schemaName(it) to it.jsonObject.getValue("tbl_name").jsonObject.getValue("value").jsonPrimitive.content })
-        for (action in actions) {
-            val name = "replica_fence_timer_metric_stops_$action"
+        for (table in listOf("timer_metric_stops", "remote_timer_terminals")) for (action in actions) {
+            val name = "replica_fence_${table}_$action"
             val ddl = guards.single { schemaName(it) == name }.jsonObject.getValue("sql").jsonObject.getValue("value").jsonPrimitive.content
-            assertEquals("CREATE TRIGGER $name\nBEFORE ${action.uppercase(java.util.Locale.ROOT)} ON `timer_metric_stops` " +
+            assertEquals("CREATE TRIGGER $name\nBEFORE ${action.uppercase(java.util.Locale.ROOT)} ON `$table` " +
                 "WHEN EXISTS(SELECT 1 FROM next_replica_fence WHERE id IS NOT 1 OR mode IS NOT 'closed')\n" +
                 "BEGIN SELECT RAISE(ABORT,'SYNC_REPLICA_SWITCH_FENCED'); END", ddl)
         }

@@ -28,12 +28,12 @@ internal class RetainedReplicaPreviewPeer(donor: RetainedJourneyServer, private 
             val record = ChallengeRoundRecord(initialChallengeRoundHead(value.uuid), null, null, null)
             ChallengeCheckpoint(record.head, listOf(record))
         }, emptyList())
-    val server = MaterialSocketServer { input, _ ->
+    val server = MaterialSocketServer(tls = true) { input, _ ->
         assertEquals("GET", input.method); assertTrue(input.body.isEmpty())
         if (input.path == "/api/v2/system/identity") {
             assertNull(input.headers["authorization"])
             MaterialSocketServer.Reply(json.encodeToString(ServerIdentityResponse(id(2), id(99), 5,
-                listOf("sync.read"), now)).toByteArray())
+                listOf("sync.read", FIRST_RELEASE_CAPABILITY), now)).toByteArray())
         } else {
             assertEquals("/api/v2/sync/rounds/recovery-preview", input.path)
             assertEquals("Bearer synthetic-legacy-access", input.headers["authorization"])

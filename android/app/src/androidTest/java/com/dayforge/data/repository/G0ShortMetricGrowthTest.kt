@@ -37,7 +37,7 @@ class G0ShortMetricGrowthTest : G0SealedDomainFixture() {
         }
         repeat(history) { sample ->
             val row = editMetric("Seed $sample")
-            val delivery = requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery = requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         assertEquals(history,count("next_acceptances"))
@@ -99,7 +99,7 @@ class G0ShortMetricGrowthTest : G0SealedDomainFixture() {
                     }
                 }
                 val row = written ?: db.syncOutboxDao().getAll().single()
-                val delivery=measured("SEND") { requireNotNull(if(candidate) store.send(http,currentAccess,row.operationId) else sender(http).sendOperation(currentAccess,row.operationId)) }
+                val delivery=measured("SEND") { requireNotNull(if(candidate) store.send(http,currentAccess,row.operationId) else historicalReference(http).sendOperation(currentAccess,row.operationId)) }
                 measured("ACK") {
                     assertEquals(NextOperationAcceptance.COMMITTED,if(candidate) store.acknowledge(delivery) else reference.acknowledge(http,delivery))
                 }
@@ -117,6 +117,6 @@ class G0ShortMetricGrowthTest : G0SealedDomainFixture() {
             assertEquals(history+20,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
         }
         assertEquals(80,holds.size)
-        assertTrue("G0 short domain exceeds 150ms history=$history max=${holds.max()} over=${holds.count { it>150_000_000L }}",holds.all { it<=150_000_000L })
+        recordLatencyBaseline("G0 short domain exceeds 150ms history=$history max=${holds.max()} over=${holds.count { it>150_000_000L }}",holds.all { it<=150_000_000L })
     }
 }

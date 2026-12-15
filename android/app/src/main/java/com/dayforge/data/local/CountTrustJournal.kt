@@ -14,7 +14,9 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
     private data class Issued(val owner: CountTrustJournal, val sequence: Long,
         val transaction: Any, val caller: Any?, val epoch: Long) : Boundary
     private val nonce = UUID.randomUUID().toString()
-    private val width = COLUMNS.values.maxOf { it.size }
+    private val trackedColumns = if (sql.version == 22) COLUMNS + (RemoteTimerTerminalMigration.TABLE to
+        listOf("sessionUuid", "part", "habitUuid", "parts", "totalBytes", "evidenceHash", "payload")) else COLUMNS
+    private val width = trackedColumns.values.maxOf { it.size }
     private var dataVersion = -1L
     private var mainVersion = -1L
     private var installed = false
@@ -26,14 +28,14 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
         val actual = sql.query("SELECT name FROM main.sqlite_master WHERE type='table'").use { cursor ->
             buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
-        val optionalStatistics = if (sql.version in 20..21) {
+        val optionalStatistics = if (sql.version in 20..22) {
             CountCommandPrimarySchema.requireStatisticsSchema(sql)
             ApprovedBusinessSchema.optionalStatistics
         } else emptySet()
-        val localStop = if (sql.version == 21) setOf(TimerMetricStopMigration.TABLE) else emptySet()
-        check(actual - optionalStatistics == COLUMNS.keys + CountCommandV20Schema.localTables(sql.version) + localStop +
+        val localStop = if (sql.version in 21..22) setOf(TimerMetricStopMigration.TABLE) else emptySet()
+        check(actual - optionalStatistics == trackedColumns.keys + CountCommandV20Schema.localTables(sql.version) + localStop +
             setOf("android_metadata", "room_master_table", "sqlite_sequence")) { "COUNT_TRUST_JOURNAL_COVERAGE" }
-        COLUMNS.forEach { (table, fields) ->
+        trackedColumns.forEach { (table, fields) ->
             val found = sql.query("PRAGMA main.table_info(`$table`)").use { cursor ->
                 buildList { while (cursor.moveToNext()) add(cursor.getString(1)) }
             }
@@ -43,7 +45,7 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
         sql.execSQL("INSERT INTO temp.count_trust_journal_identity VALUES(?)", arrayOf(nonce))
         sql.execSQL("CREATE TEMP TABLE count_trust_journal_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,tableName TEXT NOT NULL,operation TEXT NOT NULL)")
         sql.execSQL("CREATE TEMP TABLE count_trust_journal_cells(seq INTEGER NOT NULL,side INTEGER NOT NULL,${(0 until width).joinToString(",") { "c$it" }},sourceTable TEXT NOT NULL,PRIMARY KEY(seq,side))")
-        COLUMNS.forEach { (table, fields) ->
+        trackedColumns.forEach { (table, fields) ->
             listOf("INSERT", "UPDATE", "DELETE").forEach { operation ->
                 val sides = when (operation) { "INSERT" -> listOf("NEW"); "DELETE" -> listOf("OLD"); else -> listOf("OLD", "NEW") }
                 val payload = sides.joinToString(" ") { side ->
@@ -104,12 +106,12 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
     }
 
     /** All header validity and sequence completeness are scalar; no OLD/NEW value or unbounded
-     * header String enters a CursorWindow. The SQL identifiers below come only from fixed COLUMNS.
+     * header String enters a CursorWindow. The SQL identifiers below come only from fixed columns.
      */
     private fun sourceMetadata(issued: Issued): SourceMetadata {
         val end = sourceSequence()
         check(end >= issued.sequence) { "COUNT_TRUST_JOURNAL_GAP" }
-        val validTables = COLUMNS.keys.joinToString(",") { "'$it'" }
+        val validTables = trackedColumns.keys.joinToString(",") { "'$it'" }
         // Ordered CASE arms keep hostile large TEXT/BLOB headers behind their scalar
         // type/length checks even if the SQL engine reorders ordinary boolean terms.
         val invalid = "CASE WHEN typeof(seq)<>'integer' THEN 1 WHEN typeof(tableName)<>'text' THEN 1 " +
@@ -195,7 +197,7 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
         check(metadata.end >= issued.endSequence) { "COUNT_TRUST_JOURNAL_GAP" }
         if (metadata.end > issued.endSequence) return false // Same live transaction, newer writes: original fallback.
         check(metadata.count == issued.totalChanges && expectedRows.size == issued.headers.size) { "COUNT_TRUST_JOURNAL_CHANGED" }
-        val count = COLUMNS.getValue("sync_outbox").size
+        val count = trackedColumns.getValue("sync_outbox").size
         val length = (0 until count).joinToString("+") { "COALESCE(length(CAST(c$it AS BLOB)),0)" }
         val padding = (count until width).joinToString(" AND ") { "c$it IS NULL" }.ifEmpty { "1" }
         for ((header, expected) in issued.headers.zip(expectedRows)) {
@@ -255,7 +257,7 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
         transaction: Any, caller: Any?, epoch: Long): List<Change>? {
         require(expected.size == 4 || expected.size == 6)
         val allowed = setOf("completions", "sync_outbox", "habits", "next_request_origins", "count_days")
-        require(expected.all { it.table in allowed && it.new.size == COLUMNS.getValue(it.table).size &&
+        require(expected.all { it.table in allowed && it.new.size == trackedColumns.getValue(it.table).size &&
             (it.old == null || it.old.size == it.new.size) })
         val issued = sourceBoundary(boundary, transaction, caller, epoch)
         val metadata = sourceMetadata(issued)
@@ -290,7 +292,7 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
         val result = ArrayList<Change>(expected.size)
         for ((header, effect) in headers.zip(selected)) {
             val sides = if (effect.old == null) mapOf(1 to effect.new) else mapOf(0 to effect.old, 1 to effect.new)
-            val count = COLUMNS.getValue(effect.table).size
+            val count = trackedColumns.getValue(effect.table).size
             val padding = (count until width).joinToString(" AND ") { "c$it IS NULL" }.ifEmpty { "1" }
             val sideValues = sides.keys.joinToString(",")
             val invalid = "CASE WHEN typeof(side)<>'integer' THEN 1 WHEN side NOT IN ($sideValues) THEN 1 " +
@@ -363,9 +365,9 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
             }
         } }
         val result = headers.mapIndexed { index, (seq, table, operation) ->
-            check(seq == issued.sequence + index + 1 && table in COLUMNS &&
+            check(seq == issued.sequence + index + 1 && table in trackedColumns &&
                 operation in setOf("INSERT", "UPDATE", "DELETE")) { "COUNT_TRUST_JOURNAL_GAP" }
-            val count = COLUMNS.getValue(table).size
+            val count = trackedColumns.getValue(table).size
             val sides = sql.query("SELECT * FROM temp.count_trust_journal_cells WHERE seq=? ORDER BY side", arrayOf(seq)).use { cursor ->
                 check(cursor.columnCount == 3 + width) { "COUNT_TRUST_JOURNAL_LAYOUT" }
                 buildMap<Int, List<Cell>> {
@@ -399,7 +401,7 @@ internal class CountTrustJournal(private val sql: SupportSQLiteDatabase) {
             "count_trust_journal_events" to "CREATE TEMP TABLE count_trust_journal_events(seq INTEGER PRIMARY KEY AUTOINCREMENT,tableName TEXT NOT NULL,operation TEXT NOT NULL)",
             "count_trust_journal_cells" to "CREATE TEMP TABLE count_trust_journal_cells(seq INTEGER NOT NULL,side INTEGER NOT NULL,${(0 until width).joinToString(",") { "c$it" }},sourceTable TEXT NOT NULL,PRIMARY KEY(seq,side))"
         )
-        COLUMNS.forEach { (table, fields) ->
+        trackedColumns.forEach { (table, fields) ->
             for (operation in listOf("INSERT", "UPDATE", "DELETE")) {
                 val sides = when (operation) { "INSERT" -> listOf("NEW"); "DELETE" -> listOf("OLD"); else -> listOf("OLD", "NEW") }
                 val payload = sides.joinToString(" ") { side ->

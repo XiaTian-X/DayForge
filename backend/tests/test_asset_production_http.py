@@ -9,6 +9,7 @@ import sqlite3
 from threading import Event, current_thread
 from urllib.parse import urlencode
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from httpx import ASGITransport, AsyncClient, Client
 import pytest
@@ -17,6 +18,7 @@ from sqlalchemy import event, text
 from src.auth.models import User
 from src.auth.service import account_token_claims, create_access_token
 from src.main import app
+from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
 from src.storage.asset_files import AssetFiles
 from src.tokens.models import ApiToken
 from src.tokens.service import generate_token, hash_token
@@ -24,10 +26,22 @@ from tests.asset_file_fixtures import SVG, blob, directory, intents
 from tests.test_asset_declarations import ASSET, PACK, asset, pack, setup, snapshot
 from tests.test_asset_transfers import barrier
 from tests.test_http_commit_boundary import database_state
-from tests.test_sync_contract_matrix import fixture, with_device
 from tests.test_asset_declarations import write_asset, write_pack
 from src.storage.asset_root import AssetRootLease, AssetRootBusy
-from tests.test_jwt_runtime_server import isolated_server
+from tests.round_http_fixtures import journey_batch
+from tests.runtime_auth_fixtures import scoped_headers
+from tests.test_jwt_runtime_server import isolated_server, register_tcp_device
+
+
+def configure_component_storage(monkeypatch, root):
+    # These ASGI component tests install their own engine and isolate material
+    # recovery after admission. The TCP case below uses the real formal startup.
+    monkeypatch.setattr(
+        "src.main._verify_runtime_storage", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        "src.main.get_settings", lambda: SimpleNamespace(ASSET_ROOT=root)
+    )
 
 
 @pytest.fixture
@@ -48,12 +62,7 @@ async def production_assets(runtime_engine, tmp_path, monkeypatch):
             headers[owner] = {"Authorization": header, "X-DayForge-Protocol": "5"}
     root = tmp_path / "appearance"
     root.mkdir()
-    monkeypatch.setattr(
-        "src.main.get_settings",
-        lambda: SimpleNamespace(
-            ASSET_ROOT=root, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
-        ),
-    )
+    configure_component_storage(monkeypatch, root)
     async with app.router.lifespan_context(app):
         lifecycle = app.state.appearance
         await asyncio.wait_for(lifecycle.startup_finished.wait(), 5)
@@ -752,18 +761,10 @@ async def test_lifespan_material_failure_does_not_block_sync_or_timer(
     async with sessions() as session:
         user = await session.get(User, 1)
         assert user is not None
-        header = {
-            "Authorization": "Bearer "
-            + create_access_token(await account_token_claims(user, session))
-        }
-    monkeypatch.setattr(
-        "src.main.get_settings",
-        lambda: SimpleNamespace(
-            ASSET_ROOT=None if fault == "unset" else root,
-            ADMIN_USERNAME=None,
-            ADMIN_PASSWORD=None,
-        ),
-    )
+        header = scoped_headers(
+            create_access_token(await account_token_claims(user, session))
+        )
+    configure_component_storage(monkeypatch, None if fault == "unset" else root)
     async with app.router.lifespan_context(app):
         lifecycle = app.state.appearance
         if fault != "unset":
@@ -774,41 +775,28 @@ async def test_lifespan_material_failure_does_not_block_sync_or_timer(
         ) as client:
             identity = await client.get("/api/v2/system/identity")
             assert (
-                identity.status_code == 200 and identity.json()["protocol_version"] == 4
+                identity.status_code == 200 and identity.json()["protocol_version"] == 5
             )
             rejected = await client.put(
                 asset_path(),
-                headers=header | {"X-DayForge-Protocol": "5"},
+                headers=header | {"X-DayForge-Protocol": "4"},
                 json=asset(contexts[1]).model_dump(mode="json"),
             )
             assert rejected.status_code == 426
-            pushed = await client.post(
-                "/api/v2/sync/push",
-                headers=header,
-                json=with_device(
-                    fixture("client/push-all-entities.json"), contexts[1].device_id
-                ),
-            )
-            assert pushed.status_code == 200
-            assert all(item["status"] == "applied" for item in pushed.json()["results"])
-            timers = await client.post(
-                "/api/v2/timers/commands",
-                headers=header,
-                json=with_device(
-                    fixture("client/timer-commands.json"), contexts[1].device_id
-                ),
-            )
-            assert timers.status_code == 200
-            assert all(item["status"] == "applied" for item in timers.json()["results"])
+            for kind, endpoint, count in (
+                ("push", "/api/v2/sync/rounds/push", 7),
+                ("timer", "/api/v2/timers/rounds/commands", 4),
+            ):
+                accepted = await client.post(
+                    endpoint,
+                    headers=header,
+                    json=journey_batch(kind, contexts[1].device_id),
+                )
+                assert accepted.status_code == 200, accepted.text
+                assert [item["status"] for item in accepted.json()["results"]] == [
+                    "applied"
+                ] * count
             assert (await client.get("/health")).status_code == 200
-            # Test-only activation lets us verify root failure, not the v4 gate.
-            async with sessions.begin() as session:
-                await session.execute(
-                    text("UPDATE server_instances SET protocol_version=5")
-                )
-                await session.execute(
-                    text("UPDATE client_devices SET registered_protocol_version=5")
-                )
             declared = await client.put(
                 asset_path(),
                 headers=header | {"X-DayForge-Protocol": "5"},
@@ -908,12 +896,7 @@ async def test_lifespan_waits_for_recovery_sqlite_connection_before_disposal(
     with BytesIO(SVG) as source:
         files.publish(owner, source, blob())
     assert len(intents(files, owner)) == 1
-    monkeypatch.setattr(
-        "src.main.get_settings",
-        lambda: SimpleNamespace(
-            ASSET_ROOT=root, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
-        ),
-    )
+    configure_component_storage(monkeypatch, root)
 
     loop = asyncio.get_running_loop()
     connecting, closing, release = asyncio.Event(), asyncio.Event(), Event()
@@ -996,12 +979,7 @@ async def test_lifespan_cancelled_shutdown_joins_actual_io_before_database_dispo
         }
     root = tmp_path / "shutdown-root"
     root.mkdir()
-    monkeypatch.setattr(
-        "src.main.get_settings",
-        lambda: SimpleNamespace(
-            ASSET_ROOT=root, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
-        ),
-    )
+    configure_component_storage(monkeypatch, root)
     disposed, closing_started = asyncio.Event(), asyncio.Event()
 
     async def traced_dispose():
@@ -1147,34 +1125,33 @@ async def test_android_json_charset_and_declared_png_mime_work_without_fallback(
         ).scalar_one() == "png-v1"
 
 
-def test_real_tcp_production_appearance_commits_before_receipt_and_retains_v4_gate(
+def test_real_tcp_production_appearance_commits_before_receipt_and_rejects_v4(
     tmp_path,
 ):
     root = tmp_path / "tcp-assets"
-    root.mkdir()
     with isolated_server(tmp_path, asset_root=root) as (acceptance, _, password):
         token = acceptance.login("jwt_acceptance_admin", password)["access_token"]
-        device = acceptance.register_device(token, "appearance-tcp")
-        identity = acceptance.request("GET", "/api/v2/system/identity")
-        assert identity["protocol_version"] == 4
-        scope = {key: identity[key] for key in ("server_instance_id", "sync_epoch")} | {
-            "device_id": device
-        }
         with Client(
             base_url=acceptance.base_url, timeout=10, follow_redirects=False
         ) as client:
-            headers = {"Authorization": "Bearer " + token, "X-DayForge-Protocol": "5"}
+            device, context_headers = register_tcp_device(
+                client, token, "appearance-tcp"
+            )
+            scope = {
+                "server_instance_id": context_headers[INSTANCE_HEADER],
+                "sync_epoch": context_headers[EPOCH_HEADER],
+                "device_id": device,
+            }
+            headers = {"Authorization": "Bearer " + token, PROTOCOL_HEADER: "5"}
             declaration = asset(scope, light=blob(), dark=None).model_dump(mode="json")
             assert (
-                client.put(asset_path(), headers=headers, json=declaration).status_code
+                client.put(
+                    asset_path(),
+                    headers=headers | {PROTOCOL_HEADER: "4"},
+                    json=declaration,
+                ).status_code
                 == 426
             )
-            # This owned temporary server alone is activated, never a real deployment.
-            with sqlite3.connect(tmp_path / "jwt-acceptance.sqlite") as connection:
-                connection.execute("UPDATE server_instances SET protocol_version=5")
-                connection.execute(
-                    "UPDATE client_devices SET registered_protocol_version=5"
-                )
             assert (
                 client.put(
                     asset_path(),
@@ -1374,12 +1351,7 @@ async def test_closed_lifespan_does_not_recreate_unused_database(monkeypatch):
     from src import database
 
     monkeypatch.setattr(database, "_engine", None)
-    monkeypatch.setattr(
-        "src.main.get_settings",
-        lambda: SimpleNamespace(
-            ASSET_ROOT=None, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
-        ),
-    )
+    configure_component_storage(monkeypatch, None)
 
     def unused():
         pytest.fail("Appearance ownership/shutdown must not create an unused engine")

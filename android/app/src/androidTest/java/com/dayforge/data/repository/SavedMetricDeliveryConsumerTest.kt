@@ -140,10 +140,10 @@ class SavedMetricDeliveryConsumerTest {
     }
 
     private suspend fun prepare(entry: Entry) {
-        hilt.inject(); coordinator = injectedCoordinator; epochs.connect(); epochs.login()
+        hilt.inject(); coordinator = injectedCoordinator; epochs.connect()
         val server = FormalCountJourneyServer(entry == Entry.NESTED).also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
-        sync.sync().getOrThrow()
+        epochs.loginAt(server)
+        epochs.confirmPeer(sync)
         epochs.current { graph ->
             habit = requireNotNull(graph.habitDao.getHabitByUuid(server.selected.uuid))
             assertNotNull(habit.appearance); assertNotNull(habit.planMetadata)

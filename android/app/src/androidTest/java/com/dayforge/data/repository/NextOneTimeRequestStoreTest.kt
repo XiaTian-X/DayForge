@@ -53,6 +53,8 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
     private fun accepted() = OneTimeAcceptedEventStore(db, tokens, sessions, once())
     private fun store(http: NextSyncHttp) = NextOneTimeRequestStore(db, tokens, sessions, http, accepted(), sender(http))
 
+    private lateinit var baseline: ChallengeMetadata
+
     @Before fun onceSetup() = runBlocking<Unit> {
         register()
         db.withTransaction {
@@ -63,6 +65,8 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
             db.habitDao().update(habit)
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         }
+        val (http, _) = channel()
+        baseline = establishFixtureRounds(http)
     }
 
     private suspend fun appendOnce(n: Int): SyncOutboxEntity {
@@ -71,13 +75,21 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
         val command = OneTimeLocalCommand(habit.uuid, PendingOneTimeIntent(id(n), OneTimeIntent(id(n + 1000),
             if (state.completionEventUuid == null) "complete" else "undo", state.version, state.headEventUuid,
             state.completionEventUuid)), millis + n, "Asia/Shanghai")
-        once().append(before.session, command)
+        once().appendRounds(producer().captureRounds(), command)
         return requireNotNull(db.syncOutboxDao().getByOperationId(id(n)))
     }
 
-    // Real wire shape, independent of production reducers, mappers and acceptance code.
-    private fun onceReply(input: MaterialSocketServer.Input, edit: (JsonObject) -> JsonObject = { it }): MaterialSocketServer.Reply =
-        successReply(input) { fact ->
+    private fun withRoundMetadata(response: MaterialSocketServer.Reply): MaterialSocketServer.Reply {
+        val body = Json.parseToJsonElement(response.bytes.toString(Charsets.UTF_8)).jsonObject
+        val bytes = JsonObject(body + Json.encodeToJsonElement(ChallengeMetadata.serializer(), baseline).jsonObject)
+            .toString().toByteArray()
+        return response.copy(bytes = bytes, length = bytes.size)
+    }
+
+    private fun onceReply(input: MaterialSocketServer.Input, edit: (JsonObject) -> JsonObject = { it }): MaterialSocketServer.Reply {
+        if (input.path.endsWith("/identity")) return reply(input)
+        assertEquals("/api/v2/sync/rounds/push", input.path)
+        return withRoundMetadata(successReply(input) { fact ->
             val intent = fact.getValue("one_time").jsonObject
             edit(JsonObject(fact + ("one_time_state_after" to buildJsonObject {
                 put("version", intent.getValue("expected_version").jsonPrimitive.int + 1)
@@ -85,7 +97,8 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
                 put("completion_event_uuid", if (intent.getValue("action") == JsonPrimitive("complete"))
                     intent.getValue("event_uuid") else JsonNull)
             })))
-        }
+        })
+    }
 
     private fun committed() = NextOneTimeOutcome.Accepted(NextOperationAcceptance.COMMITTED)
     private fun replayed() = NextOneTimeOutcome.Accepted(NextOperationAcceptance.REPLAYED)
@@ -164,10 +177,26 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
         assertEquals(NextRequestException.Reason.OLD_INTENT,
             (rejected { store(http).sendAndAccept(access(), row.operationId) } as NextRequestException).reason)
         pending(row); db.nextRequestDao().insertOrigin(origin)
-        accepted().prepare(habit.uuid)
+        val legacy = accepted()
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", rejected { legacy.prepare(habit.uuid) }.message)
+        pending(row)
+        assertNull(db.completionFollowUpDao().transmission(row.operationId))
+        // Reproduce an old non-journalled attempt with the original participant. The public
+        // plain writer above must never be able to create this state on a rounds replica.
+        val context = legacy.context()
+        val prepared = sessions.exclusive { db.withTransaction {
+            requireNotNull(legacy.prepareInTransaction(context, habit.uuid, journalled = false))
+        } }
+        assertEquals(row.operationId, prepared.operation.operationId)
         val attempted = requireNotNull(db.syncOutboxDao().getById(row.id))
-        assertNotNull(rejected { store(http).sendAndAccept(access(), row.operationId) })
-        assertEquals(attempted, db.syncOutboxDao().getById(row.id)); assertEquals(0, count("next_transmissions"))
+        assertNotNull(attempted.attemptedAt)
+        assertEquals(1, attempted.attemptCount)
+        val binding = requireNotNull(db.completionFollowUpDao().transmission(row.operationId))
+        assertEquals(NextRequestException.Reason.OLD_INTENT,
+            (rejected { store(http).sendAndAccept(access(), row.operationId) } as NextRequestException).reason)
+        assertEquals(binding, db.completionFollowUpDao().transmission(row.operationId))
+        assertEquals(origin, originalIntent(row))
+        pending(attempted); assertEquals(0, count("next_transmissions"))
         assertTrue(server.requests.all { it.path.endsWith("/identity") })
     }
 
@@ -190,7 +219,7 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
         val (http, server) = channel { input ->
             if (input.path.endsWith("/identity")) reply(input) else {
                 val op = wireOperation(input)
-                MaterialSocketServer.Reply("""{"results":[{"operation_id":${op["operation_id"]},"entity_type":"activity_event","entity_uuid":${op["entity_uuid"]},"status":"conflict","error_code":"TASK_STATE_CONFLICT","one_time_conflict":{"activity_uuid":"${habit.uuid}","state":{"version":1,"head_event_uuid":"${id(900)}","completion_event_uuid":"${id(900)}"}}}]}""".toByteArray())
+                withRoundMetadata(MaterialSocketServer.Reply("""{"results":[{"operation_id":${op["operation_id"]},"entity_type":"activity_event","entity_uuid":${op["entity_uuid"]},"status":"conflict","error_code":"TASK_STATE_CONFLICT","one_time_conflict":{"activity_uuid":"${habit.uuid}","state":{"version":1,"head_event_uuid":"${id(900)}","completion_event_uuid":"${id(900)}"}}}]}""".toByteArray()))
             }
         }
         val result = store(http).sendAndAccept(access(), rows[0].operationId)
@@ -298,8 +327,36 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
     @Test fun boundParentDeleteAllowsShadowOnlyAcceptanceAndColdReplayNeverRecreatesParent() = runBlocking<Unit> {
         val row = appendOnce(200); val (http, server) = channel { onceReply(it) }
         val delivery = requireNotNull(store(http).send(access(), row.operationId))
-        // Exercise the foundation's already-physical parent deletion, not the formal retained-delete UI.
-        producer().write(local()) { db.habitDao().delete(requireNotNull(db.habitDao().getHabitByUuid(habit.uuid))) }
+        // Cascading a physical delete also emits an ordinary completion undo. A one-time
+        // activity cannot supply a recurring head for that event. Preserve the rejection.
+        val parent = requireNotNull(db.habitDao().getHabitByUuid(habit.uuid))
+        val fact = requireNotNull(db.completionDao().getCompletionByUuid(row.entityUuid))
+        val before = db.syncOutboxDao().getAll()
+        val binding = originalIntent(row)
+        val journal = requireNotNull(db.nextRequestDao().transmission(NEXT_OPERATION, row.operationId))
+        assertEquals("SYNC_CHALLENGE_HEAD_REQUIRED", rejected {
+            producer().writeRounds(producer().captureRounds()) { db.habitDao().delete(parent) }
+        }.message)
+        assertEquals(parent, db.habitDao().getHabitByUuid(habit.uuid))
+        assertEquals(fact, db.completionDao().getCompletionByUuid(row.entityUuid))
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertEquals(binding, originalIntent(row))
+        assertArrayEquals(journal.wireBytes, requireNotNull(db.nextRequestDao()
+            .transmission(NEXT_OPERATION, row.operationId)).wireBytes)
+        // Recreate the foundation's physical absence and only the bound parent intent
+        // in one transaction. The normal UI retains the parent until its delete is accepted.
+        producer().writeRounds(producer().captureRounds()) {
+            val sql = db.openHelper.writableDatabase
+            NextRequestSql.requireOutboxEnabled(sql)
+            sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
+            db.habitDao().delete(parent)
+            sql.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
+            db.syncOutboxDao().insert(SyncOutboxEntity(operationId = id(904), recordType = "habit",
+                entityUuid = habit.uuid, wireEntityUuid = habit.uuid, action = "delete"))
+        }
+        assertEquals(before.size + 1, count("sync_outbox"))
+        assertNull(db.habitDao().getHabitByUuid(habit.uuid))
+        assertNull(db.completionDao().getCompletionByUuid(row.entityUuid))
         val deleted = db.syncOutboxDao().getAll().single { it.recordType == "habit" && it.action == "delete" }
         val original = originalIntent(deleted)
         faults.arm(OnceExistingFixtureFault.Kind.RECEIPT_PARENT,
@@ -324,7 +381,7 @@ class NextOneTimeRequestStoreTest : NextCoreRequestFixture() {
         assertNotNull(rejected { store(http).accept(delivery) }); pending(row)
         assertEquals(0, count("next_acceptances")); assertNull(db.syncOutboxDao().getState("activity_event", row.entityUuid))
         // A new deletion intent provides the missing authority; it does not recreate the parent/fact.
-        producer().write(local()) { db.syncOutboxDao().insert(SyncOutboxEntity(operationId = id(905), recordType = "habit", entityUuid = habit.uuid,
+        producer().writeRounds(producer().captureRounds()) { db.syncOutboxDao().insert(SyncOutboxEntity(operationId = id(905), recordType = "habit", entityUuid = habit.uuid,
             wireEntityUuid = habit.uuid, action = "delete")) }
         assertEquals(committed(), store(http).accept(delivery))
         val receipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
@@ -391,7 +448,9 @@ private class OneTimeDeferredEndFault : SupportSQLiteOpenHelper.Factory {
             check(integer(origin, "queueId") == targets.queueId && integer(origin, "protocol") == 5L)
             check(string(origin, "kind") == NEXT_OPERATION && string(origin, "requestId") == targets.requestId)
             check(string(origin, "accountId") == targets.accountId && string(origin, "serverInstanceId") == targets.serverInstanceId && string(origin, "syncEpoch") == targets.syncEpoch)
-            val operation = Json.parseToJsonElement(string(origin, "intentJson")).jsonObject
+            val intent = Json.parseToJsonElement(string(origin, "intentJson")).jsonObject
+            check(intent["challenge_contract"] == JsonPrimitive(1) && intent["captured_device_id"] == JsonPrimitive(targets.deviceId))
+            val operation = intent.getValue("operation").jsonObject
             check(operation["operation_id"] == JsonPrimitive(targets.requestId) && operation["entity_type"] == JsonPrimitive("activity_event") &&
                 operation["entity_uuid"] == JsonPrimitive(targets.eventUuid) && operation["action"] == JsonPrimitive("upsert"))
             check(string(birth, "entityType") == "activity_event" && string(birth, "entityUuid") == targets.eventUuid &&
@@ -517,7 +576,10 @@ private class OneTimeDeferredEndFault : SupportSQLiteOpenHelper.Factory {
         val bytes = bytes(cell(journal, "wireBytes"))
         check(string(journal, "wireHash") == nextRequestHash(bytes))
         val envelope = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
-        check(envelope["device_id"] == JsonPrimitive(t.deviceId) && envelope.getValue("operations").jsonArray.single() == operation)
+        check(envelope["challenge_contract"] == JsonPrimitive(1) && envelope["device_id"] == JsonPrimitive(t.deviceId))
+        check(envelope.getValue("operations").jsonArray.single() == operation)
+        val origin = Json.parseToJsonElement(string(row(raw, "next_request_origins", t), "intentJson")).jsonObject
+        check(envelope.getValue("contexts").jsonArray.single() == origin.getValue("context"))
     }
     private fun install(raw: SupportSQLiteDatabase) {
         writerDiagnostic(raw) {

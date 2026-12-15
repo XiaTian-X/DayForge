@@ -24,7 +24,7 @@ internal class NextCommonFactStore(private val database: HabitDatabase) {
     suspend fun restoreInTransaction(changes: List<SyncV2Change>, deviceId: String,
         acceptedQueueId: Long? = null, acceptedOperation: SyncV2Operation? = null,
         acceptedTimerCompletion: (suspend (SyncV2Change) -> String?)? = null,
-        incremental: Boolean = false,
+        incremental: Boolean = false, remoteTerminal: SealedRemoteTimer? = null,
         provenParentDeletion: (suspend (String, String) -> Boolean)? = null) {
         check(database.inTransaction())
         val sql = database.openHelper.writableDatabase
@@ -159,11 +159,19 @@ internal class NextCommonFactStore(private val database: HabitDatabase) {
                         }
                         "duration_session" -> {
                             require(completion == null)
-                            val mapped = NextCommonFactMapper.duration(change, habit, timer)
+                            val duration = NextCommonFactMapper.duration(change, habit, timer)
                             if (timerCommands.any { it.sessionUuid == id } && !known) fail(NextFactMergeException.Reason.LOCAL_TIMER_PENDING)
-                            if (timer?.endTime == null && timer != null) fail(NextFactMergeException.Reason.LOCAL_TIMER_PENDING)
+                            val mapped = if (remoteTerminal != null) {
+                                require(incremental && incoming.size == 1 && timer != null && timer.endTime == null &&
+                                    old == null && local.isEmpty() && timerCommands.none { it.sessionUuid == id } &&
+                                    !deletedLocally && id !in reverted)
+                                remoteTerminal.project(database, change, timer, duration)
+                            } else {
+                                if (timer != null && timer.endTime == null) fail(NextFactMergeException.Reason.LOCAL_TIMER_PENDING)
+                                duration
+                            }
                             val mismatched = timer != null && timer.copy(createdAt = mapped.session.createdAt, updatedAt = mapped.session.updatedAt) != mapped.session
-                            if (timer != null && (mismatched ||
+                            if (remoteTerminal == null && timer != null && (mismatched ||
                                 old == null && local.isEmpty())) {
                                 val proof = acceptedTimerCompletion?.invoke(change)
                                     ?: fail(if (mismatched) NextFactMergeException.Reason.LOCAL_TIMER_PENDING else NextFactMergeException.Reason.INVALID_LOCAL_STATE)

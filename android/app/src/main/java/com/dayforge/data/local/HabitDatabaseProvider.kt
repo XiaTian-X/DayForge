@@ -19,7 +19,7 @@ object HabitDatabaseProvider {
         val factory = CountTrustOpenHelperFactory(context.applicationContext, nativeFactory)
         return Room.databaseBuilder(context, HabitDatabase::class.java, DATABASE_NAME)
             // Unsupported development schemas/downgrades must fail, never erase production data.
-            .addMigrations(FactTimeMigration, OneTimePreparationMigration, CompletionFollowUpMigration, OneTimeTransmissionMigration, ObjectAppearanceMigration, PlanMetadataMigration, NextRecoveryMigration, NextRequestMigration, NextAcceptanceMigration, NextStructuralCausalMigration, NextSyncStateMigration, CountDayMigration, NextChallengeMigration, NextRestartMigration, NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, TimerMetricStopMigration)
+            .addMigrations(FactTimeMigration, OneTimePreparationMigration, CompletionFollowUpMigration, OneTimeTransmissionMigration, ObjectAppearanceMigration, PlanMetadataMigration, NextRecoveryMigration, NextRequestMigration, NextAcceptanceMigration, NextStructuralCausalMigration, NextSyncStateMigration, CountDayMigration, NextChallengeMigration, NextRestartMigration, NextConfigImportMigration, NextAbandonmentMigration, NextReplicaFenceMigration, CountTrustMigration, CountCommandMigration, TimerMetricStopMigration, RemoteTimerTerminalMigration)
             .openHelperFactory(factory)
             .addCallback(SyncSchemaCallback)
             .apply { if (queryCallback != null) setQueryCallback(object : androidx.room.RoomDatabase.QueryCallback {

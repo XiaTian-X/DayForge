@@ -1,28 +1,14 @@
-"""Test-only v5 bridge: real auth, migrations and production HTTP commit boundary."""
+"""First-release round routes: real auth, migrations and production HTTP commit boundary."""
 
-from fastapi import Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth.dependencies import get_current_user
-from src.auth.models import User
-from src.auth.router import router as auth_router
-from src.database import get_session
 from src.main import app
-from src.v2.errors import DomainError
 from src.v2 import read_service, service
-from src.v2.next_sync_contract import (
-    NextSyncBootstrapResponse,
-    NextSyncPushRequest,
-    NextSyncPushResponse,
-)
-from src.v2.read_service import bootstrap
-from src.v2.router import _http_error
-from src.v2.service import process_push
+from tests.round_http_fixtures import initial_push
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
-from tests.replica_fixtures import replica_identity
 from tests.test_asset_declarations import setup
 from tests.test_http_commit_boundary import database_state
 from tests.test_next_structural_sync import METRIC, metric, node, operation, request
@@ -32,65 +18,51 @@ from tests.test_one_time_mutations import operation as fact_operation
 @pytest.fixture
 async def structural_http(runtime_engine):
     factory, contexts = await setup(runtime_engine)
-    bridge = FastAPI()
-    bridge.exception_handlers.update(app.exception_handlers)
-    bridge.include_router(auth_router, prefix="/api/v1")
-    bridge.state.bad_response = False
-
-    @bridge.post("/__test/next-push", response_model=NextSyncPushResponse)
-    async def push(
-        body: NextSyncPushRequest,
-        user: User = Depends(get_current_user),
-        session: AsyncSession = Depends(get_session, scope="function"),
-    ):
-        try:
-            response = await process_push(
-                user,
-                body,
-                session,
-                next_protocol=True,
-                replica=await replica_identity(session),
-            )
-            value = response.model_dump(mode="json")
-            if bridge.state.bad_response:
-                value["unknown_response_field"] = True
-            return value
-        except DomainError as error:
-            raise _http_error(error) from error
-
-    @bridge.get("/__test/next-bootstrap", response_model=NextSyncBootstrapResponse)
-    async def recover(
-        device_id: str,
-        user: User = Depends(get_current_user),
-        session: AsyncSession = Depends(get_session, scope="function"),
-    ):
-        try:
-            return await bootstrap(user, device_id, session, next_protocol=True)
-        except DomainError as error:
-            raise _http_error(error) from error
-
     async with AsyncClient(
-        transport=ASGITransport(app=bridge, raise_app_exceptions=False),
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test",
     ) as client:
         login = await client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "asset-user-1", "password": TEST_ACCOUNT_PASSWORD},
         )
         assert login.status_code == 200
-        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        yield client, bridge, contexts[1], headers
+        headers = scoped_headers(login.json()["access_token"])
+        registered = await client.post(
+            "/api/v2/devices/register",
+            headers=headers,
+            json={
+                "installation_id": "asset-device-1",
+                "platform": "android",
+                "device_class": "interactive",
+                "protocol_version": 5,
+                "challenge_contract": 1,
+            },
+        )
+        assert (
+            registered.status_code == 200
+            and registered.json()["device_id"] == contexts[1].device_id
+        )
+        yield client, contexts[1], headers
 
 
 @pytest.mark.parametrize(
     "failure", ["commit", "response", "operation-result", "cursor"]
 )
 async def test_full_http_failure_rolls_back_structure_appearance_fact_and_auth_then_replays(
-    runtime_engine, structural_http, failure
+    runtime_engine, structural_http, failure, monkeypatch
 ):
-    client, bridge, context, headers = structural_http
+    client, context, headers = structural_http
     if failure == "response":
-        bridge.state.bad_response = True
+        # Return a damaged serialized result to FastAPI after the real writes;
+        # native response validation must roll back the request transaction.
+        from src.v2.challenge_sync_contract import RoundSyncPushResponse
+
+        monkeypatch.setattr(
+            RoundSyncPushResponse,
+            "model_validate",
+            lambda value: value | {"unknown_response_field": True},
+        )
     else:
         async with runtime_engine.begin() as connection:
             if failure == "commit":
@@ -117,26 +89,33 @@ async def test_full_http_failure_rolls_back_structure_appearance_fact_and_auth_t
             operation(metric(), identity=METRIC, kind="metric"),
         ],
     ).model_dump(mode="json")
-    failed = await client.post("/__test/next-push", headers=headers, json=body)
+    failed = await client.post(
+        "/api/v2/sync/rounds/push", headers=headers, json=initial_push(body)
+    )
     assert failed.status_code == 500
     assert "applied" not in failed.text and "FOREIGN KEY" not in failed.text
     assert await database_state(runtime_engine) == before
-    bridge.state.bad_response = False
+    if failure == "response":
+        monkeypatch.undo()
     if failure != "response":
         async with runtime_engine.begin() as connection:
             await connection.execute(text("DROP TRIGGER injected"))
-    applied = await client.post("/__test/next-push", headers=headers, json=body)
+    applied = await client.post(
+        "/api/v2/sync/rounds/push", headers=headers, json=initial_push(body)
+    )
     assert applied.status_code == 200, applied.text
     assert [item["status"] for item in applied.json()["results"]] == ["applied"] * 3
-    replay = await client.post("/__test/next-push", headers=headers, json=body)
+    replay = await client.post(
+        "/api/v2/sync/rounds/push", headers=headers, json=initial_push(body)
+    )
     assert replay.status_code == 200
     assert replay.json()["results"] == [
         {**item, "status": "already_applied"} for item in applied.json()["results"]
     ]
     recovered = await client.get(
-        "/__test/next-bootstrap",
+        "/api/v2/sync/rounds/bootstrap",
         headers=headers,
-        params={"device_id": context.device_id},
+        params={"challenge_contract": 1, "device_id": context.device_id},
     )
     assert recovered.status_code == 200, recovered.text
     data = recovered.json()
@@ -150,20 +129,22 @@ async def test_full_http_failure_rolls_back_structure_appearance_fact_and_auth_t
 async def test_http_recovery_rejects_incomplete_history_and_preserves_entire_database(
     runtime_engine, structural_http
 ):
-    client, _, context, headers = structural_http
+    client, context, headers = structural_http
     body = request(context, [operation(node(once=True)), fact_operation()]).model_dump(
         mode="json"
     )
     assert (
-        await client.post("/__test/next-push", headers=headers, json=body)
+        await client.post(
+            "/api/v2/sync/rounds/push", headers=headers, json=initial_push(body)
+        )
     ).status_code == 200
     async with runtime_engine.begin() as connection:
         await connection.execute(text("DELETE FROM activity_events"))
     before = await database_state(runtime_engine)
     failed = await client.get(
-        "/__test/next-bootstrap",
+        "/api/v2/sync/rounds/bootstrap",
         headers=headers,
-        params={"device_id": context.device_id},
+        params={"challenge_contract": 1, "device_id": context.device_id},
     )
     assert failed.status_code == 400
     assert failed.json()["detail"]["code"] == "TASK_HISTORY_INCOMPLETE"
@@ -174,10 +155,12 @@ async def test_http_recovery_rejects_incomplete_history_and_preserves_entire_dat
 async def test_real_snapshot_race_retries_original_identity_without_partial_appearance(
     runtime_engine, structural_http, monkeypatch, kind
 ):
-    client, _, context, headers = structural_http
+    client, context, headers = structural_http
     initial = request(context, [operation(node(once=True))]).model_dump(mode="json")
     assert (
-        await client.post("/__test/next-push", headers=headers, json=initial)
+        await client.post(
+            "/api/v2/sync/rounds/push", headers=headers, json=initial_push(initial)
+        )
     ).status_code == 200
     module = service if kind == "push" else read_service
     original_require = module.require_device
@@ -190,9 +173,11 @@ async def test_real_snapshot_race_retries_original_identity_without_partial_appe
         if not triggered:
             triggered = True
             winner = await client.post(
-                "/__test/next-push",
+                "/api/v2/sync/rounds/push",
                 headers=headers,
-                json=request(context, [fact_operation()]).model_dump(mode="json"),
+                json=initial_push(
+                    request(context, [fact_operation()]).model_dump(mode="json")
+                ),
             )
             assert (
                 winner.status_code == 200
@@ -208,11 +193,13 @@ async def test_real_snapshot_race_retries_original_identity_without_partial_appe
 
     async def send():
         if kind == "push":
-            return await client.post("/__test/next-push", headers=headers, json=body)
+            return await client.post(
+                "/api/v2/sync/rounds/push", headers=headers, json=initial_push(body)
+            )
         return await client.get(
-            "/__test/next-bootstrap",
+            "/api/v2/sync/rounds/bootstrap",
             headers=headers,
-            params={"device_id": context.device_id},
+            params={"challenge_contract": 1, "device_id": context.device_id},
         )
 
     failed = await send()
@@ -231,9 +218,9 @@ async def test_real_snapshot_race_retries_original_identity_without_partial_appe
         replay = await send()
         assert replay.json()["results"] == [{**result, "status": "already_applied"}]
     recovered = await client.get(
-        "/__test/next-bootstrap",
+        "/api/v2/sync/rounds/bootstrap",
         headers=headers,
-        params={"device_id": context.device_id},
+        params={"challenge_contract": 1, "device_id": context.device_id},
     )
     assert recovered.status_code == 200, recovered.text
     assert recovered.json()["one_time_checkpoints"][0]["state"]["version"] == 1

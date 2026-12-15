@@ -13,7 +13,8 @@ import kotlinx.coroutines.CompletableDeferred
 /** Observation only, below the unchanged production controlled factory. No SQL is added,
  * no transaction is paused and no trace is an authority/receipt. Terminal original readers
  * independently bind each recorded native phase to the one synthetic parent/child group. */
-internal class CountJourneyNativeTrace(private val observeCountPair: Boolean = false) : SupportSQLiteOpenHelper.Factory {
+internal class CountJourneyNativeTrace(private val observeCountPair: Boolean = false,
+    private val queuePriorAcknowledgments: Boolean = false) : SupportSQLiteOpenHelper.Factory {
     enum class Kind { T0, COUNT_T1, METRIC_T1, T2, ACK }
     data class End(val sequence: Long, val nativeIdentity: Int, val kind: Kind, val beginAt: Long, val acquiredAt: Long,
         val endAt: Long, val facts: Int, val metrics: Int, val outcomes: Int, val statusUpdates: Int,
@@ -33,6 +34,10 @@ internal class CountJourneyNativeTrace(private val observeCountPair: Boolean = f
     val observationFailures = CopyOnWriteArrayList<String>()
     val countCommitted = CompletableDeferred<End>()
     val metricsCommitted = CompletableDeferred<End>()
+    // A workload trigger only. An INSERT can roll back and never proves a successful commit.
+    data class InFlight(val sequence: Long, val at: Long)
+    val countInFlight = CompletableDeferred<InFlight>()
+    val metricsInFlight = CompletableDeferred<InFlight>()
     val delivered = CompletableDeferred<End>()
     fun arm() { check(!armed && ends.isEmpty()); armed = true }
     private fun completeOnce(signal: CompletableDeferred<End>, end: End, failure: String) {
@@ -49,8 +54,18 @@ internal class CountJourneyNativeTrace(private val observeCountPair: Boolean = f
             "metric_logs" -> tx.metrics++
             "count_command_results" -> {
                 tx.outcomes++
+                if (queuePriorAcknowledgments) {
+                    val trigger = when {
+                        tx.facts == 1 && tx.metrics == 0 -> countInFlight
+                        tx.facts == 0 && tx.metrics == 2 -> metricsInFlight
+                        else -> null
+                    }
+                    if (trigger == null || !trigger.complete(InFlight(tx.sequence, SystemClock.elapsedRealtimeNanos())))
+                        observationFailures.addIfAbsent("unexpected_competition_trigger")
+                }
                 // CountCommandNativeRows inserts OUTCOME with commandId as its first bound column.
-                if (observeCountPair && text.substringAfter('(').substringBefore(',').trim() == "commandid")
+                if ((observeCountPair || queuePriorAcknowledgments) &&
+                    text.substringAfter('(').substringBefore(',').trim() == "commandid")
                     tx.outcomeCommandId = firstArgument as? String
             }
             "next_acceptances" -> {

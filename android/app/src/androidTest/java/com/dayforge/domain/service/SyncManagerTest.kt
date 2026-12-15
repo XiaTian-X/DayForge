@@ -3,7 +3,7 @@ package com.dayforge.domain.service
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.runner.RunWith
 import com.dayforge.data.model.SyncProgress
-import com.dayforge.data.repository.IncrementalSyncRepository
+import com.dayforge.data.repository.SyncProblemRepository
 import com.dayforge.data.repository.BusinessSyncRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -58,8 +58,7 @@ class SyncManagerTest {
         coVerify(exactly = 1) { business.makeCurrentDevicePrimary() }
         coVerify(exactly = 1) { business.setCurrentDeviceStructuralEditing(true) }
         coVerify(exactly = 1) { business.setCurrentDeviceStructuralEditing(false) }
-        coVerify(exactly = 0) { repository.makeCurrentDevicePrimary() }
-        coVerify(exactly = 0) { repository.setCurrentDeviceStructuralEditing(any()) }
+        io.mockk.confirmVerified(repository)
     }
 
     @Test fun received_v5_http_and_invalid_reply_are_not_network_loss_even_inside_io_wrapper() = runTest {
@@ -81,7 +80,7 @@ class SyncManagerTest {
         assertEquals(SyncProgress.Error("transport detail", true), manager.syncProgress.first())
     }
 
-    private lateinit var repository: IncrementalSyncRepository
+    private lateinit var repository: SyncProblemRepository
     private lateinit var manager: SyncManager
     private lateinit var business: BusinessSyncRepository
     private val completions = MutableStateFlow(com.dayforge.data.repository.BusinessSyncCompletion(null, 0))
@@ -146,7 +145,7 @@ class SyncManagerTest {
         val progress = mutableListOf<SyncProgress>()
         assertTrue(manager.retrySync { progress += it }.isSuccess)
         assertEquals(listOf(SyncProgress.UploadingChanges(1, 1), SyncProgress.Success), progress)
-        coVerify(exactly = 0) { repository.retryAllDeadLetters() }
+        io.mockk.confirmVerified(repository)
         coVerify(exactly = 0) { business.sync(any(), any()) }
         coEvery { business.retrySync(any()) } throws com.dayforge.data.api.NextSyncHttpFailure(403, "DENIED")
         assertTrue(manager.retrySync().isFailure)
@@ -169,7 +168,7 @@ class SyncManagerTest {
         assertTrue(result.isSuccess)
         assertEquals(SyncProgress.Success, manager.syncProgress.first())
         coVerify(exactly = 1) { business.sync(any(), any()) }
-        coVerify(exactly = 0) { repository.sync(any()) }
+        io.mockk.confirmVerified(repository)
     }
 
     @Test

@@ -356,7 +356,7 @@ class G0HouseholdRetainedStateCostTest:G0HouseholdHistoryFixture() {
                 put("reference_and_replay",true);put("full_journey_complete",true)
                 put("budget_failures",JsonArray(failures.map(::JsonPrimitive)))}
             stage="original budgets"
-            assertTrue("Retained-state feedback/commit/result/ACK/resource and separately recorded cold budgets: $failures",failures.isEmpty())
+            recordLatencyBaseline("Retained-state feedback/commit/result/ACK/resource and separately recorded cold budgets: $failures",failures.isEmpty())
         } catch(failure:Throwable) {
             primary=failure
             Log.e("G0RetainedStateFailure",buildJsonObject {

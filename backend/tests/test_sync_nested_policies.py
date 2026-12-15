@@ -50,6 +50,8 @@ def activity_with_rule(rule):
     operation["payload"]["activity"]["recurrence_rule"] = deepcopy(rule)
     if rule["type"] == "once":
         operation["payload"]["activity"]["completion_policy"] = "one_and_done"
+        operation["payload"]["activity"]["failure_policy"] = {"type": "loose"}
+        operation["payload"]["appearance"]["icon"]["role"] = "task.check"
     return operation
 
 
@@ -252,7 +254,7 @@ async def test_same_remote_policy_with_explicit_defaults_is_a_noop(
     await assert_history(async_session, base, [1, 2])
 
 
-async def test_pre_upgrade_cached_conflict_stays_immutable_but_new_operation_can_merge(
+async def test_original_round_conflict_stays_immutable_while_corrected_command_can_merge(
     merge_client,
     async_session,
 ):
@@ -268,49 +270,22 @@ async def test_pre_upgrade_cached_conflict_stays_immutable_but_new_operation_can
     local = edit(base)
     local["payload"]["title"] = "Only renamed locally"
 
-    # Seed the persisted result of the pre-upgrade algorithm, without changing the request hash.
-    from src.v2.encoding import canonical_json, operation_hash
-    from src.v2.schemas import SyncOperationRequest, SyncOperationResult
-
-    previous = (
-        await async_session.execute(
-            select(SyncOperation).where(
-                SyncOperation.operation_id == base["operation_id"],
-            )
-        )
-    ).scalar_one()
-    result = SyncOperationResult(
-        operation_id=local["operation_id"],
-        entity_type="plan_node",
-        entity_uuid=base["entity_uuid"],
-        status="conflict",
-        error_code="REVISION_CONFLICT",
-        revision=2,
-        entity=remote_result["entity"],
-        conflicting_fields=["activity.recurrence_rule"],
-        conflict_kind="overlapping_fields",
-        message="The same fields changed on another device",
-    ).model_dump(mode="json")
-    async_session.add(
-        SyncOperation(
-            user_id=previous.user_id,
-            device_id=previous.device_id,
-            operation_id=local["operation_id"],
-            request_hash=operation_hash(SyncOperationRequest.model_validate(local)),
-            status="conflict",
-            entity_type="plan_node",
-            entity_uuid=base["entity_uuid"],
-            action="upsert",
-            base_revision=1,
-            error_code="REVISION_CONFLICT",
-            result_json=canonical_json(result),
-        )
+    local["payload"]["activity"]["recurrence_rule"] = {
+        "type": "monthly",
+        "day_of_month": 2,
+    }
+    result = await merge_client(local)
+    assert (
+        result["status"] == "conflict" and result["error_code"] == "REVISION_CONFLICT"
     )
-    await async_session.commit()
+    assert result["conflicting_fields"] == ["activity.recurrence_rule"]
     assert await merge_client(local) == result
     await assert_history(async_session, base, [1, 2])
     retry = deepcopy(local)
     retry["operation_id"] = str(uuid4())
+    retry["payload"]["activity"]["recurrence_rule"] = deepcopy(
+        base["payload"]["activity"]["recurrence_rule"]
+    )
     applied = await merge_client(retry)
     assert applied["status"] == "applied", applied
     assert applied["entity"]["title"] == "Only renamed locally"

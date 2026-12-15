@@ -515,7 +515,7 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
     private suspend fun qualify(access: LocalCoreWriteAccess, prepareTimers: Boolean, prepareOnce: Boolean = false, prepareMetrics: Boolean = false): Context? {
         val owner = runtime ?: return null
         if (owner.isRetired) { CountCommandSchemaBridge.pending(database, access); return null }
-        val envelopeWritten = if (sql.version in 20..21) {
+        val envelopeWritten = if (sql.version in 20..22) {
             if (!ReplicaPresentationRepository(database, tokens, sessions).isOpenWhileAccountLocked()) {
                 CountCommandSchemaBridge.pending(database, access) // Validate only; frozen bytes are not rewritten.
                 return null
@@ -570,7 +570,10 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
         val timerReader = TimerHistoryReader(database, tokens, sessions)
         for (habit in timerHabits) {
             currentCoroutineContext().ensureActive()
-            timerEvidence[habit.uuid] = timerReader.trustInTransaction(habit, today)
+            val audited = timerReader.trustInTransaction(habit, today)
+            // The compact local-timer proof covers the original command and segment tables.
+            // A habit with an archived remote terminal uses the full history reader.
+            if (!audited.hasRemoteTerminal) timerEvidence[habit.uuid] = audited
         }
         val onceEvidence = linkedMapOf<String, OnceTrustEvidence>()
         for (habit in onceHabits) {
@@ -651,7 +654,7 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
                     "TIMER_FAILURE_MULTIPLE_ACTIVE_SESSIONS"
                 }
                 for (habit in timerHabits) {
-                    val audited = timerEvidence.getValue(habit.uuid)
+                    val audited = timerEvidence[habit.uuid] ?: continue
                     check(audited.habit == habit) { "TIMER_TRUST_ACTIVITY_CHANGED" }
                     val heads: List<ChallengeRoundHead?> = if (metadata == null) listOf(null) else {
                         val checkpoint = metadata.checkpoints.single { it.head.activityUuid == habit.uuid }
@@ -669,7 +672,7 @@ internal class CountTrustKernel(private val database: HabitDatabase, private val
                         audited.completedMillis(head), ZoneId.systemDefault())) }
                     values[TimerTrustEvidence.eligibleKey(habit.uuid)] = JsonPrimitive(TimerTrustEvidence.COVERAGE)
                 }
-                values[TimerTrustEvidence.HABITS_KEY] = JsonArray(timerHabits.map { JsonPrimitive(it.uuid) }.sortedBy { it.content })
+                values[TimerTrustEvidence.HABITS_KEY] = JsonArray(timerEvidence.keys.sorted().map(::JsonPrimitive))
                 values[TimerTrustEvidence.COVERAGE_KEY] = JsonPrimitive(TimerTrustEvidence.COVERAGE)
                 values[TimerDisplayBlocks.COVERAGE_KEY] = JsonPrimitive(TimerDisplayBlocks.COVERAGE)
             }

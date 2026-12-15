@@ -23,16 +23,20 @@ async def create_target(client, admin, owner, public):
             installation_id="interactive-" + public,
             platform="android",
             protocol_version=5,
+            challenge_contract=1,
         ),
     )
     assert interactive.status_code == 200
     target = str(uuid4())
+    create = operation(metric(), identity=target, kind="metric")
     response = await client.post(
-        "/api/v2/sync/push",
+        "/api/v2/sync/rounds/push",
         headers=owner,
         json=dict(
             device_id=interactive.json()["device_id"],
-            operations=[operation(metric(), identity=target, kind="metric")],
+            operations=[create],
+            challenge_contract=1,
+            contexts=[dict(source_uuid=create["operation_id"], head=None)],
         ),
     )
     assert response.status_code == 200
@@ -48,13 +52,13 @@ async def provision_source(client, admin, owner, public, metric_uuid):
         device_class="hardware",
     )
     prepared = await client.post(
-        f"/api/v1/admin/users/{public}/devices", headers=admin, json=source
+        f"/api/v2/admin/users/{public}/devices", headers=admin, json=source
     )
     assert prepared.status_code == 201
     device = await client.post(
         "/api/v2/devices/register",
         headers=owner,
-        json=dict(source, protocol_version=5),
+        json=dict(source, protocol_version=5, challenge_contract=1),
     )
     assert device.status_code == 200
     assert device.json()["device_id"] == prepared.json()["device_id"]
@@ -68,16 +72,14 @@ async def provision_source(client, admin, owner, public, metric_uuid):
 
 
 async def issue_grant(client, owner, grant):
-    response = await client.post(
-        "/api/v1/auth/tokens/grants", headers=owner, json=grant
-    )
+    response = await client.post("/api/v2/grants", headers=owner, json=grant)
     assert response.status_code == 201
     return {"Authorization": "Token " + response.json()["token"]}
 
 
 async def submit_reading(client, machine, event):
     return await client.post(
-        "/api/v1/auth/tokens/observations",
+        "/api/v2/integrations/observations",
         headers=machine,
         json=dict(
             external_event_id=event,

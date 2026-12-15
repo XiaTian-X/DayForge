@@ -98,9 +98,10 @@ import androidx.room.withTransaction
         com.dayforge.data.local.entity.CountCommandStatusEntity::class,
         com.dayforge.data.local.entity.CountCommandRecoveryRootEntity::class,
         com.dayforge.data.local.entity.CountCommandNodeEntity::class,
-        com.dayforge.data.local.entity.TimerMetricStopEntity::class
+        com.dayforge.data.local.entity.TimerMetricStopEntity::class,
+        com.dayforge.data.local.entity.RemoteTimerTerminalChunk::class
     ],
-    version = 21,
+    version = 22,
     exportSchema = true
 )
 @TypeConverters(HabitTypeConverter::class)
@@ -171,6 +172,7 @@ abstract class HabitDatabase : RoomDatabase() {
                         sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
                         // Keep the new untrusted control alive while every old row invalidation runs.
                         sql.execSQL("DELETE FROM timer_metric_stops")
+                        sql.execSQL("DELETE FROM remote_timer_terminals")
                         for (table in CountTrustSchema.BUSINESS_TABLES) sql.execSQL("DELETE FROM `$table`")
                         sql.execSQL("INSERT INTO sync_control(id,suppressOutbox) VALUES(1,0)")
                         sql.query("PRAGMA foreign_key_check").use { check(!it.moveToFirst()) }

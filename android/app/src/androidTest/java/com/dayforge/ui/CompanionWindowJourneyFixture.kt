@@ -99,14 +99,7 @@ abstract class CompanionWindowJourneyFixture {
         hilt.inject()
         themes.current()
         epochs.connect()
-        epochs.sessions.exclusive {
-            epochs.tokens.clearTokens()
-            epochs.tokens.saveLoginSession("window-synthetic-access", "window-synthetic-refresh", "member", account, false)
-            epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString())
-            epochs.tokens.getOrCreateInstallationId()
-            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
-                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
-        }
+        epochs.prepareOfflineReplica(account)
         epochs.current { graph ->
             graph.habitRepository.createHabit(checkName, "", HabitType.CHECK_IN, 0, "#476476", HabitSchedule.Daily,
                 predefinedUuid = checkUuid, appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#476476", "object"),

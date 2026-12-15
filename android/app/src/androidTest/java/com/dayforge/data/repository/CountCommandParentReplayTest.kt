@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
+
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.withTransaction
@@ -162,7 +164,7 @@ class CountCommandParentReplayTest : NextObjectEditorFixture() {
         assertTrue(generateSequence(coldFailure) { it.cause }.any { it.message == "COMMAND_PRIMARY_ANCHOR_MISMATCH" })
         db.close()
         SQLiteDatabase.openDatabase(app.getDatabasePath("habit_database").path, null, SQLiteDatabase.OPEN_READONLY).use { raw ->
-            assertEquals(21, raw.version)
+            assertEquals(CURRENT_HABIT_VERSION, raw.version)
             val afterCold = nativeImage { raw.rawQuery(it, null) }
             val changed = (beforeCold.map { it.name } + afterCold.map { it.name }).distinct().mapNotNull { name ->
                 val before = beforeCold.singleOrNull { it.name == name }

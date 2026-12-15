@@ -13,9 +13,9 @@ from src.v2.models import (
     TimerSession,
     TrackedMetric,
 )
+from tests.round_http_fixtures import initial_push, journey_batch
 from tests.test_http_commit_boundary import database_state
 from tests.test_http_commit_boundary import runtime_http as runtime_http
-from tests.test_sync_contract_matrix import fixture, with_device
 from tests.test_sync_v2 import goal_operation
 
 
@@ -34,8 +34,8 @@ async def test_missing_write_reference_rolls_back_entire_http_batch_and_retries(
     runtime_http, monkeypatch, index, missing_model, action, expected_status
 ):
     client, engine, bearer, _, device = runtime_http
-    batch = with_device(fixture("client/push-all-entities.json"), device)
-    created = await client.post("/api/v2/sync/push", headers=bearer, json=batch)
+    batch = journey_batch("push", device)
+    created = await client.post("/api/v2/sync/rounds/push", headers=bearer, json=batch)
     assert created.status_code == 200
     assert [item["status"] for item in created.json()["results"]] == ["applied"] * 7
     operation = deepcopy(batch["operations"][index])
@@ -58,18 +58,24 @@ async def test_missing_write_reference_rolls_back_entire_http_batch_and_retries(
     before = await database_state(engine)
     with monkeypatch.context() as patch:
         patch.setattr(AsyncSession, "get", missing_reference)
-        failed = await client.post("/api/v2/sync/push", headers=bearer, json=request)
+        failed = await client.post(
+            "/api/v2/sync/rounds/push", headers=bearer, json=initial_push(request)
+        )
     assert failed.status_code == 500
     assert failed.text == "Internal Server Error"
     # Includes auth last-used, revisions, operation reservations, journal and cursors.
     assert await database_state(engine) == before
-    retried = await client.post("/api/v2/sync/push", headers=bearer, json=request)
+    retried = await client.post(
+        "/api/v2/sync/rounds/push", headers=bearer, json=initial_push(request)
+    )
     assert retried.status_code == 200
     assert [item["status"] for item in retried.json()["results"]] == [
         "applied",
         expected_status,
     ]
-    replay = await client.post("/api/v2/sync/push", headers=bearer, json=request)
+    replay = await client.post(
+        "/api/v2/sync/rounds/push", headers=bearer, json=initial_push(request)
+    )
     assert replay.status_code == 200
     expected_replay = (
         "already_applied" if expected_status == "applied" else expected_status
@@ -85,12 +91,12 @@ async def test_timer_completion_reference_failure_rolls_back_commands_and_alloca
 ):
     client, engine, bearer, _, device = runtime_http
     seeded = await client.post(
-        "/api/v2/sync/push",
+        "/api/v2/sync/rounds/push",
         headers=bearer,
-        json=with_device(fixture("client/push-all-entities.json"), device),
+        json=journey_batch("push", device),
     )
     assert seeded.status_code == 200
-    commands = with_device(fixture("client/timer-commands.json"), device)
+    commands = journey_batch("timer", device)
     original_get = AsyncSession.get
     fault_reached = False
 
@@ -108,20 +114,22 @@ async def test_timer_completion_reference_failure_rolls_back_commands_and_alloca
     with monkeypatch.context() as patch:
         patch.setattr(AsyncSession, "get", missing_completed_activity)
         failed = await client.post(
-            "/api/v2/timers/commands", headers=bearer, json=commands
+            "/api/v2/timers/rounds/commands", headers=bearer, json=commands
         )
     assert fault_reached
     assert failed.status_code == 500 and failed.text == "Internal Server Error"
     assert await database_state(engine) == before
     retried = await client.post(
-        "/api/v2/timers/commands", headers=bearer, json=commands
+        "/api/v2/timers/rounds/commands", headers=bearer, json=commands
     )
     assert retried.status_code == 200
     results = retried.json()["results"]
     assert [item["status"] for item in results] == ["applied"] * 4
     assert results[-1]["session"]["state"] == "completed"
     assert results[-1]["session"]["active_elapsed_ms"] == 60000
-    replay = await client.post("/api/v2/timers/commands", headers=bearer, json=commands)
+    replay = await client.post(
+        "/api/v2/timers/rounds/commands", headers=bearer, json=commands
+    )
     assert replay.status_code == 200
     assert [item["status"] for item in replay.json()["results"]] == [
         "already_applied"

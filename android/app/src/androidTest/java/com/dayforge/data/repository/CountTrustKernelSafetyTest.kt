@@ -1,10 +1,13 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
+
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.RoomDatabase
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.businessDate
 import com.dayforge.data.local.entity.CompletionEntity
@@ -166,11 +169,27 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
         val fact = CompletionEntity(habitId=current.id, habitUuid=current.uuid, uuid=id(10_000 + index),
             value=value, date=date.atStartOfDay(zone).toInstant().toEpochMilli(), actualCompletedAt=stamp,
             recordedTimezone=zone.id, recordedLocalDate=date.toString(), createdAt=stamp)
-        producer().write(local()) {
+        writeFixtureSource {
             NextCountDayStore(db).capture(current, fact); db.completionDao().insertForSync(fact); afterWrite()
         }
         return db.syncOutboxDao().getAll().single { it.entityUuid == fact.uuid }
     }
+    private suspend fun formalCountChannel(): NextSyncHttp {
+        register()
+        val (http, _) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
+        return http
+    }
+
+    private fun assertRoundReplayOf(accepted: CountTrustSeal.Header) {
+        // A formal replay updates the same challenge marker once. Only its generation,
+        // the seal revision and the corresponding MAC can change.
+        val expected = CountTrustSeal().prepareWithExistingKey(accepted.binding, accepted.schemaHash, accepted.root,
+            Math.addExact(accepted.revision, 1L), Math.addExact(accepted.generation, 1L), accepted.validator)
+        assertEquals(expected, root())
+        assertEquals(0L, dirty())
+    }
+
     private fun productionActions(): CheckInService {
         val icon = AccountIconController({ error("COUNT_TRUST_TEST_UNEXPECTED_ICON_ACCESS") }, tokens)
         icons += icon
@@ -249,7 +268,8 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
     }
 
     @Test fun realCountActionOutboxSendAckAndSharedSummaryAdvanceTheSameTrustedRoot() = runBlocking<Unit> {
-        register(); qualify()
+        val http = formalCountChannel()
+        qualify()
         val initial = root()
         val result = productionActions().incrementCount(app, habit.id)
         assertTrue(result is CheckInResult.Success)
@@ -258,21 +278,22 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
         val request = db.syncOutboxDao().getAll().single()
         assertEquals("completion", request.recordType)
         assertNotNull(db.nextRequestDao().origin(NEXT_OPERATION, request.operationId))
-        val (http, _) = channel { successReply(it) }
         val requests = sender(http)
         val delivery = requireNotNull(requests.sendOperation(access(), request.operationId))
         assertEquals(0L, dirty()); val sent = root(); assertTrue(sent.revision > written.revision)
         assertEquals(NextOperationAcceptance.COMMITTED, requests.acceptOperation(delivery))
         assertEquals(0L, dirty()); val accepted = root(); assertTrue(accepted.revision > sent.revision)
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
-        assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, request.operationId))
-        val beforeReplay = proofRows()
+        val originalReceipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, request.operationId))
         assertEquals(NextOperationAcceptance.REPLAYED, requests.acceptOperation(delivery))
-        assertEquals(beforeReplay, proofRows()); assertEquals(0L, dirty())
+        assertEquals(originalReceipt, db.nextRequestDao().acceptance(NEXT_OPERATION, request.operationId))
+        assertEquals(1, count("next_challenge_births"))
+        assertRoundReplayOf(accepted)
+        val replayed = root()
         completeProofReads.set(0)
         val history = reader().read(current()); val summary = reader().readSummary(current())
         assertEquals(history.summary, summary); assertEquals(1L, summary.todayQuantity)
-        assertEquals(0, completeProofReads.get()); assertEquals(accepted, root())
+        assertEquals(0, completeProofReads.get()); assertEquals(replayed, root())
         assertEquals(oracle(), history)
     }
 
@@ -373,7 +394,7 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
         })
         db.close()
         SQLiteDatabase.openDatabase(app.getDatabasePath("habit_database").path, null, SQLiteDatabase.OPEN_READONLY).use { raw ->
-            assertEquals(21, raw.version)
+            assertEquals(CURRENT_HABIT_VERSION, raw.version)
             assertEquals(damaged, schemaFailureImage { raw.rawQuery(it, null) })
             raw.rawQuery("SELECT dirty FROM main.count_trust_control WHERE id=1", null).use {
                 assertTrue(it.moveToFirst()); assertEquals(1L, it.getLong(0)); assertFalse(it.moveToNext())
@@ -479,8 +500,8 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
     }
 
     @Test fun inFlightFrozenTransmissionSurvivesReopenAndAckIsIdempotent() = runBlocking<Unit> {
-        register(); qualify(); val request = append(1)
-        val (http, _) = channel { successReply(it) }
+        val http = formalCountChannel()
+        qualify(); val request = append(1)
         val delivery = requireNotNull(sender(http).sendOperation(access(), request.operationId))
         val frozen = transmission(NEXT_OPERATION, request.operationId).wireBytes.copyOf()
         val sent = root(); assertEquals(0L, dirty())
@@ -491,7 +512,8 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
         assertEquals(NextOperationAcceptance.COMMITTED, reopened.acceptOperation(delivery))
         assertEquals(0L, dirty()); val accepted = root(); assertTrue(accepted.revision > sent.revision)
         assertEquals(NextOperationAcceptance.REPLAYED, reopened.acceptOperation(delivery))
-        assertEquals(accepted, root()); assertEquals(1, count("completions")); assertEquals(0, count("sync_outbox"))
+        assertRoundReplayOf(accepted)
+        assertEquals(1, count("next_challenge_births")); assertEquals(1, count("completions")); assertEquals(0, count("sync_outbox"))
         assertEquals(oracle(), reader().read(current()))
     }
 
@@ -511,15 +533,15 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
     }
 
     @Test fun duplicateQuantityOriginWithoutFactMutationCannotAdvanceTheRoot() = runBlocking<Unit> {
-        register(); val originalRequest = append(1)
-        val (http, _) = channel { successReply(it) }
+        val http = formalCountChannel()
+        val originalRequest = append(1)
         assertEquals(NextOperationAcceptance.COMMITTED,
             sender(http).sendAndAcceptOperation(access(), originalRequest.operationId))
         qualify(); val before = root()
         val facts = db.completionDao().getByHabitOnce(habit.id)
         // A genuine original producer creates a second valid envelope/source hash; the fact
         // itself is unchanged. Incremental validation must follow the newly added dependency.
-        producer().write(local()) {
+        writeFixtureSource {
             db.syncOutboxDao().insert(SyncOutboxEntity(operationId=id(20_000), recordType="completion",
                 entityUuid=originalRequest.entityUuid, wireEntityUuid=originalRequest.entityUuid,
                 action="upsert", referenceUuid=habit.uuid))
@@ -533,8 +555,8 @@ class CountTrustKernelSafetyTest : NextCoreRequestFixture() {
     }
 
     @Test fun extraAckShadowTriggerCannotAcquireIncrementalQualification() = runBlocking<Unit> {
-        register(); qualify(); val request = append(1)
-        val (http, _) = channel { successReply(it) }
+        val http = formalCountChannel()
+        qualify(); val request = append(1)
         val core = sender(http)
         val delivery = requireNotNull(core.sendOperation(access(), request.operationId))
         val before = root()

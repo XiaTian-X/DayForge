@@ -15,7 +15,7 @@ class G0ColdPureInputsTest : G0SealedDomainFixture() {
     private suspend fun seed(): String {
         register();val row=editMetric("Accepted")
         val (http,_)=channel { successReply(it) }
-        val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         return row.operationId
     }
@@ -105,7 +105,7 @@ class G0ColdPureInputsTest : G0SealedDomainFixture() {
         store.afterColdPreparationForTest={ editMetric("Later pending") }
         store.initialize(access(),trustedDomainSchema(true))
         assertEquals("Later pending",store.read(access()).name);assertEquals(1,store.read(access()).pending)
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(2,count("next_request_origins"));assertEquals(1,count("next_acceptances"));assertEquals(1,count("sync_outbox"))
     }
     @Test fun cancelledPreparationAndRevokedAuthorityDoNotPublishColdState()=runBlocking<Unit> {
@@ -125,7 +125,7 @@ class G0ColdPureInputsTest : G0SealedDomainFixture() {
         store.afterColdPreparationForTest={ endFaults.failAfterNextEnd.set(true) }
         assertEquals("G0_COMMIT_RESULT_LOST",rejected { store.initialize(access(),trustedDomainSchema(true)) }.message)
         assertEquals("G0_SHORT_RECOVERY_REQUIRED",rejected { store.read(access()) }.message)
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(1,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
     }
 }

@@ -128,7 +128,7 @@ abstract class G0CompletionPromptScreenFixture:G0CompletionPromptFixture() {
     internal fun harness(seed:Seed,windowMode:G0CompletionPromptSession.WindowMode=G0CompletionPromptSession.WindowMode.RECREATE,
         commandFeedback:Boolean=false)=Harness(seed,windowMode,commandFeedback).also {harnesses+=it}
 
-    internal enum class PageTextRetry { INVALID_VIEW, INCOMPLETE_TEXT, CHANGED_DURING_READ }
+    internal enum class PageTextRetry { INVALID_VIEW, INCOMPLETE_TEXT, CHANGED_DURING_READ, NO_ROOT, STALE_NODE }
     internal data class PageTextSeen(val state:G0HouseholdCountPage.State,val runtimeVersion:Long,
         val started:Long,val observed:Long,val passes:Int,val invalidViews:Int,
         val incompleteTexts:Int,val changedDuringRead:Int)
@@ -137,7 +137,7 @@ abstract class G0CompletionPromptScreenFixture:G0CompletionPromptFixture() {
      * This does not refresh the page, repeat an input or acquire a new permission. */
     internal suspend fun householdResultText(h:Harness,page:G0HouseholdCountPage,
         command:G0HouseholdCountStore.Command,saved:G0HouseholdCountStore.Saved,counts:Map<String,Long>,
-        onRetryForTest:((PageTextRetry)->Unit)?=null):PageTextSeen=withTimeout(20_000) {
+        onRetry:((PageTextRetry)->Unit)?=null):PageTextSeen=withTimeout(20_000) {
         val started=now();val lease=authority.lease()
         val expectedCounts=counts.toMap()
         check(saved.requestId==command.requestId && saved.factUuid==command.factUuid &&
@@ -145,9 +145,13 @@ abstract class G0CompletionPromptScreenFixture:G0CompletionPromptFixture() {
         assertEquals(currentHousehold.map {it.uuid}.toSet(),expectedCounts.keys)
         val homeText="首页："+currentHousehold.joinToString("，") {"${it.name}=${expectedCounts.getValue(it.uuid)}"}
         val expectedText=currentHousehold.map {"${it.name}：${expectedCounts.getValue(it.uuid)} / ${it.targetValue}"}+homeText
+        val instrumentation=InstrumentationRegistry.getInstrumentation()
+        val automation=instrumentation.uiAutomation
+        val ownerPackage=instrumentation.targetContext.packageName
+        val context=currentCoroutineContext()
         var passes=0;var invalid=0;var incomplete=0;var changed=0
         while(true) {
-            currentCoroutineContext().ensureActive();authority.checkLease(lease)
+            context.ensureActive();authority.checkLease(lease)
             h.runtime.error?.let {throw it};page.error?.let {throw it}
             val outer=h.runtime.state.value;val state=page.state.value;val view=state.view
             check(outer.phase==G0HouseholdCountRuntime.Phase.OPEN && outer.page===page && page.live())
@@ -157,7 +161,8 @@ abstract class G0CompletionPromptScreenFixture:G0CompletionPromptFixture() {
             check(notice.command===command && notice.saved===saved &&
                 notice.firstStateVersion==intent.firstStateVersion)
             fun current()=h.runtime.state.value===outer && outer.page===page && h.runtime.renderable() &&
-                page.live() && page.command===command && page.saved===saved && page.state.value===state &&
+                h.runtime.acceptsInput(outer,page) && page.live() && page.command===command &&
+                page.saved===saved && page.state.value===state &&
                 state.phase==G0HouseholdCountPage.Phase.RESULT && state.view===view && view?.valid()==true &&
                 state.intent?.command===command && state.commitNotice===notice
             passes++
@@ -166,29 +171,44 @@ abstract class G0CompletionPromptScreenFixture:G0CompletionPromptFixture() {
                 assertEquals(expectedCounts,currentView.cards.mapValues {it.value.history.todayQuantity})
                 val source=currentView.cards.getValue(saved.habitUuid).followUp
                 assertEquals(saved.habitUuid,source.claim.habitUuid);assertEquals(saved.factUuid,source.claim.completionUuid)
-                // All three strings must come from one fresh root traversal, not
-                // independent queries which could each observe a different version.
+                // Refresh each virtual Compose node before consulting its text, visibility
+                // or children. Refreshing the decor root alone leaves cached descendants
+                // from the previous count or the intervening verification frame.
                 val text=mutableListOf<String>()
+                val root=automation.rootInActiveWindow
+                val window=root?.windowId
+                var stale=false
                 fun collect(node:AccessibilityNodeInfo) {
+                    context.ensureActive()
+                    if(!node.refresh() || node.windowId!=window || node.packageName?.toString()!=ownerPackage) {
+                        stale=true
+                        return
+                    }
                     if(node.isVisibleToUser)node.text?.toString()?.let {text+=it}
-                    for(i in 0 until node.childCount)node.getChild(i)?.let(::collect)
+                    for(i in 0 until node.childCount) {
+                        val child=node.getChild(i)
+                        if(child==null)stale=true else collect(child)
+                    }
                 }
-                val root=InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow
-                if(root?.refresh()==true)collect(root)
-                authority.checkLease(lease)
+                if(root!=null)collect(root)
+                val sameWindow=window!=null && automation.rootInActiveWindow?.windowId==window
+                context.ensureActive();authority.checkLease(lease)
                 when {
                     !current()->PageTextRetry.CHANGED_DURING_READ
+                    root==null->PageTextRetry.NO_ROOT
+                    !sameWindow->PageTextRetry.CHANGED_DURING_READ
                     expectedText.all {expected->text.any {it.contains(expected)}}->
                         return@withTimeout PageTextSeen(state,outer.version,started,now(),passes,invalid,incomplete,changed)
+                    stale->PageTextRetry.STALE_NODE
                     else->PageTextRetry.INCOMPLETE_TEXT
                 }
             }
             when(reason) {
                 PageTextRetry.INVALID_VIEW->invalid++
-                PageTextRetry.INCOMPLETE_TEXT->incomplete++
+                PageTextRetry.INCOMPLETE_TEXT,PageTextRetry.NO_ROOT,PageTextRetry.STALE_NODE->incomplete++
                 PageTextRetry.CHANGED_DURING_READ->changed++
             }
-            onRetryForTest?.invoke(reason)
+            onRetry?.invoke(reason)
             delay(16)
         }
         @Suppress("UNREACHABLE_CODE") error("No current complete card/home AX snapshot")

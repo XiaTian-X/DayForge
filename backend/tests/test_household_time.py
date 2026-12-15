@@ -77,7 +77,7 @@ async def test_household_timestamp_survives_separate_requests(
         member_id, member_public_id = member.id, member.public_id
 
     login = await runtime_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": admin.username, "password": TEST_ACCOUNT_PASSWORD},
     )
     assert login.status_code == 200
@@ -86,7 +86,7 @@ async def test_household_timestamp_survives_separate_requests(
     expected = "2026-09-19T23:30:00.123456Z"
     admin_router = import_module("src.admin.router")
     monkeypatch.setattr(admin_router, "utc_now", lambda: instant)
-    base = "/api/v1/admin/households"
+    base = "/api/v2/admin/households"
     created = await runtime_client.post(base, headers=headers, json={"name": "Family"})
     assert created.status_code == 201
     household = created.json()
@@ -107,7 +107,7 @@ async def test_household_timestamp_survives_separate_requests(
     added = await runtime_client.put(
         f"{path}/members",
         headers=headers,
-        json={"user_id": member_public_id, "role": "member"},
+        json={"user_uuid": member_public_id, "role": "member"},
     )
     assert added.status_code == 200
     assert len(added.json()["members"]) == 2
@@ -124,7 +124,7 @@ async def test_household_timestamp_survives_separate_requests(
     updated = await runtime_client.put(
         f"{path}/members",
         headers=headers,
-        json={"user_id": member_public_id, "role": "admin"},
+        json={"user_uuid": member_public_id, "role": "admin"},
     )
     assert updated.status_code == 200
     changed_member = next(

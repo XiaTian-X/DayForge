@@ -110,6 +110,16 @@ internal class G0HouseholdCountRuntime(
      * cached drawing; neither its value nor receiving it grants display authority. */
     internal fun displayChanges():StateFlow<Long> = changes()
 
+    /** Input belongs to the live page, not to a particular draw. The screen can
+     * change between DOWN and UP. Admission still runs once under the page monitor
+     * and no click grants a display, a write or a successful-save indication. */
+    internal fun acceptsInput(expected:State,page:G0HouseholdCountPage):Boolean {
+        if(closed || !control.isActive || state.value!==expected || expected.phase!=Phase.OPEN ||
+            expected.page!==page || !page.live())return false
+        if(runCatching {authority.checkLease(requireNotNull(lease))}.isFailure)return false
+        return !closed && control.isActive && state.value===expected && page.live()
+    }
+
     /** Anonymous command semantics only; never authorizes the shared private view. */
     internal fun commandFeedbackRenderable(expected:State,pageState:G0HouseholdCountPage.State):Boolean {
         val page=expected.page ?: return false

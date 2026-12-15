@@ -5,6 +5,7 @@ import com.dayforge.data.model.CheckInResult
 import com.dayforge.domain.service.CheckInService
 import com.dayforge.domain.service.CountActionGate
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -92,7 +93,23 @@ class CountActionWorkflowTest : NextObjectEditorFixture() {
 
     @Test fun actualDetailEntrySharesExternalLeaseAndPreservesDirectRecordAndUndo() = runBlocking {
         var now = 0L
-        val gate = CountActionGate(tokens, { now }, { _, _ -> })
+        val timers = Channel<Pair<Long, () -> Unit>>(Channel.UNLIMITED)
+        val gate = CountActionGate(tokens, { now }, { delay, release ->
+            timers.trySend(delay to release).getOrThrow()
+        })
+        // A database change can be observed before the ViewModel has finished delivery.
+        // Only the actual job's completion handler schedules the remaining interaction interval.
+        suspend fun awaitRelease(): () -> Unit {
+            val (remaining, release) = withTimeout(10_000) { timers.receive() }
+            assertEquals(300L, remaining)
+            assertEquals(setOf(habit.id), gate.busyHabitIds.value)
+            return release
+        }
+        suspend fun advance(release: () -> Unit) = withContext(Dispatchers.Main) {
+            now += 300
+            release()
+            assertTrue(gate.busyHabitIds.value.isEmpty())
+        }
         val repo = creatingHabits()
         val model = withContext(Dispatchers.Main) { own(com.dayforge.ui.screens.habitdetail.HabitDetailViewModel(
             app, repo, preferences, db.timeLogDao(), db.completionDao(), db.habitDao(),
@@ -103,34 +120,48 @@ class CountActionWorkflowTest : NextObjectEditorFixture() {
         val otherScreen = gate.tryAcquire(original)!!
         withContext(Dispatchers.Main) { repeat(3) { model.logCompletion() } }
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
-        now = 300; gate.release(otherScreen)
+        withContext(Dispatchers.Main) { now = 300; gate.release(otherScreen) }
         withContext(Dispatchers.Main) { repeat(3) { model.logCompletion() } }
         withTimeout(10_000) { while (model.uiState.value.lastCompletionId == null) delay(20) }
         val fact = db.completionDao().getByHabitOnce(habit.id).single()
         assertEquals(1, fact.value)
+        val releaseRecord = awaitRelease()
+        assertEquals(fact.id, model.uiState.value.lastCompletionId)
         // Finishing the write alone does not bypass the minimum interaction interval.
         withContext(Dispatchers.Main) { model.undoCompletion() }
         assertEquals(fact, db.completionDao().getByHabitOnce(habit.id).single())
-        now = 600
+        advance(releaseRecord)
         withContext(Dispatchers.Main) { model.undoCompletion() }
         withTimeout(10_000) { while (db.completionDao().getByHabitOnce(habit.id).isNotEmpty()) delay(20) }
         assertTrue(db.completionDao().getByHabitOnce(habit.id).isEmpty())
+        val releaseUndo = awaitRelease()
+        assertNull(model.uiState.value.lastCompletionId)
         assertNull(model.uiState.value.errorMessage)
 
-        now = 900
+        advance(releaseUndo)
         withContext(Dispatchers.Main) { model.logCompletion() }
         withTimeout(10_000) { while (model.uiState.value.lastCompletionId == null) delay(20) }
+        val releaseReplacement = awaitRelease()
+        val replacement = db.completionDao().getByHabitOnce(habit.id).single()
+        assertNotEquals(fact.uuid, replacement.uuid)
+        assertEquals(replacement.id, model.uiState.value.lastCompletionId)
+        assertNull(model.uiState.value.errorMessage)
+        val beforeReauth = db.syncOutboxDao().getAll()
         val previousGeneration = requireNotNull(model.uiState.value.countActionIdentity).session
         tokens.saveLoginSession("synthetic-reauth", "synthetic-refresh", "member", id(1), false)
         withTimeout(10_000) {
             while (model.uiState.value.countActionIdentity?.session.let { it == null || it == previousGeneration }) delay(20)
         }
+        // Finishing the old session's pending cooldown must not revive its undo handle.
+        advance(releaseReplacement)
         assertNull("Undo ID must not be rebound to a new authentication generation", model.uiState.value.lastCompletionId)
         val beforeLogout = db.syncOutboxDao().getAll()
+        assertEquals(beforeReauth, beforeLogout)
+        assertEquals(replacement, db.completionDao().getByHabitOnce(habit.id).single())
         tokens.clearTokens()
         withTimeout(10_000) { while (!model.uiState.value.readError) delay(20) }
         withContext(Dispatchers.Main) { model.logCompletion(); model.undoCompletion() }
         assertEquals(beforeLogout, db.syncOutboxDao().getAll())
-        assertEquals(1, db.completionDao().getByHabitOnce(habit.id).size)
+        assertEquals(replacement, db.completionDao().getByHabitOnce(habit.id).single())
     }
 }

@@ -26,7 +26,7 @@ class GrantTransportTest {
         reply: (MaterialSocketServer.Input) -> Reply?,
         verify: suspend (TokenApi, AdminApi, MaterialSocketServer) -> Unit
     ) {
-        MaterialSocketServer { request, _ -> reply(request) }.use { server ->
+        MaterialSocketServer(tls = true) { request, _ -> reply(request) }.use { server ->
             val shared = OkHttpClient.Builder().authenticator { _, response ->
                 if (response.request.header("Authorization") != null) null else {
                     refreshes.incrementAndGet()
@@ -35,7 +35,7 @@ class GrantTransportTest {
             }.build()
             try {
                 val retrofit = NetworkModule.provideRetrofit(shared, NetworkModule.provideJson())
-                    .newBuilder().baseUrl(server.origin.resolve("/api/v1/")!!).build()
+                    .newBuilder().baseUrl(server.origin).build()
                 runBlocking {
                     verify(NetworkModule.provideTokenApi(retrofit), NetworkModule.provideAdminApi(retrofit), server)
                 }
@@ -68,15 +68,15 @@ class GrantTransportTest {
             else replies[index.getAndIncrement() / 2]
         }) { owner, admin, server ->
             repeat(3) {
-                unconfirmed { owner.deleteToken(1, grant) }
-                unconfirmed { admin.deleteUserToken(7, 1, grant) }
+                unconfirmed { owner.deleteToken(GrantFixture.access, 1, grant) }
+                unconfirmed { admin.deleteUserToken(GrantFixture.access, GrantFixture.member, 1, grant) }
             }
-            owner.deleteToken(1, grant)
-            admin.deleteUserToken(7, 1, grant)
+            owner.deleteToken(GrantFixture.access, 1, grant)
+            admin.deleteUserToken(GrantFixture.access, GrantFixture.member, 1, grant)
             assertEquals(8, server.requests.size)
             server.requests.forEachIndexed { i, request ->
-                val prefix = if (i % 2 == 0) "auth" else "admin/users/7"
-                assertEquals("/api/v1/$prefix/tokens/grants/1", request.path)
+                val prefix = if (i % 2 == 0) "/api/v2" else "/api/v2/admin/users/${GrantFixture.member}"
+                assertEquals("$prefix/grants/1", request.path)
                 assertEquals("DELETE", request.method)
                 assertEquals(grant, request.headers["x-dayforge-grant-id"])
             }
@@ -85,7 +85,7 @@ class GrantTransportTest {
 
     @Test fun issuanceNeverResendsAfterAnUncertainResponse() {
         val replies = listOf(
-            Reply(empty, 307, headers = mapOf("Location" to "/api/v1/auth/tokens")),
+            Reply(empty, 307, headers = mapOf("Location" to "/api/v2/grants")),
             Reply(empty, 503, headers = mapOf("Retry-After" to "0")),
             Reply(empty, 401),
             Reply(issued, 200),
@@ -95,15 +95,15 @@ class GrantTransportTest {
         val index = AtomicInteger()
         withServer({ replies[index.getAndIncrement()] }) { owner, _, server ->
             repeat(replies.size - 1) { i ->
-                unconfirmed { owner.createToken(create) }
+                unconfirmed { owner.createToken(GrantFixture.access, create) }
                 assertEquals(i + 1, server.requests.size)
             }
-            assertEquals(GrantFixture.secret, owner.createToken(create).token)
+            assertEquals(GrantFixture.secret, owner.createToken(GrantFixture.access, create).token)
             assertEquals(0, refreshes.get())
             assertEquals(replies.size, server.requests.size)
             server.requests.forEach {
                 assertEquals("POST", it.method)
-                assertEquals("/api/v1/auth/tokens/grants", it.path)
+                assertEquals("/api/v2/grants", it.path)
             }
         }
     }
@@ -112,13 +112,13 @@ class GrantTransportTest {
         withServer({ request ->
             when {
                 request.headers["authorization"] == null -> Reply(empty, 401)
-                request.path == "/api/v1/admin/users" -> Reply(empty, 303, headers = mapOf("Location" to "/users"))
+                request.path == "/api/v2/admin/users" -> Reply(empty, 303, headers = mapOf("Location" to "/users"))
                 else -> Reply("[]".toByteArray())
             }
         }) { owner, admin, server ->
-            assertEquals(0, owner.listTokens().size)
-            assertEquals(0, admin.listUserTokens(7).size)
-            assertEquals(0, admin.listUsers().size)
+            assertEquals(0, owner.listTokens(GrantFixture.access).size)
+            assertEquals(0, admin.listUserTokens(GrantFixture.access, GrantFixture.member).size)
+            assertEquals(0, admin.listUsers(GrantFixture.access).size)
             assertEquals(3, refreshes.get())
             assertEquals("/users", server.requests.last().path)
         }

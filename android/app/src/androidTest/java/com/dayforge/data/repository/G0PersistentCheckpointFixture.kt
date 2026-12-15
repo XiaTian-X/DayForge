@@ -28,14 +28,14 @@ abstract class G0PersistentCheckpointFixture : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(count) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
     }
     internal suspend fun certify(cp:G0PersistentCheckpoint=checkpoint()):G0ShortMetricStore {
         val result=store(cp);result.initialize(access(),trustedDomainSchema(true));return result
     }
-    internal fun rawReopen() { storage.isolatedBuilder=null;storage.reopen() }
+    internal fun rawReopen() { reopenG0Reference() }
     @After fun removeCheckpointKey() {
         KeyStore.getInstance("AndroidKeyStore").apply { load(null);deleteEntry(checkpointAlias) }
     }

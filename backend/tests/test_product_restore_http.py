@@ -1,6 +1,6 @@
 """Stopped-server backups of real v5/challenge HTTP data and actual icon bytes.
 
-Only accounts and the isolated protocol opt-in are seeded through SQLite. All
+The official installer creates the replica; the fixture adds accounts through SQLite. All
 business facts, timer results, icon declarations and file readiness use actual
 production TCP endpoints; every restore reopens an owned Uvicorn process.
 """
@@ -21,6 +21,7 @@ from sqlalchemy import create_engine, text
 from sqlmodel import Session
 
 from src.auth.models import User
+from src.storage.first_release import initialize_instance, create_restore_asset_root
 from src.storage.logical_archive import export_archive, import_archive
 from src.storage.sqlite_maintenance import (
     create_backup,
@@ -69,9 +70,9 @@ ACCOUNTS = (
 )
 
 
-def source_accounts(database):
-    url = migrate(database)
-    engine = create_engine(url)
+def source_accounts(database, assets):
+    initialized = initialize_instance(database, assets)
+    engine = create_engine(f"sqlite:///{database}")
     try:
         with Session(engine) as session:
             for internal, name, public in ACCOUNTS:
@@ -85,16 +86,14 @@ def source_accounts(database):
                     )
                 )
             session.commit()
-        with closing(sqlite3.connect(database)) as connection:
-            connection.execute("UPDATE server_instances SET protocol_version=5")
-            connection.commit()
     finally:
         engine.dispose()
+    return initialized
 
 
 async def authenticated(client, username, installation, *, original_device=None):
     logged_in = await client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={
             "username": username,
             "password": TEST_ACCOUNT_PASSWORD,
@@ -499,9 +498,8 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
     tmp_path, kind
 ):
     source = tmp_path / "source.sqlite"
-    source_accounts(source)
     root = tmp_path / "source-assets"
-    root.mkdir()
+    initialized = source_accounts(source, root)
     credentials = (secrets.token_urlsafe(48), TEST_ACCOUNT_PASSWORD)
     server_dir = tmp_path / "initial-server"
     server_dir.mkdir()
@@ -529,7 +527,12 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
     ids["once"] = ACTIVITY
     saved = {}
     with isolated_server(
-        server_dir, asset_root=root, database=source, credentials=credentials
+        server_dir,
+        asset_root=root,
+        database=source,
+        credentials=credentials,
+        expected_instance_id=initialized.server_instance_id,
+        expected_epoch=initialized.sync_epoch,
     ) as (server, _, _):
         async with AsyncClient(base_url=server.base_url) as client:
             for index, (internal, name, public) in enumerate(ACCOUNTS):
@@ -581,7 +584,7 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
         tmp_path / "restored.sqlite",
         tmp_path / "restored-assets",
     )
-    destination_root.mkdir()
+    create_restore_asset_root(destination_root, initialized.server_instance_id)
     if kind == "physical":
         backup, _ = create_backup(
             source, tmp_path / "backups", kind="manual", asset_root=root
@@ -591,13 +594,17 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
             destination,
             asset_root=destination_root,
             expected_alembic_head=source_inspection.alembic_head,
+            expected_instance_id=initialized.server_instance_id,
         )
     else:
         archive = export_archive(
             f"sqlite:///{source}", tmp_path / "archive.zip", asset_root=root
         )
         epoch = import_archive(
-            migrate(destination), archive, asset_root=destination_root
+            migrate(destination),
+            archive,
+            asset_root=destination_root,
+            expected_instance_id=initialized.server_instance_id,
         )
     assert epoch != source_inspection.sync_epoch
     assert inspect_database(destination, asset_root=destination_root).valid
@@ -607,16 +614,16 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
         restored_server,
         asset_root=destination_root,
         database=destination,
+        expected_instance_id=initialized.server_instance_id,
+        expected_epoch=epoch,
         credentials=credentials,
     ) as (server, _, _):
         async with AsyncClient(base_url=server.base_url) as client:
             for index, (internal, name, public) in enumerate(ACCOUNTS):
                 record = saved[internal]
-                old_access = await client.get(
-                    "/api/v1/auth/users/me", headers=record["headers"]
-                )
+                old_access = await client.get("/api/v2/me", headers=record["headers"])
                 old_refresh = await client.post(
-                    "/api/v1/auth/refresh",
+                    "/api/v2/auth/refresh",
                     json={"refresh_token": record["tokens"]["refresh_token"]},
                 )
                 assert old_access.status_code == old_refresh.status_code == 401
@@ -631,7 +638,7 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
                 if index < 2:
                     # Prove epoch revocation on the sole permitted machine operation,
                     # even though the digest survived and the signing key is unchanged.
-                    grants = await client.get("/api/v1/auth/tokens", headers=fresh)
+                    grants = await client.get("/api/v2/grants", headers=fresh)
                     assert grants.status_code == 200
                     assert [row["active"] for row in grants.json()] == [False]
                     before = database_dump(destination)
@@ -641,11 +648,22 @@ async def test_real_product_tcp_restore_and_continue_without_cross_account_or_re
                     assert denied.status_code == 401
                     assert database_dump(destination) == before
                 headers = fresh
-                me = await client.get("/api/v1/auth/users/me", headers=headers)
+                me = await client.get("/api/v2/me", headers=headers)
                 assert me.status_code == 200 and me.json()["public_id"] == public
-                assert me.json()["id"] == (
-                    {101: 2, 205: 3, 3: 1}[internal] if kind == "logical" else internal
-                )
+                assert "id" not in me.json()
+                with closing(
+                    sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)
+                ) as evidence:
+                    restored_user = evidence.execute(
+                        "SELECT id FROM users WHERE public_id=?", (public,)
+                    ).fetchall()
+                assert restored_user == [
+                    (
+                        {101: 2, 205: 3, 3: 1}[internal]
+                        if kind == "logical"
+                        else internal,
+                    )
+                ]
                 before_preview = database_dump(destination)
                 preview = await client.get(
                     "/api/v2/sync/rounds/recovery-preview",

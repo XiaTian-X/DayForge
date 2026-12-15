@@ -28,7 +28,7 @@ open class G0RecurringScreenSafetyTest:G0InteractionFixture() {
         readOwner=reader
         val port=runBlocking { G0RecurringInteractionAdapter(tokens,access(),domainGate,authority,runtime,reader,ids,operationOwner,app) }
         recurring=G0RecurringInteractionSession(port,operationOwner,interaction.state)
-        activity.scenario.onActivity { it.setContent { Column(Modifier.fillMaxSize()) {
+        activity.scenario.onActivity { it.setContent { Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             G0RecurringPane(recurring,seen)
             Box(Modifier.weight(1f)) { G0InteractionScreen(interaction,observation) }
         } } }

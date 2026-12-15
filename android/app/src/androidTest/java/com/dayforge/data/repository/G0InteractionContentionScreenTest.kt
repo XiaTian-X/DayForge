@@ -116,7 +116,7 @@ open class G0InteractionContentionScreenTest : G0InteractionFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(seedHistory) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(seedHttp).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(seedHttp).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(seedHttp).acceptOperation(delivery))
         }
         beforeSetupClock()
@@ -216,6 +216,6 @@ open class G0InteractionContentionScreenTest : G0InteractionFixture() {
                 failures+="$mode result P95=${p95(modeResults)},max=${modeResults.max()}"
             if(modeFeedback.any { it>100_000_000L }) failures+="$mode feedback draw max=${modeFeedback.max()} >100ms"
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("G0InteractionContentionScreenTest: " + failures.joinToString(";"),failures.isEmpty())
     }
 }

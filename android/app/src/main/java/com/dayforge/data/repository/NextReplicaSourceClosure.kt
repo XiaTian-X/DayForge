@@ -30,7 +30,7 @@ internal object NextReplicaSourceClosure {
         require(tables.keys.containsAll(inventory)) { "SYNC_REPLICA_RECOVERY_SCHEMA_REVIEW_REQUIRED" }
         val normalized = JsonObject(proof.contents + ("tables" to JsonObject(tables +
             (local + "next_replica_fence").associateWith { JsonArray(emptyList()) })))
-        return syncPayloadHash(normalized.toString())
+        return replicaStorageFingerprint(normalized).hash
     }
 
     fun input(input: ReplicaArchiveInput, actual: NextReplicaFenceEntity?): String =
@@ -81,15 +81,16 @@ internal object NextReplicaSourceClosure {
         syncPayloadHash(JsonObject(manifest + ("business_hash" to JsonPrimitive(storageHash))).toString())
 
     private fun previousStorage(proof: ReplicaStorageProof, actual: NextReplicaFenceEntity?): String {
-        if (proof.contents.getValue("user_version") in setOf(JsonPrimitive(19), JsonPrimitive(20))) return storage(proof, actual)
+        if (proof.contents.getValue("user_version") in setOf(JsonPrimitive(19), JsonPrimitive(20), JsonPrimitive(21))) return storage(proof, actual)
         val tables = proof.contents.getValue("tables").jsonObject
         require(proof.contents.getValue("user_version") == JsonPrimitive(18) &&
             tables.keys.none { it in com.dayforge.data.local.CountTrustSchema.LOCAL_TABLES } &&
             tables.getValue("next_replica_fence") == JsonArray(actual?.let { listOf(row(it)) }.orEmpty())) {
             "SYNC_REPLICA_FENCE_CHANGED"
         }
-        return syncPayloadHash(JsonObject(proof.contents + ("tables" to JsonObject(tables +
-            ("next_replica_fence" to JsonArray(emptyList()))))).toString())
+        val normalized = JsonObject(proof.contents + ("tables" to JsonObject(tables +
+            ("next_replica_fence" to JsonArray(emptyList())))))
+        return replicaStorageFingerprint(normalized).hash
     }
 
     private fun row(fence: NextReplicaFenceEntity) = buildJsonObject {

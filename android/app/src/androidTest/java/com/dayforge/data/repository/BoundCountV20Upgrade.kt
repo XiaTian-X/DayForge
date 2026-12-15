@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
+
 import android.content.Context
 import android.os.Bundle
 import androidx.room.withTransaction
@@ -48,10 +50,10 @@ internal object BoundCountV20Upgrade {
 
     suspend fun verify(database: HabitDatabase, old: ReplicaStorageProof) = database.withTransaction {
         val sql = database.openHelper.writableDatabase
-        check(sql.version == 21)
-        TimerMetricStopV21Schema.requireInitialState(sql)
+        check(sql.version == CURRENT_HABIT_VERSION)
+        TimerMetricStopV21Schema.requireInitialState(sql, CURRENT_HABIT_VERSION)
         check(CountCommandStorageInitialization.verifyRootAnchor(sql).header.mode == CountCommandRootCodec.Mode.ACCOUNT_BOUND)
-        val retained = requireNotNull(NextReplicaV20StorageView.project(NextReplicaStorageProof(database).readInTransaction()))
+        val retained = requireNotNull(projectCountFixtureToV20(NextReplicaStorageProof(database).readInTransaction()))
         check(retained.hash == old.hash && retained.contents == old.contents)
         InstrumentationRegistry.getInstrumentation().sendStatus(1, Bundle().apply {
             putString("df_bound_upgrade_source_hash", old.hash)

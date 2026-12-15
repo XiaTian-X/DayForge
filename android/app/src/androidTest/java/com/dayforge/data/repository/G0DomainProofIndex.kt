@@ -50,8 +50,9 @@ internal class G0DomainProofIndex private constructor(
                 check(input.tables.keys==catalog.keys) {"G0_FROZEN_INDEX_TABLES"}
                 check(G0DomainSqlCatalog.primaryKeys.keys==G0DomainSqlCatalog.columns.keys) {"G0_FROZEN_INDEX_KEYS"}
                 check(input.schema.all {it.size==5 && it[0]=="main"}) {"G0_FROZEN_INDEX_SCHEMA"}
-                val declared=input.schema.filter {it[1]=="table"}.map {it[2]}
-                check(declared.size==catalog.size && declared.toSet()==catalog.keys) {"G0_FROZEN_INDEX_SCHEMA"}
+                check(G0ProductionWitnessColumns.matchesInventory(input.schema, catalog.keys, input.emptyWitnessTables)) {
+                    "G0_FROZEN_INDEX_SCHEMA"
+                }
                 val indexed=linkedMapOf<Key,List<G0DomainJournal.Cell>>()
                 val members=G0DomainSqlCatalog.columns.keys.associateWith {mutableListOf<Key>()}
                 val counts=linkedMapOf<String,Int>()

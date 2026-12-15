@@ -604,7 +604,7 @@ internal class G0ShortMetricStore(
             }
         }
         UnavailableMaterialDependencies.requireReady(access, setOfNotNull(fixedMaterialAsset(operation)), emptySet())
-        val response = channel.pushFrozen(transmitted.wireBytes.copyOf())
+        val response = G0HistoricalPush.send(http, channel.origin, access, transmitted.wireBytes.copyOf())
         authorize(access)
         account { gate.transaction(db, G0DomainSqlGate.Phase.READ) {
             current(); authority.checkLease(lease)

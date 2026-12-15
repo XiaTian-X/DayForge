@@ -4,7 +4,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
-import com.dayforge.data.local.TimerMetricStopV21Schema
+import com.dayforge.data.local.CURRENT_HABIT_VERSION
 import com.dayforge.data.local.CountTrustOpenHelperFactory
 import com.dayforge.data.local.entity.NextAcceptanceEntity
 import com.dayforge.data.local.entity.NextRequestOriginEntity
@@ -97,7 +97,7 @@ internal fun G0InteractionFixture.assertG0CopyRejectedByProduction() {
         source.copyTo(copy)
         assertEquals(original, copy.image())
         var entered = false
-        val callback = object : SupportSQLiteOpenHelper.Callback(TimerMetricStopV21Schema.VERSION) {
+        val callback = object : SupportSQLiteOpenHelper.Callback(CURRENT_HABIT_VERSION) {
             override fun onConfigure(db: SupportSQLiteDatabase) { entered = true }
             override fun onCreate(db: SupportSQLiteDatabase) = error("Unexpected creation of a closed snapshot")
             override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = error("Unexpected upgrade")

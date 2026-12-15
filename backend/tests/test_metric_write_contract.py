@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-import pytest
 from sqlalchemy import text
 
 from src.v2.encoding import canonical_json, operation_hash
@@ -35,13 +34,11 @@ def test_cross_platform_vectors():
             assert valid_contract_text(value) == expected, value
 
 
-async def _exercise(context, version, rounds):
-    client, engine, headers, device = context
-    path = "/api/v2/sync/" + ("rounds/" if rounds else "")
+async def test_first_release_metric_contract(production_v5):
+    client, engine, headers, device = production_v5
+    path = "/api/v2/sync/rounds/"
 
     def body(ops):
-        if not rounds:
-            return dict(device_id=device, operations=ops)
         return batch(
             device,
             ops,
@@ -68,9 +65,6 @@ async def _exercise(context, version, rounds):
             target_value_upper="70.123456",
         ),
     )
-    if version == 4:
-        plan.pop("appearance")
-        definition.pop("appearance")
     activity = operation(plan, identity=str(uuid4()))
     tracked = operation(definition, identity=str(uuid4()), kind="metric")
     mid = tracked["entity_uuid"]
@@ -94,9 +88,7 @@ async def _exercise(context, version, rounds):
     assert [a["status"] for a in replay] == ["already_applied"] * 4
     assert [a["entity"] for a in replay] == [a["entity"] for a in ack]
     for endpoint in ("changes", "bootstrap"):
-        params = {"device_id": device}
-        if rounds:
-            params["challenge_contract"] = "1"
+        params = {"device_id": device, "challenge_contract": "1"}
         response = await client.get(path + endpoint, headers=headers, params=params)
         assert response.status_code == 200, response.text
         changes = {c["entity_uuid"]: c for c in response.json()["changes"]}
@@ -213,38 +205,29 @@ async def _exercise(context, version, rounds):
         ).scalar_one() == 5
 
 
-async def test_v4_metric_contract(runtime_http):
-    client, engine, bearer, _, device = runtime_http
-    await _exercise((client, engine, bearer, device), 4, False)
-
-
-@pytest.mark.parametrize("rounds", [False, True])
-async def test_v5_metric_contract(production_v5, rounds):
-    await _exercise(production_v5, 5, rounds)
-
-
-async def test_legacy_precision_receipt_replays_without_rewriting_or_fresh_acceptance(
-    runtime_http,
+async def test_stale_precision_receipt_is_preserved_and_cannot_authorize_a_new_write(
+    production_v5,
 ):
-    client, engine, headers, _, device = runtime_http
+    client, engine, headers, device = production_v5
 
     async def push(op):
-        response = await client.post(
-            "/api/v2/sync/push",
-            headers=headers,
-            json=dict(device_id=device, operations=[op]),
+        return await client.post(
+            "/api/v2/sync/rounds/push", headers=headers, json=batch(device, [op])
         )
-        assert response.status_code == 200
-        return response.json()["results"][0]
 
-    definition = operation(
-        dict(name="Old", unit="kg"), kind="metric", identity=str(uuid4())
-    )
-    assert (await push(definition))["status"] == "applied"
+    definition = operation(metric(), kind="metric", identity=str(uuid4()))
+    assert (await push(definition)).json()["results"][0]["status"] == "applied"
     obs = observation_operation(definition["entity_uuid"])
     obs["payload"]["value"] = "70.123457"
-    stored = await push(obs)
+    stored = (await push(obs)).json()["results"][0]
     assert stored["status"] == "applied"
+    assert (await push(obs)).json()["results"][0] == dict(
+        stored, status="already_applied"
+    )
+    invalid = deepcopy(obs)
+    invalid.update(operation_id=str(uuid4()), entity_uuid=str(uuid4()))
+    invalid["payload"]["value"] = "70.1234567"
+    assert (await push(invalid)).json()["results"][0]["error_code"] == "INVALID_PAYLOAD"
     # Recreate the legacy mismatch: SQLite rounded the value, but the durable
     # receipt and original request hash retained seven fractional digits.
     obs["payload"]["value"] = "70.1234567"
@@ -258,9 +241,12 @@ async def test_legacy_precision_receipt_replays_without_rewriting_or_fresh_accep
             ),
             dict(digest=digest, result=original, op=obs["operation_id"]),
         )
-    assert await push(obs) == dict(stored, status="already_applied")
-    new = dict(obs, operation_id=str(uuid4()), entity_uuid=str(uuid4()))
-    assert (await push(new))["error_code"] == "INVALID_PAYLOAD"
+    for item in (obs, dict(obs, operation_id=str(uuid4()), entity_uuid=str(uuid4()))):
+        response = await push(item)
+        assert (
+            response.status_code == 400
+            and response.json()["detail"]["code"] == "CHALLENGE_RECEIPT_INVALID"
+        )
     async with engine.connect() as c:
         assert (
             await c.execute(

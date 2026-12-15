@@ -69,8 +69,10 @@ class NextReplicaDifferenceReaderTest : NextCoreRequestFixture() {
         assertEquals(original, access())
     }
     private suspend fun queuedObservation(): SyncOutboxEntity {
-        val writer = producer()
-        writer.writeRounds(writer.captureRounds()) { metrics().recordValue(metric.id, 21.125, "ACKed original note", millis) }
+        writePlainMetric { repository, selected, authority ->
+            assertNotNull(requireNotNull(authority).rounds)
+            repository.recordValue(selected.id, 21.125, "ACKed original note", millis, authority, selected.uuid)
+        }
         return db.syncOutboxDao().getAll().single()
     }
 
@@ -148,8 +150,19 @@ class NextReplicaDifferenceReaderTest : NextCoreRequestFixture() {
         storage.reopen()
         unchanged { assertEquals("SYNC_RECOVERY_PREVIEW_CHANGED", rejected { reader().revalidate(preview, remote) }.message) }
         val second = reader().capture(remote)
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER recovery_test_marker AFTER UPDATE ON metrics BEGIN SELECT 1; END")
+        // SQLite statistics are allowed on open, but still change the exact preview image.
+        db.openHelper.writableDatabase.execSQL("ANALYZE")
         unchanged { assertEquals("SYNC_RECOVERY_PREVIEW_CHANGED", rejected { reader().revalidate(second, remote) }.message) }
+        val analyzed = reader().capture(remote)
+        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER recovery_test_marker AFTER UPDATE ON metrics BEGIN SELECT 1; END")
+        val before = storage.snapshotClosedDatabase()
+        val prefs = dataStore.data.first()
+        // Changed signed DDL fails even earlier, while opening the controlled Room database.
+        assertEquals("COMMAND_PRIMARY_BINDING_CHANGED", rejected { reader().revalidate(analyzed, remote) }.message)
+        db.close()
+        assertArrayEquals(before, app.getDatabasePath("habit_database").readBytes())
+        assertEquals(prefs, dataStore.data.first())
+        assertEquals(analyzed.assessment.original, access())
     }
 
     @Test fun unknownOriginalBytesAreRetainedAndSameCountByteMutationInvalidatesPreview() = runBlocking<Unit> {

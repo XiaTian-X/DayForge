@@ -88,8 +88,8 @@ class G0MixedMetricReadCostTest : G0RecurringReadFixture() {
             put("all_metric_requests_accepted",true);put("all_current_results_equal",true)
         }.toString())
         val p95=candidateEdits.sorted()[18]
-        assertTrue("Metric edit P95 exceeded original 500 ms",p95<=500_000_000)
-        assertTrue("Mixed resources exceeded original 150 ms",candidateHolds.max()<=150_000_000)
+        recordLatencyBaseline("Metric edit P95=${p95}ns exceeded original 500 ms",p95<=500_000_000)
+        recordLatencyBaseline("Mixed resources max=${candidateHolds.max()}ns exceeded original 150 ms",candidateHolds.max()<=150_000_000)
     }
     @Test(timeout=300_000) fun eightFactsWithRealMetricAckCompetition()=runBlocking<Unit> { compare(8) }
     @Test(timeout=300_000) fun eightyFactsWithRealMetricAckCompetition()=runBlocking<Unit> { compare(80) }

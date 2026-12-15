@@ -20,7 +20,7 @@ import com.dayforge.data.repository.DashboardReadRepository
 import com.dayforge.data.repository.HabitPreferenceRepository
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.repository.HabitRestartEntry
-import com.dayforge.data.repository.IncrementalSyncRepository
+import com.dayforge.data.repository.SyncProblemRepository
 import com.dayforge.data.repository.LegacyActivityRateRefresher
 import com.dayforge.data.repository.LegacyWidgetFactWorkflow
 import com.dayforge.data.repository.LegacyWidgetIdentityVerifier
@@ -39,7 +39,6 @@ import com.dayforge.data.repository.ReplicaPresentationRepository
 import com.dayforge.data.repository.ReplicaRecoveryRepository
 import com.dayforge.data.repository.SyncV2Merger
 import com.dayforge.data.repository.TimerHistoryReader
-import com.dayforge.data.repository.TimerSyncRepository
 import com.dayforge.data.repository.WidgetConfigurationRepository
 import com.dayforge.data.repository.WidgetFactReader
 import com.dayforge.data.repository.WidgetRestartEntry
@@ -90,19 +89,20 @@ internal class DatabaseEpochGraph internal constructor(val database: HabitDataba
     val nextTimerWriter: NextTimerWriter = NextTimerWriter(database, services.tokenManager, services.accountSessionCoordinator, timerHistoryReader, services.preferencesManager)
     val recurringHabitReader: RecurringHabitReader = RecurringHabitReader(database, services.tokenManager, services.accountSessionCoordinator, nextObjectEditor, countHistoryReader, checkHistoryReader, timerHistoryReader)
     val syncV2Merger: SyncV2Merger = SyncV2Merger(database, habitDao, completionDao, timeLogDao, metricDao, metricLogDao, habitMetricLinkDao, syncOutboxDao, syncConflictDao)
-    val timerSyncRepository: TimerSyncRepository = TimerSyncRepository(services.syncV2Api, timeLogDao)
     val widgetFactReader: WidgetFactReader = WidgetFactReader(database, services.tokenManager, services.accountSessionCoordinator, services.preferencesManager, countHistoryReader, checkHistoryReader)
     val configImportPreviewReader = com.dayforge.data.repository.ConfigImportPreviewReader(habitDao, metricDao, timeLogDao, completionDao, metricLogDao)
     val configExportService: ConfigExportService = ConfigExportService(habitDao, metricDao, habitMetricLinkDao)
     val configImportService: ConfigImportService = ConfigImportService(habitDao, metricDao, habitMetricLinkDao, database, services.structuralEditGuard)
     val failureChecker: FailureChecker = FailureChecker(completionDao, timeLogDao, countHistoryReader, checkHistoryReader, timerHistoryReader)
     val habitPreferenceRepository: HabitPreferenceRepository = HabitPreferenceRepository(database, services.tokenManager, services.accountSessionCoordinator, services.preferencesManager, replicaPresentationRepository, legacyWidgetIdentityVerifier)
-    val incrementalSyncRepository: IncrementalSyncRepository = IncrementalSyncRepository(services.syncV2Api, services.endpointResolver, services.authApi, services.tokenManager, services.preferencesManager, habitDao, completionDao, timeLogDao, metricDao, metricLogDao, habitMetricLinkDao, syncOutboxDao, syncConflictDao, timerSyncRepository, syncV2Merger, services.json, services.accountSessionCoordinator, problemDatabase = database)
+    val syncProblemRepository = SyncProblemRepository(services.tokenManager, services.preferencesManager, habitDao,
+        completionDao, timeLogDao, metricDao, syncOutboxDao, syncConflictDao, syncV2Merger,
+        services.accountSessionCoordinator, database)
     val metricRepository: MetricRepository = MetricRepository(database, metricDao, metricLogDao, habitDao, habitMetricLinkDao, services.structuralEditGuard, nextObjectEditor, nextObjectCreator, widgetFactReader, nextTimerWriter)
     val widgetRestartEntry: WidgetRestartEntry = WidgetRestartEntry(database, services.tokenManager, services.accountSessionCoordinator, nextObjectEditor, widgetFactReader, services.structuralEditGuard)
     val habitStatusCalculator: HabitStatusCalculator = HabitStatusCalculator(failureChecker, completionDao, timeLogDao, oneTimeRepository, nextTimerWriter, countHistoryReader, checkHistoryReader)
     val nestedHabitTreeBuilder: NestedHabitTreeBuilder = NestedHabitTreeBuilder(habitDao, completionDao, timeLogDao, failureChecker, oneTimeRepository, nextTimerWriter, countHistoryReader, checkHistoryReader, countActionReader)
-    val businessSyncRepository: BusinessSyncRepository = BusinessSyncRepository(incrementalSyncRepository, services.endpointResolver, database, services.tokenManager, services.accountSessionCoordinator, services.nextSyncHttp, nextSyncRuntime, services.coordination)
+    val businessSyncRepository: BusinessSyncRepository = BusinessSyncRepository(services.endpointResolver, database, services.tokenManager, services.accountSessionCoordinator, services.nextSyncHttp, nextSyncRuntime, services.coordination)
     val habitRepository: HabitRepository = HabitRepository(habitDao, completionDao, timeLogDao, database, services.structuralEditGuard, nextObjectEditor, nextObjectCreator, oneTimeRepository, countHistoryReader, widgetFactReader, checkHistoryReader, timerHistoryReader, recurringHabitReader, habitRestartEntry, widgetRestartEntry, nextTimerWriter, countActionReader)
     val goalTargetReadRepository = com.dayforge.data.repository.GoalTargetReadRepository(habitDao)
     val settingsReadRepository = com.dayforge.data.repository.SettingsReadRepository(habitDao, timeLogDao)

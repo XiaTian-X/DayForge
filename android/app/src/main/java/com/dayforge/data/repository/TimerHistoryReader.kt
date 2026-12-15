@@ -5,6 +5,7 @@ import androidx.room.withTransaction
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.api.decodeFrozenSyncRequest
 import com.dayforge.data.local.HabitDatabase
+import com.dayforge.data.local.RemoteTimerTerminalStorage
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.*
 import com.dayforge.data.model.HabitType
@@ -146,12 +147,13 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
      */
     private class TrustCapture {
         var habit: HabitEntity? = null
+        var hasRemoteTerminal = false
         val sessions = ArrayList<TimerTrustEvidence.Session>()
     }
     internal suspend fun trustInTransaction(expected: HabitEntity, today: LocalDate): TimerTrustEvidence {
         val audited = TrustCapture()
         val history = readEvidenceInTransaction(expected, today, false, auditedSessions = audited)
-        return TimerTrustEvidence(requireNotNull(audited.habit), history.roundHead, audited.sessions)
+        return TimerTrustEvidence(requireNotNull(audited.habit), history.roundHead, audited.sessions, audited.hasRemoteTerminal)
     }
 
     /** Mutation validation selects exactly the affected session. Full read/trust/recovery
@@ -162,7 +164,7 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
         val audited = TrustCapture()
         val history = readEvidenceInTransaction(expected, com.dayforge.util.DateTimeUtils.today(), false,
             auditedSessions = audited, selectedSession = session)
-        return TimerTrustEvidence(requireNotNull(audited.habit), history.roundHead, audited.sessions)
+        return TimerTrustEvidence(requireNotNull(audited.habit), history.roundHead, audited.sessions, audited.hasRemoteTerminal)
     }
 
     private suspend fun readEvidenceInTransaction(expected: HabitEntity, today: LocalDate, recovery: Boolean,
@@ -203,7 +205,39 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
             else listOfNotNull(database.timeLogDao().getTimeLogByUuid(selectedSession)).onEach {
                 check(it.habitId == habit.id) { "TIMER_ACTIVITY_CHANGED" }
             }
-        val reverted = acceptedReverts(habit, selectedSession)
+        val revertSources = acceptedReverts(habit, selectedSession)
+        val reverted = revertSources.keys
+        val terminals = RemoteTimerTerminalStorage(database)
+        val archived = if (selectedSession == null) terminals.idsForHabit(habit.uuid)
+            else setOfNotNull(terminals.read(selectedSession)?.also { check(it.habitUuid == habit.uuid) }?.sessionUuid)
+        val unseen = (originals.keys + archived).toMutableSet()
+        if (scope != null && (selectedSession == null || selectedSession in archived || selectedSession !in originals))
+            requireTimerOrigins(database, habit.uuid, selectedSession, unseen + logs.map { it.uuid })
+        auditedSessions?.hasRemoteTerminal = archived.isNotEmpty()
+        val terminalMetadata by lazy { Json.decodeFromString<ChallengeMetadata>(requireNotNull(scope).metadataJson) }
+        suspend fun auditTerminal(id: String, fact: SyncV2Change?, log: TimeLogEntity?) {
+            val original = originals[id]?.second
+            val source = fact?.payload?.get("source_device_id")
+            val fromPeer = original?.capturedDeviceId != null && source != null && source != JsonPrimitive(original.capturedDeviceId)
+            if (!fromPeer && id !in archived) {
+                // Pure peer facts have no locally controlled sequence. A foreign completion
+                // carrying retained control state still needs its original local history.
+                if (source != null && scope != null && source != JsonPrimitive(scope.access.deviceId) && log != null) {
+                    check(log.timerControlGeneration == 0 && log.timerNextCommandSequence == 1 &&
+                        log.timerLastCommandAt == null) { "TIMER_REMOTE_TERMINAL_REQUIRED" }
+                }
+                return
+            }
+            check(fromPeer && id in archived && scope != null) { "TIMER_REMOTE_TERMINAL_REQUIRED" }
+            if (log == null) {
+                val revert = checkNotNull(revertSources[id]?.singleOrNull()) { "TIMER_REMOTE_TERMINAL_PROJECTION_MISSING" }
+                check(terminalMetadata.requireBirth("activity_event", revert, habit.uuid).head ==
+                    terminalMetadata.requireBirth("activity_event", id, habit.uuid).head) { "TIMER_REMOTE_TERMINAL_REVERT_ROUND" }
+            }
+            check(requireNotNull(originals[id]).first.let { roundTimerIntent(it.intentJson) } != null)
+            val row = requireNotNull(terminals.read(id)) { "TIMER_REMOTE_TERMINAL_REQUIRED" }
+            RemoteTimerTerminalStore(database, tokens).audit(scope.access, row, log, fact, terminalMetadata)
+        }
         check(logs.count { it.endTime == null } <= 1) { "TIMER_FAILURE_MULTIPLE_ACTIVE_SESSIONS" }
         val visible = ArrayList<TimeLogEntity>()
         val totals = linkedMapOf<LocalDate, Long>()
@@ -214,6 +248,7 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
           val children = TimerHistoryRows.read(database, chunk.map { it.uuid })
           for (log in chunk) {
             currentCoroutineContext().ensureActive()
+            unseen.remove(log.uuid)
             check(log.uuid !in reverted) { "TIMER_REVERTED_FACT_PRESENT" }
             val shadow = if (acceptedRows == null) accepted(log.uuid)
                 else acceptedRows[log.uuid]?.let { decodeAccepted(log.uuid, it, true) }
@@ -223,6 +258,7 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
             val original = originals[sessionId]
             val segments = children.segments(database, log.uuid)
             val allocations = children.allocations(database, log.uuid)
+            auditTerminal(log.uuid, shadow, log)
             check(isContractUuid(log.uuid) && log.durationSeconds in 0..86_400 && log.timerActiveElapsedMillis in 0..86_400_000 &&
                 log.timerControlGeneration >= 0 && log.timerNextCommandSequence > 0 && log.accumulatedPauseMillis >= 0 &&
                 log.timerTimezone in ZoneId.getAvailableZoneIds()) { "TIMER_STORAGE_INVALID" }
@@ -344,6 +380,18 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
             }
           }
         }
+        // A verified revert can remove the displayed projection and its day rows. The original
+        // device's evidence remains available for recovery after that removal.
+        // Start receipts independently identify sessions even if both the log and archive
+        // were lost. A cancelled local start normally has no completed duration shadow.
+        for (chunk in unseen.chunked(128)) {
+            val shadows = acceptedFactRows(database, chunk)
+            for (id in chunk) {
+                currentCoroutineContext().ensureActive()
+                val fact = if (shadows == null) accepted(id) else shadows[id]?.let { decodeAccepted(id, it, true) }
+                auditTerminal(id, fact, null)
+            }
+        }
         if (recoveryScope != null) recoveryScope.borrow(database, tokens)
         else if (displayScope != null) displayScope.borrow(database, tokens)
         else check(observedAccess() == access && (scope == null || tokens.localSyncAccess() == scope.access)) { "TIMER_SESSION_CHANGED" }
@@ -450,7 +498,7 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
             }
     }
 
-    private suspend fun acceptedReverts(habit: HabitEntity, selectedSession: String? = null): Set<String> {
+    private suspend fun acceptedReverts(habit: HabitEntity, selectedSession: String? = null): Map<String, List<String>> {
         val ids = sql.query("SELECT entityUuid FROM sync_entity_state WHERE entityType=? AND payloadJson LIKE ? AND payloadJson LIKE ?" +
             if (selectedSession == null) "" else " AND payloadJson LIKE ?",
             if (selectedSession == null) arrayOf("activity_event", "%${habit.uuid}%", "%\"event_type\"%:%\"revert\"%")
@@ -459,8 +507,8 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
         return ids.mapNotNull { id ->
             val state = requireNotNull(accepted(id, duration = false))
             if (state.payload["activity_uuid"] == JsonPrimitive(habit.uuid) && state.payload["event_type"] == JsonPrimitive("revert"))
-                NextCommonFactMapper.revert(state, habit) else null
-        }.toSet()
+                NextCommonFactMapper.revert(state, habit) to id else null
+        }.groupBy({ it.first }, { it.second })
     }
 
     private suspend fun commandOrigins(session: String): List<Pair<NextRequestOriginEntity, TimerCommandRequest>> {

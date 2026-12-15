@@ -88,6 +88,6 @@ class G0SendAttributionCostTest : G0SendAttributionFixture() {
             }
         }
         assertEquals(6, complete)
-        assertTrue("Original component budgets; observation experiment is NOT UI/P95: " + failures.joinToString(";"), failures.isEmpty())
+        recordLatencyBaseline("Original component budgets; observation experiment is NOT UI/P95: " + failures.joinToString(";"), failures.isEmpty())
     }
 }

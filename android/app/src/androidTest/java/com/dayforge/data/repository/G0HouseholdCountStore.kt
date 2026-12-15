@@ -80,6 +80,7 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
     private var completionPromptProof:G0CompletionPromptProof?=null
     private data class CommandContext(val session:LocalDataSession,val members:Set<String>)
     @Volatile private var commandContext:CommandContext?=null
+    @Volatile var tracePreparationAttemptsForTest = false
     var afterPrepareForTest:suspend ()->Unit={}
     var afterSendPrepareForTest:suspend ()->Unit={}
     var beforeFinalForTest:suspend ()->Unit={}
@@ -857,8 +858,19 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
     // Only this typed PRE-TRANSACTION conflict is retried. SQL, auth, cancellation and
     // unknown COMMIT exceptions are never retried. Every attempt authenticates anew.
     private suspend fun <T> reprepare(body:suspend ()->T):T {
+        val trace = if (tracePreparationAttemptsForTest) G0PhaseTrace.current.get() else null
         repeat(3) { attempt ->
-            try {return body()} catch(error:PreparationChanged) {if(attempt==2)throw error}
+            val started = trace?.now()
+            try {
+                val result = body()
+                if (started != null) trace.record("count_preparation_attempt", started, true)
+                return result
+            } catch (error: PreparationChanged) {
+                // The private witness conflict has unwound the account lock. Retain both
+                // the failed hold and this exact attempt, including an exhausted retry.
+                if (started != null) trace.record("count_preparation_attempt", started, false)
+                if (attempt == 2) throw error
+            }
         }
         error("G0_COUNT_UNREACHABLE")
     }
@@ -995,7 +1007,7 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
             Triple(bytes,lease,requireNotNull(hash))
         } }
         val (bytes,lease,hash)=prepared
-        val response=timed("count_send_push") {channel.pushFrozen(bytes.copyOf())}
+        val response=timed("count_send_push") {G0HistoricalPush.send(http, channel.origin, registered, bytes.copyOf())}
         timed("count_send_after_response") {
             account {
                 authenticate()
@@ -1223,7 +1235,7 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
     private fun cells(v:List<Any?>)=v.map {when(it) {
         null->G0DomainJournal.Cell(0,null);is String->G0DomainJournal.Cell(3,it);is Int->G0DomainJournal.Cell(1,it.toLong())
         is Long->G0DomainJournal.Cell(1,it);is Double->G0DomainJournal.Cell(2,java.lang.Double.doubleToRawLongBits(it))
-        is ByteArray->G0DomainJournal.Cell(4,it.toList());else->error("G0_COUNT_NATIVE_TYPE")
+        is ByteArray->G0DomainJournal.Cell(4,G0DomainJournal.Blob(it));else->error("G0_COUNT_NATIVE_TYPE")
     }}
     private fun native(c:G0DomainJournal.Cell):Any?=when(c.type) {2->java.lang.Double.longBitsToDouble(c.value as Long);4->(c.value as List<*>).map {it as Byte}.toByteArray();else->c.value}
     private fun dayValues(r:CountDayEntity)=listOf(r.habitId,r.habitUuid,r.localDate,r.targetValue,if(r.isCountdown)1L else 0L,

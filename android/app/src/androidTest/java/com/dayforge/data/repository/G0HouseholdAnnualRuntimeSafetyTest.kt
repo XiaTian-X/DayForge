@@ -7,7 +7,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.dto.NextSyncPushResponse
 import com.dayforge.data.api.dto.SyncV2Operation
 import com.dayforge.data.api.encodeSyncRequest
-import com.dayforge.data.model.CheckInResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -161,8 +160,9 @@ class G0HouseholdAnnualRuntimeSafetyTest:G0HouseholdHistoryFixture() {
 
         // An independently valid 737th original write must still fail annual cold admission.
         reopenReference()
-        val service=actions().service
-        assertTrue(service.incrementCount(app,seed.habits.first().id) is CheckInResult.Success)
+        val additionalFact=increment(actions(),seed.habits.first())
+        assertEquals(seed.habits.first().uuid,additionalFact.followUp.claim.habitUuid)
+        assertNotNull(additionalFact.followUp.claim.completionUuid)
         assertEquals(737,pageRowCount("completions"));assertEquals(1,pageRowCount("sync_outbox"))
         rejectedUnchanged("G0_COUNT_CAPACITY_UNSUPPORTED") {openHousehold(http,capacityProfile=annual)}
 

@@ -1,7 +1,7 @@
 """Physical verification: full gate, explicit classes, or selected fixed shards.
 
 Only scoped mode accepts a class selector. No external filters, retries, parallel
-devices, raised per-case deadlines, or host Android tests.
+devices, caller-selected per-case deadlines, or host Android tests.
 Reports from prior runs are moved aside, never accepted as current evidence.
 Selected shards produce partial evidence only, never full-gate completion.
 """
@@ -22,8 +22,12 @@ from pathlib import Path
 
 from tools.check_android_coverage import validate as validate_coverage
 from tools.check_android_results import read_cases
+from tools import joint_method_timeouts
 from tools.check_android_warnings import find_growth, load_budget, parse_warnings
-from tools.android_joint_backend import backend_for_cases
+from tools.android_joint_backend import (
+    CONFIG_PHASE_ARGUMENT, CONFIG_PHASE_CASES, CONFIG_PHASE_GROUPS, DIRECT_SENDER_PHASE_CASES, JOINT_CLASS, backend_for_cases,
+    config_phase_shard,
+)
 
 SHARDS = 3
 SHARD_TIMEOUT_SECONDS = 10800
@@ -265,6 +269,8 @@ def command(
 
 
 class Gate:
+    required_full_cases = CONFIG_PHASE_CASES | DIRECT_SENDER_PHASE_CASES
+
     def __init__(self, repo: Path, *, build_timeout: int | None = None,
                  existing_run_id: str | None = None):
         self.build_timeout_seconds = build_timeout_seconds(
@@ -414,7 +420,14 @@ class Gate:
             timeout=150,
         )
         expected = discover(log.read_text())
-        partitions = self.discover_shards(expected) if shards else {}
+        found_classes = {cls for cls, _ in expected}
+        has_phases = bool(found_classes.intersection(CONFIG_PHASE_GROUPS))
+        for cls, (members, _, _) in CONFIG_PHASE_GROUPS.items():
+            if (cls in classes or cls in found_classes) and {case for case in expected if case[0] == cls} != members:
+                raise ValueError(f"Configuration phase discovery is incomplete: {cls}")
+        if not classes and not self.required_full_cases <= expected:
+            raise ValueError("Full discovery lacks a required configuration phase")
+        partitions = self.discover_shards(expected, phase_probe=bool(classes)) if shards or has_phases else {}
         selected = (
             set().union(*(partitions[index][0] for index in shards))
             if shards
@@ -429,7 +442,11 @@ class Gate:
                 classes, expected, apks, hashes, log, shards, partitions
             )
 
-    def discover_shards(self, expected):
+    def discover_shards(self, expected, *, phase_probe=False):
+        # The targeted phase probe includes Joint5 solely in log-only discovery so
+        # empty non-owner slices still provide paired instrumentation events.
+        probed_classes = [cls for cls in CONFIG_PHASE_GROUPS if any(case[0] == cls for case in expected)]
+        scope = (["-e", "class", ",".join([*probed_classes, JOINT_CLASS])] if phase_probe else [])
         # Ask the installed runner for its own partitioning; do not reimplement
         # its hash, trust old XML, or guess which methods are in an omitted shard.
         partitions, found = {}, set()
@@ -453,18 +470,31 @@ class Gate:
                 "-e",
                 "shardIndex",
                 str(index),
+                *scope,
                 COMPONENT,
                 timeout=150,
             )
             cases = discover(log.read_text())
-            if found & cases or not cases <= expected:
+            outside = (any(cls not in {*probed_classes, JOINT_CLASS} for cls, _ in cases)
+                       if phase_probe else not cases <= expected)
+            if found & cases or outside:
                 raise ValueError(
                     "Shard discovery overlaps or contains unexpected cases"
                 )
             partitions[index] = (cases, log)
             found.update(cases)
-        if found != expected:
+        if not phase_probe and (found != expected or not self.required_full_cases <= found):
             raise ValueError("Shard discovery does not cover full discovery")
+        bare = {i: cases for i, (cases, _) in partitions.items()}
+        for cls, (members, _, filename) in CONFIG_PHASE_GROUPS.items():
+            required = cls in probed_classes if phase_probe else members <= self.required_full_cases
+            owner = config_phase_shard(bare, required=required, phase_class=cls)
+            if owner is not None:
+                record = {
+                    "class": cls, "methods": sorted(name for _, name in members), "owner_shard": owner,
+                    "partition_logs_sha256": {log.name: digest(log) for _, log in partitions.values()},
+                }
+                (self.run / filename).write_text(json.dumps(record, indent=2) + "\n")
         return partitions
 
     def run_discovered(
@@ -500,7 +530,8 @@ class Gate:
                     f"-Pandroid.testInstrumentationRunnerArguments.shardIndex={index}",
                     "-Pandroid.testInstrumentationRunnerArguments.log=false",
                     "-Pandroid.testInstrumentationRunnerArguments.timeout_msec=150000",
-                    *self.joint_arguments,
+                    *(arg for arg in self.joint_arguments if arg != CONFIG_PHASE_ARGUMENT or
+                      CONFIG_PHASE_CASES <= partitions[index][0]),
                 ],
                 SHARD_TIMEOUT_SECONDS,
             )
@@ -510,7 +541,7 @@ class Gate:
             cases, errors = read_cases(reports[-1])
             if errors or not cases or not cases <= expected:
                 raise ValueError("; ".join(errors) or "Empty shard")
-            if shards and cases != partitions[index][0]:
+            if partitions and cases != partitions[index][0]:
                 raise ValueError("Selected shard discovered/executed identity mismatch")
             source = self.rotate(COVERAGE_INPUT, f"shard-{index}-coverage")
             files = sorted(source.rglob("*.ec"))
@@ -612,6 +643,29 @@ class Gate:
             f"whole-command budget {self.targeted_timeout_seconds}s; NOT the full gate.",
             flush=True,
         )
+        argv = [
+            "./gradlew",
+            "--no-daemon",
+            "connectedDeviceTestAndroidTest",
+            "-Pdayforge.deviceTestScope=targeted",
+            f"-Pdayforge.targetedTimeoutSeconds={self.targeted_timeout_seconds}",
+            "-Pandroid.testInstrumentationRunnerArguments.log=false",
+            "-Pandroid.testInstrumentationRunnerArguments.timeout_msec=150000",
+            "-Pandroid.testInstrumentationRunnerArguments.class="
+            + ",".join(classes),
+            *self.joint_arguments,
+        ]
+        joint_budget = {}
+        if JOINT_CLASS in classes:
+            selected = {method for cls, method in expected if cls == JOINT_CLASS}
+            policy = joint_method_timeouts.frozen_source_timeouts(self.repo)
+            if selected != policy.keys():
+                raise ValueError("Complete RealBackendJointTest discovery required")
+            method_timeouts = joint_method_timeouts.apk_timeouts(apks[1], policy)
+            runner_arg = "-Pandroid.testInstrumentationRunnerArguments.timeout_msec="
+            if [arg for arg in argv if arg.startswith(runner_arg)] != [runner_arg + "150000"]:
+                raise ValueError("Ordinary JUnit runner timeout changed")
+            joint_budget = {"joint_method_timeouts_ms": method_timeouts}
         # Write before execution so a failed/timed-out run retains its actual declared budget.
         (self.run / "targeted-budget.json").write_text(json.dumps({
             "format": 1,
@@ -620,22 +674,11 @@ class Gate:
             "command_timeout_seconds": self.targeted_timeout_seconds,
             "gradle_timeout_seconds": self.targeted_timeout_seconds,
             "case_timeout_msec": 150000,
+            **joint_budget,
             "build_timeout_seconds": self.build_timeout_seconds,
         }, indent=2) + "\n")
         self.execute(
-            "targeted",
-            [
-                "./gradlew",
-                "--no-daemon",
-                "connectedDeviceTestAndroidTest",
-                "-Pdayforge.deviceTestScope=targeted",
-                f"-Pdayforge.targetedTimeoutSeconds={self.targeted_timeout_seconds}",
-                "-Pandroid.testInstrumentationRunnerArguments.log=false",
-                "-Pandroid.testInstrumentationRunnerArguments.timeout_msec=150000",
-                "-Pandroid.testInstrumentationRunnerArguments.class="
-                + ",".join(classes),
-                *self.joint_arguments,
-            ],
+            "targeted", argv,
             self.targeted_timeout_seconds,
         )
         if hashes != [digest(path) for path in apks]:
@@ -655,6 +698,7 @@ class Gate:
             "format": 1,
             "status": "targeted_complete",
             "scope": "targeted",
+            **joint_budget,
             "command_timeout_seconds": self.targeted_timeout_seconds,
             "selected_classes": list(classes),
             "cases": len(actual),

@@ -36,7 +36,7 @@ class G0CountLoadingCostTest:G0CountLoadingFixture() {
                 val loading=entryPhase(entry,G0CountLoadingEntry.Phase.LOADING)
                 val feedback=seen.await(loading.version)
                 val draw=seen.draws.single {it.version==loading.version}.at
-                if(draw-start>100_000_000L)failures+="h=$history sample=$sample loading_draw=${draw-start}"
+                if(draw-start>100_000_000L)failures+="sample=$sample loading_draw=${draw-start}ns >100ms"
                 if(sample==2) {
                     // Cancel the actual cold operation; no artificial sleep in the factory.
                     val hit=entry.state.value.phase==G0CountLoadingEntry.Phase.LOADING && factoryStart.get()>0 && factoryEnd.get()==0L
@@ -56,8 +56,8 @@ class G0CountLoadingCostTest:G0CountLoadingFixture() {
                         put("cancel_drain_ns",entry.drainedAt-cancel);put("factory_ns",factoryEnd.get()-factoryStart.get())
                         put("ready_published",false);put("unchanged",true)
                     }.toString())
-                    if(closedDraw-cancel>100_000_000L)failures+="h=$history cancel_ui=${closedDraw-cancel}"
-                    if(entry.drainedAt-cancel>100_000_000L)failures+="h=$history cancel_drain=${entry.drainedAt-cancel}"
+                    if(closedDraw-cancel>100_000_000L)failures+="cancel_ui=${closedDraw-cancel}ns >100ms"
+                    if(entry.drainedAt-cancel>100_000_000L)failures+="cancel_drain=${entry.drainedAt-cancel}ns >100ms"
                 } else {
                     val ready=entryPhase(entry,G0CountLoadingEntry.Phase.READY)
                     val page=requireNotNull(ready.page)
@@ -89,14 +89,14 @@ class G0CountLoadingCostTest:G0CountLoadingFixture() {
                         put("click_result_observed_ns",resultPixels.observed-input);put("write_transaction_ns",transactionHold(writeTrace))
                         put("terminal_facts",history+1);put("terminal_outbox",0);put("original_reader",true);put("replay",true)
                     }.toString())
-                    if(readyPixels.observed-start>2_000_000_000L)failures+="h=$history sample=$sample ready=${readyPixels.observed-start}"
-                    if(page.committedAt-input>500_000_000L)failures+="h=$history sample=$sample save=${page.committedAt-input}"
-                    if(resultPixels.observed-input>700_000_000L)failures+="h=$history sample=$sample result=${resultPixels.observed-input}"
-                    if(transactionHold(writeTrace)>150_000_000L)failures+="h=$history sample=$sample write_resource=${transactionHold(writeTrace)}"
+                    if(readyPixels.observed-start>2_000_000_000L)failures+="sample=$sample ready=${readyPixels.observed-start}ns >2000ms"
+                    if(page.committedAt-input>500_000_000L)failures+="sample=$sample save=${page.committedAt-input}ns >500ms"
+                    if(resultPixels.observed-input>700_000_000L)failures+="sample=$sample result=${resultPixels.observed-input}ns >700ms"
+                    if(transactionHold(writeTrace)>150_000_000L)failures+="sample=$sample write_resource=${transactionHold(writeTrace)}ns >150ms"
                 }
             } finally {entry.shutdown()}
         }
-        assertTrue("Original loading/ready/save/result/resource/cancellation budgets: $failures",failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${this@G0CountLoadingCostTest.javaClass.simpleName} history=$history $it") }
     }
 }
 

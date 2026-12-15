@@ -139,7 +139,7 @@ internal object CountCommandSchemaBridge {
         val caller = currentCoroutineContext()
         return owner.maintenance(database) {
             val sql = database.openHelper.writableDatabase
-            require(sql.version in 20..21)
+            require(sql.version in 20..22)
             val token = owner.capturePrimaryReadToken(database)
             val lifetime = { owner.requirePrimaryReadToken(database, token); caller.ensureActive() }
             CountCommandPrimarySchema.requireStatisticsPreflight(sql)
@@ -161,12 +161,12 @@ internal object CountCommandSchemaBridge {
             val state = control(database)
             val primary = CountCommandSeal().authenticate(CountCommandNativeRows(sql, lifetime).root(), state.storage,
                 CountCommandPrimarySchema.hash(v20)) { CountCommandRootAnchor.read(sql).hash }.header
-            val fromV20 = sql.version == 21 && old.schemaHash == schemaHash(v20)
+            val additive = TimerMetricStopV21Schema.priorAdditiveSchemas(sql.version, schema, v20)
             val fromV19 = old.schemaHash == previous && primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 &&
                 primary.mode in setOf(CountCommandRootCodec.Mode.EMPTY, CountCommandRootCodec.Mode.LEGACY_UNENROLLED) && primary.revision == 1L
-            val exactMigration = fromV20 || fromV19
+            val exactMigration = additive.any { old.schemaHash == schemaHash(it) } || fromV19
             val statisticsChanged = state.dirty == 1L && (old.schemaHash in CountCommandPrimarySchema.completeSchemaVariants(schema) ||
-                sql.version == 21 && old.schemaHash in CountCommandPrimarySchema.completeSchemaVariants(v20) ||
+                additive.any { old.schemaHash in CountCommandPrimarySchema.completeSchemaVariants(it) } ||
                 primary.source == CountCommandRootCodec.Source.MIGRATION_19_20 && old.schemaHash != previous &&
                 old.schemaHash in CountCommandPrimarySchema.completeSchemaVariants(previousRows))
             require(exactMigration || statisticsChanged) { "COMMAND_SCHEMA_NOT_EXACT_MIGRATION" }

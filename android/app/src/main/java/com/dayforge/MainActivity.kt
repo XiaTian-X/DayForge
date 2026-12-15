@@ -39,6 +39,9 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.dayforge.R
+import com.dayforge.ui.navigation.FirstReleaseNavigationGate
+import com.dayforge.ui.navigation.OwnedLoginScreen
+import com.dayforge.ui.navigation.verifiedNavigationSource
 import com.dayforge.data.local.PreferencesManager
 import com.dayforge.data.local.TokenManager
 import com.dayforge.domain.service.DeviceThemeController
@@ -80,6 +83,9 @@ class MainActivity : AppCompatActivity() {
     lateinit var tokenManager: TokenManager
 
     @Inject
+    lateinit var syncManager: com.dayforge.domain.service.SyncManager
+
+    @Inject
     lateinit var preferencesManager: PreferencesManager
 
     @Inject
@@ -115,18 +121,28 @@ class MainActivity : AppCompatActivity() {
                         } else DayForgeTheme(theme = loaded) {
                             CompositionLocalProvider(LocalAccountIcons provides iconController) {
                                 ReplicaNavigationLifetime(permit) {
-                                    val navController = rememberNavController()
-                                    MainScreen(
-                                        activity = this@MainActivity,
-                                        loginStore = loginStore,
-                                        permit = permit,
-                                        navController = navController,
-                                        tokenManager = tokenManager,
-                                        preferencesManager = preferencesManager,
-                                        windowSizeClass = windowSizeClass,
-                                        reminderRequest = reminderRequest,
-                                        onReminderConsumed = { if (reminderRequest == it) reminderRequest = null }
-                                    )
+                                    FirstReleaseNavigationGate(
+                                        load = {
+                                            if (loginStore.resumesLogin()) null
+                                            else verifiedNavigationSource(tokenManager, preferencesManager, syncManager)
+                                        },
+                                        login = { recheck ->
+                                            OwnedLoginScreen(this@MainActivity, loginStore, permit,
+                                                isCurrentPage = permit::canRender, onSuccess = recheck)
+                                        }
+                                    ) {
+                                        val navController = rememberNavController()
+                                        MainScreen(
+                                            activity = this@MainActivity,
+                                            loginStore = loginStore,
+                                            permit = permit,
+                                            navController = navController,
+                                            preferencesManager = preferencesManager,
+                                            windowSizeClass = windowSizeClass,
+                                            reminderRequest = reminderRequest,
+                                            onReminderConsumed = { if (reminderRequest == it) reminderRequest = null }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -154,7 +170,6 @@ internal fun MainScreen(
     loginStore: LoginNavigationStore,
     permit: ReplicaDisplayPermit,
     navController: NavHostController,
-    tokenManager: TokenManager,
     preferencesManager: PreferencesManager,
     windowSizeClass: WindowSizeClass,
     reminderRequest: ReminderDetailRequest? = null,
@@ -231,7 +246,6 @@ internal fun MainScreen(
             loginStore = loginStore,
             permit = permit,
             navController = navController,
-            tokenManager = tokenManager,
             selectedTab = selectedTab,
             onTabSelected = { selectedTab = it },
             windowSizeClass = windowSizeClass,

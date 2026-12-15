@@ -1,22 +1,27 @@
 package com.dayforge.ui.screens.settings
 
+import android.graphics.Rect
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
 import com.dayforge.data.appearance.ValidatedTheme
 import com.dayforge.domain.appearance.*
+import kotlin.math.roundToInt
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -40,6 +45,27 @@ class ThemeEditorDialogTest {
         return compose.onNodeWithTag(tag)
     }
     private fun field(field: ThemeColorField) = "theme-edit-color-${field.key}"
+
+    /** isDisplayed accepts a partial intersection. Check the whole button against
+     * the actual dialog viewport before touching it, even with no keyboard present. */
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun editorAction(label: Int): SemanticsNodeInteraction {
+        val action = compose.onNodeWithTag("theme-edit-save")
+            .assertTextEquals(compose.activity.getString(label)).assertHasClickAction()
+            .assertIsEnabled().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        val node = action.fetchSemanticsNode()
+        compose.runOnUiThread {
+            val view = requireNotNull((node.root as? ViewRootForTest)?.view)
+            assertNotSame(compose.activity.window.decorView.rootView, view.rootView)
+            val visible = Rect()
+            assertTrue(view.getGlobalVisibleRect(visible))
+            val left = node.positionInWindow.x.roundToInt()
+            val top = node.positionInWindow.y.roundToInt()
+            val button = Rect(left, top, left + node.size.width, top + node.size.height)
+            assertTrue("Editor action $button outside dialog $visible", visible.contains(button))
+        }
+        return action
+    }
 
     @Test fun realTextInputsResetAndValidationKeepSaveGatingAndSourceUntouched() {
         val state = mutableStateOf(initial()); val source = state.value.draft!!.source
@@ -89,6 +115,30 @@ class ThemeEditorDialogTest {
         compose.runOnIdle { assertEquals(1, cancelled) }
     }
 
+    @Test fun unlockedPreviewKeepsBackReviewAndSaveReachableWithoutTheKeyboard() {
+        val initial = initial()
+        val draft = initial.draft!!.withColor(primary, "#112233")
+        val preview = runBlocking { ValidatedTheme.read { Json.encodeToString(draft.definition()).byteInputStream() } }
+        val state = mutableStateOf(initial.copy(draft = draft, preview = preview))
+        val confirmations = mutableListOf<ValidatedTheme>()
+        compose.setContent { MaterialTheme {
+            ThemeEditorDialog(state.value, {}, { _, _ -> }, {},
+                onPrepare = { state.value = state.value.copy(preview = preview) },
+                onConfirm = { confirmations += it },
+                onBackToEdit = { state.value = state.value.copy(preview = null) },
+                onCancel = { fail("Unexpected dismissal") })
+        } }
+        editorAction(R.string.theme_editor_save)
+        compose.onNodeWithTag("theme-edit-back").assertIsDisplayed().assertIsEnabled()
+            .assertContentDescriptionEquals(compose.activity.getString(R.string.theme_editor_back))
+            .performTouchInput { click(center) }
+        compose.runOnIdle { assertNull(state.value.preview); assertTrue(confirmations.isEmpty()) }
+        editorAction(R.string.theme_editor_preview).performTouchInput { click(center) }
+        compose.runOnIdle { assertSame(preview, state.value.preview); assertTrue(confirmations.isEmpty()) }
+        editorAction(R.string.theme_editor_save).performTouchInput { click(center) }
+        compose.runOnIdle { assertSame(preview, confirmations.single()) }
+    }
+
     @Test fun frozenPreviewIsReadOnlyAndConfirmationReturnsTheExactCandidate() {
         val initial = initial()
         val draft = initial.draft!!.withColor(primary, "#112233")
@@ -105,7 +155,7 @@ class ThemeEditorDialogTest {
         input.assertTextContains("#112233")
         compose.onNodeWithTag("theme-edit-reset-${primary.key}").assertDoesNotExist()
         compose.onNodeWithTag("theme-edit-back").assertDoesNotExist()
-        compose.onNodeWithTag("theme-edit-save").performClick()
+        editorAction(R.string.theme_editor_save).performTouchInput { click(center) }
         compose.runOnIdle { assertEquals(0, edited); assertSame(preview, confirmed) }
     }
 }

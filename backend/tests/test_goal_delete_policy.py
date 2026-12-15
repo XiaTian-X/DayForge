@@ -54,12 +54,12 @@ async def journal(session):
 async def test_invalid_policy_is_cached_without_mutation_and_other_batch_items_succeed(
     async_session, hierarchy, payload
 ):
-    submit, goal, _, _, originals, _, _ = hierarchy
+    submit, goal, _, children, originals, _, _ = hierarchy
     request = delete_node(goal)
     request["payload"] = deepcopy(payload)
     earlier = goal_operation(title="Earlier valid operation")
     later = goal_operation(title="Later valid operation")
-    first, rejected, last = await submit(earlier, request, later)
+    first, rejected, last = await submit(earlier, request, later, children=children)
     assert first["status"] == last["status"] == "applied"
     assert rejected["status"] == "rejected"
     assert rejected["error_code"] == "CHILD_POLICY_REQUIRED"
@@ -74,7 +74,7 @@ async def test_invalid_policy_is_cached_without_mutation_and_other_batch_items_s
         assert len(rows) == len(expected)
         assert {uuid: json.loads(body) for uuid, _, _, body in rows} == expected
         assert all(revision == 1 for _, revision, _, _ in rows)
-    assert await submit(earlier, request, later) == [
+    assert await submit(earlier, request, later, children=children) == [
         {**first, "status": "already_applied"},
         rejected,
         {**last, "status": "already_applied"},
@@ -84,16 +84,16 @@ async def test_invalid_policy_is_cached_without_mutation_and_other_batch_items_s
     # Correcting a rejected request still requires a fresh operation ID.
     corrected = deepcopy(request)
     corrected["payload"] = {"child_policy": "detach_children"}
-    (reused,) = await submit(corrected)
+    (reused,) = await submit(corrected, children=children)
     assert (
         reused["status"] == "rejected" and reused["error_code"] == "OPERATION_ID_REUSED"
     )
     assert await current_nodes(async_session) == expected
     corrected["operation_id"] = str(uuid4())
-    (applied,) = await submit(corrected)
+    (applied,) = await submit(corrected, children=children)
     assert applied["status"] == "applied" and applied["revision"] == 2
     corrected_history = await journal(async_session)
-    assert await submit(request, corrected) == [
+    assert await submit(request, corrected, children=children) == [
         rejected,
         {**applied, "status": "already_applied"},
     ]
@@ -111,18 +111,24 @@ async def test_unused_policy_does_not_change_deletion_without_active_children(
     if target_kind == "only-deleted-children":
         assert all(
             item["status"] == "applied"
-            for item in await submit(*(delete_node(child) for child in children))
+            for item in await submit(
+                *(delete_node(child) for child in children),
+                captured_recurring=[row["entity_uuid"] for row in children],
+            )
         )
         target = goal
     else:
         target = empty_goal if target_kind == "empty-goal" else children[0]
     request = delete_node(target, policy)
-    (result,) = await submit(request)
+    recurring = [target["entity_uuid"]] if target_kind == "activity" else []
+    (result,) = await submit(request, captured_recurring=recurring)
     assert result["status"] == "applied" and result["revision"] == 2
     assert result["entity"]["deleted_at"].endswith("Z")
     after = await current_nodes(async_session)
     history = await journal(async_session)
-    assert await submit(request) == [{**result, "status": "already_applied"}]
+    assert await submit(request, captured_recurring=recurring) == [
+        {**result, "status": "already_applied"}
+    ]
     assert await current_nodes(async_session) == after
     assert await journal(async_session) == history
 
@@ -132,17 +138,17 @@ async def test_unused_policy_does_not_change_deletion_without_active_children(
 async def test_existing_entity_and_revision_checks_precede_policy_validation(
     async_session, hierarchy, policy, state
 ):
-    submit, goal, _, _, _, _, _ = hierarchy
+    submit, goal, _, children, _, _, _ = hierarchy
     request = delete_node(goal, policy, revision=0)
     if state == "missing":
         request["entity_uuid"] = str(uuid4())
     elif state == "deleted":
-        assert (await submit(delete_node(goal, "cascade_children")))[0][
-            "status"
-        ] == "applied"
+        assert (await submit(delete_node(goal, "cascade_children"), children=children))[
+            0
+        ]["status"] == "applied"
     before = await current_nodes(async_session)
     history = await journal(async_session)
-    (result,) = await submit(request)
+    (result,) = await submit(request, children=children if state == "stale" else ())
     if state == "missing":
         assert (
             result["status"] == "rejected"
@@ -160,6 +166,8 @@ async def test_existing_entity_and_revision_checks_precede_policy_validation(
         assert result["status"] == "applied" and result["revision"] == 2
         assert result["entity"] == before[goal["entity_uuid"]]
     expected = {**result, "status": "already_applied"} if state == "deleted" else result
-    assert await submit(request) == [expected]
+    assert await submit(request, children=children if state == "stale" else ()) == [
+        expected
+    ]
     assert await current_nodes(async_session) == before
     assert await journal(async_session) == history

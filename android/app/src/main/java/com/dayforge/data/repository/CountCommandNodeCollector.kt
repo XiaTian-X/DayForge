@@ -317,9 +317,12 @@ private class CountCommandGcRoots(private val database: HabitDatabase, private v
         reference: ReplicaReferenceSchema, previous: Anchor? = null): Anchor {
         check(database.inTransaction()); owner.requireUsable()
         val sql = database.openHelper.writableDatabase
-        if (sql.version !in 20..21 || reference.version != sql.version)
+        if (sql.version !in 20..22 || reference.version != sql.version)
             throw Deferred("COMMAND_GC_UNSUPPORTED_LAYOUT")
-        val stop = if (sql.version == 21) setOf(com.dayforge.data.local.TimerMetricStopMigration.TABLE) else emptySet()
+        val stop = buildSet {
+            if (sql.version in 21..22) add(com.dayforge.data.local.TimerMetricStopMigration.TABLE)
+            if (sql.version == 22) add(com.dayforge.data.local.RemoteTimerTerminalMigration.TABLE)
+        }
         val expected = CountTrustSchema.BUSINESS_TABLES + CountCommandV20Schema.currentLocalTables + stop
         val optional = ApprovedBusinessSchema.optionalStatistics
         val names = sql.query("SELECT CASE WHEN length(CAST(name AS BLOB))<=256 THEN name END FROM main.sqlite_master " +

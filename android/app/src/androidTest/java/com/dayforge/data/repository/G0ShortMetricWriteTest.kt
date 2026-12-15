@@ -12,19 +12,26 @@ class G0ShortMetricWriteTest : G0SealedDomainFixture() {
         register()
         return G0ShortMetricStore(db, tokens, sessions, authority, domainGate, metric.uuid).also { it.initialize(access(), trustedDomainSchema()) }
     }
-    private fun openOriginalAfterCandidate() {
-        storage.isolatedBuilder = null
-        storage.reopen()
-    }
+    private fun openOriginalAfterCandidate() = reopenG0Reference()
     @Test fun shortEditCreatesExactOriginalSourceAndOriginalSenderAcceptsItAfterColdOpen() = runBlocking<Unit> {
         val candidate = store()
         val row = requireNotNull(candidate.edit("Prepared outside SQL", "Immutable input", id(901), millis))
         openOriginalAfterCandidate()
         assertEquals(row, db.syncOutboxDao().getById(row.id))
         assertEquals(1, count("next_request_origins")); assertEquals(1, count("next_structural_dependencies"))
-        val (http, _) = channel { successReply(it) }
-        val original = sender(http)
+        val (http, server) = channel { successReply(it) }
+        val denied = rejected { sender(http).sendOperation(access(), row.operationId) }
+        assertTrue(denied is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_SOURCE_REQUIRED", denied.message)
+        assertTrue(server.requests.all { it.path.endsWith("/identity") })
+        assertEquals(0, count("next_transmissions"))
+        assertEquals(0, count("next_acceptances"))
+        assertEquals(row, db.syncOutboxDao().getById(row.id))
+        val original = historicalReference(http)
         val delivery = requireNotNull(original.sendOperation(access(), row.operationId))
+        val push = server.requests.single { !it.path.endsWith("/identity") }
+        assertEquals("/g0/reference/push", push.path)
+        assertFalse(push.headers.containsKey("authorization"))
         assertEquals(NextOperationAcceptance.COMMITTED, original.acceptOperation(delivery))
         assertEquals(NextOperationAcceptance.REPLAYED, original.acceptOperation(delivery))
         assertEquals(0, count("sync_outbox")); assertEquals(1, count("next_acceptances"))
@@ -68,7 +75,7 @@ class G0ShortMetricWriteTest : G0SealedDomainFixture() {
         assertEquals(1, count("sync_outbox")); assertEquals(1, count("next_request_origins"))
         val row = db.syncOutboxDao().getAll().single()
         assertEquals(id(905), row.operationId)
-        val (http, _) = channel { successReply(it) }; val original = sender(http)
+        val (http, _) = channel { successReply(it) }; val original = historicalReference(http)
         val delivery = requireNotNull(original.sendOperation(access(), row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED, original.acceptOperation(delivery))
         assertEquals(1, count("next_acceptances"))

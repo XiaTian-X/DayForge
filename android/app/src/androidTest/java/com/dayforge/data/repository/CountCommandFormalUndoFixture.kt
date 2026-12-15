@@ -227,13 +227,13 @@ abstract class CountCommandFormalUndoFixture : NextObjectEditorFixture() {
     internal suspend fun syncAll(expectSuccess: Boolean = true) {
         val monitor = mockk<NetworkMonitor>()
         coEvery { monitor.localNetworks() } returns emptyList()
-        val legacy = mockk<IncrementalSyncRepository>(relaxed = true)
+        val legacy = mockk<SyncProblemRepository>(relaxed = true)
         val endpoints = EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport())
-        val manager = SyncManager(legacy, BusinessSyncRepository(legacy, endpoints, db, tokens, sessions, http,
+        val manager = SyncManager(legacy, BusinessSyncRepository(endpoints, db, tokens, sessions, http,
             NextSyncRuntime(db, tokens, sessions, http, preferences)))
         val result = manager.sync()
         if (expectSuccess) result.getOrThrow()
-        coVerify(exactly = 0) { legacy.syncForAuthentication(any(), any(), any()) }
+        io.mockk.confirmVerified(legacy)
     }
     internal suspend fun add(ack: Boolean = false) {
         openRounds()

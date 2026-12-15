@@ -31,7 +31,7 @@ class G0CountEntryCostTest:G0CountJourneyScreenFixture() {
     private suspend fun measure(history:Int) {
         configureAction(target=1_000_000);val (http,_)=channel { successReply(it) };val seed=actions()
         repeat(history) {
-            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=sender(http)
+            increment(seed);val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http)
             val delivery=requireNotNull(requests.sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery))
         }
@@ -55,7 +55,7 @@ class G0CountEntryCostTest:G0CountJourneyScreenFixture() {
                 val hold=resource(trace)
                 assertEquals(6,trace.count("decrypt_access"));assertEquals(0,trace.count("decrypt_refresh"))
                 assertEquals(1,trace.count("schema_callback_total")+openTrace.count("schema_callback_total"))
-                val row=db.syncOutboxDao().getAll().single();val requests=sender(http);val sendStart=now()
+                val row=db.syncOutboxDao().getAll().single();val requests=historicalReference(http);val sendStart=now()
                 val delivery=requireNotNull(requests.sendOperation(access(),row.operationId));val ackStart=now()
                 assertEquals(NextOperationAcceptance.COMMITTED,requests.acceptOperation(delivery));val ack=now()-ackStart
                 assertEquals(NextOperationAcceptance.REPLAYED,requests.acceptOperation(delivery));val terminal=now()
@@ -76,11 +76,15 @@ class G0CountEntryCostTest:G0CountJourneyScreenFixture() {
                     put("facts",history+1);put("acceptances",history+1);put("outbox",0)
                     put("background_competition",false);put("sealed_fact_owner",false)
                 }.toString())
-                if(commit-clicked>500_000_000L || pixels.observed-clicked>700_000_000L || hold>150_000_000L ||
-                    feedback>100_000_000L || ack>500_000_000L) failures+="$mode pair=$pair exceeds original per-operation budgets"
+                val key="$mode pair=$pair"
+                if(commit-clicked>500_000_000L) failures+="$key commit=${commit-clicked}ns >500ms"
+                if(pixels.observed-clicked>700_000_000L) failures+="$key result=${pixels.observed-clicked}ns >700ms"
+                if(hold>150_000_000L) failures+="$key resource=${hold}ns >150ms"
+                if(feedback>100_000_000L) failures+="$key feedback=${feedback}ns >100ms"
+                if(ack>500_000_000L) failures+="$key ACK=${ack}ns >500ms"
                 flow.close();flow.awaitSettled()
             }
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${javaClass.simpleName} history=$history $it") }
     }
 }

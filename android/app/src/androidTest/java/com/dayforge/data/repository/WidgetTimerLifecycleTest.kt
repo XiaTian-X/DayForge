@@ -159,6 +159,11 @@ class WidgetTimerLifecycleTest {
         val habitId = create(); val key = glanceId(); val row = epochs.current { requireNotNull(it.habitDao.getVisibleHabitById(habitId)) }
         bindWidgetSelection(app, key, habitId)
         seedOldProof(key); val before = proof()
+        val (qualification, initial) = epochs.current { graph ->
+            val verifier = CountReadQualificationFixtureAssertions(graph.database, tokens, sessions)
+            verifier to verifier.beginBeforeFirstRead()
+        }
+        assertTrue(initial.native.getValue("count_trust_root").isEmpty())
         val fault = reads.arm(habitId, occurrence = 2, fail = true, pause = false)
         TimerWidget.refreshWidgetData(app, key, habitId)
         fault.assertReached(expectedRow = true); fault.assertFinished()
@@ -169,11 +174,22 @@ class WidgetTimerLifecycleTest {
         assertNull(failed[TimerWidget.LEGACY_ACTION_PROOF_KEY])
         assertEquals(before, proof())
         reads.disarm()
+        epochs.current { qualification.assertUnchanged(initial) }
         TimerWidget.refreshWidgetData(app, key, habitId)
         assertEquals(false, state(key)[TimerWidget.READ_FAILED_KEY]); assertEquals(row.name, state(key)[TimerWidget.HABIT_NAME_KEY])
-        assertNotNull(state(key)[TimerWidget.ACTION_PROOF_KEY]); assertEquals(before, proof())
+        assertNotNull(state(key)[TimerWidget.ACTION_PROOF_KEY])
         assertNull(state(key)[TimerWidget.LEGACY_RESTART_PROOF_KEY])
         assertNull(state(key)[TimerWidget.LEGACY_ACTION_PROOF_KEY])
+        // First successful read may issue an authenticated root. Compare every native
+        // value and the complete schema, then require a strictly read-only warm refresh.
+        val issued = epochs.current { qualification.verifyFirstRetry(initial) }
+        val verified = proof()
+        if (initial == issued) assertEquals(before, verified)
+        TimerWidget.refreshWidgetData(app, key, habitId)
+        assertNotNull(state(key)[TimerWidget.ACTION_PROOF_KEY])
+        assertEquals(false, state(key)[TimerWidget.READ_FAILED_KEY])
+        epochs.current { qualification.assertUnchanged(issued) }
+        assertEquals(verified, proof())
     }
 
     @Test fun oldDeletedLegacyHealthyAndSourceErrorCannotOverwriteReplacementAccount() = runBlocking<Unit> {
@@ -188,8 +204,9 @@ class WidgetTimerLifecycleTest {
             val fault = reads.arm(habitId, occurrence = if (mode == "deleted") 1 else 2,
                 fail = mode == "error", pause = true)
             val reading = async(Dispatchers.IO) {
-                if (deletedPublication != null) TimerWidget.refreshWidgetDataInScope(app, key, habitId, deletedPublication)
-                else TimerWidget.refreshWidgetData(app, key, habitId)
+                if (deletedPublication != null) {
+                    assertFalse(TimerWidget.refreshWidgetDataInScope(app, key, habitId, deletedPublication))
+                } else TimerWidget.refreshWidgetData(app, key, habitId)
             }
             try {
                 withTimeout(5000) { fault.entered.await() }; fault.assertReached(expectedRow = mode != "deleted")

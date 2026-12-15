@@ -413,6 +413,24 @@ class NextTimerWriter @Inject constructor(
         }
     }
 
+    /** A lease renewal can follow ACK of the original active state. It never changes local timer facts. */
+    internal suspend fun heartbeatAccess(habitId: Long, ticket: TimerActionAuthority, generation: Int, paused: Boolean) =
+        sessions.exclusive {
+            database.withTransaction {
+                require(ticket.challengeContract == 1 && generation > 0)
+                val uuid = requireNotNull(ticket.sessionUuid)
+                val access = requireNotNull(tokens.localSyncAccess())
+                check(access.session == ticket.session() && access.deviceId == ticket.deviceId && "timer.control" in access.capabilities)
+                val log = requireNotNull(database.timeLogDao().getActiveTimeLogForHabit(habitId))
+                check(log.uuid == uuid && log.timerNextCommandSequence == ticket.nextSequence && log.endTime == null &&
+                    log.timerControlGeneration == generation && log.isPaused == paused) { "TIMER_ACTION_STALE_SESSION" }
+                if (database.timeLogDao().hasQueuedCommandsForSession(uuid)) return@withTransaction null
+                validate(habitId, ticket)
+                check(tokens.isCurrentSyncAuthority(access)) { "TIMER_ACTION_STALE_ACCOUNT" }
+                access
+            }
+        }
+
     suspend fun requireAction(habitId: Long, ticket: TimerActionAuthority?, legacyWidget: LegacyWidgetTimerClaim? = null) = sessions.exclusive {
         database.withTransaction {
             if (legacyWidget == null) validate(habitId, ticket)

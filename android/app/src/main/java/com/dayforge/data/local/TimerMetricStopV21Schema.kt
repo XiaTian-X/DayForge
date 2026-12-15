@@ -47,18 +47,28 @@ internal object TimerMetricStopV21Schema {
     fun commandSchema(version: Int, rows: List<List<String?>>): List<List<String?>> = when (version) {
         20 -> rows
         VERSION -> previousSchema(rows)
+        RemoteTimerTerminalMigration.VERSION -> previousSchema(RemoteTimerTerminalMigration.previousSchema(rows))
         else -> error("COMMAND_UNKNOWN_DATABASE_VERSION")
     }
+    /** Only exact previous additive layouts may authenticate a still-signed pre-upgrade COUNT header. */
+    fun priorAdditiveSchemas(version: Int, rows: List<List<String?>>, v20: List<List<String?>>): List<List<List<String?>>> =
+        when (version) {
+            20 -> emptyList()
+            VERSION -> listOf(v20)
+            RemoteTimerTerminalMigration.VERSION -> listOf(RemoteTimerTerminalMigration.previousSchema(rows), v20)
+            else -> error("COMMAND_UNKNOWN_DATABASE_VERSION")
+        }
     /** A newly created or upgraded v21 store may acquire STOP receipts only after its first commit. */
-    fun requireInitialState(sql: SupportSQLiteDatabase) {
+    fun requireInitialState(sql: SupportSQLiteDatabase, version: Int = VERSION) {
         check(sql.inTransaction())
-        requireIdentity(sql, VERSION)
+        requireIdentity(sql, version)
+        if (version == 22) RemoteTimerTerminalMigration.requireEmpty(sql)
         sql.query("SELECT 1 FROM main.timer_metric_stops LIMIT 1").use {
             check(!it.moveToFirst()) { "TIMER_STOP_MIGRATION_NOT_EMPTY" }
         }
     }
     fun requireIdentity(sql: SupportSQLiteDatabase, version: Int) {
-        val expected = when (version) { 20 -> ROOM_V20; VERSION -> ROOM_V21; else -> error("COMMAND_UNKNOWN_DATABASE_VERSION") }
+        val expected = when (version) { 20 -> ROOM_V20; VERSION -> ROOM_V21; 22 -> RemoteTimerTerminalMigration.ROOM_IDENTITY; else -> error("COMMAND_UNKNOWN_DATABASE_VERSION") }
         sql.query("SELECT id,identity_hash FROM main.room_master_table ORDER BY id LIMIT 2").use {
             require(it.moveToFirst() && it.getType(0) == Cursor.FIELD_TYPE_INTEGER && it.getLong(0) == 42L &&
                 it.getType(1) == Cursor.FIELD_TYPE_STRING && it.getString(1) == expected && !it.moveToNext()) { "TIMER_STOP_ROOM_IDENTITY" }

@@ -1,9 +1,9 @@
-"""Real production registration and inactive v5 gate use migrated snapshots."""
+"""Formal registration and per-request protocol proof use migrated SQLite snapshots."""
 
 from fastapi import Depends, FastAPI, Request
 from contextlib import closing
 import sqlite3
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Client
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,7 +17,7 @@ from src.v2.models import ClientDevice, ServerInstance
 from src.v2.protocol_admission import require_next_protocol
 from src.v2.router import _http_error
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
-from tests.test_jwt_runtime_server import isolated_server
+from tests.test_jwt_runtime_server import isolated_server, register_tcp_device
 
 
 @pytest.fixture
@@ -32,6 +32,7 @@ def registration(version=5, **changes):
             installation_id="commit-primary-device",
             platform="android",
             protocol_version=version,
+            challenge_contract=1,
         )
         | changes
     )
@@ -47,7 +48,7 @@ async def device_row(engine):
 
 
 @pytest.mark.parametrize("version", [4, 5, 6, 2_147_483_647, 2_147_483_648, 10**100])
-async def test_explicit_reregistration_commits_representable_proof_without_changing_identity_caps_or_v4_wire(
+async def test_reregistration_only_accepts_exact_five_and_preserves_identity_and_capabilities(
     protocol_http, version
 ):
     client, engine, headers, device = protocol_http
@@ -56,26 +57,22 @@ async def test_explicit_reregistration_commits_representable_proof_without_chang
     current = await client.post(
         "/api/v2/devices/register", headers=headers, json=registration(version)
     )
-    assert current.status_code == 200, current.text
-    expected = version if version <= 2_147_483_647 else None
+    if version != 5:
+        assert current.status_code == 422
+        assert await device_row(engine) == before
+        return
+    assert current.status_code == 200
     persisted = await device_row(engine)
-    assert persisted["registered_protocol_version"] == expected
-    assert {
-        key: value
-        for key, value in persisted.items()
-        if key not in {"registered_protocol_version", "last_seen_at"}
-    } == {
-        key: value
-        for key, value in before.items()
-        if key not in {"registered_protocol_version", "last_seen_at"}
+    assert persisted["registered_protocol_version"] == 5
+    assert {k: v for k, v in persisted.items() if k != "last_seen_at"} == {
+        k: v for k, v in before.items() if k != "last_seen_at"
     }
-    assert str(current.json()["device_id"]) == device
-    assert {
-        key: value for key, value in current.json().items() if key != "last_seen_at"
-    } == {key: value for key, value in first.json()[0].items() if key != "last_seen_at"}
+    assert current.json()["device_id"] == device
+    assert {k: v for k, v in current.json().items() if k != "last_seen_at"} == {
+        k: v for k, v in first.json()[0].items() if k != "last_seen_at"
+    }
     assert "registered_protocol_version" not in current.json()
-    identity = await client.get("/api/v2/system/identity")
-    assert identity.status_code == 200 and identity.json()["protocol_version"] == 4
+    assert (await client.get("/api/v2/system/identity")).json()["protocol_version"] == 5
 
 
 @pytest.mark.parametrize(
@@ -90,7 +87,7 @@ async def test_rejected_registration_never_overwrites_proof_or_device_policy(
             "/api/v2/devices/register", headers=headers, json=registration()
         )
     ).status_code == 200
-    body = registration(6)
+    body = registration()
     if case == "missing":
         del body["protocol_version"]
     if case == "old":
@@ -109,7 +106,7 @@ async def test_rejected_registration_never_overwrites_proof_or_device_policy(
     before = await database_state(engine)
     result = await client.post("/api/v2/devices/register", headers=headers, json=body)
     assert result.status_code == (
-        426
+        422
         if case in {"missing", "old", "boolean"}
         else 403
         if case == "revoked"
@@ -123,6 +120,9 @@ async def test_real_deferred_commit_failure_does_not_publish_proof_and_original_
 ):
     client, engine, headers, device = protocol_http
     async with engine.begin() as connection:
+        await connection.execute(
+            text("UPDATE client_devices SET registered_protocol_version=NULL")
+        )
         await connection.execute(
             text(
                 "CREATE TABLE commit_fault (bad_user INTEGER REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED)"
@@ -140,7 +140,7 @@ async def test_real_deferred_commit_failure_does_not_publish_proof_and_original_
     assert failed.status_code == 500 and "FOREIGN KEY" not in failed.text
     assert (
         await database_state(engine) == before
-        and (await device_row(engine))["registered_protocol_version"] == 4
+        and (await device_row(engine))["registered_protocol_version"] is None
     )
     async with engine.begin() as connection:
         await connection.execute(text("DROP TRIGGER proof_commit_fault"))
@@ -307,7 +307,7 @@ async def test_new_snapshot_does_not_admit_using_cached_server_or_device(
         assert await database_state(engine) == before
 
 
-async def test_gate_http_requires_unambiguous_header_and_real_auth_without_replacing_v4_routes(
+async def test_gate_http_requires_unambiguous_header_and_real_auth_on_the_formal_service(
     protocol_http,
 ):
     _, engine, headers, device = protocol_http
@@ -369,9 +369,14 @@ async def test_gate_http_requires_unambiguous_header_and_real_auth_without_repla
 def test_real_tcp_registration_commits_proof_and_rejects_missing_version_without_upgrade(
     tmp_path,
 ):
-    with isolated_server(tmp_path) as (client, _, password):
-        token = client.login("jwt_acceptance_admin", password)["access_token"]
-        device = client.register_device(token, "protocol-tcp-device")
+    with (
+        isolated_server(tmp_path) as (host, _, password),
+        Client(base_url=host.base_url) as client,
+    ):
+        for address in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(address).status_code == 404
+        token = host.login("jwt_acceptance_admin", password)["access_token"]
+        device, headers = register_tcp_device(client, token, "protocol-tcp-device")
 
         def persisted():
             with closing(
@@ -381,23 +386,38 @@ def test_real_tcp_registration_commits_proof_and_rejects_missing_version_without
                     "SELECT public_id,registered_protocol_version FROM client_devices"
                 ).fetchall()
 
-        assert persisted() == [(device, 4)]
-        body = registration(5, installation_id="protocol-tcp-device")
-        result = client.request(
-            "POST", "/api/v2/devices/register", token=token, payload=body
-        )
-        assert result["device_id"] == device and persisted() == [(device, 5)]
-        del body["protocol_version"]
-        rejected = client.request(
-            "POST",
-            "/api/v2/devices/register",
-            token=token,
-            payload=body,
-            expected=(426,),
-        )
-        assert rejected["detail"]["code"] == "CLIENT_UPGRADE_REQUIRED"
         assert persisted() == [(device, 5)]
-        assert client.request("GET", "/api/v2/system/identity")["protocol_version"] == 4
+        same, _ = register_tcp_device(client, token, "protocol-tcp-device")
+        assert same == device and persisted() == [(device, 5)]
+        for claim in (None, True, "1", 2):
+            altered = registration(5, installation_id="protocol-tcp-device")
+            if claim is None:
+                altered.pop("challenge_contract", None)
+            else:
+                altered["challenge_contract"] = claim
+            refused = client.post(
+                "/api/v2/devices/register", headers=headers, json=altered
+            )
+            assert refused.status_code == 422 and persisted() == [(device, 5)]
+        body = registration(5, installation_id="protocol-tcp-device")
+        del body["protocol_version"]
+        rejected = client.post("/api/v2/devices/register", headers=headers, json=body)
+        assert (
+            rejected.status_code == 422
+            and rejected.json()["detail"]["code"] == "INVALID_SYNC_INPUT"
+        )
+        assert persisted() == [(device, 5)]
+        old = client.post(
+            "/api/v2/devices/register",
+            headers={"Authorization": "Bearer " + token},
+            json=registration(4, installation_id="protocol-tcp-device"),
+        )
+        assert (
+            old.status_code == 426
+            and old.json()["detail"]["code"] == "CLIENT_UPGRADE_REQUIRED"
+        )
+        assert persisted() == [(device, 5)]
+        assert host.request("GET", "/api/v2/system/identity")["protocol_version"] == 5
 
 
 @pytest.mark.parametrize("proof", [4, 5])

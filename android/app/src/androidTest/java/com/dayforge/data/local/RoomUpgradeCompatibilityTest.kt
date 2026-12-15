@@ -85,7 +85,7 @@ class RoomUpgradeCompatibilityTest {
         val raw = database.withTransaction { NextReplicaStorageProof(database).readInTransaction() }
         val historical = NextReplicaCompatibilityViews.projected(raw)
         val versions = historical.map { it.contents.getValue("user_version").jsonPrimitive.int }
-        assertEquals(listOf(20, 19, 18), versions)
+        assertEquals(listOf(21, 20, 19, 18), versions)
         for ((version, view) in versions.zip(historical)) {
             val master = view.contents.getValue("tables").jsonObject.getValue("room_master_table").jsonArray.single().jsonObject
             assertEquals(committedSchema(version).getValue("identityHash"), master.getValue("identity_hash").jsonObject.getValue("value"))

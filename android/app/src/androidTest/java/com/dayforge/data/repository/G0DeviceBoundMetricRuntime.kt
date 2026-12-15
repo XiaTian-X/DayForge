@@ -11,22 +11,46 @@ import kotlinx.coroutines.sync.withLock
 internal class G0DeviceBoundMetricRuntime(
     access:LocalSyncAccess,
     private val owner:CoroutineScope,
+    private val beforeColdAdmissionForTest:suspend ()->Unit = {},
     private val initialize:suspend ()->G0ShortMetricStore
 ) {
     private val binding=access.copy(capabilities=access.capabilities.toSet())
     private val mutex=Mutex()
     private var ready:G0ShortMetricStore?=null
     private var cold:Deferred<G0ShortMetricStore>?=null
-    private var waiters=0
+    private class Subscriber(val job:Job)
+    private val waiters=mutableSetOf<Subscriber>()
     private var failed=false
     suspend fun acquire(access:LocalSyncAccess):G0ShortMetricStore {
         check(access==binding) { "G0_RUNTIME_BINDING_MISMATCH" }
         owner.coroutineContext.ensureActive()
+        val caller=Subscriber(currentCoroutineContext().job)
         val pending=mutex.withLock {
+            caller.job.ensureActive()
             check(!failed) { "G0_RUNTIME_RECOVERY_REQUIRED" }
             ready?.let { return it }
-            val task=cold ?: owner.async(Dispatchers.IO,start=CoroutineStart.LAZY) { initialize() }.also { cold=it }
-            waiters++;task
+            // A new caller must not resurrect an orphaned task in the interval
+            // between cancellation of its last subscriber and that caller's finally.
+            if(cold!=null && waiters.none { it.job.isActive }) {
+                failed=true
+                cold?.cancel()
+                error("G0_RUNTIME_RECOVERY_REQUIRED")
+            }
+            val task=cold ?: owner.async(Dispatchers.IO,start=CoroutineStart.LAZY) {
+                beforeColdAdmissionForTest()
+                // The owner and its subscribers have different Jobs. A cancelled
+                // caller may still be counted until its IO finally block runs.
+                // Keep the shared task only while a live subscriber needs it.
+                mutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    if (waiters.none { it.job.isActive }) {
+                        failed=true
+                        throw CancellationException("G0_NO_LIVE_COLD_SUBSCRIBER")
+                    }
+                }
+                initialize()
+            }.also { cold=it }
+            check(waiters.add(caller));task
         }
         pending.start()
         try {
@@ -34,6 +58,7 @@ internal class G0DeviceBoundMetricRuntime(
             owner.coroutineContext.ensureActive()
             mutex.withLock {
                 check(!failed) { "G0_RUNTIME_RECOVERY_REQUIRED" }
+                caller.job.ensureActive()
                 ready=result
             }
             return result
@@ -44,8 +69,8 @@ internal class G0DeviceBoundMetricRuntime(
         } finally {
             withContext(NonCancellable) {
                 val abandoned=mutex.withLock {
-                    check(waiters>0);waiters--
-                    if(waiters==0 && ready==null) {
+                    check(waiters.remove(caller))
+                    if(waiters.isEmpty() && ready==null) {
                         failed=true;pending.cancel();pending
                     } else null
                 }
@@ -53,5 +78,5 @@ internal class G0DeviceBoundMetricRuntime(
             }
         }
     }
-    suspend fun waitersForTest():Int=mutex.withLock { waiters }
+    suspend fun waitersForTest():Int=mutex.withLock { waiters.size }
 }

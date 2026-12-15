@@ -1,22 +1,13 @@
-"""New fact semantics in the real sync transaction; v5 is not activated.
-
-The test-only HTTP bridge shares real authentication and get_session. It proves
-the commit boundary, not production routing, v5 negotiation or appearance writes.
-"""
+"""Causal one-time facts and their transaction boundary on the mounted round protocol."""
 
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
 import pytest
 from sqlalchemy import select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
-from src.auth.dependencies import get_current_user
 from src.auth.models import User
-from src.auth.router import router as auth_router
-from src.database import get_session
 from src.main import app
 from src.v2.errors import DomainError
 from src.v2.models import (
@@ -29,25 +20,37 @@ from src.v2.models import (
     SyncOperation,
     utc_now,
 )
-from src.v2.next_sync_contract import NextSyncPushResponse
 from src.v2.one_time_storage import load_one_time_activity
-from src.v2.router import _http_error
-from src.v2.schemas import SyncPushRequest
+from src.v2.challenge_sync_contract import RoundSyncPushRequest
 from src.v2.service import process_push
+from tests.round_http_fixtures import initial_push
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD
 from tests.replica_fixtures import replica_identity
 from tests.test_http_commit_boundary import database_state
-from tests.test_one_time_mutations import operation, setup_database
+from tests.test_one_time_mutations import operation, setup_database as seed_database
 from tests.test_one_time_storage import ACTIVITY, EVENTS
 from tests.test_push_orchestration import hide_initial_operation_lookup
 
 
+async def setup_database(engine):
+    factory = await seed_database(engine)
+    async with factory() as session:
+        baseline = await replica_identity(session)
+    factory.configure(info={"source_replica": baseline})
+    return factory
+
+
 def request(operations, owner=1):
-    return SyncPushRequest.model_validate(
-        {
-            "device_id": f"93000000-0000-4000-8000-{owner:012d}",
-            "operations": operations,
-        }
+    body = {
+        "device_id": f"93000000-0000-4000-8000-{owner:012d}",
+        "operations": [
+            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+            for item in operations
+        ],
+    }
+    return RoundSyncPushRequest.model_validate(
+        initial_push(body, one_time_ids={ACTIVITY})
     )
 
 
@@ -60,7 +63,7 @@ async def submit(factory, operations, owner=1):
             request(operations, owner),
             session,
             next_protocol=True,
-            replica=await replica_identity(session),
+            replica=session.info["source_replica"],
         )
         return result.model_dump(mode="json")["results"]
 
@@ -183,7 +186,7 @@ async def test_replay_precedes_domain_validation_and_rejects_changed_body(
             request([original]),
             session,
             next_protocol=True,
-            replica=await replica_identity(session),
+            replica=session.info["source_replica"],
         )
         assert replay.results[0].model_dump(mode="json") == {
             **first,
@@ -246,7 +249,7 @@ async def test_invalid_device_cannot_replay_or_see_task_state(runtime_engine, ki
                 request([operation()]),
                 session,
                 next_protocol=True,
-                replica=await replica_identity(session),
+                replica=session.info["source_replica"],
             )
     assert error.value.code == "DEVICE_NOT_FOUND" and error.value.entity is None
     assert (await state(factory, 1)).version == 1
@@ -297,37 +300,31 @@ async def test_facts_device_completes_and_undoes_but_cannot_delete(runtime_engin
 @pytest.fixture
 async def one_time_http(runtime_engine):
     factory = await setup_database(runtime_engine)
-    bridge = FastAPI()
-    bridge.exception_handlers.update(app.exception_handlers)
-    bridge.include_router(auth_router, prefix="/api/v1")
-
-    @bridge.post("/__test/one-time-push", response_model=NextSyncPushResponse)
-    async def push(
-        body: SyncPushRequest,
-        user: User = Depends(get_current_user),
-        session: AsyncSession = Depends(get_session, scope="function"),
-    ):
-        try:
-            return await process_push(
-                user,
-                body,
-                session,
-                next_protocol=True,
-                replica=await replica_identity(session),
-            )
-        except DomainError as error:
-            raise _http_error(error) from error
-
     async with AsyncClient(
-        transport=ASGITransport(app=bridge, raise_app_exceptions=False),
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
         base_url="http://test",
     ) as client:
         login = await client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "one-time-1", "password": TEST_ACCOUNT_PASSWORD},
         )
         assert login.status_code == 200
-        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+        headers = scoped_headers(login.json()["access_token"])
+        device = await client.post(
+            "/api/v2/devices/register",
+            headers=headers,
+            json={
+                "installation_id": "one-time-device-1",
+                "platform": "android",
+                "device_class": "interactive",
+                "protocol_version": 5,
+                "challenge_contract": 1,
+            },
+        )
+        assert (
+            device.status_code == 200
+            and device.json()["device_id"] == "93000000-0000-4000-8000-000000000001"
+        )
         yield client, factory, headers
 
 
@@ -358,17 +355,17 @@ async def test_http_outer_failure_rolls_back_all_then_original_identity_retries(
         await connection.execute(text(f"CREATE TRIGGER inject_outer_failure {trigger}"))
     before = await database_state(runtime_engine)
     body = request([operation(), operation(1)]).model_dump(mode="json")
-    failed = await client.post("/__test/one-time-push", headers=headers, json=body)
+    failed = await client.post("/api/v2/sync/rounds/push", headers=headers, json=body)
     assert failed.status_code == 500
     assert "applied" not in failed.text and "FOREIGN KEY" not in failed.text
     assert await database_state(runtime_engine) == before
     async with runtime_engine.begin() as connection:
         await connection.execute(text("DROP TRIGGER inject_outer_failure"))
-    first = await client.post("/__test/one-time-push", headers=headers, json=body)
+    first = await client.post("/api/v2/sync/rounds/push", headers=headers, json=body)
     assert first.status_code == 200, first.text
     assert [r["status"] for r in first.json()["results"]] == ["applied", "applied"]
     assert (await state(factory)).version == 2  # Independent post-response connection.
-    replay = await client.post("/__test/one-time-push", headers=headers, json=body)
+    replay = await client.post("/api/v2/sync/rounds/push", headers=headers, json=body)
     assert replay.status_code == 200
     assert replay.json()["results"] == [
         {**r, "status": "already_applied"} for r in first.json()["results"]

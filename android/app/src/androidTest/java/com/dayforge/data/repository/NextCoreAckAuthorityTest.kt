@@ -5,15 +5,22 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.SupportSQLiteStatement
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.api.decodeFrozenSyncRequest
+import com.dayforge.data.api.dto.NextSyncPushRequest
+import com.dayforge.data.api.dto.NextSyncPushResponse
+import com.dayforge.data.api.encodeSyncRequest
+import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.local.AndroidKeystoreTokenCipher
 import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.LocalSyncAccess
 import com.dayforge.data.local.TokenCipher
+import com.dayforge.data.local.entity.NextTransmissionEntity
 import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -87,7 +94,9 @@ class NextCoreAckAuthorityTest : NextCoreRequestFixture() {
     }
 
     @Test fun registeredCommitAndReplayKeepFreshAccessWithoutRefreshDecryption() = runBlocking<Unit> {
+        startFixtureRounds()
         val row = editMetric("Credential split")
+        resetCounts()
         val (store, delivery) = success(row)
         assertTrue("The actual pre-ACK HTTP credential path still reads refresh", refreshCalls.get() > 0)
         native.arm(row.id, row.operationId, metric.uuid)
@@ -114,6 +123,7 @@ class NextCoreAckAuthorityTest : NextCoreRequestFixture() {
     }
 
     @Test fun currentMetadataChangeAndAccessKeyLossRejectBeforeAckEffects() = runBlocking<Unit> {
+        startFixtureRounds()
         val row = editMetric("Entry key failure")
         val (store, delivery) = success(row)
         native.arm(row.id, row.operationId, metric.uuid)
@@ -132,6 +142,7 @@ class NextCoreAckAuthorityTest : NextCoreRequestFixture() {
     }
 
     @Test fun currentAccessKeyLossAtOriginalFinalGuardRollsBackActualAckEffects() = runBlocking<Unit> {
+        startFixtureRounds()
         val row = editMetric("Final key failure")
         val (store, delivery) = success(row)
         native.arm(row.id, row.operationId, metric.uuid)
@@ -143,6 +154,7 @@ class NextCoreAckAuthorityTest : NextCoreRequestFixture() {
     }
 
     @Test fun freshGenerationChangeAtOriginalFinalGuardRollsBackActualAckEffects() = runBlocking<Unit> {
+        startFixtureRounds()
         val row = editMetric("Final generation failure")
         val (store, delivery) = success(row)
         native.arm(row.id, row.operationId, metric.uuid)
@@ -155,8 +167,38 @@ class NextCoreAckAuthorityTest : NextCoreRequestFixture() {
 
     @Test fun nullDeviceKeepsOriginalSnapshotBeforeOriginalCausalPermissionRejection() = runBlocking<Unit> {
         val row = editMetric("Registration compatibility")
-        val (store, delivery) = success(row)
+        val origin = originalIntent(row)
+        assertNull(roundOperationIntent(origin.intentJson))
         assertNull(requireNotNull(db.nextStructuralCausalDao().dependency(row.operationId)).capturedDeviceId)
+        register()
+        val (http, server) = channel()
+        val store = sender(http)
+        val registered = access()
+        val before = db.withTransaction { nextRestartDatabaseProof(db) }
+        val denied = rejected { store.sendOperation(registered, row.operationId) }
+        assertEquals("SYNC_CHALLENGE_SOURCE_REQUIRED", denied.message)
+        assertTrue(server.requests.all { it.path.endsWith("/identity") })
+        assertEquals(before, db.withTransaction { nextRestartDatabaseProof(db) })
+        assertEquals(0, count("next_transmissions"))
+        assertUnaccepted(row)
+
+        // Reconstruct a pre-cutover unknown outcome locally. The old dependency has no device,
+        // so the causal permission guard must still reject a registration-only ACK.
+        val device = requireNotNull(registered.deviceId)
+        val operation = decodeNextOperationIntent(origin.intentJson)
+        val wire = encodeSyncRequest(NextSyncPushRequest.serializer(), NextSyncPushRequest(device, listOf(operation)))
+        assertEquals(operation, validateNextOperationEnvelope(origin.intentJson, wire, device))
+        val response = successReply(MaterialSocketServer.Input("POST", "/fixture/historical/push", emptyMap(), wire))
+        val result = decodeFrozenSyncRequest(response.bytes, NextSyncPushResponse.serializer())
+        NextOrdinaryResultMapper.validate(operation, result.results.single(), device)
+        val proof = db.withTransaction {
+            db.nextRequestDao().insertTransmission(NextTransmissionEntity(NEXT_OPERATION, row.operationId, row.id,
+                5, origin.accountId, requireNotNull(registered.session.serverInstanceId), requireNotNull(registered.session.syncEpoch),
+                device, nextRequestHash(wire), wire))
+            requireNotNull(NextRequestSql.rowHash(db, "next_transmissions", "kind=? AND requestId=?",
+                arrayOf(NEXT_OPERATION, row.operationId)))
+        }
+        val delivery = NextCoreDelivery(registered, row.operationId, result, proof)
         val registration = LocalSyncAccess(delivery.access.session)
         native.arm(row.id, row.operationId, metric.uuid)
         resetCounts()
@@ -189,6 +231,11 @@ private class AckAuthorityNativeObservation : SupportSQLiteOpenHelper.Factory {
         val raw = requireNotNull(opened)
         check(selected == null && !raw.inTransaction())
         check(scalar(raw, "SELECT count(*) FROM main.count_trust_root") == 0L)
+        // The bootstrap supplies revision 1. Queue deletion must observe the ACK's new revision.
+        if (scalar(raw, "SELECT count(*) FROM main.next_sync_state") != 0L) {
+            check(scalar(raw, "SELECT count(*) FROM main.sync_entity_state WHERE entityType='metric' AND entityUuid=? AND revision=1",
+                arrayOf(metric)) == 1L)
+        }
         selected = Attempt(queue, request, metric, raw, image(raw))
     }
     fun requireNoEffects() {
@@ -240,7 +287,7 @@ private class AckAuthorityNativeObservation : SupportSQLiteOpenHelper.Factory {
         check(raw === a.raw && raw.inTransaction() && writer.get() == null && !a.effects)
         check(scalar(raw, "SELECT count(*) FROM main.next_acceptances WHERE kind=? AND requestId=?",
             arrayOf(NEXT_OPERATION, a.request)) == 1L)
-        check(scalar(raw, "SELECT count(*) FROM main.sync_entity_state WHERE entityType='metric' AND entityUuid=? AND revision=1",
+        check(scalar(raw, "SELECT count(*) FROM main.sync_entity_state WHERE entityType='metric' AND entityUuid=? AND revision=2",
             arrayOf(a.metric)) == 1L)
         check(scalar(raw, "SELECT count(*) FROM main.sync_outbox WHERE id=?", arrayOf(a.queue)) == 0L)
         a.effects = true; writer.set(a)

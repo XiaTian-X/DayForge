@@ -21,7 +21,7 @@ class G0MetricMergePlanTest : G0DomainFixture() {
     @Test(timeout = 180_000) fun independentMetricDecisionsMatchOriginalPersistedEffects() = runBlocking<Unit> {
         register(); val row = editMetric("Sent metric")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val operation = decodeNextOperationIntent(originalIntent(row).intentJson)
         val originalChange = NextOrdinaryResultMapper.validate(operation, delivery.result.results.single(), delivery.access.deviceId!!)
         val seed = storage.snapshotClosedDatabase()
@@ -106,7 +106,7 @@ class G0MetricMergePlanTest : G0DomainFixture() {
     @Test fun preparedDependenciesRejectNamePhantomsAndSuccessorsButAllowUnrelatedChanges() = runBlocking<Unit> {
         register(); val row = editMetric("Prepared metric")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val operation = decodeNextOperationIntent(originalIntent(row).intentJson)
         val base = NextOrdinaryResultMapper.validate(operation, delivery.result.results.single(), delivery.access.deviceId!!)
         val change = base.copy(payload = JsonObject(base.payload + ("name" to JsonPrimitive("Proposed name"))))
@@ -131,7 +131,7 @@ class G0MetricMergePlanTest : G0DomainFixture() {
     @Test fun unrelatedDuplicateNamesCannotBecomeAColdBaseline() = runBlocking<Unit> {
         register(); val row = editMetric("Target")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val operation = decodeNextOperationIntent(originalIntent(row).intentJson)
         val change = NextOrdinaryResultMapper.validate(operation, delivery.result.results.single(), delivery.access.deviceId!!)
         db.metricDao().insert(metric.copy(id = 0, uuid = id(884), name = "Duplicate elsewhere"))

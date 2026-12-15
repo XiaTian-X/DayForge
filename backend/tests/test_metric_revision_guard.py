@@ -10,6 +10,7 @@ from sqlalchemy import text
 from src.v2.encoding import canonical_json, operation_hash
 from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, ReplicaIdentity
 from src.v2.schemas import SyncOperationRequest
+from src.v2.challenge_round import initial_round_head
 from tests.test_challenge_profile import batch
 from tests.test_http_commit_boundary import runtime_http as runtime_http
 from tests.test_metric_mutations import observation_operation
@@ -17,15 +18,20 @@ from tests.test_next_structural_sync import metric, node, operation
 from tests.test_v5_production_sync import production_v5 as production_v5
 
 
-def sender(client, headers, device, *, rounds=False):
+def sender(client, headers, device):
     async def send(*operations):
-        body = (
-            batch(device, operations)
-            if rounds
-            else dict(device_id=device, operations=operations)
+        heads = {
+            op["operation_id"]: initial_round_head(op["entity_uuid"]).model_dump(
+                mode="json"
+            )
+            for op in operations
+            if op["payload"].get("node_kind") == "activity"
+        }
+        response = await client.post(
+            "/api/v2/sync/rounds/push",
+            headers=headers,
+            json=batch(device, operations, heads),
         )
-        path = "/api/v2/sync/rounds/push" if rounds else "/api/v2/sync/push"
-        response = await client.post(path, headers=headers, json=body)
         assert response.status_code == 200, response.text
         return response.json()["results"]
 
@@ -57,7 +63,7 @@ async def test_old_target_replay_survives_but_new_noop_edit_and_delete_are_isola
     production_v5,
 ):
     client, engine, headers, device = production_v5
-    send = sender(client, headers, device, rounds=True)
+    send = sender(client, headers, device)
     mid = str(uuid4())
     first = operation(metric(), identity=mid, kind="metric")
     edit = operation(
@@ -147,11 +153,12 @@ async def test_raw_storage_drift_blocks_deletes_and_repeat_deletes(
     client, engine, headers, _, device = runtime_http
     send = sender(client, headers, device)
     plan = node()
-    plan.pop("appearance")
     activity = operation(plan)
     mid = str(uuid4())
     definition = operation(
-        dict(name="m", unit="kg", target_value_upper=1), identity=mid, kind="metric"
+        dict(metric(), name="m", unit="kg", target_value_upper=1),
+        identity=mid,
+        kind="metric",
     )
     link = operation(
         dict(activity_uuid=activity["entity_uuid"], metric_uuid=mid),
@@ -215,7 +222,7 @@ async def test_require_exact_indexed_revision_before_merge(runtime_http, damage)
     client, engine, headers, _, device = runtime_http
     send = sender(client, headers, device)
     mid = str(uuid4())
-    body = dict(name="m", unit="kg", target_value=1)
+    body = dict(metric(), name="m", unit="kg", target_value=1)
     first = operation(body, identity=mid, kind="metric")
     edit = operation(
         dict(body, description="server"), identity=mid, kind="metric", revision=1
@@ -259,7 +266,7 @@ async def test_valid_snapshot_survives_transport_reset_and_equivalent_spelling(
     send = sender(client, headers, device)
     mid = str(uuid4())
     first = operation(
-        dict(name="m", unit="kg", target_value=1), identity=mid, kind="metric"
+        dict(metric(), name="m", unit="kg", target_value=1), identity=mid, kind="metric"
     )
     (created,) = await send(first)
     async with engine.begin() as db:

@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import uuid
 from xml.etree import ElementTree as ET
 import zipfile
@@ -101,6 +102,72 @@ class WorkerEvidenceTest(unittest.TestCase):
             self.assertEqual([123], record["process_ids"])
             self.assertEqual([0, 1, 2], [r["ordinary_shard"] for r in record["cases"]])
             self.assertEqual(set(worker.PACKAGES), set(record["apk_sha256"]))
+
+    def k60_evidence(self):
+        # Model the admitted serial without publishing hardware identifiers.
+        serial = "synthetic-worker-device"
+        allow = mock.patch.object(worker, "is_k60_serial", side_effect=lambda value: value == serial)
+        allow.start()
+        self.addCleanup(allow.stop)
+        self.put("model.log", "23078RKD5C")
+        self.put("product-device.log", "corot")
+        self.put("sdk.log", "36")
+        tree = ET.parse(self.xml)
+        tree.find("./properties/property[@name='device']").set("value", "23078RKD5C - 16")
+        tree.write(self.xml)
+        k60_result = self.result.with_name("23078RKD5C - 16")
+        self.result.rename(k60_result)
+        self.result = k60_result
+        proto = self.result / "test-result.textproto"
+        bodies = "".join(f'test_result {{\n  test_case {{\n    test_class: "RealWidgetRefreshLifecycleTest"\n'
+                         f'    test_package: "com.dayforge.widget"\n    test_method: "{method}"\n'
+                         f'    device {{ id: "{serial}" }}\n  }}\n}}\n' for method in worker.METHODS)
+        proto.write_text(proto.read_text().replace(worker.SERIAL, serial) + "\n" + bodies)
+        info = self.result / "device-info.pb"
+        info.write_bytes(bytes((10, len(serial))) + serial.encode("ascii") + b"\x12\x0236")
+        return serial, proto, info
+
+    def test_k60_replay_requires_ordinary_selected_serial_and_its_model_sdk_and_c25_utp(self):
+        serial, proto, info = self.k60_evidence()
+        record = worker._record(self.run_dir, self.binding, self.members, serial)
+        self.put("c25.json", record)
+        self.assertEqual(serial, self.check(expected_serial=serial)["serial"])
+        self.assertIn(str(info.relative_to(self.run_dir)), record["artifacts_sha256"])
+        self.assertTrue(worker.run_worker(SimpleNamespace(run=self.run_dir), expected_serial=serial, **self.kw)["passed"])
+        with self.assertRaises(ValueError):
+            self.check()
+        with self.assertRaises(ValueError):
+            self.check(expected_serial="unapproved-device")
+        for name, original, changed in (
+            ("model.log", "23078RKD5C", "MI 6"),
+            ("product-device.log", "corot", "wrong"),
+            ("sdk.log", "36", "35"),
+        ):
+            with self.subTest(name=name):
+                self.put(name, changed)
+                with self.assertRaisesRegex(ValueError, "device profile"):
+                    self.check(expected_serial=serial)
+                self.put(name, original)
+        contents = proto.read_text()
+        for part in ("test_suite_meta_data", "test_result"):
+            with self.subTest(changed_device=part):
+                start = contents.index(part + " {")
+                proto.write_text(contents[:start] + contents[start:].replace(serial, "wrong-device", 1))
+                with self.assertRaisesRegex(ValueError, "ordinary device serial|UTP case device"):
+                    self.check(expected_serial=serial)
+        proto.write_text(contents)
+        info.write_bytes(info.read_bytes()[:-2] + b"35")
+        with self.assertRaisesRegex(ValueError, "UTP device profile"):
+            self.check(expected_serial=serial)
+
+    def test_c25_refuses_new_run_on_another_live_device_before_build_or_install(self):
+        fresh = self.run_dir.parent / uuid.uuid4().hex
+        fresh.mkdir()
+        gate = SimpleNamespace(run=fresh, serial="different-device")
+        with mock.patch.dict("os.environ", {"ANDROID_SERIAL": worker.SERIAL}):
+            with self.assertRaisesRegex(ValueError, "authorized device"):
+                worker.run_worker(gate, **self.kw)
+        self.assertEqual([], list(fresh.iterdir()))
 
     def test_other_session_or_mapping_cannot_reuse_previous_process(self):
         with self.assertRaises(ValueError):

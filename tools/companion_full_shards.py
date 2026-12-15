@@ -2,6 +2,7 @@
 discovery of the unfiltered suite, backend lifetime, interruption handling and final verdict.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
+from tools.android_joint_backend import JOINT_ARGUMENT_NAMES
 from tools.run_android_tests import (
     COMPONENT,
     COVERAGE_INPUT,
@@ -28,6 +30,10 @@ from tools.run_android_tests import (
 
 C25 = "com.dayforge.widget.RealWidgetRefreshLifecycleTest"
 BUDGETS = (855 * 60, 950 * 60, 785 * 60)
+MI6_SERIAL = "8e5ab60e"
+K60_SERIAL_SHA256 = "2f2aa9aff861690ee5675f2a7aa040c6e566f406948664296aeae8688c804a17"
+K60_BUDGETS = (9 * 3600, 10 * 3600, 9 * 3600)
+K60_POPUP_QUERY = ("shell", "cmd", "appops", "get", "--user", "0", TARGET, "10021")
 PREFIX = "-Pandroid.testInstrumentationRunnerArguments."
 ADDITIONAL = "outputs/connected_android_test_additional_output/deviceTestAndroidTest"
 PACKAGES = (TARGET, TEST_PACKAGE)
@@ -37,6 +43,27 @@ PROGRESS_POLL_SECONDS = 3
 def _require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def is_k60_serial(serial):
+    return isinstance(serial, str) and hashlib.sha256(serial.encode()).hexdigest() == K60_SERIAL_SHA256
+
+
+def shard_scope(serial):
+    if serial == MI6_SERIAL:
+        return "companion-full"
+    if is_k60_serial(serial):
+        return "k60-full"
+    raise ValueError("Unapproved physical device for the full session")
+
+
+def shard_budgets(serial):
+    return K60_BUDGETS if shard_scope(serial) == "k60-full" else BUDGETS
+
+
+def session_seconds(serial):
+    # Two builds, C25, coverage, backend startup and cleanup in addition to shard time.
+    return sum(shard_budgets(serial)) + 2 * 3600 + 2700 + 1800
 
 
 def _write(path, value):
@@ -177,11 +204,12 @@ def archive_ordinary_apks(gate):
     return hashes
 
 
-def _installed(gate, name, hashes):
+def _installed(gate, name, hashes, packages=PACKAGES, *, user=None):
     result = {}
-    for package, expected in zip(PACKAGES, hashes, strict=True):
+    user_args = ("--user", str(user)) if user is not None else ()
+    for package, expected in zip(packages, hashes, strict=True):
         listing = (
-            gate.adb_command(f"{name}-{package}-path", "shell", "pm", "path", package)
+            gate.adb_command(f"{name}-{package}-path", "shell", "pm", "path", *user_args, package)
             .read_text()
             .splitlines()
         )
@@ -294,21 +322,17 @@ def discover_ordinary(gate, partitions, apk_sha256):
 
 
 def _joint_arguments(arguments):
-    allowed = {
-        "dayforgeJointPort",
-        "dayforgeRecoverySourcePort",
-        "dayforgeRecoveryRestoredPort",
-        "dayforgeRecoveryInstallationId",
-    }
     seen = set()
     for argument in arguments:
         key, sep, value = argument.removeprefix(PREFIX).partition("=")
         _require(
-            argument.startswith(PREFIX) and sep and key in allowed and key not in seen,
+            argument.startswith(PREFIX) and sep and key in JOINT_ARGUMENT_NAMES and key not in seen,
             "Unexpected joint runner argument",
         )
         seen.add(key)
-        if key.endswith("Port"):
+        if key == "dayforgeConfigStageContract":
+            _require(value == "1", "Invalid configuration phase contract")
+        elif key.endswith("Port"):
             _require(
                 re.fullmatch(r"[1-9][0-9]{3,4}", value) and 1024 <= int(value) <= 65535,
                 "Invalid joint port",
@@ -316,7 +340,7 @@ def _joint_arguments(arguments):
         else:
             _require(
                 re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value),
-                "Invalid recovery installation ID",
+                "Invalid public joint identity",
             )
     return list(arguments)
 
@@ -383,6 +407,13 @@ def _observe_install(gate, index, expected_count, hashes, done, outcome):
                             "packages": packages,
                         }
                     )
+                    if is_k60_serial(gate.serial):
+                        # This observation follows UTP reinstallation and is diagnostic only.
+                        try:
+                            log = gate.adb_command(name + "-utp-popup", *K60_POPUP_QUERY, timeout=5)
+                            outcome["popup_observation_sha256"] = digest(log)
+                        except (OSError, ValueError) as error:
+                            outcome["popup_observation_error"] = str(error)
                     break
                 tail = text.split("\n")[-1]
             done.wait(PROGRESS_POLL_SECONDS)
@@ -486,6 +517,9 @@ def _replay(gate, capture, index, expected, hashes, ordinary_log, original_log):
     _require(
         receipt["run_id"] == gate.run.name
         and all(receipt[k] == v for k, v in _session_fields(gate).items())
+        and receipt["serial"] == gate.serial
+        and receipt["command_timeout_seconds"] == receipt["gradle_timeout_seconds"] == shard_budgets(gate.serial)[index]
+        and f"-Pdayforge.deviceTestScope={shard_scope(gate.serial)}" in receipt["command"]
         and receipt["shard_index"] == index
         and receipt["expected"] == _pairs(expected)
         and receipt["apk_sha256"] == list(hashes)
@@ -533,12 +567,12 @@ def run_ordinary_shard(gate, index, ordinary, apk_sha256, joint_arguments):
         gate.serial and gate.serial == os.environ.get("ANDROID_SERIAL"),
         "Missing pinned physical serial",
     )
-    budget = BUDGETS[index]
+    budget = shard_budgets(gate.serial)[index]
     argv = [
         "./gradlew",
         "--no-daemon",
         "connectedDeviceTestAndroidTest",
-        "-Pdayforge.deviceTestScope=companion-full",
+        f"-Pdayforge.deviceTestScope={shard_scope(gate.serial)}",
         *(PREFIX + key + "=" + value for key, value in filters.items()),
         PREFIX + "log=false",
         *_joint_arguments(joint_arguments),

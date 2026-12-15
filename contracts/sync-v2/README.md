@@ -1,17 +1,9 @@
-# Sync V2 contract fixtures
+# Archived protocol 4 examples
 
-These JSON files are executable protocol examples shared by Android and the backend.
-They are deliberately free of credentials and use reserved UUIDs and fixed timestamps.
+These synthetic request and response documents preserve the pre-release wire format.
+The offline schema-upgrade tests use them to compare validation and the API tests use
+them to check rejection of retired routes. The first release serves protocol 5 only.
 
-- `client/` contains requests an interactive client can send.
-- `server/` contains responses a protocol-v4 server can return.
-- `invalid/` contains requests that every server must reject before domain mutation.
-
-When a wire field changes, update the fixture, both contract test suites, OpenAPI, and
-`docs/SYNC_PROTOCOL.md` in the same pull request. Fixtures must remain deterministic:
-do not add generated UUIDs, the current time, account IDs, access tokens, or database IDs.
-
-The behavioral matrix in `backend/tests/test_sync_contract_matrix.py` replays these
-requests to cover lost responses, conflicts, tombstones, account isolation, time-zone
-boundaries, and ordered timer commands. Android separately decodes every server fixture
-and round-trips every valid client fixture.
+Current HTTP requests, device registration, and executable business journeys are
+documented in [the protocol 5 fixtures](../next/) and the
+[synchronization contract](../../docs/SYNC_PROTOCOL.md).

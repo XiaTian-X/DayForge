@@ -523,11 +523,28 @@ class ActivityMetricLinkPayload(ApiModel):
 
 class DeviceRegisterRequest(ApiModel):
     installation_id: str = Field(min_length=8, max_length=100)
-    protocol_version: int = Field(default=3, ge=1)
+    protocol_version: Literal[5]
+    challenge_contract: Literal[1]
     platform: Literal["android", "ios", "desktop", "hardware", "service"]
     device_class: Literal["interactive", "hardware", "automation"] = "interactive"
     app_version: Optional[str] = Field(default=None, max_length=50)
     display_name: Optional[str] = Field(default=None, max_length=100)
+
+    @field_validator("challenge_contract", mode="before")
+    @classmethod
+    def exact_challenge_contract(cls, value):
+        if type(value) is not int or value != 1:
+            raise ValueError(
+                "registration requires explicit integer challenge contract 1"
+            )
+        return value
+
+    @field_validator("protocol_version", mode="before")
+    @classmethod
+    def exact_protocol(cls, value):
+        if type(value) is not int or value != 5:
+            raise ValueError("registration requires explicit integer protocol 5")
+        return value
 
     @model_validator(mode="after")
     def validate_device_identity(self):

@@ -14,8 +14,9 @@ internal object CountCommandMigrationRows {
     fun fingerprint(sql: SupportSQLiteDatabase, beforeSchema: List<List<String?>>, v20Control: Boolean = false, sourceVersion: Int = 19): String {
         check(sql.inTransaction())
         val tables = beforeSchema.filter { it[0] == "table" }.map { requireNotNull(it[1]) }.sorted()
-        require(sourceVersion in 19..20)
-        val known = (if (sourceVersion == 20) CountCommandV20Schema.tables else emptySet()) + CountTrustSchema.BUSINESS_TABLES + CountTrustSchema.LOCAL_TABLES + setOf(
+        require(sourceVersion in 19..21)
+        val known = (if (sourceVersion >= 20) CountCommandV20Schema.tables else emptySet()) +
+            (if (sourceVersion == 21) setOf(TimerMetricStopMigration.TABLE) else emptySet()) + CountTrustSchema.BUSINESS_TABLES + CountTrustSchema.LOCAL_TABLES + setOf(
             "room_master_table", "android_metadata", "sqlite_sequence", "sqlite_stat1", "sqlite_stat4")
         require(tables.all { it in known }) { "COMMAND_MIGRATION_UNKNOWN_OLD_TABLE" }
         val hash = MessageDigest.getInstance("SHA-256")

@@ -1,26 +1,44 @@
 """Owned host/USB lifecycle boundaries; not Android/FastAPI behavior evidence."""
 
+from contextlib import closing
+import hashlib
 import io
 import json
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from tools.android_joint_backend import (
+    CONFIG_PHASE_ARGUMENT,
+    CONFIG_PHASE_CASES,
+    DIRECT_SENDER_PHASE_CASES,
     JOINT_CLASS,
     JOINT_MATERIAL_CLASS,
     JOINT_SCHEDULER_CLASS,
     JOINT_RECOVERY_CLASS,
     backend_for_cases,
     fixture_environment,
+    validate_config_receipts,
+    verify_config_worker_cursor,
 )
 
 
 class OwnedHostTestCase(unittest.TestCase):
+    def setUp(self):
+        self.context = object()
+        tls = patch(
+            "tools.android_joint_backend.ssl.create_default_context",
+            return_value=self.context,
+        )
+        self.load_ca = tls.start()
+        self.addCleanup(tls.stop)
+
     def sync_environment(self, argv, **kwargs):
         self.assertEqual(
             ["uv", "sync", "--frozen", "--project", str(self.root / "backend")], argv
@@ -34,6 +52,7 @@ class OwnedHostTestCase(unittest.TestCase):
 
 class AndroidJointBackendTest(OwnedHostTestCase):
     def setUp(self):
+        super().setUp()
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -49,13 +68,21 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         self.process = Mock(pid=45001, returncode=None)
         self.process.poll.side_effect = lambda: self.process.returncode
         self.process.wait.side_effect = self.wait
-        self.proof = {"valid": True, "active_timer_count": 0, "protocol_version": 5}
-        self.url = "http://127.0.0.1:45001"
+        self.replica = dict(
+            server_instance_id="f4e5d9da-7bba-45a3-9408-f1e9fbe20c53",
+            sync_epoch="09cbe629-df78-43b8-aff4-42c7d80b48bb",
+        )
+        self.proof = self.replica | {
+            "valid": True,
+            "active_timer_count": 0,
+            "protocol_version": 5,
+        }
+        self.url = "https://127.0.0.1:45001"
         for target, replacement in (
             ("tools.android_joint_backend.subprocess.run", self.sync_environment),
             ("tools.android_joint_backend.subprocess.Popen", self.start),
             ("tools.android_joint_backend.os.killpg", Mock()),
-            ("tools.android_joint_backend.urlopen", lambda *_a, **_k: self.identity()),
+            ("tools.android_joint_backend.urlopen", self.identity),
         ):
             item = (
                 patch(target, side_effect=replacement)
@@ -68,8 +95,18 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         output.start()
         self.addCleanup(output.stop)
 
-    def identity(self):
-        response = io.StringIO('{"protocol_version":5}')
+    def identity(self, url, *, timeout, context):
+        self.assertIs(context, self.context)
+        self.assertTrue(url.startswith(self.url))
+        self.load_ca.assert_called_once_with(
+            cafile=self.root / "android/app/build/first-release-test-tls/host/ca.pem"
+        )
+        response = io.StringIO(
+            json.dumps(
+                self.replica
+                | {"protocol_version": 5, "capabilities": ["dayforge_first_release_v1"]}
+            )
+        )
         response.status = 200
         return response
 
@@ -85,9 +122,19 @@ class AndroidJointBackendTest(OwnedHostTestCase):
             ],
             argv[:3],
         )
+        self.assertEqual(
+            [
+                "--tls-directory",
+                str(self.root / "android/app/build/first-release-test-tls/host"),
+                "--directory",
+            ],
+            argv[3:-1],
+        )
         self.directory = Path(argv[-1])
         self.directory.mkdir()
-        (self.directory / "ready.json").write_text(json.dumps({"url": self.url}))
+        (self.directory / "ready.json").write_text(
+            json.dumps(self.replica | {"url": self.url})
+        )
         return self.process
 
     def wait(self, timeout):
@@ -100,6 +147,12 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         with backend_for_cases(
             self.gate, {("com.dayforge.UnrelatedTest", "one")}
         ) as args:
+            self.assertEqual([], args)
+        self.gate.adb_command.assert_not_called()
+        self.assertFalse((self.root / "joint-backend").exists())
+
+    def test_direct_sender_phases_use_their_existing_local_peer_without_host_backend(self):
+        with backend_for_cases(self.gate, DIRECT_SENDER_PHASE_CASES) as args:
             self.assertEqual([], args)
         self.gate.adb_command.assert_not_called()
         self.assertFalse((self.root / "joint-backend").exists())
@@ -120,11 +173,129 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         with backend_for_cases(
             self.gate, {(JOINT_MATERIAL_CLASS, "actualMaterial")}
         ) as args:
-            self.assertEqual(1, len(args))
+            self.assertEqual(3, len(args))
         self.assertEqual(self.proof, self.gate.evidence["joint_backend"])
         self.gate.adb_command.assert_any_call(
             "joint-reverse-remove", "reverse", "--remove", "tcp:45001"
         )
+
+    def config_receipts(self):
+        structures = ["metric", "plan_node", "plan_node", "activity_metric_link", "plan_node"]
+        def create(kind):
+            return dict(operation_id=str(uuid4()), entity_uuid=str(uuid4()), entity_type=kind,
+                        status="applied", action="upsert")
+        old = [create(kind) for kind in structures]
+        facts = [create(kind) for kind in ["activity_event", "metric_observation", "activity_event"]]
+        deleted = [row | {"operation_id": str(uuid4()), "action": "delete"} for row in old]
+        return old + facts + deleted + [create(kind) for kind in structures]
+
+    def test_server_phase_receipts_reject_incomplete_swapped_and_unrelated_replacements(self):
+        rows = self.config_receipts()
+        validate_config_receipts(rows)
+        for bad in (
+            rows[:-1], rows[:7] + rows[8:9] + rows[7:8] + rows[9:],
+            rows[:-1] + [rows[-1] | {"status": "rejected"}],
+            rows[:-1] + [rows[-1] | {"operation_id": rows[0]["operation_id"]}],
+            rows[:8] + [rows[8] | {"entity_uuid": str(uuid4())}] + rows[9:],
+            rows[:-1] + [rows[-1] | {"entity_uuid": rows[4]["entity_uuid"]}],
+        ):
+            with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
+                validate_config_receipts(bad)
+
+    def config_cursor_fixture(self, directory):
+        rows = self.proof["config_phase_receipts"]
+        account, device, installation = (str(uuid4()) for _ in range(3))
+        with closing(sqlite3.connect(directory / "joint.sqlite")) as db:
+            db.executescript("""
+                CREATE TABLE users(id,username,public_id);
+                CREATE TABLE client_devices(id,public_id,installation_id,user_id);
+                CREATE TABLE sync_changes(sequence,recipient_user_id,origin_operation_id,origin_user_id,origin_device_id);
+                CREATE TABLE sync_operations(operation_id,user_id,device_id);
+            """)
+            db.execute("INSERT INTO users VALUES(1,?,?)", ("joint-config-phases", account))
+            db.execute("INSERT INTO client_devices VALUES(2,?,?,1)", (device, installation))
+            for number, row in enumerate(rows, 1):
+                # Gaps in the global sequence belong to other accounts.
+                db.execute("INSERT INTO sync_changes VALUES(?,1,?,1,2)", (number * 3, row["operation_id"]))
+                db.execute("INSERT INTO sync_operations VALUES(?,1,2)", (row["operation_id"],))
+            db.commit()
+        fields = ["dayforge-config-worker-cursor-v1", account, self.replica["server_instance_id"], self.replica["sync_epoch"],
+                  device, installation, "24", "54", *sorted(r["operation_id"] for r in rows[:8]),
+                  *sorted(r["operation_id"] for r in rows[8:])]
+        digest = hashlib.sha256("\n".join(fields).encode()).hexdigest()
+        report = self.root / "targeted-results/device/logcat-com.dayforge.data.repository.RealBackendConfigPhasesTest-phase4AcceptAndVerifyReplacement.txt"
+        report.parent.mkdir(parents=True)
+        report.write_text(f"12-06 19:30:00.000  4000  4050 I ConfigCursorProof: v1 24 54 {digest}\n")
+        return report
+
+    def test_companion_shard_uses_only_its_sibling_result_and_rechecks_the_original_offline(self):
+        from tools.companion_full_results import backend_proof
+        self.proof["config_phase_receipts"] = self.config_receipts()
+        session = self.root
+        fixture = session / "shard-1-backend"
+        directory = fixture / "joint-backend"
+        directory.mkdir(parents=True)
+        results = session / "shard-1-results"
+        original = self.config_cursor_fixture(directory)
+        output = results / "device" / original.name
+        output.parent.mkdir(parents=True)
+        output.write_text(original.read_text())
+        # A decoy at the top-level targeted path cannot satisfy this particular shard.
+        original.write_text("wrong partition")
+        cursor = verify_config_worker_cursor(fixture, directory, self.proof, result_directory=results)
+        (directory / "config-worker-cursor.json").write_text(json.dumps(cursor))
+        (directory / "complete.json").write_text(json.dumps(self.proof))
+        (fixture / "backend-capture.json").write_text(json.dumps({"completed": True, "proof": {"joint_backend": self.proof}}))
+        self.assertTrue(backend_proof(session, 1, CONFIG_PHASE_CASES))
+        output.write_text(output.read_text().replace("24 54", "24 24"))
+        with self.assertRaises(ValueError):
+            backend_proof(session, 1, CONFIG_PHASE_CASES)
+
+    def test_config_worker_cursor_rejects_missing_stale_and_wrong_source(self):
+        directory = self.root / "joint-backend"
+        directory.mkdir()
+        self.proof["config_phase_receipts"] = self.config_receipts()
+        log = self.config_cursor_fixture(directory)
+        original = log.read_text()
+        for bad in ("", original * 2, original.replace("24 54", "24 24"),
+                    original.replace(" I ConfigCursorProof:", " E TestRunner: quoted I ConfigCursorProof:"),
+                    original + original.replace("v1 ", "partial ")):
+            log.write_text(bad)
+            with self.subTest(bad=bad[:30]), self.assertRaises(ValueError):
+                verify_config_worker_cursor(self.root, directory, self.proof)
+        log.write_text(original)
+        for changed in ({"sync_epoch": str(uuid4())}, {"server_instance_id": str(uuid4())}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify_config_worker_cursor(self.root, directory, self.proof | changed)
+        with closing(sqlite3.connect(directory / "joint.sqlite")) as db:
+            db.execute("UPDATE sync_changes SET origin_user_id=9 WHERE sequence=54")
+            db.commit()
+        with self.assertRaises(ValueError):
+            verify_config_worker_cursor(self.root, directory, self.proof)
+
+    def test_complete_config_phases_alone_own_peer_and_freeze_limits(self):
+        self.proof["config_phase_receipts"] = self.config_receipts()
+        with backend_for_cases(self.gate, CONFIG_PHASE_CASES) as args:
+            self.assertEqual(4, len(args))
+            self.assertEqual(CONFIG_PHASE_ARGUMENT, args[-1])
+            budget = json.loads((self.root / "config-phases-budget.json").read_text())
+            self.assertEqual(sorted(name for _, name in CONFIG_PHASE_CASES), budget["methods"])
+            self.assertEqual(150, budget["phase_seconds"])
+            self.assertEqual(90, budget["replacement_worker_seconds"])
+            self.assertEqual(630, budget["class_seconds_including_setup_handoffs_and_cleanup"])
+            self.config_cursor_fixture(self.root / "joint-backend")
+        self.assertEqual(self.proof, self.gate.evidence["joint_backend"])
+        witnessed = json.loads((self.root / "joint-backend/config-worker-cursor.json").read_text())
+        self.assertEqual((24, 54), (witnessed["before"], witnessed["after"]))
+
+    def test_incomplete_config_class_cannot_start_a_peer_even_alongside_other_tests(self):
+        partial = set(CONFIG_PHASE_CASES)
+        partial.pop()
+        with self.assertRaisesRegex(ValueError, "complete four configuration phases"):
+            with backend_for_cases(self.gate, partial | self.expected):
+                self.fail("Incomplete configuration phases yielded a peer")
+        self.gate.adb_command.assert_not_called()
+        self.assertFalse((self.root / "joint-backend").exists())
 
     def test_environment_cannot_import_deployment_data_or_supervisor_flags(self):
         with patch.dict(
@@ -153,7 +324,7 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         with backend_for_cases(
             self.gate, {(JOINT_SCHEDULER_CLASS, "actualScheduler")}
         ) as args:
-            self.assertEqual(1, len(args))
+            self.assertEqual(3, len(args))
             self.assertEqual({}, self.gate.evidence)
         self.assertEqual(self.proof, self.gate.evidence["joint_backend"])
         self.gate.adb_command.assert_any_call(
@@ -164,7 +335,11 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         with backend_for_cases(self.gate, self.expected) as args:
             self.assertEqual(
                 [
-                    "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort=45001"
+                    "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointPort=45001",
+                    "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointInstance="
+                    + self.replica["server_instance_id"],
+                    "-Pandroid.testInstrumentationRunnerArguments.dayforgeJointEpoch="
+                    + self.replica["sync_epoch"],
                 ],
                 args,
             )
@@ -201,11 +376,43 @@ class AndroidJointBackendTest(OwnedHostTestCase):
         )
 
     def test_remote_or_noncanonical_endpoint_never_reaches_phone(self):
-        self.url = "http://example.invalid:45001"
+        self.url = "https://example.invalid:45001"
         with self.assertRaisesRegex(ValueError, "owned loopback"):
             with backend_for_cases(self.gate, self.expected):
                 self.fail("foreign endpoint admitted")
         self.gate.adb_command.assert_not_called()
+
+    def test_cleartext_loopback_cannot_reach_phone(self):
+        self.url = "http://127.0.0.1:45001"
+        with self.assertRaisesRegex(ValueError, "owned loopback"):
+            with backend_for_cases(self.gate, self.expected):
+                self.fail("cleartext endpoint admitted")
+        self.gate.adb_command.assert_not_called()
+
+    def test_wrong_first_release_instance_is_rejected_before_reverse(self):
+        response = io.StringIO(
+            json.dumps(
+                self.replica
+                | {
+                    "protocol_version": 5,
+                    "capabilities": ["dayforge_first_release_v1"],
+                    "server_instance_id": "404b058e-083c-49f2-b033-6ca1a32d3dc4",
+                }
+            )
+        )
+        response.status = 200
+        with patch("tools.android_joint_backend.urlopen", return_value=response):
+            with self.assertRaisesRegex(ValueError, "Joint backend identity"):
+                with backend_for_cases(self.gate, self.expected):
+                    self.fail("wrong instance was admitted")
+        self.gate.adb_command.assert_not_called()
+
+    def test_changed_terminal_epoch_cannot_be_declared_complete(self):
+        self.proof["sync_epoch"] = "b98ecae5-3fe2-4ad8-9d57-9b0b493c1749"
+        with self.assertRaisesRegex(ValueError, "terminal database proof"):
+            with backend_for_cases(self.gate, self.expected):
+                pass
+        self.assertEqual({}, self.gate.evidence)
 
     def test_live_timer_terminal_proof_cannot_be_declared_complete(self):
         self.proof["active_timer_count"] = 1
@@ -245,6 +452,7 @@ class AndroidJointBackendTest(OwnedHostTestCase):
 
 class AndroidRecoveryBackendTest(OwnedHostTestCase):
     def setUp(self):
+        super().setUp()
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -258,8 +466,8 @@ class AndroidRecoveryBackendTest(OwnedHostTestCase):
         )
         self.expected = {(JOINT_RECOVERY_CLASS, "recovery")}
         self.ready = {
-            "source_url": "http://127.0.0.1:45001",
-            "restored_url": "http://127.0.0.1:45002",
+            "source_url": "https://127.0.0.1:45001",
+            "restored_url": "https://127.0.0.1:45002",
             **{
                 key: f"7c160000-0000-4000-8000-{index:012d}"
                 for index, key in enumerate(
@@ -306,18 +514,28 @@ class AndroidRecoveryBackendTest(OwnedHostTestCase):
         )
         self.assertEqual(self.root, kwargs["cwd"])
         self.assertTrue(kwargs["start_new_session"])
+        self.assertEqual(
+            [
+                "--tls-directory",
+                str(self.root / "android/app/build/first-release-test-tls/host"),
+                "--directory",
+            ],
+            argv[3:-1],
+        )
         self.directory = Path(argv[-1])
         self.directory.mkdir()
         (self.directory / "ready.json").write_text(json.dumps(self.ready))
         return self.process
 
-    def identity(self, url, **_kwargs):
+    def identity(self, url, *, timeout, context):
+        self.assertIs(context, self.context)
         name = "source" if ":45001/" in url else "restored"
         response = io.StringIO(
             json.dumps(
                 {
                     "protocol_version": 5,
                     "server_instance_id": self.ready["server_instance_id"],
+                    "capabilities": ["dayforge_first_release_v1"],
                     "sync_epoch": self.ready[name + "_epoch"],
                 }
             )
@@ -355,6 +573,12 @@ class AndroidRecoveryBackendTest(OwnedHostTestCase):
                     "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryRestoredPort=45002",
                     "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryInstallationId="
                     + self.ready["installation_id"],
+                    "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryInstance="
+                    + self.ready["server_instance_id"],
+                    "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoverySourceEpoch="
+                    + self.ready["source_epoch"],
+                    "-Pandroid.testInstrumentationRunnerArguments.dayforgeRecoveryRestoredEpoch="
+                    + self.ready["restored_epoch"],
                 ],
                 args,
             )

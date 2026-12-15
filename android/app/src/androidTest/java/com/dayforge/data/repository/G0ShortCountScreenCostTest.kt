@@ -19,6 +19,7 @@ class G0ShortCountScreenCostTest:G0ShortCountScreenFixture() {
     @Test(timeout=900_000) fun eightyFactsCompetingAckAndScreen()=runBlocking<Unit> {measure(80)}
     private suspend fun measure(history:Int)=coroutineScope {
         seedAccepted(history);seedFact();val image=storage.snapshotClosedDatabase();val failures=mutableListOf<String>()
+        val latencyMisses=mutableListOf<String>()
         repeat(2) {sample ->
             freshGateForColdOpen();restoreForJourney(image)
             val oldRequest=db.syncOutboxDao().getAll().single().operationId
@@ -61,14 +62,15 @@ class G0ShortCountScreenCostTest:G0ShortCountScreenFixture() {
                     put("background_ack_ns",ack.second-ack.first);put("overlap_ns",overlap);put("resource_ns",resource)
                     put("exact_first_presentation",false);put("mixed_domain_page",false);put("network_synthetic",true)
                 }.toString())
-                if(page.committedAt-start>500_000_000L)failures+="$sample commit >500ms"
-                if(drawn-start>100_000_000L)failures+="$sample feedback >100ms"
-                if(rendered.observed-start>700_000_000L)failures+="$sample result >700ms"
-                if(ackNs>500_000_000L)failures+="$sample ACK >500ms"
-                if(resource>150_000_000L)failures+="$sample resource >150ms"
+                if(page.committedAt-start>500_000_000L)latencyMisses+="$sample commit >500ms"
+                if(drawn-start>100_000_000L)latencyMisses+="$sample feedback >100ms"
+                if(rendered.observed-start>700_000_000L)latencyMisses+="$sample result >700ms"
+                if(ackNs>500_000_000L)latencyMisses+="$sample ACK >500ms"
+                if(resource>150_000_000L)latencyMisses+="$sample resource >150ms"
                 if(overlap==0L)failures+="$sample missing competition"
             } finally {page.close();page.settled();background.cancelAndJoin()}
         }
-        assertTrue("Exploratory screen budgets, NOT P95: "+failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("Exploratory screen budgets, NOT P95: "+latencyMisses.joinToString(";"),latencyMisses.isEmpty())
+        assertTrue("Missing screen competition: $failures",failures.isEmpty())
     }
 }

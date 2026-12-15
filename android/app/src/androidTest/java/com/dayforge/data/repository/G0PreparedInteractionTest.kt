@@ -19,7 +19,7 @@ class G0PreparedInteractionTest : G0SealedDomainFixture() {
             it.initialize(access(),trustedDomainSchema(true))
         }
     }
-    private fun original() { storage.isolatedBuilder=null;storage.reopen() }
+    private fun original() { reopenG0Reference() }
 
     @Test fun preparedPageStillRevalidatesUnderAckAndRejectsDuplicateClicks() = runBlocking<Unit> {
         register()

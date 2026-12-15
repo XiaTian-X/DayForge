@@ -12,7 +12,7 @@ class G0ColdEvidenceRowsTest : G0SealedDomainFixture() {
     override fun domainOpeningCallback()=G0SchemaOpeningCallback(true)
     private suspend fun seed():String {
         register();val row=editMetric("Rows");val (http,_)=channel { successReply(it) }
-        val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery));return row.operationId
     }
     @Test fun typedRowsMatchOriginalAreBoundToSessionAndDefensivelyCopyWire()=runBlocking<Unit> {

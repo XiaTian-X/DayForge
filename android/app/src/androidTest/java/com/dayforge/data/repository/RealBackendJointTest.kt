@@ -2,14 +2,13 @@ package com.dayforge.data.repository
 
 import android.content.Intent
 import android.os.ParcelFileDescriptor
+import androidx.room.withTransaction
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.dayforge.data.api.AuthApi
 import com.dayforge.data.api.NextSyncHttp
-import com.dayforge.data.api.dto.LoginRequest
-import com.dayforge.data.api.dto.RefreshRequest
+import com.dayforge.data.api.NextSyncHttpFailure
 import com.dayforge.data.local.*
 import androidx.lifecycle.lifecycleScope
 import java.time.Instant
@@ -70,7 +69,7 @@ class RealBackendJointTest {
     @Inject lateinit var timerManager: TimerManager
     @Inject lateinit var themes: com.dayforge.domain.service.DeviceThemeController
     @Inject internal lateinit var http: NextSyncHttp
-    @Inject lateinit var auth: AuthApi
+    @Inject internal lateinit var jointLogin: com.dayforge.data.repository.FirstReleaseJointLogin
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val app get() = instrumentation.targetContext
     @Inject internal lateinit var factory: DatabaseEpochGraphFactory
@@ -130,9 +129,6 @@ class RealBackendJointTest {
         hilt.inject(); epochs.connect(); activeHost = epochs.host
         sessions.exclusive { tokens.clearTokens() }
         epochs.clearAndAwaitReplacement()
-        preferences.setRemoteServerUrl(null)
-        preferences.setActiveServerUrl(null)
-        preferences.setServerUrl("http://127.0.0.1:$port/")
         val name = when {
             testName.methodName == "realDurableCountCommandRequiredMetricAckReplayAndColdDelivery" -> "joint-count-command"
             testName.methodName.contains("Countdown") -> "joint-countdown"
@@ -140,17 +136,12 @@ class RealBackendJointTest {
             testName.methodName.contains("Once") -> "joint-once"
             else -> "joint-core"
         }
-        val login = auth.login(LoginRequest(name, "TestPassword123!")) // Synthetic seed-only fixture.
-        account = login.userId
-        val refreshed = auth.refreshToken(RefreshRequest(login.refreshToken))
-        assertEquals(account, refreshed.userId)
-        sessions.exclusive {
-            tokens.saveLoginSession(refreshed.accessToken, refreshed.refreshToken, name, account, false)
-        }
+        account = jointLogin.login(name)
         activity = ActivityScenario.launch(ComponentActivity::class.java)
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             instrumentation.uiAutomation.grantRuntimePermission(app.packageName, "android.permission.POST_NOTIFICATIONS")
         }
+        current { jointLogin.confirm(business) }
         sync()
         current { assertTrue(db.habitDao().getAllHabitsOnce().isEmpty()) }
         assertEquals(account, tokens.authenticationSnapshot()!!.session.userId)
@@ -185,9 +176,7 @@ class RealBackendJointTest {
         closeColdHost()
         if (::tokens.isInitialized) sessions.exclusive { tokens.clearTokens() }
         if (::preferences.isInitialized) {
-            preferences.setServerUrl(null)
-            preferences.setRemoteServerUrl(null)
-            preferences.setActiveServerUrl(null)
+            jointLogin.restoreRoutes()
         }
         testOwnersClosed = true
     }
@@ -196,15 +185,33 @@ class RealBackendJointTest {
         while (!predicate()) delay(50)
     }
 
-    private suspend fun sync() = current<Unit> {
+    private suspend fun sync(trace: ((String) -> Unit)? = null) = current<Unit> {
+        trace?.invoke("graph-entered")
         val progress = mutableListOf<SyncProgress>()
         var committed = 0
-        business.sync(progress::add) { committed++ }
+        business.sync({ value ->
+            progress.add(value)
+            trace?.invoke(when (value) {
+                is SyncProgress.UploadingChanges -> "uploading"
+                SyncProgress.Downloading -> "downloading"
+                SyncProgress.Recovering -> "recovering"
+                SyncProgress.WaitingForMaterials -> "waiting-for-materials"
+                SyncProgress.Idle -> "idle"
+                SyncProgress.Success -> "progress-success"
+                is SyncProgress.Error -> "progress-error"
+            })
+        }) {
+            committed++
+            trace?.invoke("after-sync")
+        }
+        trace?.invoke("repository-returned")
         // The repository commits and returns; SyncManager publishes UI Success.
         assertEquals(1, committed)
         assertTrue(progress.contains(SyncProgress.Downloading))
         assertFalse(progress.any { it is SyncProgress.Error })
+        trace?.invoke("last-sync-timestamp-read-started")
         assertNotNull(preferences.lastSyncTimestamp.first())
+        trace?.invoke("last-sync-timestamp-verified")
     }
 
     private suspend fun habit(name: String, type: HabitType, down: Boolean = false, once: Boolean = false,
@@ -216,7 +223,12 @@ class RealBackendJointTest {
             appearance = appearance(if (once) "task.shopping" else "habit.exercise"),
             selectedMetricIds = metric?.let { setOf(it) } ?: emptySet(), creationAuthority = creator.capture())
 
-    @Test fun realMixedCoreFactsKeepGoalMetricLinksAndBothCountModes() = journey<Unit> {
+    @Test(timeout = 180_000) fun realMixedCoreFactsKeepGoalMetricLinksAndBothCountModes() = journey<Unit> {
+        val start = android.os.SystemClock.elapsedRealtime()
+        fun stage(name: String) {
+            android.util.Log.i("MixedCoreJoint", "stage=$name elapsed_ms=${android.os.SystemClock.elapsedRealtime() - start}")
+        }
+        stage("mixed-start")
         val metricForCommand = current {
         val metric = metrics.createMetric(MetricEntity(name = "joint metric", unit = "kg", decimalPlaces = 3,
             iconResId = 0, colorHex = "#123456", appearance = appearance("metric.weight")), creationAuthority = creator.capture())
@@ -225,12 +237,16 @@ class RealBackendJointTest {
         val check = habit("joint check", HabitType.CHECK_IN, parent = goalDraft.id, metric = metric)
         val up = habit("joint up", HabitType.COUNTING, parent = goalDraft.id)
         val down = habit("joint down", HabitType.COUNTING, true, parent = goalDraft.id)
+        stage("definitions-local")
         sync()
+        stage("definitions-synced")
         assertEquals(4, db.habitDao().getAllHabitsOnce().size)
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         for (id in listOf(check, up, down)) habits.logCompletion(app, id)
         metrics.recordValue(metric, 12.125, "actual joint")
+        stage("facts-local")
         sync()
+        stage("facts-synced")
         assertEquals(12.125, db.metricLogDao().getLogsByMetric(metric).first().single().value, 0.0)
         for (id in listOf(check, up, down)) assertEquals(1, db.completionDao().getByHabitOnce(id).size)
         val snapshot = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
@@ -238,13 +254,15 @@ class RealBackendJointTest {
         assertEquals(3, snapshot.changes.count { it.entityType == "activity_event" })
         assertEquals(1, snapshot.changes.count { it.entityType == "activity_metric_link" })
         assertEquals(1, snapshot.changes.count { it.entityType == "metric_observation" })
+        stage("mixed-snapshot-verified")
         val before = db.completionDao().getByHabitOnce(check)
         sync()
         assertEquals(before, db.completionDao().getByHabitOnce(check))
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         metric
         }
-        independentMetricCommand(metricForCommand)
+        stage("mixed-replay-verified")
+        independentMetricCommand(metricForCommand, ::stage)
     }
 
     @Test fun realOnceUndoAndOfflineChallengeRestartRetainOriginalFacts() = journey<Unit> {
@@ -282,65 +300,135 @@ class RealBackendJointTest {
         countAndRequiredMetricCommand()
     }
 
-    @Test fun realForwardTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(false) } }
-    @Test fun realCountdownTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(true) } }
+    @Test(timeout = 180_000) fun realForwardTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(false) } }
+    @Test(timeout = 180_000) fun realCountdownTimerContinuesAcrossActualSync() = journey<Unit> { current { timed(true) } }
 
     private suspend fun timed(countdown: Boolean) {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        fun stage(name: String) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+            android.util.Log.i("TimerJoint", "countdown=$countdown stage=$name elapsed_ms=$elapsed")
+        }
         val timer = habit("joint timer", HabitType.TIMER, countdown)
         sync()
+        stage("definition-synced")
 
-        // Actual stopwatch time and foreground service; no fabricated timestamps/results.
+        // Observe real Room invalidations while the foreground service owns the clock and writes.
+        val active = db.timeLogDao().getActiveTimeLogFlow()
         timerManager.startTimer(timer, 1, timerWriter.capture(timer))
-        awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer) != null }
-        sync() // Running sessions are synchronizable, not finished facts.
+        val started = withTimeout(15_000) { requireNotNull(active.first { it?.habitId == timer }) }
+        sync()
         val log = requireNotNull(db.timeLogDao().getActiveTimeLogForHabit(timer))
-        val running = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundActive() })
-        val runningSession = requireNotNull(running.session)
-        assertEquals(log.uuid, runningSession.sessionId)
-        assertEquals("running", runningSession.state)
-        assertNull(runningSession.completedEventId)
+        assertEquals(started.uuid, log.uuid)
+        assertHeartbeatFromForegroundService(log.uuid, "running")
+        stage("running-heartbeat")
         assertTrue(db.timeLogDao().getDayAllocations(log.uuid).isEmpty())
         timerManager.pauseTimer(timer, 1, timerWriter.capture(timer))
-        awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer)?.isPaused == true }
+        withTimeout(15_000) { active.first { it != null && it.uuid == log.uuid && it.isPaused } }
         sync()
-        val paused = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundActive() })
-        assertEquals("paused", requireNotNull(paused.session).state)
+        assertHeartbeatFromForegroundService(log.uuid, "paused")
+        stage("paused-heartbeat")
         delay(1000)
         timerManager.resumeTimer(timer, 1, timerWriter.capture(timer))
-        awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer)?.isPaused == false }
+        withTimeout(15_000) { active.first { it != null && it.uuid == log.uuid && !it.isPaused } }
         sync()
+        stage("resume-synced")
         if (countdown) {
-            withTimeout(75_000) {
-                while (db.timeLogDao().getActiveTimeLogForHabit(timer) != null) delay(100)
-            }
+            withTimeout(75_000) { active.first { it == null } }
         } else {
             withTimeout(75_000) {
-                while (timerManager.calculateElapsedSeconds(requireNotNull(db.timeLogDao().getActiveTimeLogForHabit(timer))) < 61) delay(100)
+                while (true) {
+                    val running = requireNotNull(db.timeLogDao().getActiveTimeLogForHabit(timer))
+                    assertEquals(log.uuid, running.uuid)
+                    assertFalse(running.isPaused)
+                    val remaining = 61 - timerManager.calculateElapsedSeconds(running)
+                    if (remaining <= 0) break
+                    delay(minOf(remaining, 5) * 1_000L)
+                }
             }
             assertEquals(timer, requireNotNull(timerManager.stopTimer(timer, 1, timerWriter.capture(timer))))
-            awaitState { db.timeLogDao().getActiveTimeLogForHabit(timer) == null }
+            withTimeout(15_000) { active.first { it == null } }
         }
+        stage("completed-locally")
         sync()
+        stage("completion-synced")
         val complete = requireNotNull(db.timeLogDao().getTimeLogByUuid(log.uuid))
         assertNotNull(complete.endTime)
         assertTrue(complete.timerActiveElapsedMillis >= 60_000)
         if (countdown) assertEquals(60_000L, complete.timerActiveElapsedMillis)
         val allocations = db.timeLogDao().getDayAllocations(log.uuid)
         assertEquals(complete.timerActiveElapsedMillis, allocations.sumOf { it.durationMillis })
-        val remote = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundStatus(log.uuid) })
+        stage("local-duration-and-allocations-verified")
+        val remote = timerRead("status") { it.roundStatus(log.uuid) }
         val completedSession = requireNotNull(remote.session)
         assertEquals("completed", completedSession.state)
         assertEquals(complete.timerActiveElapsedMillis, completedSession.activeElapsedMs)
-        val snapshot = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
+        stage("remote-status-verified")
+        val snapshot = timerRead("bootstrap") { it.roundBootstrap() }
         val duration = snapshot.changes.single { it.entityType == "activity_event" && it.entityUuid == log.uuid }.payload
         assertEquals(complete.timerActiveElapsedMillis, duration.getValue("duration_milliseconds").jsonPrimitive.long)
+        stage("remote-bootstrap-duration-verified")
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         assertTrue(db.timeLogDao().getPendingTimerCommands().isEmpty())
-        sync()
+        stage("queues-verified-empty")
+        val finalSyncStart = android.os.SystemClock.elapsedRealtime()
+        fun finalSyncStage(phase: String) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            android.util.Log.i("TimerJoint", "countdown=$countdown stage=final-sync-$phase " +
+                "elapsed_ms=${now - startedAt} sync_elapsed_ms=${now - finalSyncStart}")
+        }
+        finalSyncStage("requested")
+        sync(::finalSyncStage)
+        stage("final-sync-returned")
         assertEquals(complete, db.timeLogDao().getTimeLogByUuid(log.uuid))
         assertEquals(allocations, db.timeLogDao().getDayAllocations(log.uuid))
+        stage("final-local-reread-verified")
         assertEquals(account, tokens.authenticationSnapshot()!!.session.userId)
+        stage("replay-and-totals-verified")
     }
+
+    private suspend fun <T : Any> timerRead(operation: String, read: suspend (NextSyncHttp.Session) -> T): T {
+        var entered = false
+        try {
+            return requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { session ->
+                entered = true
+                read(session)
+            })
+        } catch (failure: NextSyncHttpFailure) {
+            val phase = if (entered) operation else "identity-before-$operation"
+            val code = failure.code?.takeIf { it == "DATABASE_BUSY" || it == "SERVER_IDENTITY_UNAVAILABLE" } ?: "unclassified"
+            android.util.Log.w("TimerJoint", "read=$phase status=${failure.status} code=$code retry_after=${failure.retryAfterSeconds}")
+            throw failure
+        }
+    }
+    /** Only GETs after the real command ACK. The foreground TimerService must advance the lease. */
+    private suspend fun assertHeartbeatFromForegroundService(uuid: String, state: String) {
+        val access = requireNotNull(tokens.localSyncAccess())
+        val acknowledged = db.withTransaction {
+            val ids = db.openHelper.readableDatabase.query("SELECT requestId FROM next_acceptances WHERE kind=?", arrayOf(NEXT_TIMER))
+                .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+            val receipts = NextAcceptedTimerProofStore(db)
+            ids.mapNotNull { receipts.read(access, it).result.session }
+                .single { it.sessionId == uuid && it.state == state }
+        }
+        val before = requireNotNull(acknowledged.lastHeartbeatAt).let(Instant::parse)
+        val original = requireNotNull(db.timeLogDao().getTimeLogByUuid(uuid))
+        withTimeout(25_000) {
+            while (true) {
+                val remote = requireNotNull(http.session(access) { it.roundActive() }?.session)
+                assertEquals(uuid, remote.sessionId)
+                assertEquals(state, remote.state)
+                assertNull(remote.completedEventId)
+                // Server-side heartbeat changes only the lease timestamp. No command can satisfy this assertion.
+                assertEquals(acknowledged, remote.copy(lastHeartbeatAt = acknowledged.lastHeartbeatAt))
+                if (requireNotNull(remote.lastHeartbeatAt).let(Instant::parse) > before) break
+                delay(750)
+            }
+        }
+        assertEquals(original, db.timeLogDao().getTimeLogByUuid(uuid))
+        assertFalse(db.timeLogDao().hasQueuedCommandsForSession(uuid))
+    }
+
     private suspend fun command(reference: CountCommandReference) =
         CountCommandStore(db, tokens, sessions).resolve(reference.native()).historical
 
@@ -382,7 +470,7 @@ class RealBackendJointTest {
         assertEquals(accepted, actual.toSet()); assertEquals(accepted.size, actual.size)
     }
 
-    private suspend fun independentMetricCommand(metricId: Long) {
+    private suspend fun independentMetricCommand(metricId: Long, stage: (String) -> Unit) {
         val before = current { db.metricLogDao().getAllLogsForMetric(metricId) }
         val saved = current {
             val selected = metrics.getMetricForEditing(metricId)
@@ -404,10 +492,12 @@ class RealBackendJointTest {
             nativePhases(1, 0, 1, 0, emptySet())
             value
         }
+        stage("metric-t1-verified")
         val reference = requireNotNull(saved.reference)
         val original = current { command(reference).let { it.intent.text() to requireNotNull(it.outcome).text() } }
         val source = current { db.syncOutboxDao().getAll().single().also { assertEquals(saved.factUuid, it.entityUuid) } }
         sync()
+        stage("metric-first-sync")
         current {
             acceptedAndReplayed(source)
             val remote = requireNotNull(http.session(requireNotNull(tokens.localSyncAccess())) { it.roundBootstrap() })
@@ -417,7 +507,9 @@ class RealBackendJointTest {
             assertTrue(db.syncOutboxDao().getAll().isEmpty())
             nativePhases(1, 0, 1, 0, setOf(source.operationId))
         }
+        stage("metric-first-replay-verified")
         coldReopen()
+        stage("metric-cold-open")
         current {
             val resolved = metrics.resolveIndependentValue(reference) as IndependentMetricResolution.Saved
             assertEquals(saved.factId, resolved.value.factId); assertEquals(saved.factUuid, resolved.value.factUuid)
@@ -426,16 +518,21 @@ class RealBackendJointTest {
             val display = MetricDisplayReader(db, tokens, sessions, graph.nextObjectEditor).overview().single { it.metric.id == metricId }
             assertEquals(saved.value, display.latestValue!!, 0.0)
             assertEquals(1, display.logs.count { it.uuid == saved.factUuid })
+            stage("metric-cold-display-verified")
             val publication = activeHost.currentPublication()
             metrics.acknowledgeIndependentValue(resolved.value, publication::isCurrentInMemory)
             val terminal = command(reference)
             assertEquals(CountCommandRecords.Delivery.DELIVERED, terminal.status.delivery); assertFalse(terminal.status.pending)
             metrics.acknowledgeIndependentValue(resolved.value, publication::isCurrentInMemory)
             assertEquals(terminal.status, command(reference).status)
-            sync(); acceptedAndReplayed(source)
+            stage("metric-t2-replay-verified")
+            sync()
+            stage("metric-final-sync")
+            acceptedAndReplayed(source)
             assertEquals(before.size + 1, db.metricLogDao().getAllLogsForMetric(metricId).size)
             assertEquals(before.associateBy { it.uuid }, db.metricLogDao().getAllLogsForMetric(metricId).filter { it.uuid != saved.factUuid }.associateBy { it.uuid })
             nativePhases(1, 0, 1, 1, setOf(source.operationId))
+            stage("finished")
         }
     }
 

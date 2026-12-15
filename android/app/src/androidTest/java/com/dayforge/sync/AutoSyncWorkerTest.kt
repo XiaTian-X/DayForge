@@ -3,14 +3,19 @@ package com.dayforge.sync
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.work.ListenableWorker.Result
 import androidx.work.WorkerParameters
+import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.api.dto.RoundSyncBootstrapResponse
+import com.dayforge.data.api.dto.SyncV2Change
 import com.dayforge.data.api.NextSyncHttpFailure
 import com.dayforge.data.api.NextSyncReplyInvalid
 import com.dayforge.data.appearance.MaterialSocketServer
 import com.dayforge.data.repository.*
+import com.dayforge.data.local.entity.SyncOutboxEntity
 import io.mockk.*
 import java.io.IOException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.*
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
@@ -130,37 +135,54 @@ class AutoSyncWorkerTest : NextCoreRequestFixture() {
             assertEquals(failure.message, Result.retry(), worker { throw failure }.doWork())
     }
 
-    @Test fun realNextHttpPermanentFailureKeepsOriginalQueueBytesAndCannotAdvanceSuccessMetadata() = runBlocking<Unit> {
+    private suspend fun editRoundMetric(http: NextSyncHttp, name: String): SyncOutboxEntity {
+        db.clearAllData()
         register()
-        val row = editMetric("Permanent HTTP failure")
-        val origin = originalIntent(row)
+        val snapshot = SyncV2Change(0, "metric", metric.uuid, "upsert", 1,
+            JsonObject(NextStructureMapper.writeMetric(metric) + mapOf("public_id" to JsonPrimitive(metric.uuid),
+                "revision" to JsonPrimitive(1), "created_at" to JsonPrimitive(time), "updated_at" to JsonPrimitive(time),
+                "deleted_at" to JsonNull)), time)
+        val timers = NextTimerRequestStore(db, tokens, sessions, sender(http))
+        val facts = OneTimeAcceptedEventStore(db, tokens, sessions, OneTimeLocalIntentStore(db, tokens, sessions, preferences),
+            timerRequests = timers)
+        NextSyncMergeStore(db, tokens, sessions, facts, timers).bootstrap(access(), null,
+            RoundSyncBootstrapResponse(listOf(snapshot), 20, time, emptyList(), 1, emptyList(), emptyList()))
+        producer().writeRounds(producer().captureRounds()) {
+            val original = requireNotNull(db.metricDao().getMetricByUuid(metric.uuid))
+            db.metricDao().update(original.copy(name = name))
+        }
+        return db.syncOutboxDao().getAll().single()
+    }
+
+    @Test fun realNextHttpPermanentFailureKeepsOriginalQueueBytesAndCannotAdvanceSuccessMetadata() = runBlocking<Unit> {
         val (http, server) = channel { input ->
             if (input.path.endsWith("/identity")) reply(input)
             else MaterialSocketServer.Reply("{\"detail\":{\"code\":\"FORBIDDEN\"}}".toByteArray(), status = 403)
         }
-        assertEquals(Result.failure(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).sync() }.doWork())
+        val row = editRoundMetric(http, "Permanent HTTP failure")
+        val origin = originalIntent(row)
+        assertEquals(Result.failure(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).syncRounds() }.doWork())
         val firstBytes = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
         storage.reopen()
-        assertEquals(Result.failure(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).sync() }.doWork())
+        assertEquals(Result.failure(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).syncRounds() }.doWork())
         assertEquals(row, db.syncOutboxDao().getById(row.id))
         assertEquals(origin, originalIntent(row))
         assertArrayEquals(firstBytes, transmission(NEXT_OPERATION, row.operationId).wireBytes)
-        assertEquals(2, server.requests.count { it.path.endsWith("/push") })
+        assertEquals(2, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
-        assertTrue(db.nextSyncStateDao().rows().isEmpty())
+        assertEquals(20L, db.nextSyncStateDao().rows().single().cursor)
         assertNull(preferences.lastSyncTimestamp.first())
     }
 
     @Test fun realNextPeerDisconnectRetriesTheExactOriginalRequestAfterColdReopen() = runBlocking<Unit> {
-        register()
-        val row = editMetric("Dropped response")
-        val origin = originalIntent(row)
         val (http, server) = channel { input -> if (input.path.endsWith("/identity")) reply(input) else null }
-        assertEquals(Result.retry(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).sync() }.doWork())
+        val row = editRoundMetric(http, "Dropped response")
+        val origin = originalIntent(row)
+        assertEquals(Result.retry(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).syncRounds() }.doWork())
         val firstBytes = transmission(NEXT_OPERATION, row.operationId).wireBytes.copyOf()
         storage.reopen()
-        assertEquals(Result.retry(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).sync() }.doWork())
-        val uploads = server.requests.filter { it.path.endsWith("/push") }
+        assertEquals(Result.retry(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).syncRounds() }.doWork())
+        val uploads = server.requests.filter { it.path == "/api/v2/sync/rounds/push" }
         assertEquals(2, uploads.size)
         assertArrayEquals(uploads[0].body, uploads[1].body)
         assertArrayEquals(firstBytes, uploads[1].body)
@@ -171,18 +193,18 @@ class AutoSyncWorkerTest : NextCoreRequestFixture() {
     }
 
     @Test fun realNextInvalidReplyIsFiniteFailureWithoutAnAckOrAutomaticRekey() = runBlocking<Unit> {
-        register()
-        val row = editMetric("Malformed response")
-        val origin = originalIntent(row)
-        val (http, _) = channel { input -> if (input.path.endsWith("/identity")) reply(input)
+        val (http, server) = channel { input -> if (input.path.endsWith("/identity")) reply(input)
             else MaterialSocketServer.Reply("{\"results\":[]}".toByteArray()) }
-        assertEquals(Result.failure(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).sync() }.doWork())
+        val row = editRoundMetric(http, "Malformed response")
+        val origin = originalIntent(row)
+        assertEquals(Result.failure(), worker { NextSyncRuntime(db, tokens, sessions, http, preferences).syncRounds() }.doWork())
         storage.reopen()
         assertEquals(row, db.syncOutboxDao().getById(row.id))
         assertEquals(origin, originalIntent(row))
+        assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
         assertNotNull(db.nextRequestDao().transmission(NEXT_OPERATION, row.operationId))
         assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
-        assertTrue(db.nextSyncStateDao().rows().isEmpty())
+        assertEquals(20L, db.nextSyncStateDao().rows().single().cursor)
         assertNull(preferences.lastSyncTimestamp.first())
     }
 }

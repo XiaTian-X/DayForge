@@ -23,9 +23,11 @@ internal object NextReplicaV19StorageView {
     }.toSet()
 
     fun project(proof: ReplicaStorageProof): ReplicaStorageProof? {
-        val source = if (proof.contents.getValue("user_version") == JsonPrimitive(21))
-            NextReplicaV20StorageView.project(proof) ?: return null else proof
-        return projectContents(source)?.let { ReplicaStorageProof(it, syncPayloadHash(it.toString())) }
+        val v21 = if (proof.contents.getValue("user_version") == JsonPrimitive(22))
+            NextReplicaV21StorageView.project(proof) ?: return null else proof
+        val source = if (v21.contents.getValue("user_version") == JsonPrimitive(21))
+            NextReplicaV20StorageView.project(v21) ?: return null else v21
+        return projectContents(source)?.let { ReplicaStorageProof(it, replicaStorageFingerprint(it).hash) }
     }
 
     /** A completed authorized whole-store reset may still be compared to a retained target

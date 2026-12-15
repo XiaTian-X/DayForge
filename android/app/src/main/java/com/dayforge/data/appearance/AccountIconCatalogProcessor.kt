@@ -16,6 +16,20 @@ internal fun materialRetryable(error: IOException): Boolean = when (error) {
     else -> true
 }
 
+/** Safe classifications shared by catalog and transfer failures. No request or exception text. */
+internal fun materialTransportCategory(error: IOException): String = when (error) {
+    is MaterialHttpFailure -> "http-${error.status}"
+    is MaterialReplyInvalid -> "invalid-reply"
+    is java.net.SocketTimeoutException -> "socket-timeout"
+    is java.net.ConnectException -> "connect"
+    is javax.net.ssl.SSLHandshakeException -> "tls-handshake"
+    is javax.net.ssl.SSLException -> "tls"
+    is java.io.InterruptedIOException -> "interrupted-io"
+    is java.io.EOFException -> "response-eof"
+    is java.net.SocketException -> "socket"
+    else -> if (error.cause is java.io.EOFException) "response-eof" else "io"
+}
+
 /** Never log server text, URLs, credentials, or arbitrary exception messages. */
 internal fun materialDiagnosticCode(value: String?): String = when (value) {
     "SERVER_IDENTITY_MISMATCH", "SYNC_EPOCH_MISMATCH", "ASSET_CONTENT_PENDING",
@@ -51,14 +65,7 @@ internal class AccountIconCatalogProcessor(
         repeat(4) {
             val attempt = catalog.next(context)
             val page = try { session.catalog(attempt) } catch (error: IOException) {
-                val category = when (error) {
-                    is MaterialHttpFailure -> "http-${error.status}"
-                    is MaterialReplyInvalid -> "invalid-reply"
-                    is java.net.SocketTimeoutException -> "socket-timeout"
-                    is java.net.ConnectException -> "connect"
-                    is java.io.InterruptedIOException -> "interrupted-io"
-                    else -> if (error.cause is java.io.EOFException) "response-eof" else "io"
-                }
+                val category = materialTransportCategory(error)
                 val code = materialDiagnosticCode((error as? MaterialHttpFailure)?.code ?: error.message)
                 android.util.Log.w("IconCatalog", "$category/$code")
                 metadata.reauthorize(context)

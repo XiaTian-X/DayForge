@@ -201,7 +201,7 @@ open class G0ShortCountSafetyTest:G0ShortCountFixture() {
     }
     @Test fun defaultMetricGateStillRejectsCountSqlAndColdSentRequestsRemainUnsupported()=runBlocking<Unit> {
         seedAccepted(2);val fact=seedFact();val row=db.syncOutboxDao().getEntityIntents("completion",fact.uuid).single()
-        val (http,_)=channel {successReply(it)};sender(http).sendOperation(access(),row.operationId)
+        val (http,_)=channel {successReply(it)};historicalReference(http).sendOperation(access(),row.operationId)
         val before=pageNativeState();assertTrue(runCatching {openCount()}.isFailure);assertEquals(before,pageNativeState())
         reopenReference();sealDomain()
         assertTrue(runCatching {domainGate.transaction(db,G0DomainSqlGate.Phase.BUSINESS) {

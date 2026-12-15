@@ -86,7 +86,7 @@ class G0PureReuseTest : G0SealedDomainFixture() {
     }
     private suspend fun entity(): JsonObject {
         register();val row=editMetric("Times");val (http,_)=channel { successReply(it) }
-        val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         return Json.parseToJsonElement(requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION,row.operationId)).resultJson).jsonObject.getValue("entity").jsonObject
     }

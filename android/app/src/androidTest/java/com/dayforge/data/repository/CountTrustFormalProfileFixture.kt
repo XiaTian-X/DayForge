@@ -181,7 +181,7 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
                 assertNull(input.headers["authorization"])
                 MaterialSocketServer.Reply(buildJsonObject {
                     put("server_instance_id", id(2)); put("sync_epoch", id(3)); put("protocol_version", 5)
-                    put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", serverInstant)
+                    put("capabilities", JsonArray(listOf("sync.read", "dayforge_first_release_v1").map(::JsonPrimitive))); put("server_time", serverInstant)
                 }.toString().toByteArray())
             } else {
                 assertEquals("5", input.headers["x-dayforge-protocol"])
@@ -218,11 +218,12 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         http = configured.first; server = configured.second
         val monitor = mockk<NetworkMonitor>()
         coEvery { monitor.localNetworks() } returns emptyList()
-        val legacy = mockk<IncrementalSyncRepository>(relaxed = true)
+        val legacy = mockk<SyncProblemRepository>(relaxed = true)
         val resolver = EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport())
-        BusinessSyncRepository(legacy, resolver, db, tokens, sessions, http,
-            NextSyncRuntime(db, tokens, sessions, http, preferences)).sync()
-        coVerify(exactly = 0) { legacy.syncForAuthentication(any(), any(), any()) }
+        val business = BusinessSyncRepository(resolver, db, tokens, sessions, http,
+            NextSyncRuntime(db, tokens, sessions, http, preferences))
+        confirmFixtureRegistration(SyncManager(legacy, business)).getOrThrow()
+        io.mockk.confirmVerified(legacy)
         assertEquals(1, server.requests.count { it.path == "/api/v2/devices/register" })
         assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
         assertEquals(1, db.nextSyncStateDao().rows().single().challengeContract)
@@ -401,41 +402,6 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         return image
     }
     private fun assertSameDay() { assertEquals(zone, ZoneId.systemDefault()); assertEquals(today, LocalDate.now(zone)) }
-    private fun assertReplayMarkerOnly(before: JsonObject, after: JsonObject, header: CountTrustSeal.Header?) {
-        val tables = before.getValue("tables").jsonObject
-        val row = tables.getValue("count_trust_control").jsonArray.single().jsonObject
-        fun integer(name: String): Long {
-            val value = row.getValue(name).jsonObject
-            assertEquals(android.database.Cursor.FIELD_TYPE_INTEGER, value.getValue("sqlite_type").jsonPrimitive.int)
-            return value.getValue("value").jsonPrimitive.long
-        }
-        assertEquals(1L, integer("id")); assertTrue(integer("dirty") in 0L..1L)
-        val storage = row.getValue("storageId").jsonObject
-        assertEquals(android.database.Cursor.FIELD_TYPE_STRING, storage.getValue("sqlite_type").jsonPrimitive.int)
-        assertTrue(isContractUuid(storage.getValue("value").jsonPrimitive.content))
-        fun updated(name: String, value: Long) = JsonObject(row.getValue(name).jsonObject + ("value" to JsonPrimitive(value)))
-        val expectedRow = JsonObject(row + mapOf("generation" to updated("generation", Math.addExact(integer("generation"), 1L)),
-            "dirty" to updated("dirty", if (header == null) 1L else 0L)))
-        // Actual formal replay still executes one same-value challenge marker UPDATE.
-        // Preserve every other typed control member, all schema/rows and all four other local tables.
-        val expectedTables = tables.toMutableMap()
-        expectedTables["count_trust_control"] = JsonArray(listOf(expectedRow))
-        if (header != null) {
-            // The same semantic directory is retained; only the exact committed generation,
-            // revision and corresponding MAC may advance. No arbitrary root/node changes.
-            val expectedHeader = CountTrustSeal().prepare(header.binding, header.schemaHash, header.root,
-                Math.addExact(header.revision, 1L), Math.addExact(header.generation, 1L))
-            val oldRoot = tables.getValue("count_trust_root").jsonArray.single().jsonObject
-            fun changed(name: String, value: JsonPrimitive) = JsonObject(oldRoot.getValue(name).jsonObject + ("value" to value))
-            val root = JsonObject(oldRoot + mapOf(
-                "generation" to changed("generation", JsonPrimitive(expectedHeader.generation)),
-                "revision" to changed("revision", JsonPrimitive(expectedHeader.revision)),
-                "mac" to changed("mac", JsonPrimitive(expectedHeader.mac().joinToString("") { "%02x".format(it.toInt() and 255) }))))
-            expectedTables["count_trust_root"] = JsonArray(listOf(root))
-        }
-        val expected = JsonObject(before + ("tables" to JsonObject(expectedTables)))
-        assertEquals(expected, after)
-    }
 
     internal suspend fun requireFormalPersistentReuse() {
         openFormal(8)

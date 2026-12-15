@@ -29,8 +29,10 @@ internal object ReplicaStorageBudget {
         // A complete schema approval remains a separate recovery gate.
         if (rawBytes <= BUSINESS_LIMIT) return rawBytes
         val version = contents.getValue("user_version")
-        val hasCommands = version == JsonPrimitive(20) || version == JsonPrimitive(21)
-        val v20 = if (version == JsonPrimitive(21)) NextReplicaV20StorageView.forAccounting(contents) else contents
+        val v = version.jsonPrimitive.int
+        val hasCommands = v in 20..22
+        val v21 = if (v == 22) NextReplicaV21StorageView.forAccounting(contents) else contents
+        val v20 = if (v in 21..22) NextReplicaV20StorageView.forAccounting(v21) else v21
         val v19 = if (hasCommands) requireNotNull(
             NextReplicaV19StorageView.accountingContents(ReplicaStorageProof(v20, ""))) else v20
         val previous = requireNotNull(NextReplicaV18StorageView.projectContents(ReplicaStorageProof(v19, ""))) {
@@ -61,7 +63,8 @@ internal object ReplicaStorageBudget {
             integer("dirty") in 0L..1L && storage.length == 36 && UUID.fromString(storage).toString() == storage)
         val dataTables = (CountTrustSchema.LOCAL_TABLES - "count_trust_control") +
             if (hasCommands) CountCommandV20Schema.tables - "count_command_recovery_roots" else emptySet()
-        val chargedTables = if (version == JsonPrimitive(21)) dataTables + com.dayforge.data.local.TimerMetricStopMigration.TABLE else dataTables
+        val chargedTables = dataTables + (if (v in 21..22) setOf(com.dayforge.data.local.TimerMetricStopMigration.TABLE) else emptySet()) +
+            (if (v == 22) setOf(com.dayforge.data.local.RemoteTimerTerminalMigration.TABLE) else emptySet())
         val extraData = chargedTables.mapNotNull { table ->
             val rows = currentTables.getValue(table).jsonArray
             if (rows.isEmpty()) null else table to rows

@@ -290,7 +290,7 @@ internal class G0CountRootStore(private val db:HabitDatabase,private val tokens:
             }
             Triple(bytes,before.lease,checkNotNull(hash))
         }
-        val response=channel.pushFrozen(prepared.first.copyOf())
+        val response=G0HistoricalPush.send(http, channel.origin, registered, prepared.first.copyOf())
         account {
             current();fresh(prepared.second)
             gate.transaction(db,G0DomainSqlGate.Phase.READ) {
@@ -455,7 +455,7 @@ internal class G0CountRootStore(private val db:HabitDatabase,private val tokens:
     private fun cells(v:List<Any?>)=v.map {when(it) {
         null->G0DomainJournal.Cell(0,null);is String->G0DomainJournal.Cell(3,it);is Int->G0DomainJournal.Cell(1,it.toLong())
         is Long->G0DomainJournal.Cell(1,it);is Double->G0DomainJournal.Cell(2,java.lang.Double.doubleToRawLongBits(it))
-        is ByteArray->G0DomainJournal.Cell(4,it.toList());else->error("G0_COUNT_NATIVE_TYPE")
+        is ByteArray->G0DomainJournal.Cell(4,G0DomainJournal.Blob(it));else->error("G0_COUNT_NATIVE_TYPE")
     }}
     private fun native(c:G0DomainJournal.Cell):Any?=when(c.type) {2->java.lang.Double.longBitsToDouble(c.value as Long);4->(c.value as List<*>).map {it as Byte}.toByteArray();else->c.value}
     private fun dayValues(r:CountDayEntity)=listOf(r.habitId,r.habitUuid,r.localDate,r.targetValue,if(r.isCountdown)1L else 0L,

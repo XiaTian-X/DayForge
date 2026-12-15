@@ -9,10 +9,15 @@ import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
+import com.dayforge.data.local.DatabaseEpochPublication
+import com.dayforge.data.local.DatabaseEpochValue
+import com.dayforge.data.local.DatabaseRuntimeHost
 import com.dayforge.data.local.PreferencesManager
-import com.dayforge.data.local.TokenManager
-import com.dayforge.data.api.SyncV2Api
-import com.dayforge.data.api.dto.TimerHeartbeatRequest
+import com.dayforge.data.api.NextSyncHttp
+import com.dayforge.data.repository.renewTimerLease
+import com.dayforge.data.repository.TimerLeaseResult
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import com.dayforge.data.local.entity.TimeLogEntity
 import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.data.local.entity.TimerSegmentEntity
@@ -30,17 +35,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.ZoneId
 import java.util.UUID
 import javax.inject.Inject
+
+/** The Room hint and the displayed timer must both belong to the current graph and
+ * login. A delayed empty hint cannot dismiss a replacement timer in the same graph. */
+internal suspend fun DatabaseRuntimeHost.confirmTimerDisplayEmpty(
+    observed: DatabaseEpochValue<TimeLogEntity?>, displayed: DatabaseEpochPublication
+): Boolean {
+    if (observed.value != null || !observed.publication.belongsTo(this) ||
+        !observed.publication.isCurrentInMemory() || !displayed.isCurrentInMemory()) return false
+    return withSourceGraph(displayed) { it.timeLogDao.getActiveTimeLog() == null }
+}
 
 /**
  * Foreground service for reliable background timer execution.
@@ -90,11 +107,7 @@ class TimerService : Service() {
     @Inject
     lateinit var preferencesManager: PreferencesManager
 
-    @Inject
-    lateinit var syncApi: SyncV2Api
-
-    @Inject
-    lateinit var tokenManager: TokenManager
+    @Inject internal lateinit var heartbeatHttp: NextSyncHttp
 
     @Inject
     lateinit var autoSyncCoordinator: AutoSyncCoordinator
@@ -127,18 +140,25 @@ class TimerService : Service() {
     private var elapsedRealtimeAnchor: Long? = null
     private var timerBootCount: Int? = null
     private var targetReachedNotified: Boolean = false  // Track if target notification was shown
-    private var lastHeartbeatAttemptAt: Long = 0L
+    private val heartbeatInFlight = AtomicBoolean()
     private var activeAuthority: TimerActionAuthority? = null
     private var actionAuthority: TimerActionAuthority? = null
     private var activeLegacyWidget: LegacyWidgetTimerClaim? = null
     private var actionLegacyWidget: LegacyWidgetTimerClaim? = null
     private var maximumDurationSeconds: Int? = null
 
+    // A heartbeat that was started before a pause or resume may finish after it. Its
+    // deadline and pending-ACK backoff belong to the exact timer state it sampled.
+    private class HeartbeatSchedule {
+        val nextAt = AtomicLong()
+        val pendingDelay = AtomicLong(5_000L)
+    }
+
     private data class TimerPresentation(val habitId: Long, val targetMinutes: Int, val isCountdown: Boolean,
         val isPaused: Boolean, val startTime: Long, val accumulatedPause: Long, val activeElapsed: Long,
         val anchor: Long?, val bootCount: Int?, val sessionUuid: String?, val controlGeneration: Int,
         val maximumDurationSeconds: Int?, val authority: TimerActionAuthority?, val legacy: LegacyWidgetTimerClaim?,
-        val source: com.dayforge.data.local.DatabaseEpochPublication)
+        val source: com.dayforge.data.local.DatabaseEpochPublication, val heartbeat: HeartbeatSchedule)
     @Volatile private var presentation: TimerPresentation? = null
     private var sourceRegistration: Any? = null
     // A null-action system recovery request contains no old business input or transition.
@@ -157,9 +177,13 @@ class TimerService : Service() {
 
     private fun publishCurrentNotificationState(): Boolean {
         val source = databaseHost.currentPublication()
+        val heartbeat = presentation?.takeIf {
+            it.source.isCurrentInMemory() && it.authority == activeAuthority &&
+                it.sessionUuid == timerSessionUuid && it.controlGeneration == controlGeneration && it.isPaused == isPaused
+        }?.heartbeat ?: HeartbeatSchedule()
         val value = TimerPresentation(habitId, targetMinutes, isCountdown, isPaused, startTime,
             accumulatedPauseDuration, activeElapsedAtAnchor, elapsedRealtimeAnchor, timerBootCount,
-            timerSessionUuid, controlGeneration, maximumDurationSeconds, activeAuthority, activeLegacyWidget, source)
+            timerSessionUuid, controlGeneration, maximumDurationSeconds, activeAuthority, activeLegacyWidget, source, heartbeat)
         val published = source.publish { presentation = value }
         if (!published) { presentation = null; sourceRechecks.trySend(Unit) }
         return published
@@ -209,6 +233,7 @@ class TimerService : Service() {
         notificationFactory = TimerNotificationFactory(this)
         notificationFactory.createChannel(notificationManager)
         sourceRegistration = databaseHost.observeMemory(sourceListener)
+        serviceScope.launch { observeActiveTimer() }
         serviceScope.launch {
             databaseHost.sessionPreparation.collect { preparation ->
                 if (preparation is com.dayforge.data.local.SessionPreparationState.Satisfied) commandMutex.withLock {
@@ -227,6 +252,32 @@ class TimerService : Service() {
                 }
             }
         }
+    }
+
+    /** Another device's committed terminal can end our timer without changing the account
+     * or graph. An empty Room emission may also be delayed across a local timer switch.
+     * Recheck the current presentation under the command lock. Never send a Stop or
+     * interpret a heartbeat failure as a terminal. */
+    private suspend fun observeActiveTimer() {
+        databaseHost.observe { it.timeLogDao.getActiveTimeLogFlow() }
+            .onEach { observed ->
+                if (observed.value != null) return@onEach
+                commandMutex.withLock {
+                    val view = presentation ?: return@withLock
+                    if (!databaseHost.confirmTimerDisplayEmpty(observed, view.source)) return@withLock
+                    if (presentation !== view || !view.source.publish(::clearState)) return@withLock
+                    // Let an in-flight notification update finish before removing the foreground entry.
+                    tickerJob?.cancelAndJoin()
+                    stopServiceAndClearNotification()
+                    notifyWidgetUpdate(view.habitId)
+                }
+            }
+            .retryWhen { error, _ ->
+                if (error is CancellationException || error !is Exception) return@retryWhen false
+                Log.w(TAG, "Could not recheck the active timer display: ${error.javaClass.simpleName}")
+                delay(5_000)
+                true
+            }.collect()
     }
 
     override fun onStartCommand(received: Intent?, flags: Int, startId: Int): Int {
@@ -339,7 +390,6 @@ class TimerService : Service() {
 
                         if (remainingSeconds <= 0) {
                             // Per TIMER-05: countdown auto-completes at zero and records TimeLogEntity
-                            showCountdownCompleteNotification()
                             launchTerminalStop(view)
                             return@launch  // Exit ticker loop
                         }
@@ -366,14 +416,11 @@ class TimerService : Service() {
                             val elapsedMinutes = elapsedSeconds / 60
 
                             if (elapsedMinutes >= thresholdMinutes || view.maximumDurationSeconds?.let { elapsedSeconds >= it } == true) {
-                                // Auto-stop: show notification and stop timer
-                                showThresholdReachedNotification()
                                 launchTerminalStop(view)
                                 return@launch  // Exit ticker loop
                             }
                         }
                         if (view.targetMinutes == 0 && view.maximumDurationSeconds?.let { elapsedSeconds(view) >= it } == true) {
-                            showThresholdReachedNotification()
                             launchTerminalStop(view)
                             return@launch
                         }
@@ -384,44 +431,79 @@ class TimerService : Service() {
         }
     }
 
-    private fun launchTerminalStop(view: TimerPresentation) {
+    private suspend fun launchTerminalStop(view: TimerPresentation) {
+        val finishingTicker = kotlinx.coroutines.currentCoroutineContext()[Job]
         val capturedAuthority = view.authority
         val capturedLegacy = view.legacy
         val capturedHabitId = view.habitId
         serviceScope.launch {
             commandMutex.withLock {
-                withTimerGraph {
-                actionAuthority = capturedAuthority
-                actionLegacyWidget = capturedLegacy
-                runCatching {
-                    timerWriter.requireAction(capturedHabitId, capturedAuthority, capturedLegacy)
-                    handleStop(capturedHabitId.takeIf { it > 0 }, com.dayforge.domain.model.TimerStopOrigin.AUTOMATIC)
+                if (presentation !== view || !view.source.isCurrentInMemory()) {
+                    // Pause/resume can republish on the same ticker while this tick waits.
+                    // Leave any replacement ticker alone and never run an old stop on its graph.
+                    if (tickerJob === finishingTicker && presentation?.source?.isCurrentInMemory() == true) startTicker()
+                    return@withLock
                 }
-                    .onFailure { if (it is CancellationException) throw it; Log.e(TAG, "Automatic timer stop failed", it); stopServiceAndClearNotification() }
+                withTimerGraph {
+                    actionAuthority = capturedAuthority
+                    actionLegacyWidget = capturedLegacy
+                    runCatching {
+                        timerWriter.requireAction(capturedHabitId, capturedAuthority, capturedLegacy)
+                        // A peer may have ended this session before Room delivered the empty hint.
+                        if (presentation === view && view.source.isCurrentInMemory()) {
+                            if (view.isCountdown) showCountdownCompleteNotification() else showThresholdReachedNotification()
+                        }
+                        handleStop(capturedHabitId.takeIf { it > 0 }, com.dayforge.domain.model.TimerStopOrigin.AUTOMATIC)
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        Log.e(TAG, "Automatic timer stop failed", it)
+                        // A queued tick can outlive its presentation and a newer Android start ID.
+                        if (presentation === view) stopServiceAndClearNotification()
+                    }
                 }
             }
         }
     }
 
-    private suspend fun maybeHeartbeat(view: TimerPresentation) {
+    private fun maybeHeartbeat(view: TimerPresentation) {
+        val ticket = view.authority ?: return
+        val session = view.sessionUuid ?: return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastHeartbeatAttemptAt < HEARTBEAT_INTERVAL_MILLIS) return
-        lastHeartbeatAttemptAt = now
-        // The formal v5 coordinator owns bound network traffic; never send a typed session to v4.
-        if (view.authority != null) { autoSyncCoordinator.enqueueNow(); return }
-        val sessionUuid = view.sessionUuid ?: return
-        val deviceId = tokenManager.syncDeviceId.first() ?: run {
-            autoSyncCoordinator.enqueueNow()
-            return
-        }
-        withTimerGraph {
-        if (!view.source.isCurrentInMemory()) return@withTimerGraph
-        runCatching {
-            syncApi.heartbeatTimer(
-                sessionUuid,
-                TimerHeartbeatRequest(deviceId, view.controlGeneration)
-            )
-        }.onFailure { if (it is CancellationException) throw it }
+        if (ticket.challengeContract != 1 || ticket.sessionUuid != session ||
+            now < view.heartbeat.nextAt.get() || !heartbeatInFlight.compareAndSet(false, true)) return
+        val next = now + HEARTBEAT_INTERVAL_MILLIS
+        view.heartbeat.nextAt.set(next)
+        // This job owns no command mutex. A blocked socket cannot delay ticks, pause, stop or the threshold.
+        serviceScope.launch {
+            fun current() = presentation === view && view.source.isCurrentInMemory()
+            suspend fun capture() = databaseHost.withSourceGraph(view.source) { graph ->
+                check(current())
+                graph.nextTimerWriter.heartbeatAccess(view.habitId, ticket, view.controlGeneration, view.isPaused)
+            }
+            try {
+                val access = capture()
+                if (access == null) {
+                    // The original timer command is still queued. Do not send a heartbeat for an unacknowledged state.
+                    if (current()) {
+                        val delay = view.heartbeat.pendingDelay.get()
+                        view.heartbeat.pendingDelay.compareAndSet(delay, (delay * 2).coerceAtMost(HEARTBEAT_INTERVAL_MILLIS))
+                        view.heartbeat.nextAt.compareAndSet(next, now + delay)
+                    }
+                    return@launch
+                }
+                view.heartbeat.pendingDelay.set(5_000L)
+                val result = renewTimerLease(heartbeatHttp, access, ticket.habitUuid, session, view.controlGeneration, view.isPaused) {
+                    current() && capture() == access
+                }
+                if (result == TimerLeaseResult.REFRESH_REQUIRED && current()) autoSyncCoordinator.enqueueNow()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // Connectivity and stale proofs cannot modify the local timer or publish another controller.
+                Log.d(TAG, "Timer lease renewal deferred", error)
+            } finally {
+                heartbeatInFlight.set(false)
+            }
         }
     }
 
@@ -1108,7 +1190,6 @@ class TimerService : Service() {
         elapsedRealtimeAnchor = null
         timerBootCount = null
         targetReachedNotified = false
-        lastHeartbeatAttemptAt = 0L
         activeAuthority = null
         activeLegacyWidget = null
         maximumDurationSeconds = null

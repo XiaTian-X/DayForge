@@ -35,6 +35,7 @@ class FixedDdlCostTest : NextCoreRequestFixture() {
         db.withTransaction {
             val sql = db.openHelper.writableDatabase
             val before = NextReplicaStorageProof(db).readInTransaction()
+            val v19 = FixedDdlTestInputs.comparisonInput(before)
             var queries = 0
             val counted = object : SupportSQLiteDatabase by sql {
                 override fun query(query: String): Cursor { queries++; return sql.query(query) }
@@ -43,18 +44,18 @@ class FixedDdlCostTest : NextCoreRequestFixture() {
             // Cold construction and reference loading must not be silently credited to this
             // diagnostic. Both paths are explicitly initialized before alternating order.
             FixedDdlCountOriginal.validate(counted); CountTrustSchema.validate(counted)
-            assertEquals(FixedDdlV18Original.projectContents(before), NextReplicaV18StorageView.projectContents(before))
+            assertEquals(FixedDdlV18Original.projectContents(v19), NextReplicaV18StorageView.projectContents(v19))
             repeat(6) { pair ->
                 lateinit var oldCount: Sample<Unit>; lateinit var candidateCount: Sample<Unit>
                 lateinit var oldView: Sample<kotlinx.serialization.json.JsonObject?>
                 lateinit var candidateView: Sample<kotlinx.serialization.json.JsonObject?>
                 fun original() {
                     queries = 0; oldCount = measured { FixedDdlCountOriginal.validate(counted) }; assertEquals(2, queries)
-                    oldView = measured { FixedDdlV18Original.projectContents(before) }
+                    oldView = measured { FixedDdlV18Original.projectContents(v19) }
                 }
                 fun candidate() {
                     queries = 0; candidateCount = measured { CountTrustSchema.validate(counted) }; assertEquals(2, queries)
-                    candidateView = measured { NextReplicaV18StorageView.projectContents(before) }
+                    candidateView = measured { NextReplicaV18StorageView.projectContents(v19) }
                 }
                 val first = if (pair % 2 == 0) { original(); candidate(); "old" } else { candidate(); original(); "candidate" }
                 assertEquals(oldView.value, candidateView.value)

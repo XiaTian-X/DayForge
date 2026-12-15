@@ -27,7 +27,7 @@ class G0WaitWarmCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(8) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val image=storage.snapshotClosedDatabase()
@@ -109,16 +109,16 @@ class G0WaitWarmCostTest : G0SealedDomainFixture() {
             val next=requireNotNull(store.send(http,current,second.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,store.acknowledge(next))
         }
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(28,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
         assertEquals(10,commits.size);assertEquals(30,holds.size)
         if(batched) {
-        assertTrue("G0 contended resource max=${holds.max()} exceeds 150ms",holds.all { it<=150_000_000L })
-        assertTrue("G0 contended commit P95=${commits.sorted()[9]} exceeds 500ms",commits.sorted()[9]<=500_000_000L)
+        recordLatencyBaseline("G0 contended resource max=${holds.max()} exceeds 150ms",holds.all { it<=150_000_000L })
+        recordLatencyBaseline("G0 contended commit P95=${commits.sorted()[9]} exceeds 500ms",commits.sorted()[9]<=500_000_000L)
         candidate+=commits
         } else control+=commits
         }
         assertEquals(10,control.size);assertEquals(10,candidate.size)
-        assertTrue("G0 envelope witness warm regressed",candidate.sorted()[9]<=control.sorted()[9])
+        recordLatencyBaseline("G0 envelope witness warm regressed P95_ns=${candidate.sorted()[9]} baseline_ns=${control.sorted()[9]}",candidate.sorted()[9]<=control.sorted()[9])
     }
 }

@@ -10,7 +10,9 @@ import com.dayforge.data.local.CountTrustSchema
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.LocalCoreWriteAccess
 import com.dayforge.data.local.TokenManager
+import com.dayforge.data.model.HabitType
 import com.dayforge.domain.service.AccountSessionCoordinator
+import java.time.ZoneId
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 
@@ -91,6 +93,38 @@ internal class CountReadQualificationFixtureAssertions(private val database: Hab
         if (issued == before) return issued
         val beforeControl = control(before.native)
         assertEquals("A clean authenticated read cannot rewrite its root", cell(1L), beforeControl.getValue("dirty"))
+        return verifyIssuance(before, issued)
+    }
+
+    /** Only the first TIMER selector after a clean CHECK/COUNT read in the empty-history
+     * configuration fixture. Require every prior value and precisely the new timer entries.
+     * No other consumer may replace a clean root through verifyFirstRetry. */
+    suspend fun verifyFirstEmptyTimerExtension(before: Image, timerId: Long): Image {
+        check(prepared === before)
+        val old = requireNotNull(previousRoot)
+        val current = control(before.native)
+        assertEquals(cell(0L), current.getValue("dirty"))
+        assertEquals(generation(current), old.header.generation)
+        val timer = requireNotNull(database.habitDao().getVisibleHabitById(timerId))
+        assertEquals(timerId, timer.id)
+        assertEquals(HabitType.TIMER, timer.habitType)
+        assertEquals("recurring", timer.completionPolicy)
+        for (table in listOf("timelogs", "timer_segments", "timelog_day_allocations", "remote_timer_terminals",
+            "next_transmissions", "next_acceptances", "next_challenge_rounds")) {
+            assertTrue(table, before.native.getValue(table).isEmpty())
+        }
+        val additions = TimerDisplayBlocks.issue(timer, null, emptyMap(), ZoneId.systemDefault()) + mapOf(
+            TimerTrustEvidence.eligibleKey(timer.uuid) to JsonPrimitive(TimerTrustEvidence.COVERAGE),
+            TimerTrustEvidence.HABITS_KEY to JsonArray(listOf(JsonPrimitive(timer.uuid))),
+            TimerTrustEvidence.COVERAGE_KEY to JsonPrimitive(TimerTrustEvidence.COVERAGE),
+            TimerDisplayBlocks.COVERAGE_KEY to JsonPrimitive(TimerDisplayBlocks.COVERAGE))
+        assertEquals(5, additions.size)
+        return verifyIssuance(before, capture(), additions)
+    }
+
+    private suspend fun verifyIssuance(before: Image, issued: Image,
+        timerAdditions: Map<String, JsonElement> = emptyMap()): Image {
+        val beforeControl = control(before.native)
         val cleared = beforeControl + ("dirty" to cell(0L))
         assertEquals(listOf(cleared), issued.native.getValue("count_trust_control"))
         assertEquals(before.native + mapOf(
@@ -109,7 +143,7 @@ internal class CountReadQualificationFixtureAssertions(private val database: Hab
             "count_trust_root" to newTables.getValue("count_trust_root"),
             "count_trust_nodes" to newTables.getValue("count_trust_nodes")))
         assertEquals(JsonObject(before.whole + ("tables" to expectedTables)), issued.whole)
-        val fresh = authenticate(issued)
+        val fresh = authenticate(issued, timerAdditions)
         val old = previousRoot
         assertEquals(generation(beforeControl), fresh.header.generation)
         if (old == null) {
@@ -162,7 +196,7 @@ internal class CountReadQualificationFixtureAssertions(private val database: Hab
         }.also { assertEquals(rows.size, it.size) }
     }
 
-    private suspend fun authenticate(snapshot: Image): Authenticated {
+    private suspend fun authenticate(snapshot: Image, timerAdditions: Map<String, JsonElement> = emptyMap()): Authenticated {
         assertUnchanged(snapshot)
         val image = snapshot.native
         val result = sessions.exclusive { database.withTransaction {
@@ -184,6 +218,13 @@ internal class CountReadQualificationFixtureAssertions(private val database: Hab
                     CountTrustSeal().matches(header, binding, schemaHash))
                 val index = CountTrustIndex(sql, binding, header.root) {}
                 index.verifyContents()
+                val previous = if (timerAdditions.isEmpty()) null else {
+                    val old = requireNotNull(previousRoot).header
+                    assertEquals(old.binding, binding)
+                    assertEquals(Math.addExact(old.root.count, timerAdditions.size.toLong()), header.root.count)
+                    CountTrustIndex(sql, binding, old.root) {}
+                }
+                val observed = mutableSetOf<String>()
                 val environment = CountTrustValidationEnvironment.Snapshot.decode(
                     requireNotNull(index.get(CountTrustValidationEnvironment.KEY)))
                 assertEquals(requireNotNull(CountTrustValidationEnvironment.current()), environment)
@@ -204,9 +245,20 @@ internal class CountReadQualificationFixtureAssertions(private val database: Hab
                         is HistoryBlockCodec.Branch -> node.children.forEach(pending::addLast)
                         is HistoryBlockCodec.Leaf -> node.records.forEach { record ->
                             val pointer = Json.parseToJsonElement(record.payload.toByteArray().toString(Charsets.UTF_8)).jsonObject
+                            if (previous != null) {
+                                val key = pointer.getValue("key").jsonPrimitive.content
+                                assertTrue("Duplicate directory entry", observed.add(key))
+                                val added = timerAdditions[key]
+                                if (added != null) assertNull(previous.get(key))
+                                assertEquals(added ?: requireNotNull(previous.get(key)), index.get(key))
+                            }
                             pointer.getValue("chunks").jsonArray.forEach { reachable.add(it.jsonPrimitive.content) }
                         }
                     }
+                }
+                if (previous != null) {
+                    assertEquals(header.root.count, observed.size.toLong())
+                    assertTrue(observed.containsAll(timerAdditions.keys))
                 }
                 Authenticated(header, authority, environment, reachable.toSet())
             }

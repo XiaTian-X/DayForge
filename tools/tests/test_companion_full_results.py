@@ -1,5 +1,6 @@
 """Host-only synthetic artifacts exercise evidence accounting; no Android or Gradle execution."""
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -8,9 +9,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
+from tools import companion_full_shards as shards
 from tools import companion_full_results as audit
 from tools import companion_full_warnings as warnings
-from tools.android_joint_backend import JOINT_CLASS
+from tools.android_joint_backend import CONFIG_PHASE_CASES, DIRECT_SENDER_PHASE_CASES, JOINT_CLASS, config_phase_shard
 from tools.check_android_coverage import CANARIES
 from tools.run_android_tests import (
     COVERAGE_INPUT,
@@ -43,6 +45,24 @@ def xml(path, cases, failed=None):
                 node, "failure", type="AssertionError"
             ).text = "original assertion"
     write(path, ET.tostring(root, encoding="unicode"))
+
+
+def core_suite(serial, rows, suite_status="PASSED"):
+    lines = [
+        "test_suite_meta_data {",
+        f"  scheduled_test_case_count: {len(rows)}",
+        "  device {", f'    id: "{serial}"', "  }", "}",
+        "test_status: " + suite_status,
+    ]
+    for (cls, method), status in rows:
+        package, name = cls.rsplit(".", 1)
+        lines.extend([
+            "test_result {", "  test_case {", f'    test_class: "{name}"',
+            f'    test_package: "{package}"', f'    test_method: "{method}"',
+            "    device {", f'      id: "{serial}"', "    }", "  }",
+            "  test_status: " + status, "}",
+        ])
+    return "\n".join(lines) + "\n"
 
 
 class FakeGate:
@@ -117,6 +137,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "-qm",
             "frozen rules",
         )
+        self.enterContext(patch.object(shards, "MI6_SERIAL", "phone"))
         self.gate = FakeGate(repo)
         self.root = self.gate.run
         worktree = repo / "worker"
@@ -126,8 +147,8 @@ class CompanionFullResultsTest(unittest.TestCase):
         methods = sorted(audit.C25_METHODS)
         self.parts = {
             i: {
-                (JOINT_CLASS if i == 0 else "Ordinary", f"one{i}"),
-                ("Ordinary", f"two{i}"),
+                (JOINT_CLASS if i == 0 else "com.dayforge.fixture.Ordinary", f"one{i}"),
+                ("com.dayforge.fixture.Ordinary", f"two{i}"),
                 methods[i],
             }
             for i in range(3)
@@ -141,6 +162,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "serial": self.gate.serial,
             "shard_seconds": [51300, 57000, 47100],
             "ordinary_method_ms": 150000,
+            "session_seconds": sum([51300, 57000, 47100]) + 11700,
             "worker_checkout": str(worktree),
             "worker_run_id": self.worker.name,
         }
@@ -246,9 +268,11 @@ class CompanionFullResultsTest(unittest.TestCase):
         for i in self.parts:
             self.shard(i)
 
-    def shard(self, i, *, fail=False):
+    def shard(self, i, *, fail=False, recorded_scope=None, recorded_device=None):
         root = self.root
         prefix = f"shard-{i}"
+        k60 = shards.is_k60_serial(self.gate.serial)
+        device = recorded_device or ("23078RKD5C - 16" if k60 else "MI 6 - 15")
         expected = self.parts[i] - audit.C25_METHODS
         ids = [list(x) for x in sorted(expected)]
         name = prefix + "-results"
@@ -258,7 +282,7 @@ class CompanionFullResultsTest(unittest.TestCase):
         write(ec, f"original EC {i}")
         write(
             root / (prefix + ".log"),
-            f"MI 6 Tests 1/2 completed.\nFinished 2 tests on MI 6 - 15\nBUILD {'FAILED' if fail else 'SUCCESSFUL'} in 1m\n",
+            f"{device} Tests 1/2 completed.\nFinished 2 tests on {device}\nBUILD {'FAILED' if fail else 'SUCCESSFUL'} in 1m\n",
         )
         flags = {
             "numShards": "3",
@@ -271,7 +295,7 @@ class CompanionFullResultsTest(unittest.TestCase):
             "./gradlew",
             "--no-daemon",
             "connectedDeviceTestAndroidTest",
-            "-Pdayforge.deviceTestScope=companion-full",
+            "-Pdayforge.deviceTestScope=" + (recorded_scope or ("k60-full" if k60 else "companion-full")),
             *[
                 f"-Pandroid.testInstrumentationRunnerArguments.{k}={v}"
                 for k, v in flags.items()
@@ -309,8 +333,17 @@ class CompanionFullResultsTest(unittest.TestCase):
         ]
         utp.extend(f'args_map {{ key: "{k}" value: "{v}" }}' for k, v in args.items())
         write(root / name / "phone/utp.0.log", "\n".join(utp))
-        write(root / name / "phone/test-result.textproto", '  id: "phone"\n')
-        sample = {"progress": "MI 6 Tests 1/2 completed.", "pid": "102", "packages": {}}
+        proto = root / name / "phone/test-result.textproto"
+        if k60:
+            rows = [(case, "FAILED" if fail and case == min(expected) else "PASSED")
+                    for case in sorted(expected)]
+            write(proto, core_suite(self.gate.serial, rows, "FAILED" if fail else "PASSED"))
+        else:
+            write(proto, f'device {{\n  id: "{self.gate.serial}"\n}}\n')
+        if k60:
+            serial = self.gate.serial.encode()
+            (root / name / "phone/device-info.pb").write_bytes(b"\x0a" + bytes([len(serial)]) + serial + b"\x12\x0236")
+        sample = {"progress": f"{device} Tests 1/2 completed.", "pid": "102", "packages": {}}
         for pkg, h in zip((TARGET, TEST_PACKAGE), self.hashes):
             path = f"/data/app/{pkg}/base.apk"
             sample["packages"][pkg] = {"path": path, "sha256": h}
@@ -400,6 +433,62 @@ class CompanionFullResultsTest(unittest.TestCase):
             cleanup=True,
         )
 
+    def test_frozen_source_catches_entire_phase_class_missing_from_all_discoveries(self):
+        self.assert_omitted_frozen_phase_class(audit.CONFIG_PHASE_SOURCE, "All four configuration phases")
+
+    def test_frozen_source_catches_entire_direct_sender_class_missing_from_all_discoveries(self):
+        self.assert_omitted_frozen_phase_class(audit.DIRECT_SENDER_PHASE_SOURCE, "All seven direct sender phases",
+                                              sorted(name for _, name in DIRECT_SENDER_PHASE_CASES))
+
+    def freeze_phase_class(self, source, names):
+        repo = self.gate.repo
+        relative = "android/" + source
+        methods = [f"    @Test(timeout = 150_000) fun {name}() = selected().execute({i})" for i, name in enumerate(names, 1)]
+        write(repo / relative, "\n".join([f"class {Path(source).stem} {{", *methods, "}"]))
+        subprocess.run(["git", "-C", repo, "add", "--", relative], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "add configuration phases"], check=True)
+        commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+        tree = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD:android"], text=True).strip()
+        return {"source_commit": commit, "android_tree": tree}
+
+    def assert_omitted_frozen_phase_class(self, source, label, names=()):
+        self.plan.update(self.freeze_phase_class(source, names))
+        self.plan["source_trees"]["android"] = self.plan["android_tree"]
+        write(self.root / "special-plan.json", self.plan)
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertTrue(any(f"Discovery reconciliation: {label}" in issue for issue in report["issues"]))
+
+    def test_frozen_direct_sender_six_and_seven_cannot_be_substituted_or_spliced(self):
+        cls, source = audit.DIRECT_SENDER_PHASE_CLASS, audit.DIRECT_SENDER_PHASE_SOURCE
+        old_names = ["phase1CreateOriginalGroup", "phase2AcceptDeletionPrerequisites", "phase3VerifyGoalCreates",
+                     "phase4VerifyActivityCreates", "phase5VerifyLinkCreates", "phase6ReplayOriginalAckAgainstLaterGroup"]
+        old_plan = self.freeze_phase_class(source, old_names)
+        new_plan = self.freeze_phase_class(source, sorted(name for _, name in DIRECT_SENDER_PHASE_CASES))
+        old = {(cls, name) for name in old_names}
+        new = set(DIRECT_SENDER_PHASE_CASES)
+        # The checkout now contains seven. Audit the old commit and the new commit independently.
+        for plan, own, other in ((old_plan, old, new), (new_plan, new, old)):
+            expected, label = audit.frozen_config_phase_members(self.gate.repo, plan, source, cls)
+            self.assertEqual(expected, own)
+            self.assertEqual(1, audit.phase_members_shard({0: set(), 1: own, 2: set()}, cls, expected, label, required=True))
+            one = {sorted(own)[-1]}
+            for invalid in ({1: other}, {0: own - one, 1: one}, {1: own - one}, {1: own | other}):
+                with self.assertRaisesRegex(ValueError, "one physical shard"):
+                    audit.phase_members_shard(invalid, cls, expected, label, required=True)
+        with self.assertRaisesRegex(ValueError, "All seven"):
+            config_phase_shard({1: old}, required=True, phase_class=cls)
+
+    def test_offline_discovery_rejects_partial_or_split_configuration_phases(self):
+        phases = sorted(CONFIG_PHASE_CASES)
+        for subsets in ([phases[:-1], [], []], [phases[:1], [], phases[1:]]):
+            with self.subTest(subsets=subsets):
+                parts = {i: set(subset) for i, subset in enumerate(subsets)}
+                with self.assertRaisesRegex(ValueError, "four configuration phases"):
+                    config_phase_shard(parts, required=True)
+        self.assertEqual(2, config_phase_shard({0: set(), 1: set(), 2: set(phases)}, required=True))
+
     def test_joint_green_requires_real_partitions_and_only_special_certificate(self):
         report = self.run_audit()
         self.assertTrue(
@@ -413,6 +502,118 @@ class CompanionFullResultsTest(unittest.TestCase):
         self.assertFalse((self.root / "complete.json").exists())
         self.assertFalse(report["is_p1_admission"])
         self.assertEqual(self.run_audit(), report)
+
+    def activate_k60_fixture(self):
+        serial = "synthetic-android-k60"
+        self.enterContext(patch.object(shards, "K60_SERIAL_SHA256", hashlib.sha256(serial.encode()).hexdigest()))
+        self.gate.serial = serial
+        properties = {}
+        for key, value in (("ro.product.model", "23078RKD5C"), ("ro.product.device", "corot"),
+                           ("ro.build.version.sdk", "36")):
+            log = self.root / ("device-" + key + ".log")
+            write(log, value + "\n")
+            properties[key] = {"log": log.name, "sha256": digest(log)}
+        self.plan.update(serial=serial, shard_seconds=list(shards.shard_budgets(serial)),
+                         session_seconds=shards.session_seconds(serial), physical_identity=properties)
+        for filename in ("session.json", "special-plan.json"):
+            write(self.root / filename, self.plan)
+        for i in self.parts:
+            self.shard(i)
+
+    def test_k60_coverage_worker_and_certificate_belong_to_same_device(self):
+        self.activate_k60_fixture()
+        report = self.run_audit()
+        self.assertTrue(report["passed"], [report["issues"], [u["issues"] for u in report["units"]]])
+        self.assertEqual(report["status"], "k60_full_passed")
+        self.assertEqual(report["scope"], "k60_full_three_shards_and_worker")
+        self.assertFalse(report["ordinary_full"])
+        self.assertEqual(self.worker_validator.call_args.kwargs["expected_serial"], self.gate.serial)
+        self.assertEqual(set(report["physical_identity"]), set(self.plan["physical_identity"]))
+
+    def test_k60_wrong_total_and_mi6_device_info_never_issue_a_certificate(self):
+        self.activate_k60_fixture()
+        self.plan["session_seconds"] += 1
+        write(self.root / "special-plan.json", self.plan)
+        info = self.root / "shard-1-results/phone/device-info.pb"
+        info.write_bytes(b"\x0a\x05phone\x12\x0235")
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("budgets" in m for m in report["issues"]))
+        self.assertTrue(any("K60 shard UTP" in m for m in report["units"][1]["issues"]))
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_refuses_mi6_command_mi6_terminal_and_mixed_utp_identities(self):
+        self.activate_k60_fixture()
+        self.shard(0, recorded_scope="companion-full")
+        self.shard(1, recorded_device="MI 6 - 15")
+        proto = self.root / "shard-2-results/phone/test-result.textproto"
+        original = proto.read_text()
+        source = f'      id: "{self.gate.serial}"'
+        self.assertEqual(original.count(source), 2)
+        write(proto, original.replace(source, '      id: "synthetic-other-phone"', 1))
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        for i, reason in enumerate(("entry point", "finish the full shard", "K60 Core case belongs")):
+            self.assertTrue(any(reason in m for m in report["units"][i]["issues"]))
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_native_failure_remains_a_failed_case_after_core_and_xml_agree(self):
+        self.activate_k60_fixture()
+        self.shard(1, fail=True)
+        report = self.run_audit()
+        unit = report["units"][1]
+        self.assertEqual(report["summary"]["states"], {"PASS": 8, "FAIL": 1})
+        self.assertEqual(unit["connected_exit_code"], 1)
+        self.assertIn("execution", unit)
+        failed = next(row for row in unit["cases"] if row["state"] == "FAIL")
+        self.assertTrue(failed["failure_sha256"])
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_core_from_other_shard_or_wrong_status_cannot_certify_green_xml(self):
+        self.activate_k60_fixture()
+        def proto(index):
+            return self.root / f"shard-{index}-results/phone/test-result.textproto"
+
+        write(proto(0), proto(1).read_text())
+        write(proto(1), proto(1).read_text().replace("  test_status: PASSED", "  test_status: ERROR", 1))
+        write(proto(2), proto(2).read_text().replace("\ntest_status: PASSED", "\ntest_status: ERROR", 1))
+        report = self.run_audit()
+        for index, reason in enumerate(("unexpected or duplicate", "case outcome differs", "matching terminal")):
+            self.assertTrue(any(reason in m.lower() for m in report["units"][index]["issues"]))
+        self.assertFalse(report["passed"])
+        self.assertFalse((self.root / "companion-full-complete.json").exists())
+
+    def test_k60_core_parameter_names_decode_and_stay_distinct(self):
+        serial = "synthetic-android-k60"
+        cls = "com.dayforge.fixture.Parameters"
+        # Protobuf TextFormat writes the UTF-8 bytes for é as two octal escapes.
+        native = [((cls, r"record[0: caf\303\251]"), "PASSED"), ((cls, "record[1]"), "FAILED"),
+                  ((cls, "record[2]"), "ERROR"), ((cls, "record[3]"), "IGNORED")]
+        states = {(cls, "record[0: café]"): {"state": "PASS"}, (cls, "record[1]"): {"state": "FAIL"},
+                  (cls, "record[2]"): {"state": "ERROR"}, (cls, "record[3]"): {"state": "SKIPPED"}}
+        text = core_suite(serial, native, "FAILED")
+        audit.check_k60_core(text, serial, states)
+        for bad in (text.replace("record[1]", "record[2]"), text.replace("record[1]", "record"),
+                    text.replace("scheduled_test_case_count: 4", "scheduled_test_case_count: 3")):
+            with self.subTest(native=bad), self.assertRaises(ValueError):
+                audit.check_k60_core(bad, serial, states)
+
+    def test_k60_ec_rejects_a_foreign_serial_even_when_recorded_bytes_match(self):
+        self.activate_k60_fixture()
+        path = self.root / "shard-0-capture.json"
+        capture = json.loads(path.read_text())
+        capture["serial"] = "synthetic-other-phone"
+        write(path, capture)
+        with self.assertRaisesRegex(ValueError, "EC session/source/device"):
+            audit.ordinary_ec(self.root, 0, self.hashes)
+
+    def test_k60_wrong_device_property_rejected_even_when_all_rows_pass(self):
+        self.activate_k60_fixture()
+        prop = self.plan["physical_identity"]["ro.product.device"]
+        write(self.root / prop["log"], "sagit\n")
+        report = self.run_audit()
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("physical model" in m for m in report["issues"]))
 
     def test_original_red_is_retained_and_all_three_original_ec_still_calibrate(self):
         self.shard(1, fail=True)

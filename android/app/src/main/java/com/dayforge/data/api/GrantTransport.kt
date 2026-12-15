@@ -4,7 +4,7 @@ import java.io.IOException
 import okhttp3.Call
 import okhttp3.OkHttpClient
 
-private val grantPath = Regex("/api/v1/(auth|admin/users/[^/]+)/tokens(/.*)?")
+private val grantPath = Regex("/api/v2/(grants|admin/users/[^/]+/grants)(/.*)?")
 
 /** Select before BaseUrlInterceptor replaces the origin. Other APIs keep the shared client. */
 internal fun grantAwareCalls(shared: OkHttpClient): Call.Factory {

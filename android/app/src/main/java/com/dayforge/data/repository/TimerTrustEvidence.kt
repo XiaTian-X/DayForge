@@ -15,7 +15,8 @@ import kotlinx.serialization.json.*
 internal class TimerTrustEvidence internal constructor(
     val habit: HabitEntity,
     val displayedHead: ChallengeRoundHead?,
-    sessions: List<Session>
+    sessions: List<Session>,
+    val hasRemoteTerminal: Boolean
 ) {
     class Session internal constructor(
         val log: TimeLogEntity,

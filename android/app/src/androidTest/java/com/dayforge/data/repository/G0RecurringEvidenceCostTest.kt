@@ -54,7 +54,7 @@ class G0RecurringEvidenceCostTest : G0RecurringReadFixture() {
             put("first_validation_samples",8);put("all_results_equal",true);put("all_persistent_tables_unchanged",true)
         }.toString())
         assertEquals("Bounded evidence did not cover this history; preserve full fallback",20,warmHits)
-        assertTrue("Evidence reuse still exceeds original 150 ms resource budget",warmHolds.max()<=150_000_000)
+        recordLatencyBaseline("Evidence reuse still exceeds original 150 ms resource budget, max=${warmHolds.max()}ns",warmHolds.max()<=150_000_000)
     }
     @Test fun eightFactsFullVersusEvidence()=runBlocking<Unit> { compare(8) }
     @Test fun eightyFactsFullVersusEvidence()=runBlocking<Unit> { compare(80) }

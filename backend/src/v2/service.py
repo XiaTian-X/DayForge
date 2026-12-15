@@ -59,7 +59,6 @@ from src.v2.challenge_sync_contract import (
 )
 from src.v2.challenge_profile_service import (
     validate_operation_context,
-    validate_legacy_replay,
 )
 from src.v2.challenge_receipts import (
     receipt_context,
@@ -350,15 +349,6 @@ async def process_push(
         previous = previous_result.scalar_one_or_none()
         if previous is not None:
             require_receipt_owner(previous.user_id, user_id)
-            if (
-                context is not None
-                and previous.challenge_context_json is None
-                and previous.request_hash == request_hash
-                and context.legacy_initial
-            ):
-                await validate_legacy_replay(
-                    session, user_id, operation, context, previous.status
-                )
             results.append(
                 _replay_result(
                     operation,
@@ -411,15 +401,6 @@ async def process_push(
                 )
             else:
                 require_receipt_owner(raced.user_id, user_id)
-                if (
-                    context is not None
-                    and raced.challenge_context_json is None
-                    and raced.request_hash == request_hash
-                    and context.legacy_initial
-                ):
-                    await validate_legacy_replay(
-                        session, user_id, operation, context, raced.status
-                    )
                 results.append(
                     _replay_result(
                         operation,

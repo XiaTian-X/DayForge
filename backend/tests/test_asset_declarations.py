@@ -71,6 +71,7 @@ async def setup(engine):
                     user_id=owner,
                     public_id=device_id,
                     installation_id=f"asset-device-{owner}",
+                    registered_protocol_version=5,
                     platform="android",
                     device_class="interactive",
                 )

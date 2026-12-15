@@ -73,8 +73,10 @@ class NextChallengeTrustSideEffectTest : NextCoreRequestFixture() {
         return http
     }
     private suspend fun queuedObservation(): String {
-        val writer = producer()
-        writer.writeRounds(writer.captureRounds()) { metrics().recordValue(metric.id, 21.125, "side-effect proof", millis) }
+        writePlainMetric { repository, selected, authority ->
+            assertNotNull(requireNotNull(authority).rounds)
+            repository.recordValue(selected.id, 21.125, "side-effect proof", millis, authority, selected.uuid)
+        }
         return db.syncOutboxDao().getAll().last().operationId
     }
     private suspend fun contents() = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
@@ -150,7 +152,7 @@ class NextChallengeTrustSideEffectTest : NextCoreRequestFixture() {
             "UPDATE count_trust_control SET dirty=2",
             "UPDATE count_trust_control SET id=2",
             "DELETE FROM count_trust_control",
-            "INSERT INTO count_trust_control VALUES(2,'00000000-0000-4000-8000-000000000001',0,1)"
+            "INSERT INTO count_trust_control(id,storageId,generation,dirty) VALUES(2,'00000000-0000-4000-8000-000000000001',0,1)"
         )) markerFault(statement)
         assertEquals(metadata(), ack())
     }

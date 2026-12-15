@@ -63,6 +63,7 @@ internal class G0CountSessionRuntime(
     val knownPending:Set<String> get()=synchronized(guard) {pending.toSet()}
     val workerAttempts:List<G0ShortCountSyncWorker.Attempt> get()=workers.flatMap {it.attempts.toList()}
     var beforePublicationForTest:suspend ()->Unit={}
+    var beforeSyncSelectionForTest:suspend ()->Unit={}
     var beforeSyncBatchForTest:suspend (List<String>)->Unit={}
     var beforeSendForTest:suspend (G0ShortCountSyncWorker.Attempt)->Unit={}
     var beforeAcceptForTest:suspend (G0ShortCountSyncWorker.Attempt)->Unit={}
@@ -84,6 +85,18 @@ internal class G0CountSessionRuntime(
         return !closed && current.phase==Phase.OPEN &&
             runCatching {authority.checkLease(requireNotNull(lease))}.isSuccess &&
             current.page?.let {it.live() && it.state.value.view?.valid()!=false}==true
+    }
+
+    /** An ACK may expire the picture while a finger is down. This admits only an
+     * intent on the same live page. increment() rechecks the slot and performs
+     * a fresh read when needed; this check never grants display or write authority. */
+    fun acceptsInput(expected:State,page:G0ShortCountPage):Boolean {
+        if(closed || !control.isActive || state.value!==expected || expected.phase!=Phase.OPEN ||
+            expected.page!==page || !page.live())return false
+        val current=page.state.value
+        if(current.view==null || current.phase !in setOf(G0ShortCountPage.Phase.READY,G0ShortCountPage.Phase.RESULT))return false
+        try {authority.checkLease(requireNotNull(lease))} catch(_:G0AuthorityOwner.Denied) {return false}
+        return !closed && control.isActive && state.value===expected && page.live()
     }
 
     /** Only the installed page collects this read-only wake hint. It invalidates
@@ -242,8 +255,11 @@ internal class G0CountSessionRuntime(
                 for(ignored in wake) {
                     while(true) {
                         currentCoroutineContext().ensureActive();authority.checkLease(requireNotNull(lease))
+                        beforeSyncSelectionForTest()
                         val batch=synchronized(guard) {
-                            check(!closed)
+                            // Shutdown can win between the wake and batch admission.
+                            // No worker owns these hints yet. Leave the durable outbox intact.
+                            if(closed)return@launch
                             pending.take(8).also {if(it.isNotEmpty()) {batchInProgress=true;syncChanged()}}
                         }
                         if(batch.isEmpty())break

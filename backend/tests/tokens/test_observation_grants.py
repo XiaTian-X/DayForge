@@ -11,9 +11,8 @@ from tests.test_http_commit_boundary import database_state, runtime_http as runt
 from tests.test_next_structural_sync import metric, operation
 from tests.test_v5_production_sync import production_v5 as production_v5
 
-MANAGE = "/api/v1/auth/tokens"
-GRANTS = MANAGE + "/grants"
-APPEND = MANAGE + "/observations"
+GRANTS = "/api/v2/grants"
+APPEND = "/api/v2/integrations/observations"
 BODY = dict(
     external_event_id="reading-1",
     value="70.125",
@@ -38,13 +37,13 @@ async def setup_grant(runtime, *, automation=False):
         device_class="automation" if automation else "hardware",
     )
     provision = await client.post(
-        f"/api/v1/admin/users/{owner}/devices", headers=headers, json=device
+        f"/api/v2/admin/users/{owner}/devices", headers=headers, json=device
     )
     assert provision.status_code == 201, provision.text
     register = await client.post(
         "/api/v2/devices/register",
         headers=headers,
-        json=dict(device, protocol_version=5),
+        json=dict(device, protocol_version=5, challenge_contract=1),
     )
     assert register.status_code == 200, register.text
     mid = str(uuid4())
@@ -89,7 +88,7 @@ async def test_append_replay_rotation_and_no_delegation(production_v5, automatio
     key, header = await issue(production_v5, target)
     before = await database_state(engine)
     for method, path, body in [
-        ("GET", MANAGE, None),
+        ("GET", GRANTS, None),
         ("POST", GRANTS, target),
         ("DELETE", f"{GRANTS}/{key}", None),
         ("GET", "/api/v2/devices", None),
@@ -100,7 +99,7 @@ async def test_append_replay_rotation_and_no_delegation(production_v5, automatio
             dict(device_id=primary, operations=[], challenge_contract=1, contexts=[]),
         ),
         ("GET", "/api/v2/sync/rounds/recovery-preview", None),
-        ("GET", "/api/v1/admin/users", None),
+        ("GET", "/api/v2/admin/users", None),
     ]:
         response = await client.request(method, path, json=body, headers=owner | header)
         assert response.status_code == 401, (method, path, response.text)
@@ -123,7 +122,7 @@ async def test_append_replay_rotation_and_no_delegation(production_v5, automatio
         "detail": {"code": "OPERATION_ID_REUSED"}
     }
     assert await database_state(engine) == before
-    listed = (await client.get(MANAGE, headers=owner)).json()
+    listed = (await client.get(GRANTS, headers=owner)).json()
     entry = next(item for item in listed if item["id"] == key)
     assert entry["active"] and entry["last_used_at"] and "token" not in entry
     assert (
@@ -357,19 +356,14 @@ async def test_real_grant_rejected_at_all_appearance_methods(
     production_v5, tmp_path, monkeypatch
 ):
     import asyncio
-    from types import SimpleNamespace
+    from tests.test_asset_production_http import configure_component_storage
     from src.main import app
 
     # Isolate lifespan startup from host bootstrap credentials, asset paths
     # and the settings cache cleared by unrelated configuration tests.
     assets = tmp_path / "grant-assets"
     assets.mkdir()
-    monkeypatch.setattr(
-        "src.main.get_settings",
-        lambda: SimpleNamespace(
-            ASSET_ROOT=assets, ADMIN_USERNAME=None, ADMIN_PASSWORD=None
-        ),
-    )
+    configure_component_storage(monkeypatch, assets)
 
     client, engine, owner, _ = production_v5
     target = await setup_grant(production_v5)
@@ -415,15 +409,25 @@ async def test_mixed_version_and_stale_revocation_fail_closed(production_v5, adm
     target = await setup_grant(production_v5)
     async with engine.connect() as db:
         uid = (
-            await db.execute(text("SELECT id FROM users WHERE username='commit-owner'"))
+            await db.execute(
+                text("SELECT public_id FROM users WHERE username='commit-owner'")
+            )
         ).scalar_one()
-    listing = f"/api/v1/admin/users/{uid}/tokens" if admin else MANAGE
-    assert (await client.post(listing, headers=owner, json=target)).status_code == 405
+    listing = f"/api/v2/admin/users/{uid}/grants" if admin else GRANTS
+    legacy = f"/api/v1/admin/users/{uid}/tokens" if admin else "/api/v1/auth/tokens"
+    assert (await client.post(legacy, headers=owner, json=target)).status_code == 404
+    if admin:
+        assert (
+            await client.post(listing, headers=owner, json=target)
+        ).status_code == 405
     first = (await client.post(GRANTS, headers=owner, json=target)).json()
     old = owner | {"X-DayForge-Grant-ID": first["revocation_id"]}
-    path = f"{listing}/grants/{first['id']}"
+    path = f"{listing}/{first['id']}"
     assert (
-        await client.delete(f"{listing}/{first['id']}", headers=old)
+        await client.delete(f"{legacy}/{first['id']}", headers=old)
+    ).status_code == 404
+    assert (
+        await client.delete(f"{legacy}/grants/{first['id']}", headers=old)
     ).status_code == 404
     assert (await client.delete(path, headers=old)).status_code == 204
     second = (await client.post(GRANTS, headers=owner, json=target)).json()

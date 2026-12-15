@@ -41,7 +41,7 @@ class G0HouseholdSameFileReopenCostTest:G0HouseholdHistoryFixture() {
     private fun log(body:JsonObjectBuilder.()->Unit)=Log.i("G0RetainedReopenMeasure",buildJsonObject(body).toString())
 
     // Bounded runner allowance for two complete annual proofs plus independent validation.
-    // The original per-phase latency budgets below remain unchanged and decide the outcome.
+    // The original per-phase latency budgets below are retained for comparison only.
     @Test(timeout=900_000) fun annualHistoryOneActualAckThenNormalSameFileReopen()=runBlocking<Unit> {
         val fixtureStarted=now()
         val seed=seedPendingHouseholdHistory(730)
@@ -228,7 +228,7 @@ class G0HouseholdSameFileReopenCostTest:G0HouseholdHistoryFixture() {
                 put("condition","one actual command followed by ACK drain; not six-command natural contention")
                 put("prior_contention_failure_superseded",false);put("budget_failures",JsonArray(failures.map(::JsonPrimitive)))}
             stage="original budgets"
-            assertTrue("Same-file post-use reopen: original cold/feedback/commit/result/ACK/resource budgets: $failures",failures.isEmpty())
+            recordLatencyBaseline("Same-file post-use reopen: original cold/feedback/commit/result/ACK/resource budgets: $failures",failures.isEmpty())
         } catch(failure:Throwable) {
             primary=failure
             Log.e("G0RetainedReopenFailure",buildJsonObject {

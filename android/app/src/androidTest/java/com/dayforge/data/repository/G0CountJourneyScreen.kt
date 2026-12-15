@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.dp
 /** Generic command control first; no unverified personal values while preparation is pending. */
 @Composable
 internal fun G0CountJourneyScreen(flow:G0CountJourney,seen:G0ScreenObservation) {
+    G0VisibleTestWindow()
     // StateFlow collection remembers its last value across recomposition. A replacement page
     // must not briefly label the previous page's CLOSED/result version with the new observer.
     key(flow) { G0CountJourneyPage(flow,seen) }
@@ -25,7 +26,7 @@ private fun G0CountJourneyPage(flow:G0CountJourney,seen:G0ScreenObservation) {
     DisposableEffect(flow) { flow.opened();onDispose { flow.close() } }
     val state=flow.state.collectAsState().value
     MaterialTheme { Surface(Modifier.fillMaxSize()) {
-        Column(Modifier.padding(24.dp).drawWithContent {
+        Column(Modifier.safeDrawingPadding().padding(24.dp).drawWithContent {
             if(state.renderable()) drawContent() else drawRect(Color.Black)
         }) {
             Box(Modifier.fillMaxWidth().height(12.dp).onGloballyPositioned { seen.placed(it.boundsInWindow()) }

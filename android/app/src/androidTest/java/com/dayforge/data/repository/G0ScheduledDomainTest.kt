@@ -11,7 +11,7 @@ import org.junit.runner.RunWith
 class G0ScheduledDomainTest : G0DomainFixture() {
     @Test fun originalWarmWritesAndActualAckShareFairAdmissionAndCommitBeforeHandoff() = runBlocking<Unit> {
         register(); val row = observation(); val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId)); val session = local()
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId)); val session = local()
         val runtime = bridge(); val release = CompletableDeferred<Unit>(); val order = mutableListOf<String>()
         val holder = launch(start = CoroutineStart.UNDISPATCHED) { scheduler.run(G0CommitScheduler.Kind.READ) { release.await() } }
         val commands = (1..4).map { n -> launch(start = CoroutineStart.UNDISPATCHED) {
@@ -20,10 +20,18 @@ class G0ScheduledDomainTest : G0DomainFixture() {
         } }
         val ack = launch(start = CoroutineStart.UNDISPATCHED) {
             assertEquals(NextOperationAcceptance.COMMITTED, runtime.acknowledge(http, delivery))
-            assertFalse(db.inTransaction()); assertNull(db.syncOutboxDao().getById(row.id)); order.add("ack")
+            assertFalse(db.inTransaction())
+            order.add("ack")
+            assertNull(db.syncOutboxDao().getById(row.id))
         }
         val requests = server.requests.size
+        // Strict response decoding can suspend before ACK admission. Start the contention
+        // run only once all five contenders are queued behind the same real holder.
+        withTimeout(5_000) { while (scheduler.pendingForTest() != 5) yield() }
         release.complete(Unit); holder.join(); commands.joinAll(); ack.join()
+        val samples = scheduler.samples()
+        assertTrue(samples.all { it.completed })
+        assertEquals(listOf("READ", "WRITE", "WRITE", "ACK", "WRITE", "WRITE"), samples.map { it.kind.name })
         assertEquals(listOf("write1", "write2", "ack", "write3", "write4"), order)
         assertEquals(4, count("sync_outbox")); assertEquals(1, count("next_acceptances")); assertEquals(requests, server.requests.size)
         assertEquals("Warm 4", db.metricDao().getMetricById(metric.id)!!.name)
@@ -46,7 +54,7 @@ class G0ScheduledDomainTest : G0DomainFixture() {
 
     @Test fun unknownActualAckCommitClosesAdmissionThenOriginalColdReplayRetiresExactlyOnce() = runBlocking<Unit> {
         register(); val row = observation(); val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId)); val runtime = bridge()
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId)); val runtime = bridge()
         faultTargetAck = row.operationId
         faults.failAfterNextEnd.set(true)
         assertEquals("G0_COMMIT_RESULT_LOST", rejected { runtime.acknowledge(http, delivery) }.message)
@@ -54,7 +62,7 @@ class G0ScheduledDomainTest : G0DomainFixture() {
         assertEquals("G0_DOMAIN_RECOVERY_REQUIRED", rejected { runtime.acknowledge(http, delivery) }.message)
         val requests = server.requests.size
         storage.reopen()
-        assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), row.operationId))
+        assertEquals(NextOperationAcceptance.REPLAYED, historicalReference(http).sendAndAcceptOperation(access(), row.operationId))
         assertEquals(requests, server.requests.size); assertEquals(1, count("next_acceptances")); assertEquals(0, count("sync_outbox"))
     }
 
@@ -72,7 +80,7 @@ class G0ScheduledDomainTest : G0DomainFixture() {
 
     @Test fun responseCollectionsAreFrozenBeforeWaitingAndRoomContinuationDoesNotReadmit() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val mutable = delivery.result.results.toMutableList()
         val input = delivery.copy(result = delivery.result.copy(results = mutable))
         val runtime = bridge(); val release = CompletableDeferred<Unit>()

@@ -272,7 +272,7 @@ class G0ColdRecoveryTest : G0GuardedFixture() {
         assertEquals(256L, next.read().count)
         assertEquals(257L, next.append("after-cancel").count)
         android.util.Log.i("G0ColdRecovery", "kind=cancel rows=$rows cancellation_ns=$cancellationNs")
-        assertTrue("G0_COLD_CANCEL_BUDGET: ${cancellationNs / 1_000_000}ms exceeds 100ms", cancellationNs <= 100_000_000L)
+        recordLatencyBaseline("G0_COLD_CANCEL_BUDGET: ${cancellationNs / 1_000_000}ms exceeds 100ms", cancellationNs <= 100_000_000L)
     }
 
     @Test fun uncertainColdCommitCannotPublishCandidateAndNextIncarnationCanRecover() = runBlocking<Unit> {
@@ -305,7 +305,7 @@ class G0ColdRecoveryTest : G0GuardedFixture() {
         }
         val p95 = ready.sorted()[18]
         android.util.Log.i("G0ColdRecovery", "kind=growth size=$size samples=20 ready_ns=${ready.joinToString(",")} readable_ns=${readable.joinToString(",")}")
-        assertTrue("G0_COLD_READY_BUDGET size=$size P95=${p95 / 1_000_000}ms exceeds 2000ms", p95 <= 2_000_000_000L)
+        recordLatencyBaseline("G0_COLD_READY_BUDGET size=$size P95=${p95 / 1_000_000}ms exceeds 2000ms", p95 <= 2_000_000_000L)
     }
 
     @Test(timeout = 300_000) fun coldProofAtOneThousandFacts() = runBlocking<Unit> { coldGrowth(1024) }

@@ -16,7 +16,7 @@ class G0StrictDecoderTest : G0SealedDomainFixture() {
     private suspend fun inputs():List<Pair<ByteArray,KSerializer<*>>> {
         register();val row=editMetric("Strict codec")
         val (http,_)=channel { successReply(it) }
-        val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         return listOf(requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION,row.operationId)).intentJson.toByteArray() to SyncV2Operation.serializer(),
             requireNotNull(db.nextRequestDao().transmission(NEXT_OPERATION,row.operationId)).wireBytes to NextSyncPushRequest.serializer(),

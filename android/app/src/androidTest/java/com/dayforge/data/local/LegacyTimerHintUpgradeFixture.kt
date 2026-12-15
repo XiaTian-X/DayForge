@@ -68,8 +68,8 @@ abstract class LegacyTimerHintUpgradeFixture : CountCommandMigrationFixture() {
         }
         return openCurrent().also { db ->
             val sql = db.openHelper.writableDatabase
-            assertEquals(21, sql.version)
-            TimerMetricStopV21Schema.requireIdentity(sql, 21)
+            assertEquals(CURRENT_HABIT_VERSION, sql.version)
+            TimerMetricStopV21Schema.requireIdentity(sql, CURRENT_HABIT_VERSION)
             assertEquals(original, businessWitness(db))
             sql.query("SELECT 1 FROM timer_metric_stops").use { assertFalse(it.moveToFirst()) }
         }

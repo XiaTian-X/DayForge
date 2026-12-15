@@ -3,6 +3,7 @@ package com.dayforge.data.appearance
 import android.util.JsonReader
 import android.util.JsonToken
 import java.io.IOException
+import java.io.Reader
 import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -17,8 +18,16 @@ internal fun strictAppearanceJson(
         Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
     } catch (_: CharacterCodingException) { fail("UTF8") }
+    requireStrictAppearanceJson(StringReader(text), checkpoint, fail)
+    return text
+}
+
+/** The caller supplies a strictly decoded reader, after byte limit and UTF-8 checks. */
+internal fun requireStrictAppearanceJson(
+    source: Reader, checkpoint: () -> Unit, fail: (String) -> Nothing
+) {
     try {
-        JsonReader(StringReader(text)).use { reader ->
+        JsonReader(source).use { reader ->
             reader.isLenient = false
             fun string(value: String) {
                 var i = 0
@@ -58,5 +67,4 @@ internal fun strictAppearanceJson(
             if (reader.peek() != JsonToken.END_DOCUMENT) fail("JSON")
         }
     } catch (_: IOException) { fail("JSON") }
-    return text
 }

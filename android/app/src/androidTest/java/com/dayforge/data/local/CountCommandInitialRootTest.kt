@@ -20,7 +20,7 @@ class CountCommandInitialRootTest : CountCommandMigrationFixture() {
         source(); openCurrent(); external("DELETE FROM count_command_recovery_roots")
         assertNotNull(runCatching { openCurrent() }.exceptionOrNull()); room?.close()
         SQLiteDatabase.openDatabase(context.getDatabasePath("habit_database").path, null, SQLiteDatabase.OPEN_READONLY).use { sql ->
-            assertEquals(21, sql.version)
+            assertEquals(CURRENT_HABIT_VERSION, sql.version)
             sql.rawQuery("SELECT 1 FROM count_command_recovery_roots", null).use { assertFalse(it.moveToFirst()) }
         }
     }
@@ -58,7 +58,7 @@ class CountCommandInitialRootTest : CountCommandMigrationFixture() {
                 })
             } }
         val before = SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE).use { sql ->
-            assertEquals(21, sql.version)
+            assertEquals(CURRENT_HABIT_VERSION, sql.version)
             val root = image(sql, "count_command_recovery_roots", CountCommandNativeRows.ROOT_COLUMNS)
             assertEquals(1, root.size)
             sql.rawQuery("SELECT 1 FROM count_command_results", null).use { assertFalse(it.moveToFirst()) }
@@ -83,7 +83,7 @@ class CountCommandInitialRootTest : CountCommandMigrationFixture() {
         })
         room?.close()
         SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READONLY).use { sql ->
-            assertEquals(21, sql.version)
+            assertEquals(CURRENT_HABIT_VERSION, sql.version)
             assertEquals(before.first, image(sql, "count_command_recovery_roots", CountCommandNativeRows.ROOT_COLUMNS))
             assertEquals(before.second, image(sql, "count_command_results", outcomeColumns))
             sql.rawQuery("SELECT mode FROM count_command_recovery_roots", null).use {
@@ -98,7 +98,7 @@ class CountCommandInitialRootTest : CountCommandMigrationFixture() {
         val current = openCurrent(); val sql = current.openHelper.writableDatabase
         val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
         assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(after)).contents)
-        assertEquals(JsonPrimitive(21), after.contents.getValue("user_version"))
+        assertEquals(JsonPrimitive(CURRENT_HABIT_VERSION), after.contents.getValue("user_version"))
         assertNotNull(runCatching { CountCommandStore(current, tokens, sessions).bindEmptyNamespace() }.exceptionOrNull())
         assertNotNull(runCatching { current.withTransaction { CountTrustRuntime.maintenance(current) {
             sql.execSQL("INSERT INTO count_command_nodes(digest,body) VALUES('not-permitted',X'00')")

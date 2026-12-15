@@ -1,5 +1,10 @@
 package com.dayforge.data.appearance
 
+import com.dayforge.data.api.pinTestServer
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -29,6 +34,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class AccountIconHttpTest {
     private val app = InstrumentationRegistry.getInstrumentation().targetContext
+    private lateinit var data: DataStore<Preferences>
     private lateinit var directory: File
     private lateinit var scope: CoroutineScope
     private lateinit var tokens: TokenManager
@@ -49,7 +55,7 @@ class AccountIconHttpTest {
     private val blobJson get() = """{"sha256":"$hash","byte_length":${bytes.size},"media_type":"image/svg+xml","width":1,"height":1}"""
     private val assetJson get() = """{"asset_id":"${id(10)}","name":"test","purpose":"general","color_mode":"template","light":$blobJson,"dark":$blobJson}"""
     private val record get() = """{"context":$binding,"asset":$assetJson,"ready_variants":[]}"""
-    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read","structure.write"],"server_time":"2026-10-05T00:00:00Z"}"""
+    private fun identity(version: Int = 5) = """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":$version,"capabilities":["sync.read","structure.write","dayforge_first_release_v1"],"server_time":"2026-10-05T00:00:00Z"}"""
     private fun json(text: String, status: Int = 200) = MaterialSocketServer.Reply(text.toByteArray(), status)
     private suspend fun login(owner: String = id(1), editing: Boolean = true, revision: Int = 1) {
         tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", owner, false)
@@ -61,7 +67,7 @@ class AccountIconHttpTest {
         assertFalse(app.getDatabasePath(AccountIconDatabase.NAME).exists())
         directory = Files.createTempDirectory(app.filesDir.toPath(), "material-http-").toFile()
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val data = PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(directory, "auth.preferences_pb") })
+        data = PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(directory, "auth.preferences_pb") })
         tokens = TokenManager(data); preferences = PreferencesManager(data)
         database = AccountIconDatabase.open(app)
         metadata = AccountIconRepository(database, tokens, AccountSessionCoordinator())
@@ -89,8 +95,8 @@ class AccountIconHttpTest {
     }
     private suspend fun http(respond: (MaterialSocketServer.Input, java.net.Socket) -> MaterialSocketServer.Reply?):
         Pair<AccountIconHttp, MaterialSocketServer> {
-        val server = MaterialSocketServer(respond); servers.add(server)
-        preferences.setServerUrl(server.origin.toString())
+        val server = MaterialSocketServer(tls = true, respond = respond); servers.add(server)
+        preferences.pinTestServer(server.origin, id(2))
         return AccountIconHttp(client, tokens, server.origin) to server
     }
     @Test fun recoveryPointerRejectsMaterialHttpBeforeEvenPublicIdentityOrJobClaim() = runBlocking<Unit> {
@@ -240,7 +246,7 @@ class AccountIconHttpTest {
         val attempts = AtomicInteger()
         val (http, server) = http { input, _ -> when {
             input.path.endsWith("/identity") -> json(identity())
-            input.path == "/api/v1/auth/refresh" -> {
+            input.path == "/api/v2/auth/refresh" -> {
                 assertNull(input.headers["authorization"]); assertEquals("""{"refresh_token":"synthetic-refresh"}""", input.body.toString(Charsets.UTF_8))
                 json("""{"access_token":"synthetic-refreshed","refresh_token":"synthetic-next","user_id":"${id(1)}","username":"member","is_admin":false}""")
             }
@@ -254,7 +260,7 @@ class AccountIconHttpTest {
         assertEquals(3, processor.run(context, http).completed)
         assertEquals(generation, tokens.authenticationSnapshot()!!.session)
         assertEquals("synthetic-refreshed", tokens.authenticationSnapshot()!!.accessToken)
-        assertEquals(1, server.requests.count { it.path == "/api/v1/auth/refresh" })
+        assertEquals(1, server.requests.count { it.path == "/api/v2/auth/refresh" })
         assertTrue(queue.jobs(context).all { it.state == IconTransferState.COMPLETE })
     }
 
@@ -297,7 +303,7 @@ class AccountIconHttpTest {
         val stalled = CountDownLatch(1); val closed = CountDownLatch(1)
         val (http, server) = http { input, socket -> when {
             input.path.endsWith("/identity") -> json(identity())
-            input.path == "/api/v1/auth/refresh" -> {
+            input.path == "/api/v2/auth/refresh" -> {
                 stalled.countDown(); assertEquals(-1, socket.getInputStream().read()); closed.countDown(); null
             }
             else -> json("""{"detail":{"code":"TOKEN_EXPIRED"}}""", 401)
@@ -456,7 +462,7 @@ class AccountIconHttpTest {
         var reply = replies.first()
         val (http, _) = http { input, _ -> when {
             input.path.endsWith("/identity") -> json(identity())
-            input.path == "/api/v1/auth/refresh" -> reply
+            input.path == "/api/v2/auth/refresh" -> reply
             else -> json("""{"detail":{"code":"TOKEN_EXPIRED"}}""", 401)
         } }
         for (value in replies) {
@@ -472,8 +478,8 @@ class AccountIconHttpTest {
         val context = metadata.capture(); queue.enqueueAsset(context, id(10)); val before = queue.jobs(context)
         val (wrong, _) = http { _, _ -> json(identity().replace(id(3), id(30))) }
         rejected { processor.run(context, wrong) }; assertEquals(before, queue.jobs(context))
-        val elsewhere = MaterialSocketServer { _, _ -> error("Must not send credentials to changed origin") }; servers.add(elsewhere)
-        val (http, current) = http { _, _ -> runBlocking { preferences.setServerUrl(elsewhere.origin.toString()) }; json(identity()) }
+        val elsewhere = MaterialSocketServer(tls = true) { _, _ -> error("Must not send credentials to changed origin") }; servers.add(elsewhere)
+        val (http, current) = http { _, _ -> runBlocking { preferences.pinTestServer(elsewhere.origin, id(2)) }; json(identity()) }
         assertTrue(processor.run(context, http).stopped)
         assertTrue(elsewhere.requests.isEmpty()); assertEquals(1, current.requests.size)
         assertTrue(queue.jobs(context).all { it.state == IconTransferState.PENDING })
@@ -707,11 +713,11 @@ class AccountIconHttpTest {
             assertEquals(before, queue.jobs(context))
         }
         assertTrue(server.requests.all { it.path.endsWith("/identity") && it.headers["authorization"] == null })
-        preferences.setServerUrl("not-a-server")
+        data.edit { it[stringPreferencesKey("server_url")] = "not-a-server" }
         val production = AccountIconHttp(app, client, tokens, preferences, SelectedNetworkTransport())
         assertEquals("MATERIAL_ROUTE_INVALID", rejected { processor.run(context, production) }.message)
         assertEquals(before, queue.jobs(context)); assertEquals(values.size, server.requests.size)
-        preferences.setServerUrl(server.origin.toString())
+        preferences.pinTestServer(server.origin, id(2))
         value = identity()
         val snapshot = tokens.authenticationSnapshot()!!
         assertTrue(tokens.saveRefreshedTokens(snapshot, "synthetic\ninvalid", "synthetic-refresh", "member", id(1), false))

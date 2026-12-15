@@ -118,7 +118,7 @@ class CountCommandEarlyMigrationSchemaTest : CountCommandMigrationFixture() {
 
     private fun verifyFirstSignature(before: OldSource, probe: MigrationProbe) {
         val current = openObserved(probe); val sql = current.openHelper.writableDatabase
-        assertEquals(21, sql.version)
+        assertEquals(CURRENT_HABIT_VERSION, sql.version)
         assertEquals(1, probe.rootInsertions)
         assertTrue(probe.rootWasInUpgradeTransaction)
         assertEquals(MigrationProbe.SYNC_NAMES, requireNotNull(probe.syncBeforeRoot).keys)
@@ -127,7 +127,7 @@ class CountCommandEarlyMigrationSchemaTest : CountCommandMigrationFixture() {
         assertEquals(CountCommandRootAnchor.digest(root.native()), CountCommandRootAnchor.read(sql).hash)
         sql.query("SELECT id,identity_hash FROM main.room_master_table ORDER BY id").use {
             assertTrue(it.moveToFirst()); assertEquals(42L, it.getLong(0))
-            assertEquals(asset(21).getValue("identityHash").jsonPrimitive.content, it.getString(1)); assertFalse(it.moveToNext())
+            assertEquals(asset(CURRENT_HABIT_VERSION).getValue("identityHash").jsonPrimitive.content, it.getString(1)); assertFalse(it.moveToNext())
         }
         val after = snapshot(sql); assertOldCells(before, after)
         val reopened = openObserved(probe)

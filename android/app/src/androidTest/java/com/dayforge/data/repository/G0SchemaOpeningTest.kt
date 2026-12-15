@@ -37,12 +37,11 @@ class G0SchemaOpeningTest : G0SealedDomainFixture() {
         trace.run { store.initialize(current,expected) }
         assertEquals(1,callback.bodies)
         assertEquals(1,trace.count("schema_callback_begin"));assertEquals(1,trace.count("schema_callback_end"))
-        val triggers=expected.count { it[0]=="main" && it[1]=="trigger" }
-        assertEquals(triggers,trace.count("schema_callback_trigger"))
+        trace.assertExistingDomainOpen(expected)
         assertEquals(1,trace.count("schema_callback_control"))
         assertEquals(2,trace.count("decrypt_access"))
         assertEquals(metric.name,store.read(current).name)
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         val unpinned=G0DomainJournal.trustedSchema(db.openHelper.writableDatabase)
         val pinned=db.withTransaction { G0DomainJournal.trustedSchema(db.openHelper.writableDatabase) }
         // TEMP schema is connection-local. Record the original faulty observation without
@@ -62,7 +61,7 @@ class G0SchemaOpeningTest : G0SealedDomainFixture() {
         val store=G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid)
         assertEquals("G0_DOMAIN_SCHEMA_NOT_TRUSTED",runCatching { store.initialize(current,expected) }.exceptionOrNull()?.message)
         assertNotNull(runCatching { store.read(current) }.exceptionOrNull())
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(changed,G0DomainJournal.trustedSchema(db.openHelper.writableDatabase))
         assertEquals(0,count("next_request_origins"));assertEquals(0,count("next_acceptances"))
     }
@@ -79,7 +78,7 @@ class G0SchemaOpeningTest : G0SealedDomainFixture() {
         assertNotNull(runCatching { db.openHelper.writableDatabase }.exceptionOrNull())
         assertEquals(1,callback.bodies) // Framework reopen retries cannot rerun an uncertain callback.
         assertEquals(afterCommit,triggerExists())
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         reopen(G0SchemaOpeningCallback(true))
         val recovered=G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid)
         recovered.initialize(current,expected)

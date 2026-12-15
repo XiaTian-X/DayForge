@@ -34,6 +34,17 @@ class NextReplicaResetSchemaComparisonTest : NextReplicaDestinationFixture() {
         }.contents)
         return Old(old.first, old.second, requireNotNull(schema19))
     }
+    private fun assertCommandViews(current: ReplicaStorageProof) {
+        val views = NextReplicaCompatibilityViews.projected(current)
+        assertEquals(listOf(21, 20), views.map { it.contents.getValue("user_version").jsonPrimitive.int })
+        val tables = current.contents.getValue("tables").jsonObject
+        for (view in views) {
+            val previous = view.contents.getValue("tables").jsonObject
+            for (table in CountCommandV20Schema.tables) assertEquals(tables.getValue(table), previous.getValue(table))
+            assertFalse("remote_timer_terminals" in previous)
+            assertEquals(view.contents.getValue("user_version") == JsonPrimitive(21), "timer_metric_stops" in previous)
+        }
+    }
     private suspend fun reset(): Old {
         initialize(); val old = previous(); db.clearAllData()
         db.withTransaction {
@@ -82,13 +93,7 @@ class NextReplicaResetSchemaComparisonTest : NextReplicaDestinationFixture() {
         assertEquals(CountCommandRootCodec.Mode.EMPTY, primary.header.mode); assertEquals(1L, primary.header.revision)
         assertTrue(NextReplicaCompatibilityViews.matchesSchema(db, old.schema18))
         assertTrue(NextReplicaCompatibilityViews.matchesSchema(db, old.schema19))
-        run {
-            val previous = NextReplicaCompatibilityViews.projected(after).single()
-            assertEquals(JsonPrimitive(20), previous.contents.getValue("user_version"))
-            for (table in com.dayforge.data.local.CountCommandV20Schema.tables)
-                assertEquals(after.contents.getValue("tables").jsonObject.getValue(table),
-                    previous.contents.getValue("tables").jsonObject.getValue(table))
-        }
+        assertCommandViews(after)
         assertFalse(NextReplicaSourceClosure.matchesStorage(after, stage.fence, stage.sourceHash))
         assertFalse(NextReplicaSourceClosure.matchesArchiveInput(buildJsonObject { put("business_hash", after.hash) }, after,
             "0".repeat(64), old.source.hash))
@@ -137,13 +142,7 @@ class NextReplicaResetSchemaComparisonTest : NextReplicaDestinationFixture() {
             assertTrue("Only the fixed fault row was removed", before == raw().contents)
         }
         CountCommandStore(db, tokens, sessions).bindEmptyNamespace()
-        val bound = raw(); run {
-            val previous = NextReplicaCompatibilityViews.projected(bound).single()
-            assertEquals(JsonPrimitive(20), previous.contents.getValue("user_version"))
-            for (table in com.dayforge.data.local.CountCommandV20Schema.tables)
-                assertEquals(bound.contents.getValue("tables").jsonObject.getValue(table),
-                    previous.contents.getValue("tables").jsonObject.getValue(table))
-        }
+        val bound = raw(); assertCommandViews(bound)
         assertFalse(NextReplicaCompatibilityViews.matchesSchema(db, old.schema18))
         assertFalse(NextReplicaCompatibilityViews.matchesSchema(db, old.schema19))
         assertTrue(bound.contents == raw().contents)

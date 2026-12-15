@@ -1,9 +1,11 @@
 """Protect credentials in account HTTP failures without wrapping streamed bodies."""
 
+from collections.abc import Callable, Coroutine
+from typing import Any
+
 from fastapi import HTTPException, Request, Response
-from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.routing import APIRoute
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -25,40 +27,45 @@ async def check_account_input(request: Request) -> None:
             raise RequestValidationError([]) from exc
 
 
-def _account_request(scope: Scope) -> bool:
-    path = scope["path"]
-    return path.startswith("/api/v1/") or path.removeprefix(
-        scope.get("root_path", "")
-    ).startswith("/api/v1/")
+class AccountRoute(APIRoute):
+    """Keep sensitive field errors private regardless of the router's mount prefix."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original = super().get_route_handler()
+
+        async def handler(request: Request) -> Response:
+            try:
+                return await original(request)
+            except RequestValidationError:
+                # Even a validation location can contain a key supplied by the caller.
+                # Raise through function-scoped transaction finalizers so pending writes roll back.
+                raise HTTPException(
+                    status_code=422,
+                    detail=[
+                        {
+                            "loc": ["body"],
+                            "msg": "Invalid request",
+                            "type": "invalid_request",
+                        }
+                    ],
+                ) from None
+
+        return handler
 
 
-async def validation_failure(request: Request, exc: Exception) -> Response:
-    if not isinstance(exc, RequestValidationError):
-        raise exc
-    if not _account_request(request.scope):
-        return await request_validation_exception_handler(request, exc)
-    # Even error locations and messages can include attacker-controlled keys
-    # or values. Keep the documented validation shape with fixed fields only.
-    return JSONResponse(
-        status_code=422,
-        content={
-            "detail": [
-                {"loc": ["body"], "msg": "Invalid request", "type": "invalid_request"}
-            ]
-        },
-    )
-
-
-class AccountResponsePrivacy:
+class ApiResponsePrivacy:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not (
-            _account_request(scope)
-            or scope["path"]
-            .removeprefix(scope.get("root_path", ""))
-            .startswith("/api/v2/")
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+        mount = scope.get("root_path", "").rstrip("/")
+        if not any(
+            path == root or path.startswith(root + "/")
+            for root in ("/api", mount + "/api")
         ):
             await self.app(scope, receive, send)
             return

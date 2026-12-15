@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import text
 
 from scripts.audit_metric_history import audit, main
+from src.storage.release_marker import create_restore_asset_root
 from src.storage.logical_archive import export_archive, import_archive
 from src.v2.encoding import canonical_json
 from tests.test_logical_archive import migrate
@@ -167,9 +168,23 @@ async def test_logical_restore_and_unexplained_gaps_require_review(
     history, tmp_path, monkeypatch, capsys
 ):
     engine, path, *_ = history
-    archive = export_archive("sqlite:///" + str(path), tmp_path / "logical.zip")
+    assets = tmp_path / "runtime-material"
+    archive = export_archive(
+        "sqlite:///" + str(path), tmp_path / "logical.zip", asset_root=assets
+    )
     restored = tmp_path / "restored.sqlite"
-    import_archive(migrate(restored), archive)
+    async with engine.connect() as db:
+        instance = (
+            await db.execute(text("SELECT instance_uuid FROM server_instances"))
+        ).scalar_one()
+    restored_root = tmp_path / "restored-material"
+    create_restore_asset_root(restored_root, instance)
+    import_archive(
+        migrate(restored),
+        archive,
+        asset_root=restored_root,
+        expected_instance_id=instance,
+    )
     capsys.readouterr()
     monkeypatch.setattr(sys, "argv", ["audit_metric_history", str(restored)])
     assert main() == 1
@@ -253,15 +268,11 @@ async def test_receipt_envelope_must_support_replay_before_audit_can_pass(
     assert await database_state(engine) == before
 
 
-async def test_v4_audit_rejects_v5_only_fields_even_when_empty(runtime_http):
+async def test_audit_rejects_unrecognized_receipt_fields_even_when_empty(runtime_http):
     client, engine, headers, _, device = runtime_http
-    definition = metric()
-    definition.pop("appearance")
-    op = operation(definition, identity=str(uuid4()), kind="metric")
+    op = operation(metric(), identity=str(uuid4()), kind="metric")
     reply = await client.post(
-        "/api/v2/sync/push",
-        headers=headers,
-        json={"device_id": device, "operations": [op]},
+        "/api/v2/sync/rounds/push", headers=headers, json=batch(device, [op])
     )
     result = reply.json()["results"][0]
     assert result["status"] == "applied"
@@ -271,7 +282,7 @@ async def test_v4_audit_rejects_v5_only_fields_even_when_empty(runtime_http):
         await db.execute(
             text("UPDATE sync_operations SET result_json=:bad WHERE operation_id=:op"),
             dict(
-                bad=json.dumps(result | {"one_time_conflict": None}),
+                bad=json.dumps(result | {"unrecognized_field": None}),
                 op=op["operation_id"],
             ),
         )

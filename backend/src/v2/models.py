@@ -98,7 +98,7 @@ class ServerInstance(SQLModel, table=True):
     id: int = Field(default=1, primary_key=True)
     instance_uuid: str = Field(default_factory=new_uuid, max_length=36, unique=True)
     sync_epoch: str = Field(default_factory=new_uuid, max_length=36, unique=True)
-    protocol_version: int = Field(default=4, ge=1)
+    protocol_version: int = Field(default=5, ge=1)
     created_at: datetime = Field(default_factory=utc_now)
 
 

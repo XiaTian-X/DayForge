@@ -43,7 +43,7 @@ abstract class G0IndexFixture:G0CountIndependentFixture() {
         }
     }
     internal suspend fun seedAccepted(history:Int) {
-        configureAction(target=1_000_000);val (http,_)=channel {successReply(it)};val request=sender(http)
+        configureAction(target=1_000_000);val (http,_)=channel {successReply(it)};val request=historicalReference(http)
         repeat(history) {val fact=seedFact();val row=db.syncOutboxDao().getEntityIntents("completion",fact.uuid).single()
             val sent=requireNotNull(request.sendOperation(access(),row.operationId));assertEquals(NextOperationAcceptance.COMMITTED,request.acceptOperation(sent))}
     }

@@ -297,22 +297,33 @@ async def test_database_cas_rejects_a_stale_projection_even_if_initial_read_is_s
 
 
 async def test_logical_restore_keeps_account_scoped_heads_and_immutable_proofs(
-    runtime_engine, tmp_path
+    runtime_engine,
+    tmp_path,
+    runtime_release,
 ):
     from src.storage.database_adapter import build_database_adapter
     from src.storage.logical_archive import export_archive, import_archive
     from tests.test_logical_archive import migrate
+    from src.storage.first_release import create_restore_asset_root
+    from tests.test_one_time_mutations import operation
+    from tests.test_one_time_push import setup_database, submit
 
-    factory = await seed(runtime_engine)
-    async with factory.begin() as session:
-        await append_in_test_transaction(session, 1, intent(0))
-        await append_in_test_transaction(session, 1, intent(1))
-        # Same activity and event UUIDs are valid in another account.
-        await append_in_test_transaction(session, 2, intent(0))
+    factory = await setup_database(runtime_engine)
+    await submit(factory, [operation(), operation(1)])
+    await submit(factory, [operation()], owner=2)
     source_url = str(runtime_engine.url.set(drivername="sqlite"))
-    archive = export_archive(source_url, tmp_path / "one-time.zip")
+    archive = export_archive(
+        source_url, tmp_path / "one-time.zip", asset_root=tmp_path / "runtime-material"
+    )
     restored = tmp_path / "restored.sqlite"
-    import_archive(migrate(restored), archive)
+    restore_root = tmp_path / "restored-assets"
+    create_restore_asset_root(restore_root, runtime_release.server_instance_id)
+    import_archive(
+        migrate(restored),
+        archive,
+        asset_root=restore_root,
+        expected_instance_id=runtime_release.server_instance_id,
+    )
     restored_engine = build_database_adapter(
         "sqlite", None, str(restored)
     ).create_async_engine()

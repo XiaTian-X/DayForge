@@ -14,6 +14,7 @@ import kotlinx.serialization.json.*
  */
 internal object NextReplicaCompatibilityViews {
     fun projected(proof: ReplicaStorageProof): List<ReplicaStorageProof> = when (proof.contents.getValue("user_version")) {
+        JsonPrimitive(22) -> NextReplicaV21StorageView.project(proof)?.let { listOf(it) + projected(it) }.orEmpty()
         JsonPrimitive(21) -> NextReplicaV20StorageView.project(proof)?.let { listOf(it) + projected(it) }.orEmpty()
         JsonPrimitive(19) -> listOfNotNull(NextReplicaV18StorageView.project(proof))
         JsonPrimitive(20) -> NextReplicaV19StorageView.project(proof)?.let { previous ->
@@ -66,11 +67,13 @@ internal object NextReplicaCompatibilityViews {
     private fun matchesProjected(raw: ReplicaStorageProof, previous: List<ReplicaStorageProof>,
         fresh: Map<String, ReplicaSqlSchema.SchemaObject>, expectedHash: String): Boolean {
         if (previous.isEmpty()) return false
-        if (raw.contents.getValue("user_version") == JsonPrimitive(21)) {
-            val old20 = previous.single { it.contents.getValue("user_version") == JsonPrimitive(20) }
-            val oldParsed = NextReplicaV20StorageView.parsedPrevious(raw, fresh) ?: return false
-            return ReplicaProjection.schemaHash(20, oldParsed) == expectedHash ||
-                matchesProjected(old20, previous.filter { it !== old20 }, oldParsed, expectedHash)
+        val version = raw.contents.getValue("user_version").jsonPrimitive.int
+        if (version in 21..22) {
+            val old = previous.single { it.contents.getValue("user_version") == JsonPrimitive(version - 1) }
+            val edge = if (version == 22) NextReplicaV21StorageView else NextReplicaV20StorageView
+            val parsed = edge.parsedPrevious(raw, fresh) ?: return false
+            return ReplicaProjection.schemaHash(version - 1, parsed) == expectedHash ||
+                matchesProjected(old, previous.filter { it !== old }, parsed, expectedHash)
         }
         val comparable = if (raw.contents.getValue("user_version") == JsonPrimitive(20)) {
             val old19 = previous.single { it.contents.getValue("user_version") == JsonPrimitive(19) }

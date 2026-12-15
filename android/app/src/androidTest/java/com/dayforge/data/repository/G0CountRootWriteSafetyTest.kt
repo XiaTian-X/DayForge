@@ -95,7 +95,7 @@ class G0CountRootWriteSafetyTest : G0CountRootWriteFixture() {
         val crossReason = (cross as NextRequestException).reason
         assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING, crossReason)
         val beforeOriginal = pageNativeState(); reopenReference()
-        val old = rejectedUnchangedRoot { sender(http).sendOperation(access(), b2.requestId) }
+        val old = rejectedUnchangedRoot { historicalReference(http).sendOperation(access(), b2.requestId) }
         assertTrue(old is NextRequestException)
         assertEquals(crossReason, (old as NextRequestException).reason)
         assertEquals(beforeOriginal, pageNativeState())

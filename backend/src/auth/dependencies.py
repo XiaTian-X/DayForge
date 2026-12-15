@@ -1,21 +1,24 @@
 """Only interactive access JWTs grant account-wide authority."""
 
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.database import get_session
 from src.auth.models import User
 from src.auth.service import resolve_token_account, verify_token
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
+access_bearer = HTTPBearer(
+    scheme_name="BearerAuth", bearerFormat="JWT", auto_error=False
+)
 
 
 async def get_current_user(
     request: Request,
-    token: str | None = Depends(oauth2_scheme),
+    _credential: HTTPAuthorizationCredentials | None = Depends(access_bearer),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> User:
+    # Enforce the exact raw header, including duplicates, after declaring the wire scheme.
     headers = request.headers.getlist("authorization")
     return await authenticate_header(headers[0] if len(headers) == 1 else None, session)
 

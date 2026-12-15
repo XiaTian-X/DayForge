@@ -1,4 +1,4 @@
-"""Forward one-time sync rules. No v4 route or persistence is enabled here.
+"""Validation and projection rules for one-time events in protocol 5 rounds.
 
 Authenticated callers own account/epoch scoping and atomic persistence. A proof
 is the one-time portion of an immutable activity-event snapshot, not a new API.

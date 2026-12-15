@@ -46,7 +46,7 @@ abstract class G0HouseholdCountFixture:G0ShortCountFixture() {
         assertEquals(0,count("next_request_origins"));assertEquals(0,count("sync_outbox"))
         beforeHouseholdFacts()
         assertEquals(0,count("next_request_origins"));assertEquals(0,count("sync_outbox"))
-        val (http,_)=channel {successReply(it)};val original=sender(http)
+        val (http,_)=channel {successReply(it)};val original=historicalReference(http)
         val facts=mutableListOf<Long>();val requests=mutableListOf<String>()
         repeat(total) {index->
             check(LocalDate.now(zone)==today && ZoneId.systemDefault()==zone) {"G0_HOUSEHOLD_SEED_DATE_CHANGED"}

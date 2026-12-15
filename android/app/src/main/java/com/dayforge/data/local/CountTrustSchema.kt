@@ -44,8 +44,11 @@ internal object CountTrustSchema {
     private const val CONTROL_VALID = "typeof(id)='integer' AND id=1 AND $STORAGE_ID_VALID AND " +
         "typeof(generation)='integer' AND generation>=0 AND typeof(dirty)='integer' AND dirty IN (0,1)"
 
-    val dirtyTriggers: Map<String, String> = buildMap {
-        for (table in BUSINESS_TABLES) for (action in listOf("INSERT", "UPDATE", "DELETE")) {
+    val dirtyTriggers = dirtyTriggersFor(BUSINESS_TABLES)
+    val terminalDirtyTriggers = dirtyTriggersFor(setOf(RemoteTimerTerminalMigration.TABLE))
+
+    private fun dirtyTriggersFor(tables: Set<String>): Map<String, String> = buildMap {
+        for (table in tables) for (action in listOf("INSERT", "UPDATE", "DELETE")) {
             val name = "$DIRTY_PREFIX${table}_${action.lowercase(Locale.ROOT)}"
             put(name, "CREATE TRIGGER `$name` AFTER $action ON `$table` BEGIN " +
                 "SELECT CASE WHEN (SELECT count(*) FROM (SELECT id FROM count_trust_control LIMIT 2))<>1 OR " +
@@ -83,6 +86,7 @@ internal object CountTrustSchema {
         db.execSQL("INSERT INTO count_trust_control(id,storageId,generation,dirty) VALUES(1,?,0,1)",
             arrayOf(UUID.randomUUID().toString()))
         dirtyTriggers.values.forEach(db::execSQL)
+        if (version == 22) terminalDirtyTriggers.values.forEach(db::execSQL)
         validate(db, version)
     }
 
@@ -93,9 +97,9 @@ internal object CountTrustSchema {
 
     /** Exact owned DDL and a strict, bounded control-row check; never reads all business data. */
     fun validate(db: SupportSQLiteDatabase, version: Int = db.version) {
-        require(version <= TimerMetricStopV21Schema.VERSION) { "COMMAND_UNKNOWN_DATABASE_VERSION" }
-        val expected = if (version in 20..21) expectedSql +
-            ("count_trust_control" to CountCommandControlSchema.declaredTable) else expectedSql
+        require(version <= RemoteTimerTerminalMigration.VERSION) { "COMMAND_UNKNOWN_DATABASE_VERSION" }
+        val expected = expectedSql + (if (version in 20..22) mapOf("count_trust_control" to CountCommandControlSchema.declaredTable) else emptyMap()) +
+            (if (version == 22) terminalDirtyTriggers else emptyMap())
         val placeholders = expected.keys.joinToString(",") { "?" }
         val args: Array<Any> = (expected.keys.toList() + listOf(DIRTY_PREFIX.length, DIRTY_PREFIX)).toTypedArray()
         db.query("SELECT type,CASE WHEN length(CAST(name AS BLOB))<=256 THEN name ELSE NULL END," +
@@ -112,7 +116,8 @@ internal object CountTrustSchema {
                     else -> "trigger"
                 }
                 check(seen.add(name) && name in expected && cursor.getString(0) == type &&
-                    (if (name == "count_trust_control" && version in 20..21)
+                    (if (name in terminalDirtyTriggers && version == 22) cursor.getString(2) == terminalDirtyTriggers.getValue(name)
+                     else if (name == "count_trust_control" && version in 20..22)
                         CountCommandControlSchema.matchesTable(cursor.getString(2)) else matchesFixedDefinition(name, cursor.getString(2)))) { "COUNT_TRUST_SCHEMA_INVALID" }
             }
             check(seen == expected.keys) { "COUNT_TRUST_SCHEMA_INVALID" }
@@ -140,7 +145,7 @@ internal object CountTrustSchema {
     }
 
     internal fun matchesControlDefinition(actualSql: String, version: Int = VERSION): Boolean =
-        if (version in 20..21) CountCommandControlSchema.matchesTable(actualSql)
+        if (version in 20..22) CountCommandControlSchema.matchesTable(actualSql)
         else matchesFixedDefinition("count_trust_control", actualSql)
 
     private fun matchesFixedDefinition(name: String, actualSql: String): Boolean =

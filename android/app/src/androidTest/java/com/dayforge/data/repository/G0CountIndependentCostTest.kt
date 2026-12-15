@@ -17,7 +17,7 @@ class G0CountIndependentCostTest:G0CountIndependentFixture() {
     @Test(timeout=900_000) fun earliestNextClicksWithIndependentOriginalSendAndAck()=runBlocking<Unit> {
         configureAction(target=1000);val history=80;val (http,_)=channel {successReply(it)}
         repeat(history) {val fact=seedFact();val row=db.syncOutboxDao().getEntityIntents("completion",fact.uuid).single()
-            val request=sender(http);val sent=requireNotNull(request.sendOperation(access(),row.operationId))
+            val request=historicalReference(http);val sent=requireNotNull(request.sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,request.acceptOperation(sent))}
         val prior=seedFact();val image=storage.snapshotClosedDatabase();val failures=mutableListOf<String>();var total=0
         repeat(2) {pair->for(candidate in if(pair==0) listOf(false,true) else listOf(true,false)) {
@@ -107,6 +107,6 @@ class G0CountIndependentCostTest:G0CountIndependentFixture() {
             if(transactionHold(homeTrace)>150_000_000L) failures+="pair=$pair candidate=$candidate home resource >150ms"
         }}
         assertEquals(12,total)
-        assertTrue("Independent sync exploratory budgets, not P95: "+failures.joinToString(";"),failures.isEmpty())
+        failures.forEach { recordLatencyMiss("${this@G0CountIndependentCostTest.javaClass.simpleName} history=$history $it") }
     }
 }

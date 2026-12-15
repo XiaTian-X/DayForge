@@ -47,6 +47,7 @@ import com.dayforge.data.repository.NextStructureMapper
 import com.dayforge.data.repository.NEXT_OPERATION
 import com.dayforge.data.repository.NEXT_TIMER
 import com.dayforge.data.repository.TimerTransition
+import com.dayforge.data.repository.recordLatencyBaseline
 import com.dayforge.domain.model.IconReference
 import com.dayforge.domain.model.ObjectAppearance
 import com.dayforge.domain.service.DeviceThemeController
@@ -138,29 +139,21 @@ class CompanionNavigationJourneyTest {
         hilt.inject()
         themes.current()
         epochs.connect()
-        epochs.sessions.exclusive {
-            epochs.tokens.clearTokens()
-            epochs.tokens.saveLoginSession("synthetic-journey-access", "synthetic-journey-refresh", "member", account, false)
-            epochs.tokens.saveServerIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString())
-            epochs.tokens.getOrCreateInstallationId()
-            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
-                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
-        }
+        epochs.prepareOfflineReplica(account)
         epochs.current { graph ->
-            val create = graph.nextObjectCreator.capture()
             fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#476476", "object")
             metricId = graph.metricRepository.createMetric(MetricEntity(name = metricName, unit = "pages",
-                iconResId = 0, colorHex = "#476476", appearance = art("metric.custom")), creationAuthority = create)
+                iconResId = 0, colorHex = "#476476", appearance = art("metric.custom")), creationAuthority = graph.nextObjectCreator.capture())
             val child = HabitDraft(id = checkUuid, name = checkName, habitType = HabitType.CHECK_IN, appearance = art("habit.custom"),
                 completionPolicy = "recurring", selectedMetricIds = setOf(metricId))
             graph.habitRepository.createGoal(HabitDraft(id = goalUuid, name = goalName, habitType = HabitType.GOAL,
-                appearance = art("goal.custom")), listOf(child), creationAuthority = create)
+                appearance = art("goal.custom")), listOf(child), creationAuthority = graph.nextObjectCreator.capture())
             val storedChild = graph.habitDao.getChildrenByParentUuidOnce(goalUuid).single()
             assertEquals(checkUuid, storedChild.uuid)
             checkId = storedChild.id
             suspend fun habit(name: String, kind: HabitType, target: Int, countdown: Boolean) =
                 graph.habitRepository.createHabit(name, "", kind, 0, "#476476", HabitSchedule.Daily, targetValue = target,
-                    isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = create)
+                    isCountdown = countdown, appearance = art("habit.custom"), completionPolicy = "recurring", creationAuthority = graph.nextObjectCreator.capture())
             timerId = habit(timerName, HabitType.TIMER, 1, countdown)
             val timerHabit = requireNotNull(graph.habitDao.getHabitById(timerId))
             assertEquals(countdown, timerHabit.isCountdown)
@@ -696,10 +689,19 @@ class CompanionNavigationJourneyTest {
     }
 
     // The original card's clickable node is resolved again for each running/paused projection.
-    private fun countdownControl(icon: Int): SemanticsNodeInteraction {
+    private fun countdownMatcher(icon: Int): SemanticsMatcher {
         val card = hasTestTag("dashboard-habit-$timerHabitUuid")
-        val control = hasContentDescription(label(icon)) and hasClickAction() and isEnabled() and hasAnyAncestor(card)
-        return waitFor(control).performScrollTo().assertIsDisplayed().assertIsEnabled()
+        return hasContentDescription(label(icon)) and hasClickAction() and isEnabled() and hasAnyAncestor(card)
+    }
+
+    private fun countdownControl(icon: Int, timeoutMs: Long = 12_000): SemanticsNodeInteraction =
+        waitFor(countdownMatcher(icon), timeoutMs).performScrollTo().assertIsDisplayed().assertIsEnabled()
+
+    private fun timerEndAfter(down: Long): CheckHouseholdNativeTrace.End? {
+        check(native.observationFailures.isEmpty()) { native.observationFailures.toString() }
+        val ends = native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.TIMER && it.beginAt >= down }
+        check(ends.size <= 1) { "Multiple timer transactions for one input" }
+        return ends.singleOrNull()
     }
 
     private suspend fun observeCountdownAction(
@@ -717,13 +719,42 @@ class CompanionNavigationJourneyTest {
         }
         val stage = "timer_$type"
         hitBusinessButton(stage, timerName, renderedId = countdownControl(icon).fetchSemanticsNode().id)
-        countdownControl(if (paused) R.string.action_resume else R.string.action_pause)
+        val down = businessInputs.getValue(stage)
+        val nextIcon = if (paused) R.string.action_resume else R.string.action_pause
+        val expectedControl = countdownMatcher(nextIcon)
+        // Use the existing 15 s persistence observation first. A previous session's
+        // commands cannot satisfy it. Keep probing the actual button during the write
+        // so a premature success projection cannot be hidden by waiting for SQLite.
+        val (committed, row) = awaitResult {
+            val visible = compose.onAllNodes(expectedControl).fetchSemanticsNodes().isNotEmpty()
+            val probedAt = SystemClock.elapsedRealtimeNanos()
+            val end = timerEndAfter(down)
+            if (visible) check(end != null && end.endAt <= probedAt) { "$stage control preceded timer commit" }
+            if (end == null) null else end to requireNotNull(timer())
+        }
+        val readAt = SystemClock.elapsedRealtimeNanos()
+        assertTrue("$stage missing timely timer END", committed.endAt - down in 0L..15_000_000_000L)
+        assertEquals(timerId, row.habitId)
+        assertEquals(paused, row.isPaused)
+        assertEquals(sequence + 1, row.timerNextCommandSequence)
+        timings["${stage}_native_end_ns"] = JsonPrimitive(committed.endAt)
+        timings["${stage}_room_read_ns"] = JsonPrimitive(readAt)
+        // Charge the Room read and all waiting after the actual END to the same
+        // 12 s projection window. No input retry or fresh window on recomposition.
+        val remainingNs = committed.endAt + 12_000_000_000L - SystemClock.elapsedRealtimeNanos()
+        check(remainingNs > 0) { "$stage projection window elapsed before control lookup" }
+        countdownControl(nextIcon, (remainingNs + 999_999L) / 1_000_000L)
         val controlAt = SystemClock.elapsedRealtimeNanos()
         observed(stage, if (paused) "paused_control" else "running_control")
-        val row = awaitResult { timer()?.takeIf {
-            it.habitId == timerId && it.isPaused == paused && it.timerNextCommandSequence == sequence + 1
-        } }
-        val readAt = SystemClock.elapsedRealtimeNanos()
+        recordLatencyBaseline("$stage control observed ${controlAt - down} ns after DOWN", controlAt - down <= 12_000_000_000L)
+        assertTrue("$stage control not actionable within 12 s of timer commit", controlAt - committed.endAt in 0L..12_000_000_000L)
+        val current = requireNotNull(timer())
+        assertEquals(row.uuid, current.uuid)
+        assertEquals(row.timerLastCommandAt, current.timerLastCommandAt)
+        assertEquals(sequence + 1, current.timerNextCommandSequence)
+        assertEquals(paused, current.isPaused)
+        assertNull(current.endTime)
+        assertSame(committed, timerEndAfter(down))
         if (previous != null) assertEquals(previous.uuid, row.uuid)
         assertNull(row.endTime)
         val command = epochs.current { graph ->
@@ -759,11 +790,13 @@ class CompanionNavigationJourneyTest {
         }
         proveEnd(stage, CheckHouseholdNativeTrace.Kind.TIMER, command.commandId, command.commandId)
         val end = native.ends.single { command.commandId in it.timerCommands }
+        assertSame(committed, end)
         assertTrue(end.endAt <= controlAt && end.endAt <= readAt)
         timings["${stage}_session"] = buildJsonObject {
             put("session_uuid", row.uuid); put("habit_uuid", timerHabitUuid); put("command_sequence", sequence)
             put("occurred_at_epoch_ms", command.occurredAt); put("active_ms_at_transition", row.timerActiveElapsedMillis)
             put("paused", row.isPaused); put("room_read_ns", readAt); put("visible_control_observed_ns", controlAt)
+            put("commit_to_control_ns", controlAt - end.endAt); put("down_to_control_ns", controlAt - down)
         }
         val pose = if (paused) "timer_pause" else "timer_focus"
         assertImportedCharacter(pose, if (previous == null) "idle" else if (paused) "timer_focus" else "timer_pause")

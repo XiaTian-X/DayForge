@@ -88,6 +88,7 @@ internal class NextReplicaBusinessProofReader(private val database: HabitDatabas
         val onceFacts = OneTimeAcceptedEventStore(database, tokens, sessions, once,
             timerRequests = NextTimerRequestStore(database, tokens, sessions, core))
         var unfinished = false
+        val auditedTimerHabits = mutableSetOf<String>()
         val today = LocalDate.of(2000, 1, 1) // Recovery selects no calendar window; every retained row is audited.
         for (habit in habits) {
             currentCoroutineContext().ensureActive()
@@ -138,6 +139,7 @@ internal class NextReplicaBusinessProofReader(private val database: HabitDatabas
                     record("completions", "activity_event", fact.uuid, accepted != null && !unknownRule)
                 }
                 val timers = TimerHistoryReader(database, tokens, sessions).recoveryInTransaction(habit, today, factScope)
+                auditedTimerHabits += habit.uuid
                 for (log in timers.logs) record("timelogs", "activity_event", log.uuid,
                     authority("activity_event", log.uuid) != null)
                 unfinished = unfinished || timers.hasUnfinishedTimer
@@ -178,6 +180,10 @@ internal class NextReplicaBusinessProofReader(private val database: HabitDatabas
             }
         val gaps = linkedSetOf<ReplicaRecordKey>()
         fun deleted(type: String, id: String) = shadows[ReplicaRecordKey(type, id)]?.operation == "delete"
+        if (database.openHelper.writableDatabase.version >= 22) {
+            RemoteTimerTerminalRecovery(database, tokens).auditDetached(requests.original, factScope, tables,
+                shadows, auditedTimerHabits, reverts)
+        }
         for ((key, shadow) in shadows) {
             currentCoroutineContext().ensureActive()
             if (shadow.operation == "delete" || key in records) continue
@@ -201,7 +207,7 @@ internal class NextReplicaBusinessProofReader(private val database: HabitDatabas
         // claiming trust. Only this business-proof boundary authenticates the live root;
         // a retained root additionally proves the complete new/old native partition.
         val sql = database.openHelper.writableDatabase
-        if (sql.version in CountCommandV20Schema.VERSION..21) {
+        if (sql.version in CountCommandV20Schema.VERSION..22) {
             val caller = currentCoroutineContext()
             val envelope = CountCommandStorageInitialization.verifyRootAnchor(sql)
             if (envelope.header.mode == CountCommandRootCodec.Mode.ACCOUNT_BOUND_RETAINED)

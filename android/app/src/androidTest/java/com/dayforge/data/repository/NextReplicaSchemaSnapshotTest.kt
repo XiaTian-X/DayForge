@@ -51,7 +51,7 @@ class NextReplicaSchemaSnapshotTest : NextCoreRequestFixture() {
         storage.isolatedBuilder = { context ->
             val factory = CountTrustOpenHelperFactory(context, nativeFaults)
             Room.databaseBuilder(context, HabitDatabase::class.java, "habit_database")
-                .addMigrations(CountTrustMigration, CountCommandMigration, TimerMetricStopMigration).openHelperFactory(factory).addCallback(SyncSchemaCallback)
+                .addMigrations(CountTrustMigration, CountCommandMigration, TimerMetricStopMigration, RemoteTimerTerminalMigration).openHelperFactory(factory).addCallback(SyncSchemaCallback)
                 .setQueryCallback(object : RoomDatabase.QueryCallback {
                     override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) =
                         factory.observeWithoutCapabilities { observer.onQuery(sqlQuery, bindArgs) }

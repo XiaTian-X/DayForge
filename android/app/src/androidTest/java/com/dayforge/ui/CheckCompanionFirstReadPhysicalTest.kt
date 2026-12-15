@@ -88,13 +88,7 @@ class CheckCompanionFirstReadPhysicalTest {
         hilt.inject()
         themes.current()
         epochs.connect()
-        epochs.login(account)
-        epochs.sessions.exclusive {
-            epochs.tokens.saveServerIdentity(server, epoch)
-            epochs.tokens.getOrCreateInstallationId()
-            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
-                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
-        }
+        epochs.prepareOfflineReplica(account, server, epoch)
         val id = epochs.current { graph ->
             fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#476476", "object")
             val authority = graph.nextObjectCreator.capture()

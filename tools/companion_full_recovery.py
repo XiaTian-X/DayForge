@@ -80,7 +80,7 @@ def _device_idle(gate, fixture):
                              ("recovery-reverse-restored", "recovery-backend", "restored_url")):
         if (fixture / (label + ".log")).exists():
             ready = _read(fixture / name / "ready.json")
-            match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})", ready[key])
+            match = re.fullmatch(r"https?://127\.0\.0\.1:([1-9][0-9]{3,4})", ready[key])
             _require(match and 1024 <= int(match[1]) <= 65535, "Unknown previously owned reverse port")
             ports.add("tcp:" + match[1])
     if ports:
@@ -169,7 +169,7 @@ def verify_sealed_shard_backend(gate, index):
 
 def _settled_backend(gate, index):
     from tools.android_joint_backend import (
-        JOINT_CLASS, JOINT_MATERIAL_CLASS, JOINT_RECOVERY_401_CLASS, JOINT_RECOVERY_CLASS, JOINT_SCHEDULER_CLASS,
+        JOINT_RECOVERY_CLASS, ORDINARY_JOINT_CLASSES,
     )
     from tools.companion_full_results import EVIDENCE_ERRORS, backend_proof
 
@@ -194,7 +194,7 @@ def _settled_backend(gate, index):
 
     classes = {cls for cls, _ in methods}
     logs = [root / (name + ".log")]
-    if classes & {JOINT_CLASS, JOINT_MATERIAL_CLASS, JOINT_RECOVERY_401_CLASS, JOINT_SCHEDULER_CLASS}:
+    if classes & ORDINARY_JOINT_CLASSES:
         logs.append(fixture / "joint-backend-process.log")
     if JOINT_RECOVERY_CLASS in classes:
         logs.append(fixture / "recovery-backend-process.log")

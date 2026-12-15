@@ -4,6 +4,7 @@ import android.database.Cursor
 import com.dayforge.data.api.SYNC_REQUEST_LIMIT
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.ReplicaRecoveryTiming
+import java.security.MessageDigest
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
@@ -28,6 +29,54 @@ internal fun replicaStorageBlobHex(bytes: ByteArray, poll: () -> Unit = {}): Str
     return text.concatToString()
 }
 
+internal data class ReplicaStorageFingerprint(val bytes: Long, val hash: String)
+
+/** Preserve JsonObject.toString() order and escaping. Storage arrays contain complete,
+ * individually bounded SQLite rows. Only the outer containers are framed here. Encoding
+ * a whole row at once keeps surrogate pairs together and preserves raw numeric tokens.
+ * No sorting, length prefixes or storage projections participate in this encoding.
+ */
+internal fun replicaStorageFingerprint(contents: JsonObject, checkpoint: () -> Unit = {}): ReplicaStorageFingerprint {
+    val digest = MessageDigest.getInstance("SHA-256")
+    var size = 0L
+    fun punctuation(char: Char) {
+        digest.update(char.code.toByte())
+        size++
+    }
+    fun emit(value: JsonElement) {
+        checkpoint()
+        val encoded = value.toString().toByteArray(Charsets.UTF_8)
+        digest.update(encoded)
+        size = Math.addExact(size, encoded.size.toLong())
+    }
+    fun writeObject(fields: JsonObject) {
+        punctuation('{')
+        var first = true
+        for ((key, value) in fields) {
+            if (!first) punctuation(',')
+            first = false
+            emit(JsonPrimitive(key))
+            punctuation(':')
+            when (value) {
+                is JsonPrimitive -> emit(value)
+                is JsonObject -> writeObject(value)
+                is JsonArray -> {
+                    punctuation('[')
+                    value.forEachIndexed { index, row ->
+                        if (index != 0) punctuation(',')
+                        emit(row)
+                    }
+                    punctuation(']')
+                }
+            }
+        }
+        punctuation('}')
+    }
+    writeObject(contents)
+    checkpoint()
+    return ReplicaStorageFingerprint(size, replicaStorageBlobHex(digest.digest()))
+}
+
 /** One bounded, SELECT-only snapshot of ALL tables, including original bytes and retained receipts.
  * Row paging bounds CursorWindow use; the preview memory budget never truncates a collection.
  * sqlite_master binds indexes/triggers/constraints as well as table names/version. Observing this
@@ -45,25 +94,16 @@ internal class NextReplicaStorageProof(private val database: HabitDatabase) {
             ReplicaRecoveryTiming.compute(ReplicaRecoveryTiming.Stage.RAW_READ_BUILD) { readContents(caller) }
         else readContents(caller)
         caller.ensureActive()
-        val text = if (com.dayforge.BuildConfig.DEBUG)
-            ReplicaRecoveryTiming.compute(ReplicaRecoveryTiming.Stage.RAW_JSON) { contents.toString() }
-        else contents.toString()
-        // Retain only the original length, never the temporary encoded array.
-        val observedBytes = if (com.dayforge.BuildConfig.DEBUG)
-            ReplicaRecoveryTiming.compute(ReplicaRecoveryTiming.Stage.RAW_UTF8_LENGTH) {
-                text.toByteArray(Charsets.UTF_8).size.toLong()
-            }
-        else text.toByteArray(Charsets.UTF_8).size.toLong()
-        if (com.dayforge.BuildConfig.DEBUG)
-            ReplicaRecoveryTiming.compute(ReplicaRecoveryTiming.Stage.RAW_BUDGET) {
-                ReplicaStorageBudget.requireWithin(contents, observedBytes)
-            }
-        else ReplicaStorageBudget.requireWithin(contents, observedBytes)
-        // Deliberately retain the original second UTF8 encoding and SHA/hex work.
-        val hash = if (com.dayforge.BuildConfig.DEBUG)
-            ReplicaRecoveryTiming.compute(ReplicaRecoveryTiming.Stage.RAW_HASH_WITH_UTF8) { syncPayloadHash(text) }
-        else syncPayloadHash(text)
-        return ReplicaStorageProof(contents, hash)
+        // Never materialize the whole image as a String or ByteArray. The independent
+        // serialization and business/metadata accounting must still succeed before return.
+        val fingerprint = ReplicaRecoveryTiming.compute(ReplicaRecoveryTiming.Stage.RAW_JSON_UTF8_HASH) {
+            replicaStorageFingerprint(contents) { caller.ensureActive() }
+        }
+        ReplicaRecoveryTiming.compute(ReplicaRecoveryTiming.Stage.RAW_BUDGET) {
+            ReplicaStorageBudget.requireWithin(contents, fingerprint.bytes)
+        }
+        caller.ensureActive()
+        return ReplicaStorageProof(contents, fingerprint.hash)
     }
 
     private fun readContents(caller: CoroutineContext): JsonObject {

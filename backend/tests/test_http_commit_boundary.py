@@ -6,12 +6,13 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from src.auth.models import User
+from tests.round_http_fixtures import initial_push, journey_batch
+from tests.runtime_auth_fixtures import scoped_headers
 from tests.account_fixtures import TEST_ACCOUNT_PASSWORD, account_password_hash
 from src.database import get_session
 from src.main import app
 from src.tokens.models import ApiToken
 from src.tokens.service import generate_token, hash_token
-from tests.test_sync_contract_matrix import fixture, with_device
 from tests.test_sync_v2 import goal_operation
 
 
@@ -41,18 +42,20 @@ async def runtime_http(runtime_engine):
         base_url="http://test",
     ) as client:
         login = await client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "commit-owner", "password": TEST_ACCOUNT_PASSWORD},
         )
         assert login.status_code == 200
-        bearer = {"Authorization": "Bearer " + login.json()["access_token"]}
+
+        bearer = scoped_headers(login.json()["access_token"])
         device = await client.post(
             "/api/v2/devices/register",
             headers=bearer,
             json={
                 "installation_id": "commit-primary-device",
                 "platform": "android",
-                "protocol_version": 4,
+                "protocol_version": 5,
+                "challenge_contract": 1,
             },
         )
         assert device.status_code == 200
@@ -94,23 +97,24 @@ async def test_commit_failure_never_acknowledges_and_same_request_can_retry(
     client, engine, bearer, api_token, device = runtime_http
     headers = bearer
     if kind == "push":
-        path, table = "/api/v2/sync/push", "plan_nodes"
-        body = {"device_id": device, "operations": [goal_operation()]}
+        path, table = "/api/v2/sync/rounds/push", "plan_nodes"
+        body = initial_push({"device_id": device, "operations": [goal_operation()]})
     elif kind == "timer":
         initial = await client.post(
-            "/api/v2/sync/push",
+            "/api/v2/sync/rounds/push",
             headers=bearer,
-            json=with_device(fixture("client/push-all-entities.json"), device),
+            json=journey_batch("push", device),
         )
         assert all(r["status"] == "applied" for r in initial.json()["results"])
-        path, table = "/api/v2/timers/commands", "activity_events"
-        body = with_device(fixture("client/timer-commands.json"), device)
+        path, table = "/api/v2/timers/rounds/commands", "activity_events"
+        body = journey_batch("timer", device)
     else:
         path, table = "/api/v2/devices/register", "client_devices"
         body = {
             "installation_id": "commit-secondary-device",
             "platform": "android",
-            "protocol_version": 4,
+            "protocol_version": 5,
+            "challenge_contract": 1,
         }
 
     async with engine.begin() as connection:
@@ -190,9 +194,9 @@ async def test_authentication_and_handler_share_one_committed_session_before_res
             transport=ASGITransport(app=observed_app), base_url="http://test"
         ) as observer:
             response = await observer.post(
-                "/api/v2/sync/push",
+                "/api/v2/sync/rounds/push",
                 headers=headers,
-                json={"device_id": device, "operations": [operation]},
+                json=initial_push({"device_id": device, "operations": [operation]}),
             )
         assert response.status_code == 200
         assert timeline == ["commit", "response"]
@@ -215,10 +219,11 @@ async def test_http_errors_and_legacy_credentials_leave_no_writes(
             "operations": [goal_operation()],
         }
     )
+    body = initial_push(body)
     before = await database_state(engine)
-    response = await client.post("/api/v2/sync/push", headers=headers, json=body)
+    response = await client.post("/api/v2/sync/rounds/push", headers=headers, json=body)
     assert response.status_code == (422 if failure == "request-validation" else 404)
-    denied = await client.post("/api/v2/sync/push", headers=legacy, json=body)
+    denied = await client.post("/api/v2/sync/rounds/push", headers=legacy, json=body)
     assert denied.status_code == 401
     assert await database_state(engine) == before
 
@@ -255,3 +260,35 @@ def test_all_runtime_session_dependencies_use_the_same_pre_response_scope():
             if isinstance(route, APIRoute):
                 visit(route.dependant)
     assert len(found) >= 40
+
+
+async def test_retired_sync_and_timer_routes_leave_all_tables_unchanged(runtime_http):
+    client, engine, signed, _, device = runtime_http
+    push, timers = journey_batch("push", device), journey_batch("timer", device)
+    session_id = timers["commands"][0]["session_id"]
+    before = await database_state(engine)
+    for version in ("4", "5"):
+        headers = signed | {"X-DayForge-Protocol": version}
+        for method, path, options in (
+            (
+                "POST",
+                "/api/v2/sync/push",
+                {"json": {"device_id": device, "operations": push["operations"]}},
+            ),
+            ("GET", "/api/v2/sync/bootstrap", {"params": {"device_id": device}}),
+            (
+                "GET",
+                "/api/v2/sync/changes",
+                {"params": {"device_id": device, "cursor": 0}},
+            ),
+            (
+                "POST",
+                "/api/v2/timers/commands",
+                {"json": {"device_id": device, "commands": timers["commands"]}},
+            ),
+            ("GET", "/api/v2/timers/active", {"params": {"device_id": device}}),
+            ("GET", f"/api/v2/timers/{session_id}", {"params": {"device_id": device}}),
+        ):
+            rejected = await client.request(method, path, headers=headers, **options)
+            assert rejected.status_code == 404, (version, method, path, rejected.text)
+        assert await database_state(engine) == before

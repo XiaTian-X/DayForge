@@ -65,15 +65,15 @@ class CountCommandAcceptedDeleteConsumerTest {
     private var peer: CountFollowUpJourneyServer? = null
     private lateinit var parent: CountCommandReceipt
     private suspend fun setup() {
-        hilt.inject(); epochs.connect(); epochs.login(); consumerHost = epochs.host
+        hilt.inject(); epochs.connect(); consumerHost = epochs.host
         epochs.beforeCleanup = {
             check(consumerHost == null || consumerHost === epochs.host || requireNotNull(consumerHost).lifecycleEnded) {
                 "ACCEPTED_DELETE_COLD_HOST_NOT_CLOSED"
             }
         }
         val server = CountFollowUpJourneyServer(allowActivityDelete = true).also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
-        sync.sync().getOrThrow()
+        epochs.loginAt(server)
+        epochs.confirmPeer(sync)
         epochs.current { graph ->
             assertEquals(1, graph.database.nextSyncStateDao().rows().single().challengeContract)
             val habit = requireNotNull(graph.habitDao.getHabitByUuid(server.selected.uuid))

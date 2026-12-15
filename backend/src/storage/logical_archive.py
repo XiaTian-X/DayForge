@@ -29,9 +29,19 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.storage.release_marker import (
+    APPLICATION_ID,
+    MATERIAL_MARKER,
+    SCHEMA_QUERY,
+    check_schema,
+    instance_lease,
+    verify_root,
+    public_uuid,
+)
+from src.storage.database_lease import database_lease, verify_database_pair
 from src.storage.errors import StorageValidationError
 from src.storage.asset_archive import ArchiveBlob, AssetArchive
 from src.storage.asset_files import AssetFiles
@@ -342,6 +352,23 @@ def _portable_collections(
     return collections, identity_row[0]
 
 
+def _sqlite_target(database_url: str) -> Path | None:
+    url = make_url(database_url)
+    if url.get_backend_name() != "sqlite":
+        return None
+    if (
+        not url.database
+        or url.database == ":memory:"
+        or url.database.startswith("file:")
+        or url.query
+    ):
+        raise StorageValidationError(
+            "maintenance requires an explicit local SQLite filename"
+        )
+    target = Path(url.database).absolute()
+    return target
+
+
 def _archive_engine(database_url: str) -> Engine:
     engine = create_engine(database_url, future=True)
     if engine.dialect.name == "sqlite":
@@ -368,12 +395,14 @@ def _validate_count_history(connection: Connection, metadata: MetaData) -> None:
         raise StorageValidationError(f"invalid count history: {error}") from error
 
 
-def _validate_challenges(connection: Connection, metadata: MetaData) -> None:
+def _validate_challenges(
+    connection: Connection, metadata: MetaData, *, formal: bool
+) -> None:
     if "activity_challenge_rounds" not in metadata.tables:
         return  # Older matching schema cannot contain a non-baseline round.
     try:
         read_connection_challenges(connection)
-        read_connection_challenge_receipts(connection)
+        read_connection_challenge_receipts(connection, require_complete=formal)
     except ChallengeRecoveryError as error:
         raise StorageValidationError(f"invalid challenge history: {error}") from error
     except DomainError as error:
@@ -483,13 +512,30 @@ def export_archive(
             _validate_hierarchy(connection, metadata)
             _validate_one_time_history(connection, metadata)
             _validate_count_history(connection, metadata)
-            _validate_challenges(connection, metadata)
+            formal = (
+                connection.dialect.name == "sqlite"
+                and connection.exec_driver_sql("PRAGMA application_id").scalar_one()
+                == APPLICATION_ID
+            )
+            _validate_challenges(connection, metadata, formal=formal)
             entries: list[ArchiveBlob] = []
             _validate_appearance(
                 connection,
                 metadata,
                 verify_assets=entries.extend if asset_root is not None else None,
             )
+            if formal:
+                check_schema(connection.exec_driver_sql(SCHEMA_QUERY))
+                target = _sqlite_target(database_url)
+                if target is None or asset_root is None:
+                    raise StorageValidationError(
+                        "paired first-release export target required"
+                    )
+                verify_database_pair(target, asset_root, identity["instance_uuid"])
+                if identity["protocol_version"] != 5:
+                    raise StorageValidationError(
+                        "first-release archive protocol mismatch"
+                    )
             alembic_head = (
                 connection.execute(
                     select(metadata.tables["alembic_version"].c.version_num)
@@ -506,7 +552,7 @@ def export_archive(
         engine.dispose()
 
     manifest = {
-        "format_version": LOGICAL_FORMAT_VERSION,
+        "format_version": 5 if formal else LOGICAL_FORMAT_VERSION,
         "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "alembic_head": alembic_head,
         "server_instance_id": identity["instance_uuid"],
@@ -750,7 +796,7 @@ def _import_records(
             )
     _validate_one_time_history(connection, metadata)
     _validate_count_history(connection, metadata)
-    _validate_challenges(connection, metadata)
+    _validate_challenges(connection, metadata, formal=manifest["format_version"] == 5)
     _validate_hierarchy(connection, metadata)
     _validate_appearance(connection, metadata, verify_assets=verify_assets)
     for name in TRANSPORT_TABLES:
@@ -808,7 +854,11 @@ def _install_archive(
 
 @_archive_errors()
 def import_archive(
-    database_url: str, archive_path: Path, *, asset_root: Path | None = None
+    database_url: str,
+    archive_path: Path,
+    *,
+    asset_root: Path | None = None,
+    expected_instance_id: str | None = None,
 ) -> str:
     with (
         _open_archive(archive_path.absolute()) as (
@@ -820,9 +870,64 @@ def import_archive(
         ),
         ExitStack() as stack,
     ):
+        target = _sqlite_target(database_url)
+        lock = None
+        formal = manifest["format_version"] == 5
+        paired_root = asset_root is not None and os.path.lexists(
+            asset_root / MATERIAL_MARKER
+        )
+        if formal or paired_root or expected_instance_id is not None:
+            if not formal or public_uuid(expected_instance_id) != manifest.get(
+                "server_instance_id"
+            ):
+                raise StorageValidationError(
+                    "logical restore requires the retained first-release identity"
+                )
+            if asset_root is None:
+                raise StorageValidationError("a paired formal restore root is required")
+            if target is None or not target.is_file() or target.stat().st_nlink != 1:
+                raise StorageValidationError(
+                    "formal logical restore requires an existing regular migrated SQLite target"
+                )
+            verify_root(asset_root, public_uuid(expected_instance_id))
+            lock = stack.enter_context(database_lease(target, allow_create=True))
+            stack.enter_context(instance_lease(asset_root))
+            if lock.bound:
+                lock.pair(asset_root, public_uuid(expected_instance_id))
+            verify_root(asset_root, public_uuid(expected_instance_id))
+            public_uuid(manifest.get("source_sync_epoch"))
+            records = collections.get("server_instances", [])
+            if (
+                len(records) != 1
+                or records[0]["data"].get("protocol_version") != 5
+                or records[0]["data"].get("instance_uuid") != expected_instance_id
+            ):
+                raise StorageValidationError("first-release archive identity mismatch")
+
+        elif target is not None:
+            lock = stack.enter_context(database_lease(target, allow_create=True))
+            lock.require_legacy()
         engine = _archive_engine(database_url)
         stack.callback(engine.dispose)
         metadata = _reflect(engine)
+
+        def guard_target(connection: Connection) -> None:
+            if connection.dialect.name != "sqlite":
+                if formal:
+                    raise StorageValidationError("formal restore requires SQLite")
+                return
+            current = connection.exec_driver_sql("PRAGMA application_id").scalar_one()
+            if formal:
+                if current != 0:
+                    raise StorageValidationError(
+                        "formal logical restore requires a fresh migrated destination"
+                    )
+                check_schema(connection.exec_driver_sql(SCHEMA_QUERY))
+            elif current == APPLICATION_ID:
+                raise StorageValidationError(
+                    "legacy archives cannot replace a first-release instance"
+                )
+
         new_epoch = str(uuid4())
         entries: list[ArchiveBlob] = []
         verifier = entries.extend if manifest["format_version"] >= 3 else None
@@ -830,6 +935,7 @@ def import_archive(
         # No file I/O or root cleanup is allowed while this transaction is open.
         with engine.connect() as connection:
             with connection.begin() as transaction:
+                guard_target(connection)
                 _import_records(
                     connection,
                     metadata,
@@ -841,6 +947,9 @@ def import_archive(
                 transaction.rollback()
         assets = AssetArchive(source, entries, additional_names=names)
         assets.verify()
+        if formal:
+            assert lock is not None and asset_root is not None
+            lock.pair(asset_root, public_uuid(expected_instance_id), initialize=True)
         if entries and asset_root is None:
             raise StorageValidationError("appearance restore requires an asset root")
         if asset_root is not None:
@@ -865,6 +974,7 @@ def import_archive(
         # The empty target/schema checks and all graph/hash validation run again.
         # Already durable immutable files survive a failed DB commit for retry.
         with engine.begin() as connection:
+            guard_target(connection)
             _import_records(
                 connection,
                 metadata,
@@ -873,4 +983,6 @@ def import_archive(
                 new_epoch,
                 verify_assets=same_entries if verifier is not None else None,
             )
+            if formal:
+                connection.exec_driver_sql(f"PRAGMA application_id={APPLICATION_ID}")
         return new_epoch

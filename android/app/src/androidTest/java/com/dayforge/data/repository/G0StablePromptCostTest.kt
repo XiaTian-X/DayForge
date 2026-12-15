@@ -2,8 +2,13 @@ package com.dayforge.data.repository
 
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import java.time.LocalDate
 import java.time.ZoneId
@@ -19,6 +24,101 @@ import org.junit.runner.RunWith
 class G0StablePromptCostTest:G0CompletionPromptCostFixture() {
     @Test(timeout=1_800_000) fun eightHistoryPairedPromptWindowStrategies()=runBlocking<Unit> {pair(8)}
     @Test(timeout=1_800_000) fun annualHistoryPairedPromptWindowStrategies()=runBlocking<Unit> {pair(730)}
+
+    @Test fun foregroundAndAckRetriesRetainFailedHoldsAndOneAuthenticatedCommit() = runBlocking<Unit> {
+        val seed = seedPrompt()
+        val store = openPromptStore(seed).apply { tracePreparationAttemptsForTest = true }
+        val (first, second) = currentHousehold
+        suspend fun <T> compete(action: suspend () -> T): Pair<T, G0HouseholdCountStore.Saved> = coroutineScope {
+            val trace = G0PhaseTrace(driverTiming = false)
+            val prepared = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            store.afterPrepareForTest = {
+                if (G0PhaseTrace.current.get() === trace && prepared.complete(Unit)) release.await()
+            }
+            val operation = async(Dispatchers.IO) { trace.run { action() } }
+            try {
+                withTimeout(20_000) { prepared.await() }
+                // This independent write invalidates the first witness while neither
+                // its account lock nor its SQL transaction is held.
+                val other = store.increase(second.uuid)
+                release.complete(Unit)
+                val result = withTimeout(20_000) { operation.await() }
+                verifyRetry(trace)
+                result to other
+            } finally {
+                release.complete(Unit)
+                store.afterPrepareForTest = {}
+            }
+        }
+
+        val (saved, firstOther) = compete { store.increase(first.uuid) }
+        val delivery = requireNotNull(store.send(seed.http, saved.requestId))
+        val (accepted, secondOther) = compete { store.acknowledge(delivery) }
+        assertEquals(NextOperationAcceptance.COMMITTED, accepted)
+        val deliveries = mutableListOf(delivery)
+        for (other in listOf(firstOther, secondOther)) {
+            val sent = requireNotNull(store.send(seed.http, other.requestId))
+            assertEquals(NextOperationAcceptance.COMMITTED, store.acknowledge(sent))
+            deliveries += sent
+        }
+        val result = householdView(store)
+        assertEquals(1L, result.cards.getValue(first.uuid).history.todayQuantity)
+        assertEquals(2L, result.cards.getValue(second.uuid).history.todayQuantity)
+        assertEquals(seed.history + 3, pageRowCount("completions"))
+        assertEquals(seed.history + 3, pageRowCount("next_acceptances"))
+        assertEquals(0, pageRowCount("sync_outbox"))
+        val native = pageNativeState()
+        reopenReference()
+        sameHouseholdAsOriginal(result)
+        deliveries.forEach { assertEquals(NextOperationAcceptance.REPLAYED, sender(seed.http).acceptOperation(it)) }
+        assertEquals(native, pageNativeState())
+    }
+
+    private suspend fun verifyRetry(trace: G0PhaseTrace) {
+        val original = trace.spans.toList()
+        val discarded = original.single { it.phase == "count_account_hold" && !it.ok }
+        val conflict = original.single { it.phase == "count_preparation_attempt" && !it.ok }
+        val begin = original.single { it.phase == "tx_begin_outer" }
+        val end = original.single { it.phase == "tx_end_outer" }
+        assertTrue(discarded.end <= conflict.end && conflict.end <= begin.start)
+        assertEquals(maxOf(end.end - begin.start, original.filter {
+            it.phase == "count_account_hold" || it.phase == "domain_sql_hold"
+        }.maxOf { it.end - it.start }), maxResource(trace, committing = true))
+        assertEquals(original, trace.spans)
+
+        // Damage copies only. A failed hold cannot be excused by its position or by a
+        // later success. Retain both the native END requirement and fresh final authority.
+        suspend fun invalid(rows: List<G0PhaseTrace.Span>) {
+            val damaged = G0PhaseTrace(driverTiming = false).apply { spans.addAll(rows) }
+            rejected { maxResource(damaged, committing = true) }
+        }
+        invalid(original - conflict)
+        invalid(original - end)
+        invalid(original.filterNot { it.phase == "domain_final_auth" })
+        invalid(original.map { if (it === discarded) it.copy(end = it.start) else it })
+        invalid(original.map { if (it.phase == "domain_sql_hold") it.copy(ok = false) else it })
+    }
+
+    @Test fun unexpectedFinalFailureCannotBecomeRetryEvidence() = runBlocking<Unit> {
+        val store = openPromptStore(seedPrompt()).apply { tracePreparationAttemptsForTest = true }
+        val before = pageNativeState()
+        val trace = G0PhaseTrace(driverTiming = false)
+        // The same text from an unrelated failure inside SQL must never select the retry path.
+        class FinalFailure(val origin: G0PhaseTrace) : IllegalStateException("G0_COUNT_PREPARATION_CHANGED")
+        val fault = FinalFailure(trace)
+        store.beforeFinalForTest = { throw fault }
+        try {
+            val failure = rejected { trace.run { store.increase(habit.uuid) } }
+            assertSame(fault, failure)
+            assertEquals(0, trace.count("count_preparation_attempt"))
+            assertEquals(1, trace.count("tx_begin_outer"))
+            assertTrue(trace.spans.single { it.phase == "tx_end_outer" }.ok)
+            assertFalse(trace.spans.single { it.phase == "domain_sql_hold" }.ok)
+            rejected { maxResource(trace) }
+            assertEquals(before, pageNativeState())
+        } finally { store.beforeFinalForTest = {} }
+    }
 
     private fun compare(history:Int,strategy:String,index:Int,stage:String,body:JsonObjectBuilder.()->Unit) {
         Log.i("G0CompletionPromptCompare",buildJsonObject {
@@ -71,7 +171,8 @@ class G0StablePromptCostTest:G0CompletionPromptCostFixture() {
                 compare(history,mode.name,order,"arm_complete") {
                     put("image_hash",imageHash);put("operations",3);put("syncs",3)
                     put("owner_drained",true);put("original_verified",true);put("replayed",true)
-                    put("budget_failures",JsonArray(result.failures.map(::JsonPrimitive)))
+                    put("budget_failures",JsonArray(result.latencyMisses.map(::JsonPrimitive)))
+                    put("observation_failures",JsonArray(result.failures.map(::JsonPrimitive)))
                 }
             }
             stage="comparison";activeStrategy="PAIR"
@@ -128,19 +229,21 @@ class G0StablePromptCostTest:G0CompletionPromptCostFixture() {
                 put("back_removal_scope","Both paired arms include actual current Dialog View detach; legacy standalone wrapper does not.")
             }
             val failures=results.flatMap {(mode,result)->result.failures.map {"${mode.name}:$it"}}
-            // A budget failure in the first arm never suppresses the second arm.
-            // Only the preserved budgets and already-declared observation targets fail here.
-            stage="pair_budget"
+            // Check both arms for missing observations after collecting their latency baselines.
+            stage="pair_observations"
             try {
-                assertTrue("Preserved paired operation budgets and prompt observation targets: $failures",failures.isEmpty())
+                assertTrue("Missing observed feedback in paired operations: $failures",failures.isEmpty())
             } catch(problem:Throwable) {
-                failure(history,stage,problem,"PAIR",6,6,6,failures);throw problem
+                failure(history,stage,problem,"PAIR",6,6,6,failures,
+                    results.flatMap {(mode,result)->result.latencyMisses.map {"${mode.name}:$it"}})
+                throw problem
             }
         } catch(problem:Throwable) {
             // The probe records its own exact functional boundary; do not duplicate it.
-            if(!probeRunning && stage!="pair_budget")
+            if(!probeRunning && stage!="pair_observations")
                 failure(history,stage,problem,activeStrategy,results.size*3,results.size*3,results.size*3,
-                    results.flatMap {(mode,result)->result.failures.map {"${mode.name}:$it"}})
+                    results.flatMap {(mode,result)->result.failures.map {"${mode.name}:$it"}},
+                    results.flatMap {(mode,result)->result.latencyMisses.map {"${mode.name}:$it"}})
             throw problem
         }
     }

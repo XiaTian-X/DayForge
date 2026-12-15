@@ -8,6 +8,8 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.SupportSQLiteStatement
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.dayforge.data.api.dto.ChallengeSourceContext
+import com.dayforge.data.api.dto.RoundSyncPushRequest
 import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.local.entity.HabitMetricLinkEntity
@@ -23,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -89,13 +92,14 @@ class OnceProjectionConsumerTest : NextCoreRequestFixture() {
             sql.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         }
     }
-    private suspend fun append(n: Int = 81_100): OneTimeLocalAppendResult {
+    private suspend fun append(n: Int = 81_100, rounds: NextRoundWriteScope? = null): OneTimeLocalAppendResult {
         val before = localOnce().read(habit.uuid)
         val state = before.queue.optimisticState
-        return localOnce().append(before.session, OneTimeLocalCommand(habit.uuid,
+        val command = OneTimeLocalCommand(habit.uuid,
             PendingOneTimeIntent(id(n), OneTimeIntent(id(n + 1000),
                 if (state.completionEventUuid == null) "complete" else "undo", state.version, state.headEventUuid,
-                state.completionEventUuid)), millis + n, "Asia/Shanghai"))
+                state.completionEventUuid)), millis + n, "Asia/Shanghai")
+        return if (rounds == null) localOnce().append(before.session, command) else localOnce().appendRounds(rounds, command)
     }
     private suspend fun oracle(uuid: String = habit.uuid) = sessions.exclusive { db.withTransaction {
         localOnce().readOriginalInTransaction(uuid, local())
@@ -180,7 +184,16 @@ class OnceProjectionConsumerTest : NextCoreRequestFixture() {
     @Test(timeout = 150_000)
     fun submitKeepsSeparateFrozenCommitRollbackAndOriginalSavedRetryWarm() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[Job]))
-        configure(deletedMetricMaximum = true); val saved = append(); val event = requireNotNull(db.completionDao().getCompletionById(saved.factId)).uuid
+        configure(links = false, deletedMetricMaximum = true)
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
+        val link = HabitMetricLinkEntity(habitId = habit.id, habitUuid = habit.uuid, metricId = metric.id,
+            metricUuid = metric.uuid, promptOnComplete = true)
+        establishFixtureRounds(http, links = listOf(link))
+        val restoredLink = requireNotNull(db.habitMetricLinkDao().getLinkByUuid(link.uuid))
+        assertEquals(habit.id, restoredLink.habitId); assertEquals(metric.id, restoredLink.metricId)
+        assertTrue(restoredLink.promptOnComplete)
+        val saved = append(rounds = producer().captureRounds())
+        val event = requireNotNull(db.completionDao().getCompletionById(saved.factId)).uuid
         val initial = prompts().read(event)
         val draft = prompts().updateDraft(initial, mapOf(metric.uuid to CompletionMetricInput("3.5", "same")))
         warm("before submit")
@@ -218,12 +231,22 @@ class OnceProjectionConsumerTest : NextCoreRequestFixture() {
         val queuedMetric = requireNotNull(db.syncOutboxDao().getByOperationId(operation))
         val origin = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, operation))
         val submission = requireNotNull(db.completionFollowUpDao().submission(operation))
-        val (http, _) = channel { successReply(it) }
+        val source = requireNotNull(roundOperationIntent(origin.intentJson))
+        val device = requireNotNull(access().deviceId)
+        assertEquals(device, source.capturedDeviceId)
+        assertEquals(ChallengeSourceContext(operation, null), source.context)
+        assertEquals("metric_observation", source.operation.entityType)
+        assertEquals(queuedMetric.entityUuid, source.operation.entityUuid)
         fullHistory.set(0)
         val started = android.os.SystemClock.elapsedRealtimeNanos()
         assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), operation))
         android.util.Log.i("OncePromptTrustCost", "phase=original_metric_ack full_history_queries=${fullHistory.get()} " +
             "elapsed_ns=${android.os.SystemClock.elapsedRealtimeNanos() - started}")
+        val sent = server.requests.single { it.path == "/api/v2/sync/rounds/push" }
+        assertEquals("POST", sent.method)
+        assertEquals(RoundSyncPushRequest(1, device, listOf(source.operation), listOf(source.context)),
+            Json.decodeFromString<RoundSyncPushRequest>(sent.body.toString(Charsets.UTF_8)))
+        assertArrayEquals(transmission(NEXT_OPERATION, operation).wireBytes, sent.body)
         assertNull(db.syncOutboxDao().getById(queuedMetric.id))
         assertEquals(origin, db.nextRequestDao().origin(NEXT_OPERATION, operation))
         assertEquals(submission, db.completionFollowUpDao().submission(operation))
@@ -232,7 +255,8 @@ class OnceProjectionConsumerTest : NextCoreRequestFixture() {
         val afterAck = image()
         assertTrue(prompts().submit(prompts().read(event)).alreadyStored)
         assertEquals(afterAck, image())
-        append(81_103); assertNull(warm("undo after saved metrics").queue.optimisticState.completionEventUuid)
+        append(81_103, producer().captureRounds())
+        assertNull(warm("undo after saved metrics").queue.optimisticState.completionEventUuid)
         assertEquals(1, db.metricLogDao().countAll()); assertEquals(finalPrompt, db.completionFollowUpDao().prompt(event))
     }
 
