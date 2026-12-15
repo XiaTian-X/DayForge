@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 
 import pytest
 from pydantic import BaseModel
@@ -242,6 +243,30 @@ def test_legacy_models_reject_v5_fields_and_pull_validates_immutable_proof():
     ]
     with pytest.raises(ValueError):
         NextSyncPullResponse.model_validate(raw)
+
+
+@pytest.mark.parametrize(
+    "model,field",
+    [
+        ("NextActivityEventPayload", "value"),
+        ("NextActivityPayload", "target_value"),
+        ("NextMetricPayload", "target_value"),
+        ("NextMetricPayload", "target_value_upper"),
+    ],
+)
+def test_published_decimal_strings_keep_protocol_five_syntax(model, field):
+    root = Path(__file__).resolve().parents[2]
+    schemas = json.loads((root / "contracts/next/openapi.json").read_text())[
+        "components"
+    ]["schemas"]
+    options = schemas[model]["properties"][field]["anyOf"]
+    assert any(option["type"] == "number" for option in options)
+    (string,) = [option for option in options if option["type"] == "string"]
+    pattern = re.compile(string["pattern"])
+    for valid in ("0", "0.125", "123.456789"):
+        assert pattern.fullmatch(valid)
+    for invalid in ("", "not a number", "NaN", "1e3", "+.", "1.2.3"):
+        assert not pattern.fullmatch(invalid)
 
 
 def test_guarded_openapi_is_reproducible_has_no_dangling_refs_and_matches_mounted_routes():
