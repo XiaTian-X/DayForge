@@ -8,7 +8,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from pydantic.json_schema import models_json_schema  # noqa: E402
+from pydantic.json_schema import GenerateJsonSchema, models_json_schema  # noqa: E402
+from pydantic_core import core_schema  # noqa: E402
 from src.v2.asset_api_contract import (  # noqa: E402
     AssetDeclaration,
     AssetRecord,
@@ -70,6 +71,17 @@ MODELS = (
     RoundActiveTimerResponse,
     ReplicaRecoveryPreviewResponse,
 )
+
+
+class ProtocolSchema(GenerateJsonSchema):
+    """Keep the protocol 5 decimal syntax independent of generator defaults."""
+
+    def get_decimal_pattern(self, schema: core_schema.DecimalSchema) -> str:
+        if "max_digits" in schema or "decimal_places" in schema:
+            return self.build_decimal_pattern(schema)
+        # Pydantic 2.14 omits the pattern by default. Its opt-in pattern
+        # also advertises exponents in strings, unlike our published string branch.
+        return r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$"
 
 
 def reference(model):
@@ -157,6 +169,7 @@ def rendered_contract():
     _, schemas = models_json_schema(
         [(model, "validation") for model in MODELS],
         ref_template="#/components/schemas/{model}",
+        schema_generator=ProtocolSchema,
     )
     scope = [
         parameter(key) for key in ("device_id", "server_instance_id", "sync_epoch")

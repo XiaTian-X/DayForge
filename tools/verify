@@ -115,7 +115,7 @@ verify_backend() {
   fi
   (
     cd "$repo_root/backend"
-    uv sync --frozen
+    uv sync --locked
     uv run --frozen ruff check --config pyproject.toml .
     uv run --frozen ruff format --check --config pyproject.toml .
     uv run --frozen mypy --config-file pyproject.toml

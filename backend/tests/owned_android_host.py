@@ -8,7 +8,7 @@ def start_owned_host(backend: Path, arguments, *, cwd, env, log, timeout):
     # Finish resolving the locked environment before there is a process group
     # to stop. Both group signals and direct signals then reach the same owner.
     subprocess.run(
-        ["uv", "sync", "--frozen", "--project", str(backend)],
+        ["uv", "sync", "--locked", "--project", str(backend)],
         cwd=cwd,
         env=env,
         stdout=log,

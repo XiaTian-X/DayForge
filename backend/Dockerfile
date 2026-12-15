@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install the pinned package manager and exact locked dependency set.
 RUN pip install --no-cache-dir uv==0.12.13
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project
 
 # ==============================================================================
 # Runtime stage - run application
