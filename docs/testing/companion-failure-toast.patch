@@ -1,0 +1,1667 @@
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt
+new file mode 100644
+index 00000000..de4c9edf
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureNativeProof.kt
+@@ -0,0 +1,393 @@
++package com.dayforge.ui
++
++import android.database.Cursor
++import android.database.CursorWrapper
++import android.database.sqlite.SQLiteException
++import android.os.CancellationSignal
++import android.os.Looper
++import android.os.SystemClock
++import androidx.sqlite.db.SupportSQLiteDatabase
++import androidx.sqlite.db.SupportSQLiteOpenHelper
++import androidx.sqlite.db.SupportSQLiteProgram
++import androidx.sqlite.db.SupportSQLiteQuery
++import androidx.sqlite.db.SupportSQLiteStatement
++import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
++import com.dayforge.data.repository.CountCommandOutcome
++import com.dayforge.data.repository.CountCommandRecords
++import com.dayforge.data.repository.NEXT_OPERATION
++import com.dayforge.data.repository.NextRequestSql
++import java.util.Locale
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicReference
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.runBlocking
++import kotlinx.serialization.json.jsonObject
++import kotlinx.serialization.json.jsonPrimitive
++
++/** One real CHECK and one selected source per fixture. The read barrier returns the original
++ * cursor unchanged. The lost-return barrier is reached only AFTER native END and durable readback. */
++internal class CompanionFailureNativeProof : SupportSQLiteOpenHelper.Factory {
++    data class Source(val account: String, val server: String, val epoch: String, val habitId: Long, val habitUuid: String)
++    data class Receipt(val source: Source, val factUuid: String, val requestId: String, val queueId: Long,
++        val sourceHash: String, val endedNs: Long)
++    data class Read(val source: Source, val callerFrames: List<String>, val daoFrame: String,
++        val observedNs: Long, val deleteRequestId: String?)
++    data class CountFailure(val source: Source, val commandId: String, val inputHash: String, val factUuid: String,
++        val requestId: String, val queueId: Long, val sourceHash: String, val endedNs: Long, val failedNs: Long,
++        val callerFrames: List<String>, val daoFrames: List<String>)
++    private data class AppliedCount(val fact: Fact, val receipt: Receipt, val commandId: String, val inputHash: String)
++    private enum class Mode { LOST_END, DELETE_BETWEEN_READS, COUNT_PROGRESS }
++    private data class Arm(val source: Source, val mode: Mode)
++    private data class Fact(val source: Source, val rowId: Long, val uuid: String)
++    private val arm = AtomicReference<Arm?>()
++    private val injected = AtomicReference<SQLiteException?>()
++    val injectedFailure: SQLiteException? get() = injected.get()
++
++    private fun throwFault(message: String): Nothing {
++        val error = SQLiteException(message)
++        check(injected.compareAndSet(null, error)) { "A second failure would not be the original command" }
++        throw error
++    }
++    private val freshFact = ThreadLocal<Fact?>()
++    private val pending = ThreadLocal<Receipt?>()
++    private val held = AtomicBoolean(false)
++    private val latch = CountDownLatch(1)
++    private val admission = AtomicReference<List<String>?>()
++    private val prepare = AtomicReference<List<String>?>()
++    private val applied = AtomicReference<AppliedCount?>()
++    private val countRead = AtomicReference<List<String>?>()
++    val failedCount = CompletableDeferred<String>()
++    val countProgressFailure = CompletableDeferred<CountFailure>()
++    val committed = CompletableDeferred<Receipt>()
++    val delivered = CompletableDeferred<Receipt>()
++    val visibleRead = CompletableDeferred<Read>()
++    val missingRead = CompletableDeferred<Read>()
++
++    fun loseNextCheckEnd(source: Source) { check(arm.compareAndSet(null, Arm(source, Mode.LOST_END))) }
++    fun holdOriginalCheckRead(source: Source) { check(arm.compareAndSet(null, Arm(source, Mode.DELETE_BETWEEN_READS))) }
++    fun failCountProgress(source: Source) { check(arm.compareAndSet(null, Arm(source, Mode.COUNT_PROGRESS))) }
++    fun release() { latch.countDown() }
++
++    private fun waitForRelease() {
++        check(Looper.myLooper() != Looper.getMainLooper()) { "A CHECK proof barrier reached the main thread" }
++        check(latch.await(45, TimeUnit.SECONDS)) { "CHECK_PROOF_RELEASE_TIMEOUT" }
++    }
++
++    private fun sqlText(sql: String) = sql.trim().lowercase(Locale.ROOT).replace("`", "").replace("\"", "")
++    private fun insertedTable(sql: String): String? {
++        val insert = sqlText(sql)
++        if (!insert.startsWith("insert")) return null
++        return when (insert.substringBefore('(').trimEnd().substringAfterLast(" into ").removePrefix("main.")) {
++            "completions" -> "completions"
++            "next_request_origins" -> "next_request_origins"
++            else -> null
++        }
++    }
++
++    private fun sourceRow(db: SupportSQLiteDatabase, fact: Fact, request: String?): Receipt? {
++        val s = fact.source
++        // The non-INTEGER primary key of next_request_origins still has a SQLite rowid.
++        // Directly after INSERT, last_insert_rowid() binds this exact new origin on this connection.
++        val predicate = if (request == null) "n.rowid=last_insert_rowid()" else "n.requestId=?"
++        val args = mutableListOf<Any>(s.habitId, s.habitUuid, fact.rowId, fact.uuid, NEXT_OPERATION, s.account, s.server, s.epoch)
++        request?.let(args::add)
++        return db.query("""SELECT c.uuid,n.requestId,o.id,n.sourceHash FROM completions c
++            JOIN sync_outbox o ON o.entityUuid=c.uuid AND o.wireEntityUuid=c.uuid
++            JOIN next_request_origins n ON n.queueId=o.id AND n.requestId=o.operationId
++            WHERE c.habitId=? AND c.habitUuid=? AND c.id=? AND c.uuid=? AND c.value=1
++            AND o.recordType='completion' AND o.action='upsert' AND n.kind=? AND n.protocol=5
++            AND n.accountId=? AND n.serverInstanceId=? AND n.syncEpoch=? AND $predicate""", args.toTypedArray()).use {
++            if (!it.moveToFirst()) null else Receipt(s,it.getString(0),it.getString(1),it.getLong(2),it.getString(3),0).also { _ ->
++                check(!it.moveToNext())
++            }
++        }
++    }
++
++    private fun inserted(db: SupportSQLiteDatabase, table: String?) {
++        val a = arm.get()?.takeUnless { it.mode == Mode.DELETE_BETWEEN_READS || held.get() || applied.get() != null } ?: return
++        if (table == null || !db.inTransaction()) return
++        if (table == "completions") {
++            db.query("""SELECT id,uuid FROM completions WHERE rowid=last_insert_rowid()
++                AND habitId=? AND habitUuid=? AND value=1""", arrayOf<Any>(a.source.habitId,a.source.habitUuid)).use {
++                if (it.moveToFirst()) freshFact.set(Fact(a.source,it.getLong(0),it.getString(1)))
++            }
++        } else {
++            val fact = freshFact.get() ?: return
++            val receipt = sourceRow(db,fact,null) ?: return
++            check(pending.get() == null)
++            pending.set(receipt)
++        }
++    }
++
++    private fun end(db: SupportSQLiteDatabase) {
++        val fact = freshFact.get()
++        val receipt = pending.get()
++        try {
++            db.endTransaction()
++        } catch (error: Throwable) {
++            freshFact.remove()
++            pending.remove()
++            throw error
++        }
++        val ended = SystemClock.elapsedRealtimeNanos()
++        if (fact == null || db.inTransaction()) return
++        freshFact.remove()
++        pending.remove()
++        if (receipt == null) return
++        if (arm.get()?.mode == Mode.COUNT_PROGRESS) {
++            // Never throw a test-observer error into a successful native COUNT END. Its one
++            // intentional failure belongs to the later source read below.
++            try {
++                val durable = checkNotNull(sourceRow(db,fact,receipt.requestId))
++                check(durable == receipt && Looper.myLooper() != Looper.getMainLooper())
++                val count = appliedCount(db,fact,durable.copy(endedNs = ended))
++                check(applied.compareAndSet(null,count))
++            } catch (error: Exception) {
++                failedCount.completeExceptionally(error)
++                countProgressFailure.completeExceptionally(error)
++            }
++            return
++        }
++        val durable = checkNotNull(sourceRow(db,fact,receipt.requestId)) { "Target CHECK rolled back before native END" }
++        check(Looper.myLooper() != Looper.getMainLooper() && durable == receipt)
++        val storedHash = runBlocking {
++            NextRequestSql.rowHash(db, "sync_outbox", "id=?", arrayOf<Any>(durable.queueId))
++        }
++        check(storedHash == durable.sourceHash && held.compareAndSet(false,true))
++        val witness = durable.copy(endedNs = ended)
++        check(committed.complete(witness))
++        waitForRelease()
++        check(delivered.complete(witness))
++        throwFault("INJECTED_LOST_ORIGINAL_CHECK_END_RETURN")
++    }
++
++    private fun appliedCount(db: SupportSQLiteDatabase, fact: Fact, receipt: Receipt): AppliedCount {
++        val sql = """SELECT i.commandId,i.inputHash,i.intentJson,r.resultJson,s.stateJson
++            FROM count_command_results r JOIN count_command_intents i ON i.commandId=r.commandId AND i.inputHash=r.inputHash
++            JOIN count_command_status s ON s.commandId=i.commandId AND s.inputHash=i.inputHash
++            WHERE r.factUuid=? AND r.requestId=? AND r.state='APPLIED' AND i.action='COUNT_ADD'
++            AND s.execution='APPLIED' AND s.delivery='FOLLOW_UP_PENDING'"""
++        return db.query(sql,arrayOf(fact.uuid,receipt.requestId)).use {
++            check(it.moveToFirst())
++            val id = it.getString(0)
++            val inputHash = it.getString(1)
++            fun bytes(column: Int) = it.getString(column).toByteArray(Charsets.UTF_8)
++            val intent = bytes(2).let { b -> CountCommandRecords.Intent.decode(b,b.size) {} }
++            val outcome = bytes(3).let { b -> CountCommandOutcome.decode(b,b.size) {} }
++            val status = bytes(4).let { b -> CountCommandRecords.Status.decode(b,b.size) {} }
++            val input = intent.body().getValue("input").jsonObject
++            val source = fact.source
++            check(intent.commandId == id && intent.inputHash == inputHash && intent.action == CountCommandRecords.Action.COUNT_ADD &&
++                intent.capture == CountCommandRecords.Capture.EXECUTION_INPUT && intent.namespace.account == source.account &&
++                intent.namespace.server == source.server && intent.namespace.epoch == source.epoch &&
++                input.getValue("habit_id").jsonPrimitive.content.toLong() == source.habitId &&
++                input.getValue("habit_uuid").jsonPrimitive.content == source.habitUuid &&
++                input.getValue("reserved_fact_uuid").jsonPrimitive.content == fact.uuid)
++            outcome.requireIntent(intent)
++            check(status.commandId == id && status.inputHash == inputHash && status.execution == CountCommandRecords.Execution.APPLIED &&
++                status.delivery == CountCommandRecords.Delivery.FOLLOW_UP_PENDING && outcome.kind == CountCommandOutcome.Kind.APPLIED &&
++                outcome.primaryFactUuid == fact.uuid && outcome.primaryRequestId == receipt.requestId &&
++                outcome.effects == listOf(CountCommandOutcome.Effect(CountCommandOutcome.FactKind.COUNT_ADD,fact.uuid,source.habitUuid,null)) &&
++                outcome.origins.any { o -> o.operationId == receipt.requestId && o.requestId == receipt.requestId && o.entityUuid == fact.uuid } &&
++                !it.moveToNext())
++            val recordedOrigin = outcome.origins.single { o -> o.requestId == receipt.requestId && o.entityUuid == fact.uuid }
++            runBlocking {
++                check(NextRequestSql.rowHash(db, "sync_outbox", "id=?", arrayOf<Any>(receipt.queueId)) == receipt.sourceHash)
++                check(NextRequestSql.rowHash(db, "next_request_origins", "kind=? AND requestId=?",
++                    arrayOf<Any>(NEXT_OPERATION,receipt.requestId)) == recordedOrigin.immutableOriginHash)
++            }
++            AppliedCount(fact,receipt,id,inputHash)
++        }
++    }
++
++    private fun observeCountCaller(inTransaction: Boolean) {
++        if (inTransaction || applied.get() == null || countRead.get() != null || failedCount.isCompleted) return
++        val frames = Thread.currentThread().stackTrace
++        if (frames.any { it.className.startsWith("com.dayforge.domain.service.CheckInService\$countResult\$") } &&
++            frames.any { it.className == "com.dayforge.data.repository.HabitRepository" && it.methodName == "readCompletionAfterProjected" } &&
++            frames.any { it.className == "com.dayforge.data.repository.RecurringHabitReader" && it.methodName.startsWith("readCompletionAfter") }) {
++            countRead.compareAndSet(null,frames.filter { it.className.startsWith("com.dayforge.") }.take(20).map { it.toString() })
++        }
++    }
++
++    private fun failAtCountRow(db: SupportSQLiteDatabase, sql: String, id: Long?) {
++        val count = applied.get() ?: return
++        val callerFrames = countRead.get() ?: return
++        if (failedCount.isCompleted || id != count.fact.source.habitId || !visibleQuery(sql) || !db.inTransaction()) return
++        val frames = Thread.currentThread().stackTrace
++        if (frames.none { it.className == DAO && it.methodName.contains("getVisibleHabitById") && !it.methodName.contains("Sync") } ||
++            frames.none { it.className == "com.dayforge.data.repository.NextObjectEditor" && it.methodName.startsWith("habitInTransaction") } ||
++            frames.none { it.className.startsWith("com.dayforge.data.repository.RecurringHabitReader\$readCompletionAfter\$") }) return
++        val r = count.receipt
++        val current = sourceRow(db,count.fact,r.requestId) ?: return
++        if (current != r.copy(endedNs = 0)) return
++        try {
++            check(appliedCount(db,count.fact,r) == count)
++        } catch (error: Exception) {
++            // A changed source is a fixture failure, not permission to fake a failed user read.
++            countProgressFailure.completeExceptionally(error)
++            failedCount.completeExceptionally(error)
++            return
++        }
++        if (!held.compareAndSet(false,true)) return
++        val proof = CountFailure(count.fact.source,count.commandId,count.inputHash,count.fact.uuid,r.requestId,r.queueId,
++            r.sourceHash,r.endedNs,SystemClock.elapsedRealtimeNanos(),callerFrames,
++            frames.filter { it.className.startsWith("com.dayforge.") }.take(20).map { it.toString() })
++        check(countProgressFailure.complete(proof) && failedCount.complete(count.commandId))
++        throwFault("INJECTED_ORIGINAL_SAVED_COUNT_PROGRESS_READ")
++    }
++
++    // Room's compatibility-mode performSuspending calls inTransaction() synchronously before it
++    // changes dispatchers. Record the original caller here; do not park this calling thread.
++    private fun observeCaller(inTransaction: Boolean) {
++        if (arm.get()?.mode == Mode.COUNT_PROGRESS) {
++            observeCountCaller(inTransaction)
++            return
++        }
++        if (inTransaction || arm.get()?.mode != Mode.DELETE_BETWEEN_READS || missingRead.isCompleted) return
++        if (held.get() && latch.count != 0L || prepare.get() != null) return
++        val frames = Thread.currentThread().stackTrace
++        if (frames.none { it.className == DAO && it.methodName == "getVisibleHabitById" }) return
++        val project = frames.filter { it.className.startsWith("com.dayforge.") }
++        if (project.any { it.className == "com.dayforge.data.repository.OverviewReadRepository" && it.methodName == "visibleHabit" } &&
++            project.any { it.className.startsWith("com.dayforge.ui.screens.dashboard.DashboardViewModel\$withRenderedInput\$") ||
++                it.className.startsWith("com.dayforge.ui.screens.nested.NestedViewModel\$withRenderedInput\$") }) {
++            admission.compareAndSet(null,project.take(12).map { it.toString() })
++        } else if (visibleRead.isCompleted && latch.count == 0L && project.any {
++            it.className == "com.dayforge.data.repository.HabitRepository" && it.methodName == "prepareCheckCompletionProjected"
++        }) {
++            prepare.compareAndSet(null,project.take(12).map { it.toString() })
++        }
++    }
++
++    private fun deletion(db: SupportSQLiteDatabase, source: Source): String? =
++        db.query("""SELECT q.operationId FROM sync_outbox q JOIN next_request_origins n
++            ON n.requestId=q.operationId AND n.queueId=q.id AND n.kind=? AND n.protocol=5
++            WHERE q.recordType='habit' AND q.action='delete' AND q.entityUuid=?
++            AND n.accountId=? AND n.serverInstanceId=? AND n.syncEpoch=?""",
++            arrayOf(NEXT_OPERATION,source.habitUuid,source.account,source.server,source.epoch)).use {
++            if (!it.moveToFirst()) null else it.getString(0).also { _ -> check(!it.moveToNext()) }
++        }
++
++    private fun visibleQuery(sql: String): Boolean {
++        val text = sqlText(sql)
++        return text.startsWith("select * from habits where id=? and not exists") && text.contains("q.action='delete'")
++    }
++
++    private fun targetQuery(sql: String): Boolean {
++        val relevant = when (arm.get()?.mode) {
++            Mode.COUNT_PROGRESS -> countRead.get() != null && !failedCount.isCompleted
++            Mode.DELETE_BETWEEN_READS -> admission.get() != null && !missingRead.isCompleted
++            else -> false
++        }
++        return relevant && visibleQuery(sql)
++    }
++
++    private fun readCursor(db: SupportSQLiteDatabase, cursor: Cursor, id: Long?): Cursor {
++        val source = arm.get()?.source ?: return cursor
++        if (arm.get()?.mode != Mode.DELETE_BETWEEN_READS || id != source.habitId || db.inTransaction()) return cursor
++        return object : CursorWrapper(cursor) {
++            override fun close() {
++                if (isClosed) return
++                val resultCount = count
++                val row = try {
++                    if (resultCount == 1 && position == 0) getLong(getColumnIndexOrThrow("id")) to getString(getColumnIndexOrThrow("uuid"))
++                    else null
++                } finally { super.close() }
++                val dao = Thread.currentThread().stackTrace.firstOrNull { it.className == DAO &&
++                    it.methodName.contains("getVisibleHabitById") && !it.methodName.contains("Sync") } ?: return
++                val start = admission.get() ?: return
++                if (row == (source.habitId to source.habitUuid) && held.compareAndSet(false,true)) {
++                    check(!db.inTransaction() && deletion(db,source) == null)
++                    check(visibleRead.complete(Read(source,start,dao.toString(),SystemClock.elapsedRealtimeNanos(),null)))
++                    waitForRelease()
++                } else if (resultCount == 0) {
++                    val original = prepare.get() ?: return
++                    val request = deletion(db,source) ?: return
++                    missingRead.complete(Read(source,original,dao.toString(),SystemClock.elapsedRealtimeNanos(),request))
++                }
++            }
++        }
++    }
++
++    private fun boundId(query: SupportSQLiteQuery): Long? {
++        var id: Long? = null
++        // Room indexes the native binding array from one; argCount may include its unused zeroth slot.
++        query.bindTo(object : SupportSQLiteProgram {
++            override fun bindLong(index: Int, value: Long) { if (index == 1) id = value }
++            override fun bindNull(index: Int) = Unit
++            override fun bindBlob(index: Int, value: ByteArray) = Unit
++            override fun bindString(index: Int, value: String) = Unit
++            override fun bindDouble(index: Int, value: Double) = Unit
++            override fun clearBindings() = Unit
++            override fun close() = Unit
++        })
++        return id
++    }
++
++    override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
++        check(configuration.context.packageName == "com.dayforge.testbed")
++        var delegate: SupportSQLiteDatabase? = null
++        var observed: SupportSQLiteDatabase? = null
++        fun wrap(db: SupportSQLiteDatabase): SupportSQLiteDatabase = synchronized(this) {
++            if (delegate !== db) {
++                delegate = db
++                observed = object : SupportSQLiteDatabase by db {
++                    override fun inTransaction(): Boolean = db.inTransaction().also(::observeCaller)
++                    override fun endTransaction() = end(db)
++                    override fun execSQL(sql: String, bindArgs: Array<out Any?>) {
++                        db.execSQL(sql,bindArgs)
++                        if (arm.get()?.mode in setOf(Mode.LOST_END, Mode.COUNT_PROGRESS)) inserted(db,insertedTable(sql))
++                    }
++                    override fun compileStatement(sql: String): SupportSQLiteStatement {
++                        val original = db.compileStatement(sql)
++                        val table = insertedTable(sql) ?: return original
++                        return object : SupportSQLiteStatement by original {
++                            override fun executeInsert(): Long = original.executeInsert().also { if (it >= 0) inserted(db,table) }
++                            override fun execute() { original.execute(); inserted(db,table) }
++                            override fun executeUpdateDelete(): Int = original.executeUpdateDelete().also { if (it > 0) inserted(db,table) }
++                        }
++                    }
++                    override fun query(query: SupportSQLiteQuery): Cursor {
++                        if (!targetQuery(query.sql)) return db.query(query)
++                        val id = boundId(query)
++                        failAtCountRow(db,query.sql,id)
++                        return readCursor(db,db.query(query),id)
++                    }
++                    override fun query(query: SupportSQLiteQuery, cancellationSignal: CancellationSignal?): Cursor {
++                        if (!targetQuery(query.sql)) return db.query(query,cancellationSignal)
++                        val id = boundId(query)
++                        failAtCountRow(db,query.sql,id)
++                        return readCursor(db,db.query(query,cancellationSignal),id)
++                    }
++                    override fun query(query: String, bindArgs: Array<out Any?>): Cursor {
++                        if (!targetQuery(query)) return db.query(query,bindArgs)
++                        val id = bindArgs.singleOrNull() as? Long
++                        failAtCountRow(db,query,id)
++                        return readCursor(db,db.query(query,bindArgs),id)
++                    }
++                }
++            }
++            requireNotNull(observed)
++        }
++        val parent = configuration.callback
++        val cb = object : SupportSQLiteOpenHelper.Callback(parent.version) {
++            override fun onConfigure(db: SupportSQLiteDatabase) = parent.onConfigure(wrap(db))
++            override fun onCreate(db: SupportSQLiteDatabase) = parent.onCreate(wrap(db))
++            override fun onUpgrade(db: SupportSQLiteDatabase,oldVersion: Int,newVersion: Int) = parent.onUpgrade(wrap(db),oldVersion,newVersion)
++            override fun onDowngrade(db: SupportSQLiteDatabase,oldVersion: Int,newVersion: Int) = parent.onDowngrade(wrap(db),oldVersion,newVersion)
++            override fun onOpen(db: SupportSQLiteDatabase) = parent.onOpen(wrap(db))
++            override fun onCorruption(db: SupportSQLiteDatabase) = parent.onCorruption(wrap(db))
++        }
++        val original = FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(configuration.context)
++            .name(configuration.name).callback(cb).noBackupDirectory(configuration.useNoBackupDirectory).build())
++        return object : SupportSQLiteOpenHelper by original {
++            override val readableDatabase get() = wrap(original.readableDatabase)
++            override val writableDatabase get() = wrap(original.writableDatabase)
++        }
++    }
++
++    private companion object { const val DAO = "com.dayforge.data.local.dao.HabitDao_Impl" }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
+new file mode 100644
+index 00000000..052344a7
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionFailureToastPhysicalTest.kt
+@@ -0,0 +1,928 @@
++package com.dayforge.ui
++
++import android.view.View
++import android.view.WindowManager
++import android.view.inspector.WindowInspector
++import android.os.Process
++import android.os.SystemClock
++import androidx.activity.ComponentActivity
++import androidx.activity.compose.setContent
++import androidx.compose.foundation.layout.*
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.windowsizeclass.*
++import androidx.compose.runtime.*
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.test.*
++import androidx.compose.ui.test.junit4.createEmptyComposeRule
++import androidx.compose.ui.unit.DpSize
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.ViewModelStore
++import androidx.lifecycle.viewModelScope
++import androidx.room.withTransaction
++import androidx.test.core.app.ActivityScenario
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.filters.SdkSuppress
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.MainNavigationBar
++import com.dayforge.data.companion.CompanionLibrary
++import com.dayforge.data.companion.CompanionMode
++import com.dayforge.data.local.CountTrustRuntime
++import com.dayforge.data.local.CountTrustRetirementReason
++import com.dayforge.data.local.DatabaseNavigationSelections
++import com.dayforge.data.local.DatabaseObjectSelection
++import com.dayforge.data.local.PhysicalDatabaseEpochFixture
++import com.dayforge.data.local.PreferencesManager
++import com.dayforge.data.local.entity.HabitEntity
++import com.dayforge.data.model.FailMode
++import com.dayforge.data.model.HabitDraft
++import com.dayforge.domain.model.IconReference
++import com.dayforge.domain.model.ObjectAppearance
++import com.dayforge.data.model.HabitSchedule
++import com.dayforge.data.model.HabitType
++import com.dayforge.domain.service.*
++import com.dayforge.ui.companion.CompanionAttempt
++import com.dayforge.ui.companion.CompanionDisplayModel
++import com.dayforge.ui.companion.CompanionHost
++import com.dayforge.ui.companion.CompanionVisit
++import com.dayforge.ui.companion.LocalCompanionPresentation
++import com.dayforge.ui.metrics.LinkedMetricCoordinator
++import com.dayforge.ui.screens.dashboard.*
++import com.dayforge.ui.screens.habitdetail.HabitDetailScreen
++import com.dayforge.ui.screens.habitdetail.HabitDetailViewModel
++import com.dayforge.ui.screens.nested.*
++import com.dayforge.widget.IsolatedWidgetRefreshRule
++import com.dayforge.sync.AutoSyncCoordinator
++import dagger.hilt.android.testing.BindValue
++import io.mockk.mockk
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import java.io.File
++import java.util.UUID
++import javax.inject.Inject
++import kotlinx.coroutines.*
++import kotlinx.coroutines.flow.*
++import kotlinx.serialization.json.*
++import org.junit.After
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TestName
++import org.junit.runner.RunWith
++
++/** Dedicated external instrument for the same original and repaired application. Tests enter
++ * the production business screens, use their original controls, and observe the real SQLite
++ * and Android Toast objects. Every verdict is written alongside its actual observations. */
++@HiltAndroidTest
++@SdkSuppress(minSdkVersion = 30)
++@RunWith(AndroidJUnit4::class)
++class CompanionFailureToastPhysicalTest {
++    private val instr = InstrumentationRegistry.getInstrumentation()
++    private val app get() = instr.targetContext
++    private val raw = CompanionFailureNativeProof()
++    @get:Rule(order = 0) val widgets = IsolatedWidgetRefreshRule()
++    @get:Rule(order = 1) val epochs = PhysicalDatabaseEpochFixture().also { it.nativeFactory = raw }
++    @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
++    @get:Rule(order = 3) val compose = createEmptyComposeRule()
++    @get:Rule(order = 4) val caseName = TestName()
++    @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
++    @Inject lateinit var preferences: PreferencesManager
++    @Inject lateinit var completion: HabitCompletionCoordinator
++    @Inject lateinit var deletion: HabitDeletionCoordinator
++    @Inject lateinit var ticker: DashboardTimeWindowTicker
++    @Inject lateinit var lifecycle: HabitLifecycleCoordinator
++    @Inject lateinit var timers: HabitTimerCoordinator
++    @Inject lateinit var metrics: LinkedMetricCoordinator
++    @Inject lateinit var counts: CountActionGate
++
++    private lateinit var method: String
++    private lateinit var run: String
++    private lateinit var out: File
++    private lateinit var account: String
++    private lateinit var server: String
++    private lateinit var epoch: String
++    private lateinit var habit: HabitEntity
++    private lateinit var owner: ComponentActivity
++    private data class Covered(val activity: ComponentActivity, val original: View, val popup: View)
++    private var covered: Covered? = null
++    private var coveredAction: Pair<CompanionVisit, CompanionAttempt>? = null
++    private var inspected = CompletableDeferred<DatabaseObjectSelection>()
++    private var scenario: ActivityScenario<ComponentActivity>? = null
++    private val models = ViewModelStore()
++    private lateinit var home: DashboardViewModel
++    private lateinit var goals: NestedViewModel
++    private lateinit var display: CompanionDisplayModel
++    private var visibleVisit: CompanionVisit? = null
++    private var detail: HabitDetailViewModel? = null
++    private var detailSource by mutableStateOf<DatabaseObjectSelection?>(null)
++    private var libraryDir: File? = null
++    private var previousFilter: String? = null
++    private var previousExpanded: Set<String>? = null
++    private val tab = mutableIntStateOf(0)
++    private var generation = 0L
++    private var sourceTab = 0
++    private val proof = mutableMapOf<String, JsonElement>()
++    private var stage = "initial"
++    private var capture: CompanionToastCapture? = null
++    private val resourceIds = java.util.concurrent.ConcurrentHashMap<String, JsonElement>()
++
++    /** Each target supplies its own resources. A new release may reorder integer IDs. */
++    private fun text(name: String, vararg args: Any): String {
++        val res = app.resources
++        val pkg = app.packageName
++        val id = res.getIdentifier(name, "string", pkg)
++        check(id != 0 && res.getResourcePackageName(id) == pkg && res.getResourceTypeName(id) == "string" &&
++            res.getResourceEntryName(id) == name) { "Unresolved original target string $pkg:string/$name" }
++        val valid = when (name) {
++            "companion_problems", "format_streak" -> args.size == 1 && args[0] is Int
++            "companion_refresh_progress", "metric_error_record_failed" -> args.size == 1 && args[0] is String
++            else -> args.isEmpty()
++        }
++        require(valid) { "Wrong arguments for the original target string $name" }
++        val rendered = if (args.isEmpty()) res.getString(id) else res.getString(id, *args)
++        resourceIds[name] = buildJsonObject {
++            put("id", id); put("qualified_name", res.getResourceName(id))
++            put("argument_count", args.size); put("rendered", rendered)
++        }
++        return rendered
++    }
++    private fun present(label: String) = compose.onAllNodesWithText(label)
++        .fetchSemanticsNodes(atLeastOneRootRequired = false).size
++    private fun waitText(label: String) {
++        compose.waitUntil(15_000) { present(label) == 1 }
++        compose.onNodeWithText(label).assertIsDisplayed()
++    }
++    private fun tap(label: String) {
++        waitText(label)
++        compose.onNodeWithText(label).assertIsEnabled().performTouchInput { click(center) }
++    }
++
++    private fun changeTab(id: String) {
++        val original = hasText(text(id)) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
++        val control = compose.onNode(original)
++        control.assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
++        compose.waitUntil(10_000) {
++            compose.onAllNodes(original and isSelected()).fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
++        }
++    }
++
++    private fun namedBounds(label: String) = compose.onNodeWithText(label).assertIsDisplayed().fetchSemanticsNode().boundsInWindow.let {
++        check(it.width > 0f && it.height > 0f)
++        buildJsonArray { add(it.left); add(it.top); add(it.right); add(it.bottom) }
++    }
++
++    @Suppress("DEPRECATION")
++    private fun startEvidence() {
++        val args = InstrumentationRegistry.getArguments()
++        run = args.getString("dfFailureToastRun") ?: UUID.randomUUID().toString()
++        check(UUID.fromString(run).toString() == run)
++        val root = File(requireNotNull(args.getString("additionalTestOutputDir"))).canonicalFile
++        check(app.packageName == "com.dayforge.testbed" && app.externalMediaDirs.filterNotNull()
++            .any { root == File(it, "additional_test_output").canonicalFile })
++        out = File(root, "companion-failure-toast/$method")
++        check(!out.exists() && out.mkdirs())
++    }
++
++    private fun persist(completed: Boolean, failure: Throwable?) {
++        capture?.let { proof["toast"] = it.snapshot() }
++        raw.injectedFailure?.let { fault ->
++            proof["injected_exception"] = buildJsonObject {
++                put("type", fault.javaClass.name); put("message", fault.message.orEmpty())
++                put("identity", System.identityHashCode(fault))
++                put("original_failure_resource", text("metric_error_record_failed", fault.message.orEmpty()))
++            }
++        }
++        proof["target_string_resources"] = JsonObject(resourceIds.toMap())
++        val payload = buildJsonObject {
++            put("run", run); put("method", method); put("pid", Process.myPid())
++            put("completed", completed); put("stage", stage); put("observed", JsonObject(proof.toMap()))
++            failure?.let { put("failure_type", it.javaClass.name); put("failure", it.message.orEmpty().take(1200)) }
++        }
++        File(out, "proof.json").writeText(payload.toString())
++    }
++
++    private fun example(child: Boolean, mode: CompanionMode, type: HabitType,
++        test: suspend (CompanionToastCapture) -> Unit) = runBlocking<Unit> {
++        method = caseName.methodName
++        startEvidence()
++        var cause: Throwable? = null
++        try {
++            stage = "open"
++            open(child, mode, type)
++            stage = "framework_positive_control"
++            val texts = setOf("record_saved_refresh_failed",
++                "database_view_expired", "companion_verify", "companion_not_recorded",
++                "companion_refresh", "companion_no_change").map { text(it) }.toSet()
++            val originalGeneration = generation
++            CompanionToastCapture.observe(owner, { generation == originalGeneration && tab.intValue == sourceTab }, texts,
++                failureText = { raw.injectedFailure?.let { fault ->
++                    fault to text("metric_error_record_failed", fault.message.orEmpty())
++                } }) {
++                capture = it
++                proof["positive"] = it.positiveControl("framework-positive")
++                stage = "original_business_action"
++                it.beginAction("business")
++                test(it)
++            }
++            stage = "verified"
++        } catch (error: Throwable) { cause = error; throw error }
++        finally {
++            raw.release()
++            try { persist(cause == null, cause) } catch (write: Throwable) {
++                if (cause == null) throw write else cause.addSuppressed(write)
++            }
++        }
++    }
++
++    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
++    private suspend fun open(child: Boolean, mode: CompanionMode, type: HabitType) {
++        hilt.inject(); epochs.connect()
++        account = UUID.randomUUID().toString()
++        server = UUID.randomUUID().toString()
++        epoch = UUID.randomUUID().toString()
++        epochs.login(account)
++        epochs.sessions.exclusive {
++            epochs.tokens.saveServerIdentity(server, epoch)
++            epochs.tokens.getOrCreateInstallationId()
++            epochs.tokens.saveDeviceRegistration(UUID.randomUUID().toString(),
++                setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
++        }
++        val directory = java.nio.file.Files.createTempDirectory(app.noBackupFilesDir.toPath(), "failure-toast-").toFile()
++        libraryDir = directory
++        val library = CompanionLibrary(directory, epochs.tokens, epochs.sessions) { _, _ -> error("Builtin selection only") }
++        val access = epochs.host.snapshot { requireNotNull(epochs.tokens.localFactAccess()).session }
++        check(access.value.authentication.userId == account && access.value.serverInstanceId == server && access.value.syncEpoch == epoch)
++        val editor = library.capture(access.value, access.publication::isCurrentInMemory)
++        val choice = library.apply(editor, library.catalog(editor).generation, null, null, mode)
++        check(choice == library.selection(editor) && choice.mode == mode)
++        val parent = UUID.randomUUID().toString()
++        val subject = UUID.randomUUID().toString()
++        val title = "Toast proof " + type.name
++        val target = if (type == HabitType.COUNTING) 10 else 1
++        fun art(role: String) = ObjectAppearance(IconReference.Role(role), "#246589", "object")
++        habit = epochs.current { graph ->
++            val create = graph.nextObjectCreator.capture()
++            if (child) {
++                graph.habitRepository.createGoal(
++                    HabitDraft(id = parent, name = "Toast proof goal", habitType = HabitType.GOAL, appearance = art("goal.custom")),
++                    listOf(HabitDraft(id = subject, name = title, habitType = type, appearance = art("habit.custom"),
++                        targetValue = target, failMode = FailMode.LOOSE, completionPolicy = "recurring")), creationAuthority = create)
++            } else {
++                graph.habitRepository.createHabit(title, "", type, 0, "#246589", HabitSchedule.Daily, targetValue = target,
++                    failMode = FailMode.LOOSE, predefinedUuid = subject, appearance = art("habit.custom"),
++                    completionPolicy = "recurring", creationAuthority = create)
++            }
++            requireNotNull(graph.habitDao.getHabitByUuid(subject)).also { check(it.name == title && it.habitType == type) }
++        }
++        previousFilter = preferences.filterMode.first()
++        previousExpanded = preferences.expandedParentUuids.first()
++        preferences.setFilterMode("all")
++        preferences.setExpandedParentUuids(if (child) setOf(parent) else emptySet())
++        sourceTab = if (child) 1 else 0
++        tab.intValue = sourceTab
++        withContext(Dispatchers.Main.immediate) {
++            display = CompanionDisplayModel(epochs.tokens, library).also { models.put("display", it) }
++            if (!child || method == "goalsLateLostCheckReturnIsSilentAfterTheOriginalTabLeaves") {
++                home = DashboardViewModel(app.applicationContext, epochs.host, completion, deletion, ticker, lifecycle, timers, preferences, metrics, counts)
++                    .also { models.put("home", it) }
++            }
++            if (child) {
++                goals = NestedViewModel(app.applicationContext, epochs.host, completion, deletion, preferences, metrics, lifecycle, timers, counts)
++                    .also { models.put("goals", it) }
++            }
++        }
++        withTimeout(15_000) { display.display.first { it?.mode == mode && it.access?.session == access.value && it.live() } }
++        scenario = ActivityScenario.launch(ComponentActivity::class.java)
++        requireNotNull(scenario).onActivity { screen ->
++            owner = screen
++            screen.setContent { MaterialTheme {
++                val target = detailSource
++                if (target != null) {
++                    HabitDetailScreen(target.id, { detailSource = null }, viewModel = requireNotNull(detail), sourceSelection = target)
++                    return@MaterialTheme
++                }
++                val size = WindowSizeClass.calculateFromSize(DpSize(400.dp, 800.dp))
++                val at = tab.intValue
++                val page = if (at == 0) "habits" else "goals"
++                Column(Modifier.fillMaxSize()) {
++                    CompanionHost(display, page, screen, { tab.intValue == at }, Modifier.weight(1f)) {
++                        val observed = LocalCompanionPresentation.current
++                        SideEffect { visibleVisit = observed }
++                        if (at == 1) NestedScreen(goals, size, {}, onHabitSelection = {})
++                        else DashboardScreen(home, size, {}, {}, {}, {}, onHabitSelection = { selected ->
++                            check(inspected.complete(selected)) { "More than one original inspect action" }
++                        })
++                    }
++                    MainNavigationBar(at) { next ->
++                        check(next == 0 || next == 1)
++                        if (next != at) { generation++; tab.intValue = next }
++                    }
++                }
++            } }
++        }
++        waitText(habit.name)
++        waitText(text("action_check_in"))
++        proof["source"] = buildJsonObject {
++            put("account", account); put("server", server); put("epoch", epoch); put("habit", habit.uuid)
++            put("habit_id", habit.id); put("mode", mode.name); put("tab", if (child) "goals" else "habits")
++            put("selection_generation", choice.generation); put("initial_visit", generation)
++        }
++        check(rows() == emptyRows())
++    }
++
++    @After fun close() = runBlocking<Unit> {
++        raw.release()
++        try {
++            scenario?.close()
++            val jobs = withContext(Dispatchers.Main.immediate) {
++                val active = listOfNotNull(if (::display.isInitialized) display else null,
++                    if (::home.isInitialized) home else null, if (::goals.isInitialized) goals else null, detail)
++                    .map { requireNotNull(it.viewModelScope.coroutineContext[Job]) }
++                models.clear()
++                active
++            }
++            withTimeout(5_000) { jobs.joinAll() }
++        } finally {
++            previousFilter?.let { preferences.setFilterMode(it) }
++            previousExpanded?.let { preferences.setExpandedParentUuids(it) }
++            libraryDir?.let { check(it.deleteRecursively()) }
++        }
++    }
++
++    private fun emptyRows() = buildJsonObject {
++        put("facts", JsonArray(emptyList())); put("outbox", JsonArray(emptyList())); put("metric_rows", 0)
++    }
++
++    private suspend fun rows() = epochs.current { graph -> graph.database.withTransaction {
++        buildJsonObject {
++            put("facts", JsonArray(graph.completionDao.getAllCompletionsOnce().map {
++                buildJsonObject { put("uuid", it.uuid); put("habit_id", it.habitId); put("value", it.value) }
++            }))
++            put("outbox", JsonArray(graph.database.syncOutboxDao().getAll().filter { it.recordType == "completion" }.map {
++                buildJsonObject { put("row_id", it.id); put("fact", it.entityUuid); put("operation", it.operationId) }
++            }))
++            put("metric_rows", graph.metricLogDao.countAll())
++        }
++    } }
++
++    private fun saved(rows: JsonObject): String {
++        val fact = rows.getValue("facts").jsonArray.single().jsonObject
++        val original = rows.getValue("outbox").jsonArray.single().jsonObject
++        val uuid = fact.getValue("uuid").jsonPrimitive.content
++        check(original.getValue("fact").jsonPrimitive.content == uuid && fact.getValue("habit_id").jsonPrimitive.long == habit.id &&
++            fact.getValue("value").jsonPrimitive.int == 1 && rows.getValue("metric_rows").jsonPrimitive.int == 0)
++        return uuid
++    }
++
++    private suspend fun act(block: suspend () -> Unit) = coroutineScope {
++        val busy = if (sourceTab == 0) home.busyHabitIds else goals.busyHabitIds
++        val ended = async(start = CoroutineStart.UNDISPATCHED) { withTimeout(45_000) {
++            busy.map { habit.id in it }.dropWhile { !it }.first { !it }
++            SystemClock.elapsedRealtimeNanos()
++        } }
++        try {
++            tap(text("action_check_in"))
++            block()
++            proof["busy_ended_ns"] = JsonPrimitive(ended.await())
++        } finally { ended.cancel() }
++    }
++
++    private suspend fun loseEnd(leave: Boolean = false, cover: Boolean = false) {
++        raw.loseNextCheckEnd(CompanionFailureNativeProof.Source(account, server, epoch, habit.id, habit.uuid))
++        act {
++            val commit = withTimeout(35_000) { raw.committed.await() }
++            try {
++                proof["committed_native_end"] = buildJsonObject {
++                    put("ended_ns", commit.endedNs); put("original_request", commit.requestId); put("fact", commit.factUuid)
++                    put("source_hash", commit.sourceHash); put("queue_id", commit.queueId)
++                }
++                if (leave) {
++                    val destination = if (sourceTab == 1) "dashboard_tab_habits" else "tab_nested"
++                    changeTab(destination)
++                    check(tab.intValue != sourceTab && generation == 1L)
++                    proof["left_before_lost_return_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++                }
++                if (cover) {
++                    coveredAction = compose.runOnUiThread {
++                        val visit = requireNotNull(visibleVisit)
++                        val attempt = requireNotNull(visit.current)
++                        check(attempt.selection.uuid == habit.uuid && attempt.selection.publication.isCurrentInMemory())
++                        visit to attempt
++                    }
++                    compose.onNodeWithContentDescription(text("dashboard_filter_content_desc"))
++                        .assertIsDisplayed().assertIsEnabled().performTouchInput { click(center) }
++                    waitText(text("filter_mode_checkable"))
++                    withTimeout(7_000) {
++                        while (withContext(Dispatchers.Main.immediate) { owner.window.decorView.hasWindowFocus() }) delay(20)
++                    }
++                    check(generation == 0L && tab.intValue == sourceTab)
++                    stage = "capture_original_filter_window"
++                    proof["own_windows_at_cover"] = compose.runOnUiThread {
++                        val decor = owner.window.decorView
++                        JsonArray(WindowInspector.getGlobalWindowViews().filter { it.context.packageName == app.packageName &&
++                            it.context.applicationInfo.uid == Process.myUid() }.map { v ->
++                            val lp = v.layoutParams as? WindowManager.LayoutParams
++                            buildJsonObject {
++                                put("view", System.identityHashCode(v)); put("original", v === decor); put("type", lp?.type ?: 0)
++                                put("original_token", lp?.token != null && lp.token == decor.applicationWindowToken)
++                                put("attached", v.isAttachedToWindow); put("shown", v.isShown); put("focused", v.hasWindowFocus())
++                            }
++                        })
++                    }
++                    val source = compose.runOnUiThread {
++                        val decor = owner.window.decorView
++                        val window = WindowInspector.getGlobalWindowViews().single { v ->
++                            val lp = v.layoutParams as? WindowManager.LayoutParams
++                            v !== decor && v.isAttachedToWindow && v.isShown && v.hasWindowFocus() &&
++                                v.context.packageName == app.packageName && v.context.applicationInfo.uid == Process.myUid() &&
++                                lp != null && lp.type in WindowManager.LayoutParams.FIRST_SUB_WINDOW..WindowManager.LayoutParams.LAST_SUB_WINDOW &&
++                                lp.token != null && lp.token == decor.applicationWindowToken
++                        }
++                        Covered(owner, decor, window)
++                    }
++                    covered = source
++                    proof["covered_window"] = focusState(source)
++                    proof["filter_popup_cover_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++                }
++            } finally { raw.release() }
++            withTimeout(15_000) { raw.delivered.await() }
++        }
++        val after = rows()
++        proof["saved_rows"] = after
++        val original = raw.committed.await()
++        check(original.factUuid == saved(after))
++        check(original.source == CompanionFailureNativeProof.Source(account, server, epoch, habit.id, habit.uuid))
++        check(original.requestId == after.getValue("outbox").jsonArray.single().jsonObject.getValue("operation").jsonPrimitive.content)
++        check(original.queueId == after.getValue("outbox").jsonArray.single().jsonObject.getValue("row_id").jsonPrimitive.long)
++    }
++
++    private fun focusState(source: Covered) = compose.runOnUiThread {
++        buildJsonObject {
++            put("time_ns", SystemClock.elapsedRealtimeNanos()); put("activity", System.identityHashCode(source.activity))
++            put("original", System.identityHashCode(source.original)); put("popup", System.identityHashCode(source.popup))
++            put("uid", Process.myUid()); put("package", source.original.context.packageName)
++            put("same_original", owner === source.activity && owner.window.decorView === source.original)
++            put("resumed", source.activity.lifecycle.currentState == Lifecycle.State.RESUMED)
++            put("original_attached", source.original.isAttachedToWindow); put("original_focused", source.original.hasWindowFocus())
++            put("popup_attached", source.popup.isAttachedToWindow); put("popup_focused", source.popup.hasWindowFocus())
++            put("popup_registered", WindowInspector.getGlobalWindowViews().any { it === source.popup })
++            put("tab", tab.intValue); put("visit", generation); put("filter", home.filterMode.value)
++        }
++    }
++
++    private fun closeFilterOnOriginalPage() {
++        val source = requireNotNull(covered)
++        val allLabel = text("filter_mode_all")
++        val item = hasText(allLabel) and hasClickAction() and hasAnyAncestor(isPopup())
++        val option = compose.onNode(item).assertIsDisplayed().assertIsEnabled()
++        val bounds = option.fetchSemanticsNode().boundsInWindow
++        val before = focusState(source)
++        val started = SystemClock.elapsedRealtimeNanos()
++        option.performTouchInput { click(center) }
++        proof["filter_dismiss_touch"] = buildJsonObject {
++            put("label", allLabel); put("before", before); put("started_ns", started)
++            put("returned_ns", SystemClock.elapsedRealtimeNanos())
++            put("bounds", buildJsonArray { add(bounds.left); add(bounds.top); add(bounds.right); add(bounds.bottom) })
++        }
++        stage = "waiting_for_original_window_after_filter"
++        val firstFrame = compose.mainClock.currentTime
++        try {
++            // The filter exits with a Compose transition. The production navigation journey
++            // advances the test frame clock while waiting for the original Android window.
++            compose.waitUntil(7_000) {
++                compose.runOnUiThread {
++                    owner === source.activity && owner.window.decorView === source.original &&
++                        owner.lifecycle.currentState == Lifecycle.State.RESUMED && source.original.isAttachedToWindow &&
++                        source.original.hasWindowFocus() && !source.popup.isAttachedToWindow &&
++                        WindowInspector.getGlobalWindowViews().none { it === source.popup } &&
++                        generation == 0L && tab.intValue == sourceTab
++                }
++            }
++        } finally {
++            proof["after_filter_wait"] = buildJsonObject {
++                put("window", focusState(source)); put("test_frame_start_ms", firstFrame)
++                put("test_frame_end_ms", compose.mainClock.currentTime)
++            }
++        }
++        compose.onAllNodes(item).assertCountEquals(0)
++        compose.onAllNodes(hasText(text("filter_mode_checkable")) and hasAnyAncestor(isPopup())).assertCountEquals(0)
++        check(home.filterMode.value == "all")
++        proof["original_window_recovered"] = focusState(source)
++    }
++
++    private fun showNamed(phaseId: String, refresh: Boolean = false): String {
++        stage = "original_named_problem"
++        val problems = text("companion_problems", 1)
++        try { tap(problems) } catch (error: ComposeTimeoutException) {
++            covered?.let { source ->
++                try {
++                    proof["problem_lookup_after_focus"] = buildJsonObject {
++                        put("label", problems); put("count", present(problems)); put("window", focusState(source))
++                    }
++                } catch (observation: Exception) { error.addSuppressed(observation) }
++            }
++            throw error
++        }
++        val name = habit.name + " · " + text(phaseId) + " · " + text("companion_inspect")
++        waitText(name)
++        val action = if (refresh) text("companion_refresh_progress", habit.name) else null
++        action?.let(::waitText)
++        proof["named_problem"] = buildJsonObject { put("menu", problems); put("inspect", name); put("inspect_bounds", namedBounds(name))
++            action?.let { put("refresh", it); put("refresh_bounds", namedBounds(it)) } }
++        return name
++    }
++
++    /** The VM's original action has relinquished its busy slot. endAction posts another
++     * original Main turn. A submitted object has its own, independently observed callback. */
++    private suspend fun publications(cap: CompanionToastCapture): List<String> {
++        fun actual() = cap.snapshot().getValue("events").jsonArray.map { it.jsonObject }
++            .filter { it["action"]?.jsonPrimitive?.content == "business" }
++        try {
++            cap.endAction("business")
++            if (actual().isNotEmpty()) withTimeout(12_000) {
++                while (actual().any { it["shown_ns"] == JsonNull }) delay(30)
++            }
++        } finally {
++            val observed = actual()
++            proof["business_toasts"] = JsonArray(observed)
++            proof["business_toast_observation"] = JsonPrimitive(when {
++                observed.isEmpty() -> "no_matching_creation_through_business_end"
++                observed.any { it["shown_ns"] == JsonNull } -> "created_display_unconfirmed"
++                else -> "created_and_framework_shown"
++            })
++        }
++        return actual().map { it.getValue("text").jsonPrimitive.content }
++    }
++
++    /** Delay the return of a separate, already admitted read. No SQL transaction or account
++     * lock spans the wait. Host must keep the original graph available until that read ends.
++     * The action below runs outside the read's coroutine context and acquires its own source. */
++    private suspend fun <T> duringOriginalRead(action: suspend () -> T): T = coroutineScope {
++        val original = requireNotNull(home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }.renderedSelection())
++        val ready = CompletableDeferred<Unit>()
++        val release = CompletableDeferred<Unit>()
++        val read = async(Dispatchers.IO) {
++            epochs.host.withSourceGraph(original.publication) { graph ->
++                original.requireHabit(requireNotNull(graph.habitDao.getHabitById(original.id)))
++                val runtime = requireNotNull(CountTrustRuntime.forDatabase(graph.database))
++                check(!runtime.isRetired && !graph.database.inTransaction() && original.publication.isCurrentInMemory())
++                ready.complete(Unit)
++                release.await()
++                buildJsonObject {
++                    put("room", System.identityHashCode(graph.database))
++                    put("unknown_end", CountTrustRetirementReason.UNKNOWN_END in runtime.retirementReasons)
++                    put("retired", runtime.isRetired)
++                    put("original_live", original.publication.isCurrentInMemory())
++                }
++            }
++        }
++        val result = try {
++            withTimeout(15_000) { ready.await() }
++            proof["concurrent_read_ready_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++            action()
++        } finally {
++            release.complete(Unit)
++            proof["concurrent_read_before_return"] = read.await()
++            proof["concurrent_read_finished_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++        }
++        val observed = requireNotNull(proof["concurrent_read_before_return"]).jsonObject
++        check(listOf("unknown_end", "retired", "original_live").all { observed.getValue(it).jsonPrimitive.boolean })
++        result
++    }
++
++    @Test(timeout = 150_000) fun homeLostCheckReturnOnlyOffersTheNamedVerification() =
++        example(false, CompanionMode.FULL, HabitType.CHECK_IN) { cap ->
++            val before = home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }
++            val expected = requireNotNull(before.checkActionIdentity).completionSuccessor(before.habit)
++            val room = epochs.host.withSourceGraph(before.sourceEpoch) { it.database }
++            val runtime = requireNotNull(CountTrustRuntime.forDatabase(room))
++            val previous = requireNotNull(before.renderedSelection())
++            val navigation = DatabaseNavigationSelections(epochs.host)
++            val oldKey = navigation.issue(previous)
++            val (visit, entry) = duringOriginalRead {
++                val action = verifyNamedOnOriginalPage(cap)
++                stage = "open_detail_from_named_action"
++                verifyDetail(navigation, action.second.selection, expected, "original_detail", allowReadRefusal = true)
++                // Leave via the real Up control. A second navigation requires a new user selection.
++                compose.onNodeWithContentDescription(text("content_description_back")).assertIsDisplayed()
++                    .performTouchInput { click(center) }
++                compose.waitUntil(5_000) { detailSource == null && !action.first.enabled }
++                compose.runOnUiThread {
++                    check(action.second.selection.publication.isCurrentInMemory())
++                    check(!action.first.canInspect(action.second))
++                    action.second.inspect()
++                    inspected = CompletableDeferred()
++                }
++                action
++            }
++            stage = "original_action_after_replacement"
++            try {
++                // A retired source can refuse the original read. Only the screen's explicit
++                // read retry is allowed here. Never wake maintenance with a test-only database call.
++                val retry = text("action_retry")
++                compose.waitUntil(15_000) { !entry.selection.publication.isCurrentInMemory() || present(retry) == 1 }
++                if (entry.selection.publication.isCurrentInMemory()) {
++                    waitText(text("data_read_failed"))
++                    proof["home_read_retry_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++                    tap(retry)
++                }
++                compose.waitUntil(15_000) { !entry.selection.publication.isCurrentInMemory() }
++            } catch (failure: ComposeTimeoutException) {
++                // Inspect the existing owner in memory. Acquiring a new graph here would wake maintenance.
++                proof["replacement_timeout"] = buildJsonObject {
++                    put("live", entry.selection.publication.isCurrentInMemory())
++                    put("retired", runtime.isRetired)
++                    put("reasons", JsonArray(runtime.retirementReasons.map { JsonPrimitive(it.name) }))
++                    put("drain", runtime.captureGraphDrain(room).javaClass.simpleName)
++                    put("rebuild_failure", epochs.host.lastRebuildFailure.value?.javaClass?.name)
++                }
++                throw failure
++            }
++            compose.runOnUiThread {
++                check(!visit.canInspect(entry))
++                entry.inspect()
++                check(!inspected.isCompleted)
++            }
++            verifyReplacement(previous, expected, room, runtime, navigation, oldKey)
++        }
++
++    private suspend fun verifyNamedOnOriginalPage(cap: CompanionToastCapture):
++        Pair<CompanionVisit, CompanionAttempt> {
++        loseEnd(cover = true)
++        val messages = publications(cap)
++        closeFilterOnOriginalPage()
++        val named = showNamed("companion_verify")
++        val originalAction = compose.runOnUiThread {
++            val visit = requireNotNull(visibleVisit)
++            val entry = visit.problems.single()
++            check(visit.canInspect(entry))
++            visit to entry
++        }
++        stage = "touch_named_original_inspection"
++        val originalRows = requireNotNull(proof["saved_rows"]).jsonObject
++        val nativeSource = raw.committed.await()
++        val started = SystemClock.elapsedRealtimeNanos()
++        tap(named)
++        val selected = withTimeout(5_000) { inspected.await() }
++        check(selected === originalAction.second.selection &&
++            selected.kind == DatabaseObjectSelection.Kind.HABIT && selected.id == habit.id && selected.uuid == habit.uuid &&
++            selected.publication.belongsTo(epochs.host) && selected.publication.isCurrentInMemory())
++        val original = rows()
++        check(original == originalRows && saved(original) == nativeSource.factUuid && generation == 0L && tab.intValue == sourceTab)
++        proof["named_inspection"] = buildJsonObject {
++            put("action", named); put("started_ns", started); put("returned_ns", SystemClock.elapsedRealtimeNanos())
++            put("activity", System.identityHashCode(owner)); put("original", System.identityHashCode(owner.window.decorView))
++            put("habit", selected.uuid); put("habit_id", selected.id); put("fact", nativeSource.factUuid)
++            put("original_request", nativeSource.requestId); put("rows_after", original); put("visit", generation)
++        }
++        check(messages.isEmpty()) { "Unexpected system Toast from the original CHECK: $messages" }
++        return originalAction
++    }
++
++    /** No concurrent read. Keep the original lost-END fault and filter sequence. A new
++     * graph cannot revive the old action. Only a fresh tap on its own rendered card can
++     * supply the detail selection. The authenticated read model and the SQL oracle must
++     * agree on the same single completion and request. */
++    @Test(timeout = 150_000) fun homeLostCheckReturnAfterReplacementCanBeVerifiedFromTheFreshCard() =
++        example(false, CompanionMode.FULL, HabitType.CHECK_IN) { cap ->
++            val before = home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }
++            val previous = requireNotNull(before.renderedSelection())
++            val identity = requireNotNull(before.checkActionIdentity)
++            val oldRoom = epochs.host.withSourceGraph(previous.publication) { it.database }
++            val oldRuntime = requireNotNull(CountTrustRuntime.forDatabase(oldRoom))
++            check(!oldRuntime.isRetired)
++            val navigation = DatabaseNavigationSelections(epochs.host)
++            val oldKey = navigation.issue(previous)
++            check(navigation.resolve(oldKey, previous.kind, previous.id) === previous)
++            loseEnd(cover = true)
++            val messages = publications(cap)
++            closeFilterOnOriginalPage()
++            verifyReplacement(previous, identity.completionSuccessor(before.habit), oldRoom, oldRuntime, navigation, oldKey)
++            check(messages.isEmpty()) { "Unexpected system Toast from the original CHECK: $messages" }
++        }
++
++    private suspend fun verifyReplacement(previous: DatabaseObjectSelection,
++        expected: com.dayforge.domain.model.CheckActionIdentity, oldRoom: com.dayforge.data.local.HabitDatabase,
++        oldRuntime: CountTrustRuntime, navigation: DatabaseNavigationSelections, oldKey: String) {
++        stage = "wait_for_replacement_card"
++        compose.waitUntil(15_000) {
++            !previous.publication.isCurrentInMemory() && home.habitsWithStats.value.any {
++                it.habit.uuid == habit.uuid && it.completedToday && it.sourceEpoch?.isCurrentInMemory() == true
++            }
++        }
++        check(present(text("companion_problems", 1)) == 0)
++        compose.runOnUiThread {
++            val (visit, entry) = requireNotNull(coveredAction)
++            check(!entry.selection.publication.isCurrentInMemory() && !visit.canInspect(entry))
++            entry.inspect()
++            check(!inspected.isCompleted)
++        }
++        proof["old_action_rejected_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
++        val rejected = try {
++            navigation.resolve(oldKey, previous.kind, previous.id)
++            error("Old selection survived replacement")
++        } catch (error: IllegalStateException) {
++            check(error.message in setOf("DATABASE_EPOCH_INPUT_REQUIRED", "DATABASE_EPOCH_INPUT_EXPIRED"))
++            error.message
++        } finally { navigation.release(oldKey) }
++        val completed = text("habit_card_status_completed")
++        waitText(completed)
++        check(present(text("companion_problems", 1)) == 0 && !inspected.isCompleted)
++        val fresh = home.habitsWithStats.value.single { it.habit.uuid == habit.uuid }
++        check(fresh.checkActionIdentity == expected)
++        val newRoom = epochs.host.withSourceGraph(fresh.sourceEpoch) { it.database }
++        check(newRoom !== oldRoom && !oldRoom.isOpen && newRoom.isOpen &&
++            CountTrustRetirementReason.UNKNOWN_END in oldRuntime.retirementReasons)
++        val card = compose.onNodeWithText(habit.name, useUnmergedTree = true).assertIsDisplayed()
++        val bounds = card.fetchSemanticsNode().boundsInWindow
++        proof["replacement_card"] = buildJsonObject {
++            put("previous_room", System.identityHashCode(oldRoom)); put("current_room", System.identityHashCode(newRoom))
++            put("old_room_closed", !oldRoom.isOpen); put("reasons", JsonArray(oldRuntime.retirementReasons.map { JsonPrimitive(it.name) }))
++            put("old_route_rejected", rejected); put("old_source_live", previous.publication.isCurrentInMemory())
++            put("status", completed); put("status_bounds", namedBounds(completed))
++            put("title_bounds", buildJsonArray { add(bounds.left); add(bounds.top); add(bounds.right); add(bounds.bottom) })
++            put("started_ns", SystemClock.elapsedRealtimeNanos())
++        }
++        stage = "open_detail_from_fresh_card"
++        card.performTouchInput { click(center) }
++        val selected = withTimeout(5_000) { inspected.await() }
++        check(selected.kind == previous.kind && selected.id == previous.id && selected.uuid == previous.uuid &&
++            selected.publication.belongsTo(epochs.host) && selected.publication.isCurrentInMemory())
++        verifyDetail(navigation, selected, requireNotNull(fresh.checkActionIdentity), "replacement_detail")
++    }
++
++    private suspend fun verifyDetail(navigation: DatabaseNavigationSelections, selected: DatabaseObjectSelection,
++        expected: com.dayforge.domain.model.CheckActionIdentity, evidence: String, allowReadRefusal: Boolean = false) {
++        val key = navigation.issue(selected)
++        try {
++            val destination = navigation.resolve(key, selected.kind, selected.id)
++            check(destination === selected)
++            compose.runOnUiThread {
++                detail = HabitDetailViewModel(app.applicationContext, epochs.host, preferences, counts, metrics)
++                    .also { models.put("detail", it) }
++                detailSource = destination
++            }
++            val streak = text("format_streak", 1)
++            val refused = text("data_read_failed")
++            try {
++                compose.waitUntil(15_000) { present(streak) == 1 || present(refused) == 1 }
++            } finally {
++                val state = requireNotNull(detail).uiState.value
++                proof["${evidence}_read"] = buildJsonObject {
++                    put("loading", state.isLoading); put("read_error", state.readError)
++                    put("same_selection", state.sourceSelection === selected)
++                    put("source_live", selected.publication.isCurrentInMemory())
++                    put("same_habit", state.habit?.uuid == habit.uuid)
++                    put("completion_count", state.completions.size)
++                    put("error_category", state.errorMessage?.takeIf { it.matches(Regex("[A-Z_]+")) })
++                }
++            }
++            if (allowReadRefusal && present(refused) == 1) {
++                val state = requireNotNull(detail).uiState.value
++                check(state.readError && state.sourceSelection === selected && selected.publication.isCurrentInMemory())
++                waitText(refused)
++                val retry = text("action_retry")
++                compose.onNodeWithText(retry).assertIsDisplayed().assertIsEnabled()
++                check(present(streak) == 0)
++                val reopen = text("detail_read_reopen")
++                waitText(reopen)
++                check("未修改任何记录" !in refused && !refused.contains("Nothing has been changed", ignoreCase = true))
++                proof["original_read_refusal"] = buildJsonObject {
++                    put("refusal", refused); put("bounds", namedBounds(refused)); put("retry", retry)
++                    put("reopen", reopen); put("reopen_bounds", namedBounds(reopen))
++                }
++                // A refused read is not verification. The caller must still open a new card,
++                // read its rendered detail and prove the original completion and sole request.
++                return
++            }
++            waitText(streak)
++            waitText(habit.name)
++            val state = requireNotNull(detail).uiState.value
++            val fact = state.completions.single()
++            val finalRows = rows()
++            val native = raw.committed.await()
++            check(!state.readError && !state.isLoading && state.sourceSelection === selected &&
++                state.habit?.uuid == habit.uuid && state.checkActionIdentity == expected &&
++                fact.habitId == selected.id && fact.uuid == native.factUuid && fact.value == 1)
++            check(finalRows == proof["saved_rows"] && saved(finalRows) == native.factUuid)
++            proof[evidence] = buildJsonObject {
++                put("returned_ns", SystemClock.elapsedRealtimeNanos()); put("habit", selected.uuid)
++                put("title_bounds", namedBounds(habit.name)); put("streak", streak); put("streak_bounds", namedBounds(streak))
++                put("fact", fact.uuid); put("original_request", native.requestId); put("rows_after", finalRows)
++            }
++        } finally { navigation.release(key) }
++    }
++
++    @Test(timeout = 150_000) fun goalsCountSavedRefreshFailureUsesItsNamedAction() =
++        example(true, CompanionMode.COMPACT, HabitType.COUNTING) { cap ->
++            raw.failCountProgress(CompanionFailureNativeProof.Source(account, server, epoch, habit.id, habit.uuid))
++            lateinit var command: String
++            act { command = withTimeout(35_000) { raw.failedCount.await() } }
++            val native = withTimeout(5_000) { raw.countProgressFailure.await() }
++            proof["saved_count_progress_read"] = buildJsonObject {
++                put("command", native.commandId); put("input_hash", native.inputHash); put("fact", native.factUuid)
++                put("original_request", native.requestId); put("queue_id", native.queueId); put("source_hash", native.sourceHash)
++                put("sqlite_end_ns", native.endedNs); put("read_failed_ns", native.failedNs)
++                put("caller", JsonArray(native.callerFrames.map(::JsonPrimitive)))
++                put("dao", JsonArray(native.daoFrames.map(::JsonPrimitive)))
++            }
++            val before = rows()
++            val uuid = saved(before)
++            proof["saved_rows"] = before
++            val status = countReceipt(command, uuid)
++            proof["count_status"] = status
++            check(native.commandId == command && native.factUuid == uuid && native.failedNs >= native.endedNs &&
++                native.source == CompanionFailureNativeProof.Source(account, server, epoch, habit.id, habit.uuid) &&
++                native.requestId == status.getValue("original_request").jsonPrimitive.content &&
++                native.queueId == status.getValue("queue_id").jsonPrimitive.long &&
++                native.sourceHash == status.getValue("source_hash").jsonPrimitive.content)
++            val messages = publications(cap)
++            showNamed("companion_refresh", refresh = true)
++            tap(text("companion_refresh_progress", habit.name))
++            compose.waitUntil(15_000) { present(text("companion_problems", 1)) == 0 }
++            check(rows() == before && countReceipt(command, uuid) == proof["count_status"])
++            check(messages.isEmpty()) { "Unexpected Toast about already saved COUNT: $messages" }
++        }
++
++    @Test(timeout = 150_000) fun goalsLateLostCheckReturnIsSilentAfterTheOriginalTabLeaves() =
++        example(true, CompanionMode.FULL, HabitType.CHECK_IN) { cap ->
++            loseEnd(leave = true)
++            val messages = publications(cap)
++            check(present(text("companion_problems", 1)) == 0)
++            changeTab("tab_nested")
++            waitText(habit.name)
++            check(generation == 2L && present(text("companion_problems", 1)) == 0)
++            check(rows() == proof["saved_rows"])
++            check(messages.isEmpty()) { "Original page submitted a system Toast after leaving: $messages" }
++        }
++
++    @Test(timeout = 150_000) fun disabledHomeReportsAnAdmittedLostCheckReturnAsUnknown() =
++        example(false, CompanionMode.OFF, HabitType.CHECK_IN) { cap ->
++            duringOriginalRead {
++                loseEnd()
++                val messages = publications(cap)
++                check(present(text("companion_problems", 1)) == 0)
++                check(messages == listOf(text("companion_verify"))) { "Actual fallback for the lost result: $messages" }
++            }
++        }
++
++    private suspend fun countReceipt(command: String, fact: String) = epochs.current { graph ->
++        graph.database.withTransaction {
++            val sql = """
++                SELECT s.execution, s.delivery, r.factUuid, r.requestId, o.queueId, o.sourceHash
++                FROM count_command_status s
++                JOIN count_command_results r ON r.commandId=s.commandId AND r.inputHash=s.inputHash
++                JOIN next_request_origins o ON o.requestId=r.requestId
++                JOIN sync_outbox q ON q.id=o.queueId AND q.operationId=o.requestId
++                WHERE s.commandId=? AND q.entityUuid=? AND q.recordType='completion'
++                  AND o.accountId=? AND o.serverInstanceId=? AND o.syncEpoch=?
++            """.trimIndent()
++            graph.database.openHelper.readableDatabase.query(sql, arrayOf(command, fact, account, server, epoch)).use { cursor ->
++                check(cursor.moveToFirst()) { "No original COUNT outcome/queue for $command/$fact" }
++                val record = buildJsonObject {
++                    put("command", command); put("execution", cursor.getString(0)); put("delivery", cursor.getString(1))
++                    put("fact", cursor.getString(2)); put("original_request", cursor.getString(3)); put("queue_id", cursor.getLong(4))
++                    put("source_hash", cursor.getString(5))
++                }
++                check(cursor.getString(0) == "APPLIED" && cursor.getString(1) == "FOLLOW_UP_PENDING" &&
++                    cursor.getString(2) == fact && !cursor.moveToNext())
++                record
++            }
++        }
++    }
++
++    private fun readEvidence(read: CompanionFailureNativeProof.Read, missing: Boolean): JsonObject {
++        check(read.source == CompanionFailureNativeProof.Source(account, server, epoch, habit.id, habit.uuid))
++        check((read.deleteRequestId != null) == missing && read.callerFrames.isNotEmpty())
++        return buildJsonObject {
++            put("habit", read.source.habitUuid); put("habit_id", read.source.habitId); put("time_ns", read.observedNs)
++            put("caller_frames", JsonArray(read.callerFrames.map(::JsonPrimitive))); put("dao", read.daoFrame)
++            read.deleteRequestId?.let { put("delete_request", it) }
++        }
++    }
++
++    @Test(timeout = 150_000) fun homeRefusedBeforeWritingKeepsTheKnownOutcomeAndNoCompletion() =
++        example(false, CompanionMode.FULL, HabitType.CHECK_IN) { cap ->
++            val authority = epochs.current { it.habitRepository.getHabitForEditing(habit.id) }
++            val row = requireNotNull(authority.value)
++            val edit = requireNotNull(authority.authority)
++            check(row.uuid == habit.uuid)
++            raw.holdOriginalCheckRead(CompanionFailureNativeProof.Source(account, server, epoch, habit.id, habit.uuid))
++            act {
++                val observed = withTimeout(20_000) { raw.visibleRead.await() }
++                try {
++                    proof["rendered_source_read"] = readEvidence(observed, missing = false)
++                    epochs.current { graph -> graph.habitRepository.deleteHabit(row, authority = edit) }
++                } finally { raw.release() }
++                proof["check_prepare_missing"] = readEvidence(withTimeout(15_000) { raw.missingRead.await() }, missing = true)
++            }
++            val messages = publications(cap)
++            val after = rows()
++            proof["rejected_rows"] = after
++            check(after == emptyRows())
++            showNamed("companion_not_recorded")
++            check(messages.isEmpty()) { "Unexpected Toast for the named pre-write refusal: $messages" }
++            check(rows() == after)
++        }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt b/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt
+new file mode 100644
+index 00000000..a73519d1
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/ui/CompanionToastCapture.kt
+@@ -0,0 +1,328 @@
++package com.dayforge.ui
++
++import android.app.Activity
++import android.content.Context
++import android.content.ContextWrapper
++import android.os.Handler
++import android.os.Looper
++import android.os.Process
++import android.os.SystemClock
++import android.text.TextUtils
++import android.widget.Toast
++import androidx.annotation.RequiresApi
++import androidx.test.platform.app.InstrumentationRegistry
++import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
++import androidx.test.runner.lifecycle.Stage
++import io.mockk.every
++import io.mockk.mockkStatic
++import io.mockk.unmockkStatic
++import java.util.UUID
++import kotlin.coroutines.resume
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.suspendCancellableCoroutine
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeout
++import kotlinx.serialization.json.*
++
++/** Observes the real text factory's returned object and that object's framework callbacks.
++ * The test supplies its finite vocabulary and a main-thread predicate for its original visit. */
++@RequiresApi(30)
++internal class CompanionToastCapture private constructor(
++    private val owner: Activity,
++    private val isOriginalVisit: () -> Boolean,
++    allowedTexts: Set<String>,
++    private val failureText: () -> Pair<Exception, String>?
++) {
++    private val target = InstrumentationRegistry.getInstrumentation().targetContext
++    private val app = owner.application
++    private val vocabulary = allowedTexts.toSet()
++    private val main = Handler(Looper.getMainLooper())
++    private val monitor = Any()
++    private val actions = mutableListOf<Action>()
++    private val events = mutableListOf<Event>()
++    private val issues = mutableListOf<String>()
++    private var current: Action? = null
++    private var marker: String? = null
++    private var markerShown: CompletableDeferred<Unit>? = null
++    private var attemptedInstall = false
++    private var closed = false
++
++    private data class Action(val label: String, val started: Long, val startVisit: Boolean,
++        var ended: Long? = null, var endVisit: Boolean? = null)
++
++    private class Event(val action: String?, val text: String, val duration: Int, val toast: Toast,
++        val created: Long, val visit: Boolean, val positive: Boolean, val resourceClass: String,
++        val nativeFault: Exception?, val expectedFullText: String?) {
++        var callback: Toast.Callback? = null
++        var shown: Long? = null
++        var hidden: Long? = null
++        var shownVisit: Boolean? = null
++        var hiddenVisit: Boolean? = null
++    }
++
++    private fun now() = SystemClock.elapsedRealtimeNanos()
++
++    private fun foreground(): Boolean {
++        check(Looper.myLooper() == Looper.getMainLooper())
++        val resumed = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
++        return !owner.isFinishing && !owner.isDestroyed && owner.window.decorView.isAttachedToWindow &&
++            resumed.filter { it.application === app }.singleOrNull() === owner
++    }
++
++    private fun ownContext(context: Context): Boolean {
++        var item = context
++        // Dashboard/Nested VMs use the target Application. A wrapper for a different
++        // Activity must not qualify just because both activities share that Application.
++        repeat(24) {
++            if (item === app || item === owner) return true
++            if (item is Activity) return false
++            val base = (item as? ContextWrapper)?.baseContext ?: return false
++            if (base === item) return false
++            item = base
++        }
++        return false
++    }
++
++    private fun issue(name: String) = synchronized(monitor) { issues.add(name); Unit }
++
++    private fun observerFailure(where: String, error: Throwable) {
++        if (error is VirtualMachineError || error is ThreadDeath) throw error
++        issue(where + ":" + error.javaClass.name)
++    }
++
++    private fun install() {
++        check(Looper.myLooper() == Looper.getMainLooper())
++        check(target.packageName == "com.dayforge.testbed" && owner.packageName == target.packageName &&
++            owner.applicationInfo.uid == Process.myUid() && target.applicationInfo.uid == Process.myUid() &&
++            target.applicationContext === app && foreground())
++        check(active == null) { "An original Toast capture is already installed" }
++        active = this
++        attemptedInstall = true
++        mockkStatic(Toast::class)
++        every { Toast.makeText(any<Context>(), any<CharSequence>(), any<Int>()) } answers {
++            val original = callOriginal()
++            // The original business factory and its exceptions come first. An observer
++            // failure is reported separately and must not alter the Toast returned to the caller.
++            try {
++                if (ownContext(firstArg())) created(original, secondArg(), thirdArg())
++            } catch (error: Throwable) {
++                observerFailure("factory_observer", error)
++            }
++            original
++        }
++    }
++
++    private fun created(toast: Toast, actual: CharSequence, duration: Int) {
++        val at = now()
++        val control = synchronized(monitor) { marker?.takeIf { TextUtils.equals(it, actual) } }
++        val business = synchronized(monitor) {
++            if (closed) null else (current ?: actions.lastOrNull()).takeIf { it?.label == "business" }
++        }
++        if (control == null && business == null) return
++        val known = vocabulary.firstOrNull { TextUtils.equals(it, actual) }
++        val fault = if (business != null) failureText() else null
++        val formatted = fault?.takeIf { TextUtils.equals(it.second, actual) }
++        // An unrelated toast from the same app is outside the action. If this exact VM
++        // failure publisher creates unexpected text, keep the original object and mark the
++        // observation unresolved; that object must never become evidence for no Toast.
++        val fromCompletion = business != null && (control == null && known == null && formatted == null) &&
++            Thread.currentThread().stackTrace.any { frame ->
++                listOf("com.dayforge.ui.screens.dashboard.DashboardViewModel",
++                    "com.dayforge.ui.screens.nested.NestedViewModel").any { vm ->
++                    frame.className.startsWith(vm + "\$launchCompletion\$") ||
++                        (frame.className == vm && frame.methodName == "showCompletionError")
++                }
++            }
++        if (control == null && known == null && formatted == null && !fromCompletion) return
++        if (Looper.myLooper() != Looper.getMainLooper()) {
++            issue("allowlisted_creation_outside_main")
++            return
++        }
++        if (!foreground()) {
++            issue("allowlisted_creation_outside_owner")
++            return
++        }
++        val visit = isOriginalVisit()
++        val event = synchronized(monitor) {
++            val kind = when {
++                control != null -> "framework_positive"
++                formatted != null -> "original_failure_resource_and_exception"
++                known != null -> "exact_target_string"
++                else -> "unrecognized_original_vm_failure"
++            }
++            Event(current?.label ?: business?.label, actual.toString(), duration, toast, at, visit, control != null, kind,
++                formatted?.first, formatted?.second).also { events += it }
++        }
++        if (fromCompletion) issue("unrecognized_original_vm_failure")
++        if (business?.ended != null) issue("original_publication_after_business_boundary")
++        val registered = object : Toast.Callback() {
++            override fun onToastShown() = callback(event, true)
++            override fun onToastHidden() = callback(event, false)
++        }
++        event.callback = registered
++        toast.addCallback(registered)
++    }
++
++    private fun callback(event: Event, visible: Boolean) {
++        val at = now()
++        try {
++            if (Looper.myLooper() != Looper.getMainLooper()) {
++                issue("allowlisted_callback_outside_main")
++                return
++            }
++            if (synchronized(monitor) { closed } || !foreground()) return
++            val visit = isOriginalVisit()
++            synchronized(monitor) {
++                if (visible) {
++                    if (event.shown != null) issue("duplicate_shown")
++                    event.shown = at
++                    event.shownVisit = visit
++                    if (event.positive && event.text == marker) markerShown?.complete(Unit)
++                } else {
++                    if (event.hidden != null) issue("duplicate_hidden")
++                    event.hidden = at
++                    event.hiddenVisit = visit
++                }
++            }
++        } catch (error: Throwable) {
++            observerFailure("callback_observer", error)
++        }
++    }
++
++    suspend fun beginAction(label: String) {
++        check(vocabulary.isNotEmpty()) { "Supply the business Toast texts being tested" }
++        openAction(label)
++    }
++
++    private suspend fun openAction(label: String) = withContext(Dispatchers.Main.immediate) {
++        check(foreground() && label.isNotBlank())
++        val visit = isOriginalVisit()
++        synchronized(monitor) {
++            check(!closed && current == null && actions.none { it.label == label }) { "Invalid or overlapping Toast action" }
++            current = Action(label, now(), visit).also { actions += it }
++        }
++    }
++
++    /** The caller joins the actual business/busy state first. Post a fresh turn even
++     * when this method's caller already runs on Main; this does not drain future jobs. */
++    suspend fun endAction(label: String): JsonObject {
++        withTimeout(5_000) {
++            suspendCancellableCoroutine { c ->
++                check(main.post { if (c.isActive) c.resume(Unit) })
++            }
++        }
++        return withContext(Dispatchers.Main.immediate) {
++            check(foreground()) { "Original Activity is not in the foreground at the action boundary" }
++            val visit = isOriginalVisit()
++            synchronized(monitor) {
++                val action = checkNotNull(current)
++                check(action.label == label)
++                action.ended = now()
++                action.endVisit = visit
++                current = null
++                check(issues.isEmpty()) { "Unproven Toast observations: $issues" }
++                actionJson(action)
++            }
++        }
++    }
++
++    /** Unique neutral positive from the same application context used by both real VMs.
++     * Only the real callback on the identical object returned to this caller can qualify. */
++    suspend fun positiveControl(label: String): JsonObject {
++        openAction(label)
++        val nonce = "DayForge Toast " + UUID.randomUUID()
++        val signal = CompletableDeferred<Unit>()
++        try {
++            val real = withContext(Dispatchers.Main.immediate) {
++                synchronized(monitor) { marker = nonce; markerShown = signal }
++                Toast.makeText(app, nonce, Toast.LENGTH_SHORT).also { it.show() }
++            }
++            withTimeout(10_000) { signal.await() }
++            synchronized(monitor) {
++                val e = events.single { it.action == label && it.positive }
++                check(e.toast === real && e.shown != null && e.shown!! >= e.created)
++            }
++            return endAction(label)
++        } finally {
++            synchronized(monitor) { marker = null; markerShown = null }
++        }
++    }
++
++    private fun stamp(v: Long?): JsonElement = v?.let(::JsonPrimitive) ?: JsonNull
++    private fun state(v: Boolean?): JsonElement = v?.let(::JsonPrimitive) ?: JsonNull
++    private fun eventJson(e: Event) = buildJsonObject {
++        put("action", e.action?.let(::JsonPrimitive) ?: JsonNull); put("text", e.text); put("duration", e.duration)
++        put("resource_match", e.resourceClass)
++        if (e.nativeFault != null) {
++            put("exception_type", e.nativeFault.javaClass.name); put("exception_message", e.nativeFault.message.orEmpty())
++            put("exception_identity", System.identityHashCode(e.nativeFault)); put("expected_full_text", requireNotNull(e.expectedFullText))
++        }
++        put("positive_control", e.positive); put("actual_toast_identity", System.identityHashCode(e.toast))
++        put("actor_uid", Process.myUid()); put("activity_identity", System.identityHashCode(owner))
++        put("created_ns", e.created); put("visit_valid", e.visit)
++        put("shown_ns", stamp(e.shown)); put("shown_visit_valid", state(e.shownVisit))
++        put("hidden_ns", stamp(e.hidden)); put("hidden_visit_valid", state(e.hiddenVisit))
++    }
++
++    private fun actionJson(a: Action) = buildJsonObject {
++        put("action", a.label); put("start_ns", a.started); put("start_visit_valid", a.startVisit)
++        put("end_ns", stamp(a.ended)); put("end_visit_valid", state(a.endVisit))
++        put("events", JsonArray(events.filter { it.action == a.label }.map(::eventJson)))
++    }
++
++    fun snapshot(): JsonObject = synchronized(monitor) {
++        buildJsonObject {
++            put("target_package", target.packageName); put("actor_uid", Process.myUid())
++            put("activity_identity", System.identityHashCode(owner)); put("closed", closed)
++            put("actions", JsonArray(actions.map(::actionJson))); put("events", JsonArray(events.map(::eventJson)))
++            put("issues", JsonArray(issues.map(::JsonPrimitive)))
++        }
++    }
++
++    private fun release() {
++        check(Looper.myLooper() == Looper.getMainLooper())
++        if (!attemptedInstall) return
++        synchronized(monitor) { closed = true }
++        try {
++            unmockkStatic(Toast::class)
++        } finally {
++            try {
++                for (e in events) e.callback?.let { e.toast.removeCallback(it) }
++            } finally {
++                active = null
++            }
++        }
++    }
++
++    companion object {
++        // Main-looper confined, so a cancelled nested attempt cannot remove another owner's hook.
++        private var active: CompanionToastCapture? = null
++
++        suspend fun <T> observe(owner: Activity, isOriginalVisit: () -> Boolean = { true },
++            allowedTexts: Set<String> = emptySet(), failureText: () -> Pair<Exception, String>? = { null },
++            body: suspend (CompanionToastCapture) -> T): T {
++            val capture = CompanionToastCapture(owner, isOriginalVisit, allowedTexts, failureText)
++            var primary: Throwable? = null
++            try {
++                withContext(Dispatchers.Main.immediate) { capture.install() }
++                val result = body(capture)
++                synchronized(capture.monitor) {
++                    check(capture.current == null && capture.issues.isEmpty()) { "Incomplete Toast observation: ${capture.issues}" }
++                    check(capture.events.any { it.positive && it.shown != null }) { "No real positive Toast callback" }
++                }
++                return result
++            } catch (error: Throwable) {
++                primary = error
++                throw error
++            } finally {
++                try {
++                    withContext(NonCancellable + Dispatchers.Main.immediate) { capture.release() }
++                } catch (error: Throwable) {
++                    if (primary == null) throw error else primary.addSuppressed(error)
++                }
++            }
++        }
++    }
++}

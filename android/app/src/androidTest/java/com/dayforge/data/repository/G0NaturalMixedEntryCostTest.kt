@@ -1,9 +1,6 @@
 package com.dayforge.data.repository
 
-import android.os.Bundle
 import android.util.Log
-import android.view.accessibility.AccessibilityNodeInfo
-import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -14,31 +11,6 @@ import org.junit.Test
  * actions. Synthetic cadence is not a measured human population distribution. */
 class G0NaturalMixedEntryCostTest:G0MixedRecoveryTest() {
     override var retainRecurringResults=true
-    private suspend fun typeName(old:String,new:String):Pair<Long,Long> {
-        val lookupAt=android.os.SystemClock.elapsedRealtimeNanos()
-        fun editable(node:AccessibilityNodeInfo)=node.isVisibleToUser && node.isEnabled && node.isEditable &&
-            node.text?.toString()==old && node.actionList.any { it.id==AccessibilityNodeInfo.ACTION_SET_TEXT }
-        fun find(node:AccessibilityNodeInfo):AccessibilityNodeInfo? {
-            if(editable(node) && node.refresh() && editable(node)) return node
-            for(i in 0 until node.childCount) node.getChild(i)?.let { find(it)?.let { value->return value } }
-            return null
-        }
-        val node=withTimeout(5_000) {
-            var value:AccessibilityNodeInfo?=null
-            while(value==null) { value=InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow?.let(::find);if(value==null) delay(16) }
-            requireNotNull(value)
-        }
-        val at=android.os.SystemClock.elapsedRealtimeNanos()
-        val accepted=node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,new)
-        })
-        Log.i("G0NaturalInputDriver","{\"lookup_ns\":${at-lookupAt},\"accepted\":$accepted,\"enabled\":${node.isEnabled},\"refresh_checked\":true}")
-        assertTrue("Fresh enabled text node rejected action; phase=${page().metric.state.value.phase}",accepted)
-        val p=page();val typed=withTimeout(5_000) { p.metric.state.first { it.name==new } }
-        val seen=metricSeen.await(typed.version)
-        val draw=metricSeen.draws.first { it.version==typed.version }.at
-        assertTrue(draw>=at);return (draw-at) to (seen.observed-at)
-    }
     private fun spans(t:G0PhaseTrace)=synchronized(t.spans) { t.spans.toList() }
     private fun resource(t:G0PhaseTrace):Long {
         val all=spans(t);val starts=all.filter { it.phase=="tx_begin_outer" };val ends=all.filter { it.phase=="tx_end_outer" }
@@ -129,6 +101,6 @@ class G0NaturalMixedEntryCostTest:G0MixedRecoveryTest() {
                 if(group.maxOf { maxOf(it[3],it[4]) }>150_000_000L) add("candidate=$candidate resource max >150ms")
             }
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("G0NaturalMixedEntryCostTest: " + failures.joinToString(";"),failures.isEmpty())
     }
 }

@@ -20,7 +20,7 @@ import retrofit2.http.POST
 internal fun materialTokenSafe(value: String) = value.isNotEmpty() && value.all { it.code in 33..126 }
 
 internal interface MaterialRefreshApi {
-    @POST("auth/refresh") suspend fun refresh(@Body request: RefreshRequest): MaterialRefreshResponse
+    @POST(REFRESH_PATH) suspend fun refresh(@Body request: RefreshRequest): MaterialRefreshResponse
 }
 
 @Serializable

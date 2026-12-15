@@ -24,13 +24,53 @@ import org.junit.Assert.*
 abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
     // Business/GC diagnostic: OS widget work is counted at its existing boundary, not rendered.
     @get:org.junit.Rule(order = -2) val widgetRefresh = com.dayforge.widget.IsolatedWidgetRefreshRule()
-    private data class Graph(val icons: AccountIconController, val counts: CountHistoryReader,
+    private data class Graph(val counts: CountHistoryReader,
         val service: CheckInService, val home: DashboardReadRepository, val cards: DashboardHabitListBuilder,
         val prompt: LinkedMetricCoordinator)
     private data class Chain(val initialHomeNs: Long, val captureNs: Long, val serviceNs: Long, val promptNs: Long, val homeNs: Long,
         val sendNs: Long, val ackNs: Long, val completeNs: Long, val journeyNs: Long, val competingHomeNs: Long)
-    private fun graph(): Graph {
+    /** Fixed phase samples only. Never open SQLite or repeat an operation for diagnostics. */
+    private inner class RuntimeTrace(private val history: Int) {
+        private val samples = arrayListOf<String>()
+        private var samplingFailure: Throwable? = null
+        fun sample(phase: String) {
+            if (samplingFailure != null) return
+            try {
+                val database = db
+                val runtime = CountTrustRuntime.forDatabase(database)
+                val journal = runtime?.beginJournalFailureDiagnostic
+                samples += buildString {
+                    append("$phase db=${System.identityHashCode(database)} runtime=${System.identityHashCode(runtime)}")
+                    append(" generation=${runtime?.generation} retired=${runtime?.isRetired}")
+                    append(" reasons=${runtime?.retirementReasons?.joinToString { it.name }}")
+                    if (journal != null) {
+                        append(" begin_write=${journal.write} retired_trim=${journal.retiredTrim}")
+                        append(" begin_exception=${journal.exceptionClass} begin_invariant=${journal.invariant}")
+                    }
+                }
+            } catch (diagnostic: Throwable) {
+                samplingFailure = diagnostic
+            }
+        }
+        fun requireComplete() { samplingFailure?.let { throw it } }
+        fun report(original: Throwable) {
+            try {
+                sample("failed")
+                val summary = "history=$history ${samples.joinToString(" | ")}"
+                original.addSuppressed(IllegalStateException(summary, samplingFailure?.takeUnless { it === original }))
+                android.util.Log.e("CountNodeGcRuntime", summary)
+            } catch (diagnostic: Throwable) {
+                if (diagnostic !== original) original.addSuppressed(diagnostic)
+            }
+        }
+    }
+
+    private inline fun <T> withGraph(block: (Graph) -> T): T {
         val icons = AccountIconController({ error("GC cost must not load icon storage") }, tokens)
+        // Keep the original failure primary even when constructing the graph or closing icons fails.
+        return java.io.Closeable { icons.close() }.use { block(graph(icons)) }
+    }
+    private fun graph(icons: AccountIconController): Graph {
         val editor = NextObjectEditor(db, tokens, sessions, icons)
         val counts = CountHistoryReader(db, tokens, sessions); val checks = CheckHistoryReader(db, tokens, sessions)
         val widgets = WidgetFactReader(db, tokens, sessions, preferences, counts, checks)
@@ -42,7 +82,7 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
             nextObjectEditor = editor, widgetFactReader = widgets)
         val status = HabitStatusCalculator(FailureChecker(db.completionDao(), db.timeLogDao(), counts, checks),
             db.completionDao(), db.timeLogDao(), countHistoryReader = counts, checkHistoryReader = checks)
-        return Graph(icons, counts, CheckInService(habits, db.completionDao(), db.timeLogDao(), CountActionGate(tokens)),
+        return Graph(counts, CheckInService(habits, db.completionDao(), db.timeLogDao(), CountActionGate(tokens)),
             DashboardReadRepository(db, tokens, sessions, ReplicaPresentationRepository(db, tokens, sessions), counts, checks),
             DashboardHabitListBuilder(status), LinkedMetricCoordinator(app, preferences, metrics, habits))
     }
@@ -53,12 +93,13 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
         assertTrue(graph.home.publish(batch) {})
         return batch
     }
-    private suspend fun chain(seed: CountTrustProductionCostSeed.Seed): Chain {
-        val graph = graph()
-        try {
+    private suspend fun chain(seed: CountTrustProductionCostSeed.Seed, variant: String, trace: RuntimeTrace): Chain =
+        withGraph { graph ->
+            trace.sample("$variant.before_first_home")
             val journeyStart = SystemClock.elapsedRealtimeNanos()
             val initial = home(graph)
             val initialEnd = SystemClock.elapsedRealtimeNanos()
+            trace.sample("$variant.after_first_home")
             assertEquals(seed.history.toLong(), initial.counts.values.sumOf { it.totalQuantity })
             val start = SystemClock.elapsedRealtimeNanos()
             val request = graph.prompt.captureCompletionPrompt()
@@ -67,7 +108,9 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
                 requireNotNull(initial.counts.getValue(habit.id).actionIdentity)) as CheckInResult.Success
             val serviceEnd = SystemClock.elapsedRealtimeNanos(); assertTrue(saved.recorded)
             val follow = requireNotNull(saved.followUp)
+            trace.sample("$variant.before_prompt")
             graph.prompt.showCompletionPrompt(follow, request)
+            trace.sample("$variant.after_prompt")
             val state = requireNotNull(graph.prompt.postCheckInState.value)
             assertSame(follow, state.factPrompt?.completion)
             assertEquals(listOf(metric.id), state.linkedMetrics.map { it.metricId })
@@ -108,11 +151,14 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
                 }
             } }
             assertEquals(NextOperationAcceptance.REPLAYED, sender.acceptOperation(delivery))
-            return Chain(initialEnd - journeyStart, captured - start, serviceEnd - captured,
+            assertEquals(seed.history + 1, count("next_challenge_births"))
+            assertEquals(seed.history + 1, count("next_acceptances"))
+            trace.sample("$variant.after_replay")
+            Chain(initialEnd - journeyStart, captured - start, serviceEnd - captured,
                 promptEnd - serviceEnd, homeEnd - promptEnd, syncResult.second, syncResult.third,
                 finished - start, finished - journeyStart, competingHomeNs)
-        } finally { graph.icons.close() }
-    }
+        }
+
     private suspend fun volume(): JsonObject = db.withTransaction {
         fun scalar(query: String) = sql.query(query).use { assertTrue(it.moveToFirst()); it.getLong(0) }
         val databaseFile = app.getDatabasePath("habit_database")
@@ -125,16 +171,38 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
         }
     }
     internal suspend fun maintenanceJourney(history: Int) {
+        val trace = RuntimeTrace(history)
+        try {
+            maintenanceJourney(history, trace)
+        } catch (original: Throwable) {
+            trace.report(original)
+            throw original
+        }
+        trace.requireComplete()
+    }
+
+    private suspend fun maintenanceJourney(history: Int, trace: RuntimeTrace) {
+        trace.sample("before_seed")
         val seed = CountTrustProductionCostSeed(this).create(history)
-        val initial = graph()
-        try { assertEquals(history.toLong(), home(initial).counts.values.sumOf { it.totalQuantity }) }
-        finally { initial.icons.close() }
+        trace.sample("before_initial_home")
+        withGraph { initial ->
+            assertEquals(history.toLong(), home(initial).counts.values.sumOf { it.totalQuantity })
+        }
+        trace.sample("after_initial_home")
         repeat(64) { orphan(20_000 + it) }
+        trace.sample("before_snapshot")
         val image = storage.snapshotClosedDatabase()
-        val baseline = chain(seed)
+        trace.sample("after_snapshot")
+        val baselineMetadata = requireNotNull(fixtureRoundMetadata)
+        val baseline = chain(seed, "baseline", trace)
         val baselineAfter = volume()
+        trace.sample("before_restore")
         storage.restoreClosedDatabase(image)
+        trace.sample("after_restore")
+        // Restore the peer too. Neither run may inherit the other run's extra birth.
+        fixtureRoundMetadata = baselineMetadata
         val before = volume()
+        trace.sample("after_restored_first_read")
         val competing = arrayListOf<CountTrustNodeCollector.Report>()
         val concurrent = coroutineScope {
             val gc = collector()
@@ -147,7 +215,7 @@ abstract class CountNodeGcCostFixture : CountNodeGcFixture() {
                     delay(250) // Same active-cadence yield as the production idle worker.
                 }
             }
-            try { chain(seed) } finally { background.cancelAndJoin() }
+            try { chain(seed, "with_gc", trace) } finally { background.cancelAndJoin() }
         }
         // The complete foreground oracle/replay finished. Idle work must now make real progress,
         // rather than counting DEFERRED/unsupported as a successful collector.

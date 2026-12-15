@@ -82,10 +82,19 @@ class G0MetricBlockDifferentialTest : G0DomainFixture() {
         storage.restoreClosedDatabase(image); storage.reopen(); clockWindow = null
         assertEquals("$label identical starting image", before, state())
         val candidate = execute(true)
-        val expectedDecrypts = if (label.startsWith("ack-")) reference.decrypts / 2 else reference.decrypts
-        assertEquals("$label exact required decrypt count", expectedDecrypts, candidate.decrypts)
+        // The registered production guard now opens only the access credential as well.
+        // Both implementations must stop at the same boundary on refusal.
+        if (label.startsWith("ack-")) {
+            val required = when {
+                label == "ack-old-account" -> 0L
+                accepted -> 2L
+                else -> 1L
+            }
+            assertEquals("$label reference fresh authorization", required, reference.decrypts)
+        }
+        assertEquals("$label exact required decrypt count", reference.decrypts, candidate.decrypts)
         assertEquals("$label outcome / rejection category / entire persisted state",
-            reference.copy(decrypts = candidate.decrypts, writes = candidate.writes), candidate)
+            reference.copy(writes = candidate.writes), candidate)
         Log.i("G0BlockDifferential", "case=$label accepted=$accepted tables=${candidate.state.size} attempted_writes=${candidate.writes.size} state=${digest(candidate.state.toString())}")
         clockWindow = null
         return candidate
@@ -119,7 +128,7 @@ class G0MetricBlockDifferentialTest : G0DomainFixture() {
 
     @Test fun actualAckAndExactReplayHaveIdenticalReceiptRetirementAndNoExtraHttp() = runBlocking<Unit> {
         register(); val row = editMetric("Sent metric"); val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
         suspend fun accept(scheduled: Boolean) = if (scheduled) candidate().acknowledge(delivery) else sender(http).acceptOperation(delivery)
         shadowClockKey = "metric" to row.entityUuid
         compare("ack-commit", true, ::accept)
@@ -131,7 +140,7 @@ class G0MetricBlockDifferentialTest : G0DomainFixture() {
 
     @Test fun lateReceiptTriggerCannotRewriteOriginalEvidence() = runBlocking<Unit> {
         register(); val row = editMetric("Sent metric"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         db.openHelper.writableDatabase.execSQL("CREATE TRIGGER g0_late_origin_fault AFTER INSERT ON next_acceptances BEGIN UPDATE next_request_origins SET intentJson='{}' WHERE requestId='${row.operationId}'; END")
         shadowClockKey = "metric" to row.entityUuid
         compare("ack-late-origin", false) { if (it) candidate().acknowledge(delivery) else sender(http).acceptOperation(delivery) }
@@ -140,7 +149,7 @@ class G0MetricBlockDifferentialTest : G0DomainFixture() {
 
     @Test fun recreatedOutboxAfterReceiptIsRejectedAsNegativeDependencyViolation() = runBlocking<Unit> {
         register(); val row = editMetric("Sent metric"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         sender(http).acceptOperation(delivery)
         db.syncOutboxDao().insert(row)
         compare("ack-recreated-outbox", false) { if (it) candidate().acknowledge(delivery) else sender(http).acceptOperation(delivery) }
@@ -149,7 +158,7 @@ class G0MetricBlockDifferentialTest : G0DomainFixture() {
 
     @Test fun oldAccountDeliveryIsRejectedBeforeAnyMainTableWrite() = runBlocking<Unit> {
         register(); val row = editMetric("Sent metric"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         tokens.saveLoginSession("synthetic-new", "synthetic-new-refresh", "member", id(999), false)
         val outcome = compare("ack-old-account", false) { if (it) candidate().acknowledge(delivery) else sender(http).acceptOperation(delivery) }
         assertTrue(outcome.writes.isEmpty()); assertUnaccepted(row)
@@ -157,7 +166,7 @@ class G0MetricBlockDifferentialTest : G0DomainFixture() {
     @Test fun metricDefinitionAckPreservesLaterLocalEditAndShadow() = runBlocking<Unit> {
         register(); val row = editMetric("Sent name")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         editMetric("Later local name")
         shadowClockKey = "metric" to metric.uuid
         compare("ack-metric-successor", true) { if (it) candidate().acknowledge(delivery) else sender(http).acceptOperation(delivery) }
@@ -168,7 +177,7 @@ class G0MetricBlockDifferentialTest : G0DomainFixture() {
     @Test fun metricNameConflictHasIdenticalRollback() = runBlocking<Unit> {
         register(); val row = editMetric("Sent name")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         db.withTransaction {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
             db.metricDao().insert(metric.copy(id = 0, uuid = id(850), name = "Sent name"))

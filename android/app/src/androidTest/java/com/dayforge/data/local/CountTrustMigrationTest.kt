@@ -68,7 +68,7 @@ class CountTrustMigrationTest {
     private fun oldDdl(db: SupportSQLiteDatabase) = rows(db,
         "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'room_%' " +
             "AND substr(name,1,${CountTrustSchema.DIRTY_PREFIX.length})<>'${CountTrustSchema.DIRTY_PREFIX}' " +
-            "AND tbl_name NOT IN (${CountCommandV20Schema.currentLocalTables.joinToString(",") { "'$it'" }}) ORDER BY type,name")
+            "AND tbl_name NOT IN (${(CountCommandV20Schema.currentLocalTables + TimerMetricStopMigration.TABLE + RemoteTimerTerminalMigration.TABLE).joinToString(",") { "'$it'" }}) ORDER BY type,name")
     private fun seed(block: (SupportSQLiteDatabase) -> Unit = {}) {
         FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(context)
             .name("habit_database").callback(object : SupportSQLiteOpenHelper.Callback(18) {
@@ -103,8 +103,14 @@ class CountTrustMigrationTest {
         var control: List<List<String?>>? = null
         repeat(2) {
             val db = open()
-            assertEquals(20, db.version); assertEquals(before, snapshot(db)); assertEquals(ddl, oldDdl(db))
+            assertEquals(CURRENT_HABIT_VERSION, db.version)
+            assertEquals(before, snapshot(db))
+            // Verify every v21 and v22 addition before comparing the retained v18 DDL.
+            assertCurrentHabitSchema(db)
+            assertEquals(ddl, oldDdl(db))
             CountTrustSchema.validate(db)
+            assertTrue(rows(db, "SELECT 1 FROM timer_metric_stops").isEmpty())
+            assertTrue(rows(db, "SELECT 1 FROM remote_timer_terminals").isEmpty())
             assertEquals(listOf(listOf("1:1")), rows(db, "SELECT dirty FROM count_trust_control"))
             val current = rows(db, "SELECT * FROM count_trust_control")
             if (control == null) control = current else assertEquals(control, current)

@@ -126,6 +126,8 @@ class TokenManager @Inject constructor(
         private val ACCESS_TOKEN_KEY = stringPreferencesKey("access_token")
         private val REFRESH_TOKEN_KEY = stringPreferencesKey("refresh_token")
         private val USER_EMAIL_KEY = stringPreferencesKey("user_email")
+        // Separate from editable display information. Written only together with an authenticated session.
+        private val LOGIN_USERNAME_KEY = stringPreferencesKey("authenticated_login_username")
         private val USER_ID_KEY = stringPreferencesKey("user_public_id")
         private val IS_ADMIN_KEY = booleanPreferencesKey("is_admin")
         private val AUTH_SESSION_KEY = stringPreferencesKey("auth_session_generation")
@@ -305,6 +307,8 @@ class TokenManager @Inject constructor(
             if (email != null) {
                 preferences[USER_EMAIL_KEY] = email
             }
+            if (bindLocalOwner && !email.isNullOrBlank()) preferences[LOGIN_USERNAME_KEY] = email
+            else preferences.remove(LOGIN_USERNAME_KEY)
             preferences[USER_ID_KEY] = userId
             preferences[IS_ADMIN_KEY] = isAdmin
         }
@@ -475,6 +479,7 @@ class TokenManager @Inject constructor(
             values[ACCESS_TOKEN_KEY] = tokenCipher.encrypt(accessToken)
             values[REFRESH_TOKEN_KEY] = tokenCipher.encrypt(refreshToken)
             values[USER_EMAIL_KEY] = username
+            values[LOGIN_USERNAME_KEY] = username
             values[USER_ID_KEY] = userId
             values[IS_ADMIN_KEY] = isAdmin
         }
@@ -487,6 +492,16 @@ class TokenManager @Inject constructor(
 
     internal val factAccessChanges: Flow<LocalFactAccess?> = dataStore.data.map(::factAccess)
         .distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    /** A current ordinary display session conveys no business write permission. */
+    private fun ordinaryDisplaySession(values: Preferences): LocalDataSession? =
+        if (ReplicaSwitchGuard.blocked(values)) null else factAccess(values)?.session
+
+    internal val ordinaryDisplaySessions: Flow<LocalDataSession?> = dataStore.data.map(::ordinaryDisplaySession)
+        .distinctUntilChanged().flowOn(Dispatchers.IO)
+
+    internal suspend fun currentOrdinaryDisplaySession(): LocalDataSession? =
+        withContext(Dispatchers.IO) { ordinaryDisplaySession(dataStore.data.first()) }
 
     private fun factAccess(preferences: Preferences): LocalFactAccess? {
         val authentication = verifiedLocalSession(preferences) ?: return null
@@ -520,6 +535,18 @@ class TokenManager @Inject constructor(
             values[DEVICE_CAPABILITIES_KEY]?.let { java.util.Collections.unmodifiableSet(it.toSet()) },
             values[DEVICE_CAPABILITY_REVISION_KEY], values[DEVICE_CAPABILITIES_DEVICE_KEY], values[DEVICE_PRIMARY_EDITOR_KEY])
     }
+
+    /** Fresh positive grant scoped to this registered device, including an authenticated v4
+     * identity. Reading a timer receipt by itself never grants permission to edit its habit. */
+    internal suspend fun hasRegisteredTimerReviewCapability(session: LocalDataSession, device: String?, capability: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val values = dataStore.data.first()
+            device != null && !ReplicaSwitchGuard.blocked(values) && factAccess(values)?.session == session &&
+                values[SYNC_DEVICE_ID_KEY] == device && values[DEVICE_CAPABILITIES_DEVICE_KEY] == device &&
+                values[DEVICE_CAPABILITIES_KNOWN_KEY] == true &&
+                values[DEVICE_CAPABILITY_REVISION_KEY]?.toIntOrNull()?.let { it > 0 } == true &&
+                capability in values[DEVICE_CAPABILITIES_KEY].orEmpty()
+        }
 
     /** Called inside the owning preferences actor after its caller proved the Room habit UUID.
      * No account-lock re-entry or second DataStore snapshot; this is not a business-write grant.
@@ -963,6 +990,7 @@ class TokenManager @Inject constructor(
                 preferences.remove(ACCESS_TOKEN_KEY)
                 preferences.remove(REFRESH_TOKEN_KEY)
                 preferences.remove(USER_EMAIL_KEY)
+                preferences.remove(LOGIN_USERNAME_KEY)
                 preferences.remove(USER_ID_KEY)
                 preferences.remove(IS_ADMIN_KEY)
                 preferences.remove(AUTH_SESSION_KEY)
@@ -1000,11 +1028,41 @@ class TokenManager @Inject constructor(
         return requireNotNull(saved[INSTALLATION_ID_KEY])
     }
 
+    internal suspend fun pendingRegistration(accountId: String): PendingDeviceRegistration? =
+        PendingDeviceRegistration.read(dataStore.data.first(), accountId)
+
+    internal suspend fun loginRouteConstraints(username: String): LoginRouteConstraints {
+        val values = dataStore.data.first()
+        val pending = PendingDeviceRegistration.forUsername(values, username)
+        check(pending == null || pending.installationId == values[INSTALLATION_ID_KEY]) { "SYNC_REGISTRATION_TARGET_CHANGED" }
+        return LoginRouteConstraints(values[SERVER_INSTANCE_ID_KEY], values[SYNC_EPOCH_KEY],
+            values[USER_ID_KEY], values[AUTH_SESSION_KEY], pending)
+    }
+
+    /** Called after explicit consent and source validation, before the first register POST. */
+    internal suspend fun recordPendingRegistration(core: LocalCoreWriteAccess, witness: PendingDeviceRegistration) {
+        require(core.session.authentication.userId == witness.accountId && core.capturedDeviceId == null &&
+            (core.session.serverInstanceId == null || core.session.serverInstanceId == witness.serverInstanceId) &&
+            (core.session.syncEpoch == null || core.session.syncEpoch == witness.syncEpoch))
+        editPreferences { values ->
+            check(coreWriteAccess(values) == core && syncAccess(values) == null &&
+                values[SYNC_ACCOUNT_ID_KEY] == witness.accountId && values[INSTALLATION_ID_KEY] == witness.installationId) {
+                "SYNC_REGISTRATION_AUTHORITY_CHANGED"
+            }
+            val old = PendingDeviceRegistration.read(values, witness.accountId)
+            check(old == null || old == witness) { "SYNC_REGISTRATION_TARGET_CHANGED" }
+            val username = requireNotNull(values[LOGIN_USERNAME_KEY]) { "SYNC_REGISTRATION_LOGIN_REQUIRED" }
+            val forLogin = PendingDeviceRegistration.forUsername(values, username)
+            check(forLogin == old) { "SYNC_REGISTRATION_TARGET_CHANGED" }
+            if (old == null) values[PendingDeviceRegistration.key(witness.accountId)] = witness.encodeFor(username)
+        }
+    }
+
     /** One conditional persistence boundary; never publish a late registration into new authority. */
     internal suspend fun saveNextRegistration(
         expectedCore: LocalCoreWriteAccess, expectedSync: LocalSyncAccess?, installation: String,
         server: String, epoch: String, device: String, capabilities: Set<String>,
-        primary: Boolean, revision: Int
+        primary: Boolean, revision: Int, pending: PendingDeviceRegistration? = null
     ): LocalSyncAccess {
         require(listOf(installation, server, epoch, device).all { com.dayforge.domain.model.isContractUuid(it) })
         require(revision > 0 && "sync.read" in capabilities && capabilities.all(String::isNotBlank))
@@ -1015,6 +1073,22 @@ class TokenManager @Inject constructor(
         editPreferences { preferences ->
             check(coreWriteAccess(preferences) == expectedCore && syncAccess(preferences) == expectedSync &&
                 preferences[INSTALLATION_ID_KEY] == installation) { "SYNC_REGISTRATION_AUTHORITY_CHANGED" }
+            if (expectedSync != null) {
+                val priorRevision = requireNotNull(expectedSync.capabilityRevision)
+                check(revision >= priorRevision && (revision != priorRevision ||
+                    (expectedSync.capabilities == result.capabilities && preferences[DEVICE_PRIMARY_EDITOR_KEY] == primary))) {
+                    "SYNC_DEVICE_CAPABILITIES_CHANGED"
+                }
+            }
+            val account = expectedCore.session.authentication.userId
+            check(PendingDeviceRegistration.read(preferences, account) == pending) { "SYNC_REGISTRATION_WITNESS_CHANGED" }
+            if (pending != null) {
+                check(expectedSync == null && expectedCore.capturedDeviceId == null && pending.accountId == account &&
+                    pending.installationId == installation && pending.serverInstanceId == server && pending.syncEpoch == epoch) {
+                    "SYNC_REGISTRATION_TARGET_CHANGED"
+                }
+                preferences.remove(PendingDeviceRegistration.key(account))
+            }
             preferences[SERVER_INSTANCE_ID_KEY] = server
             preferences[SYNC_EPOCH_KEY] = epoch
             preferences[SYNC_DEVICE_ID_KEY] = device
@@ -1126,6 +1200,7 @@ class TokenManager @Inject constructor(
             preferences.remove(ACCESS_TOKEN_KEY)
             preferences.remove(REFRESH_TOKEN_KEY)
             preferences.remove(USER_EMAIL_KEY)
+            preferences.remove(LOGIN_USERNAME_KEY)
             preferences.remove(USER_ID_KEY)
             preferences.remove(IS_ADMIN_KEY)
         }
@@ -1165,6 +1240,7 @@ class TokenManager @Inject constructor(
             preferences.remove(ACCESS_TOKEN_KEY)
             preferences.remove(REFRESH_TOKEN_KEY)
             preferences.remove(USER_EMAIL_KEY)
+            preferences.remove(LOGIN_USERNAME_KEY)
             preferences.remove(USER_ID_KEY)
             preferences.remove(IS_ADMIN_KEY)
             preferences.remove(SYNC_ACCOUNT_ID_KEY)

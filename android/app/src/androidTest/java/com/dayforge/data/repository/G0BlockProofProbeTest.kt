@@ -3,9 +3,12 @@ package com.dayforge.data.repository
 import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import android.util.Log
+import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.local.AndroidKeystoreTokenCipher
+import com.dayforge.data.local.HabitDatabase
+import com.dayforge.data.local.SyncSchemaCallback
 import com.dayforge.data.local.TokenCipher
 import java.security.KeyStore
 import java.util.UUID
@@ -19,6 +22,15 @@ import org.junit.runner.RunWith
 /** Storage floor only. No fake Compose/frame, prompt, timer or ACK claims. */
 @RunWith(AndroidJUnit4::class)
 class G0BlockProofProbeTest : NextCoreRequestFixture() {
+    init {
+        // Model-only tables and damage probes must not be installed in a production-owned file.
+        storage.isolatedBuilder = { context ->
+            check(context.packageName == "com.dayforge.testbed")
+            Room.databaseBuilder(context, HabitDatabase::class.java, "habit_database")
+                .addCallback(SyncSchemaCallback).build()
+        }
+    }
+
     private val alias = "dayforge.test.g0.${UUID.randomUUID()}"
     private val decrypts = AtomicLong()
     private val decryptNs = AtomicLong()

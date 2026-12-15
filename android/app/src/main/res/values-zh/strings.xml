@@ -17,6 +17,7 @@
     <string name="replica_display_title">正在核对本地副本</string>
     <string name="replica_display_pending">副本恢复尚未完成，暂不显示或修改业务数据。原数据和恢复档案保留；重新核对只读取本地状态，不执行恢复。</string>
     <string name="replica_display_retry">重新核对</string>
+    <string name="navigation_local_check_failed">暂时无法读取本机账户数据。离线时也可以重新核对。</string>
     <string name="count_rule_unknown_quantity">已记录 %1$d · 当日目标未知</string>
     <string name="count_rule_unknown_history">部分历史计数缺少原始每日规则，保留数量，但不判定这些日期是否达标或失败。</string>
     <string name="theme_custom_version">自定义 · v%1$d · %2$s</string>
@@ -78,7 +79,8 @@
     <string name="action_done">完成</string>
     <string name="action_close">关闭</string>
     <string name="action_retry">重试</string>
-    <string name="data_read_failed">暂时无法读取数据，未修改任何记录。请检查账户或同步状态后重试。</string>
+    <string name="data_read_failed">暂时无法读取数据。请重新读取，核对记录后再操作。</string>
+    <string name="detail_read_reopen">也可以返回上一页，重新打开详情核对记录。</string>
     <string name="theme_load_failed">主题加载失败。已保留原选择与个人数据。</string>
     <string name="theme_unavailable">不可用 / 需要恢复</string>
     <string name="theme_loading">正在加载主题…</string>
@@ -173,8 +175,6 @@
     <string name="settings_about_section">关于</string>
     <string name="settings_server_address">服务器地址</string>
     <string name="settings_server_address_hint">IP:端口 或 网址</string>
-    <string name="settings_token_validity">Token 有效期</string>
-    <string name="settings_token_validity_days">天</string>
     <string name="settings_export_config">导出配置</string>
     <string name="settings_import_config">导入配置</string>
     <string name="settings_logout">退出登录</string>
@@ -410,19 +410,14 @@
     <string name="login_server_address_label">服务器地址</string>
     <string name="login_remote_server_address_label">外网 HTTPS 地址（可选）</string>
     <string name="login_remote_server_address_hint">移动数据或局域网服务器不可达时使用</string>
-    <string name="login_server_address_hint">IP:端口 或 网址（留空使用默认）</string>
-    <string name="login_server_http_warning">HTTP 不加密，请仅在可信家庭局域网内使用；远程访问请优先配置 HTTPS。</string>
-    <string name="login_reset_default">恢复默认</string>
-    <string name="login_save">保存</string>
+    <string name="login_server_address_hint">请输入管理员提供的 HTTPS 主机名和端口（可选）。</string>
     <string name="login_sync_data_title">同步数据？</string>
     <string name="login_sync_data_message">是否上传本地修改，并从服务器下载最新数据？</string>
     <string name="login_sync_data_hint">您可以稍后在设置中手动同步</string>
     <string name="login_sync_button">同步</string>
     <string name="login_sync_failed">同步失败：%1$s。您可以重试，或跳过后稍后在设置中同步。</string>
     <string name="login_local_data_title">发现本地数据</string>
-    <string name="login_local_data_unowned_message">此设备上有尚未归属账户的数据。您可以将其合并到 %1$s、明确丢弃，或取消登录。</string>
     <string name="login_local_data_other_account_message">此设备上有属于另一个账户的未同步数据，不能合并到当前账户。仅在确认不再需要时丢弃，或取消登录。</string>
-    <string name="login_local_data_merge">合并到当前账户</string>
     <string name="login_local_data_discard">丢弃本地数据</string>
     <!-- Login errors -->
     <string name="login_error_enter_username">请输入用户名</string>
@@ -544,10 +539,7 @@
     <string name="sync_conflict_use_local">采用本地版本并重试</string>
     <string name="sync_rejected_unknown_error">服务器拒绝了此修改。</string>
     <string name="sync_rejected_timer_command">计时命令 %1$s · %2$s</string>
-    <string name="sync_rejected_timer_use_server">使用服务器状态</string>
-    <string name="sync_rejected_timer_cancel_title">按服务器状态解决？</string>
-    <string name="sync_rejected_timer_cancel_message">如果服务器上的该计时仍由本设备控制，会先取消服务器计时；随后清除被拒绝的本地计时记录，或用服务器已经完成的记录替换它。此操作无法撤销。</string>
-    <string name="sync_rejected_timer_cancel_confirm">解决并同步</string>
+    <string name="sync_historical_timer_read_only">这条计时命令来自旧版同步协议，已保留在本机供查看。</string>
     <string name="sync_rejected_retry">重试</string>
     <string name="sync_rejected_discard">放弃</string>
     <string name="sync_rejected_discard_title">放弃这条修改？</string>
@@ -1102,7 +1094,7 @@
     <string name="token_screen_title">API 令牌</string>
     <string name="token_create">创建令牌</string>
     <string name="token_empty">暂无 API 令牌</string>
-    <string name="token_empty_hint">创建令牌以访问 API</string>
+    <string name="token_empty_hint">授权一个来源向指定指标追加记录</string>
     <string name="token_delete">删除令牌</string>
     <string name="token_delete_title">删除令牌</string>
     <string name="token_delete_message">删除令牌「%1$s」？此操作无法撤销。</string>
@@ -1110,8 +1102,16 @@
     <string name="token_last_used">最后使用：%1$s</string>
     <string name="token_create_title">创建 API 令牌</string>
     <string name="token_name_label">令牌名称</string>
-    <string name="token_expires_label">有效期（天）</string>
-    <string name="token_expires_placeholder">留空表示永不过期</string>
+    <string name="token_expires_label">有效天数（1–90）</string>
+    <string name="token_unavailable">无法核对授权。请检查连接及服务端版本，旧版令牌可能仍有完整权限。</string>
+    <string name="token_issue_unknown">未能确认签发结果。请核对列表并撤销意外生成的授权，再决定是否重试。</string>
+    <string name="token_revoke_unknown">未能确认撤销结果，请重新打开授权列表核对。</string>
+    <string name="token_scope_hint">仅允许为一个指标追加记录，不能读取账户数据或管理设备。</string>
+    <string name="token_no_targets">需要协议 5、有效指标，以及已注册的硬件或自动化来源。请由管理员预置来源，再由账户本人完成注册。</string>
+    <string name="token_device">选择来源</string>
+    <string name="token_metric">选择指标</string>
+    <string name="token_inactive">当前不可用，部分授权在条件恢复后可重新生效。若要永久停用，请撤销。</string>
+    <string name="token_grant_summary">仅追加 · 来源 %1$s · 指标 %2$s · 到期 %3$s</string>
     <string name="action_create">创建</string>
     <string name="token_created_title">令牌已创建</string>
     <string name="token_created_message">新的 API 令牌已创建。请立即复制 — 此后将无法再次查看。</string>
@@ -1375,6 +1375,23 @@
     <plurals name="count_recovery_retained">
         <item quantity="other">已保留 %1$d 条旧结果。这里无法确认其处理结果，不能从此列表继续或结束。</item>
     </plurals>
-    <string name="settings_count_companion_title">计数陪伴</string>
+    <string name="settings_count_companion_title">计数小熊猫（本设备，仅首页计数）</string>
     <string name="settings_count_companion_summary">在首页记录计数时和保存后，在计数按钮旁显示小熊猫。</string>
+    <string name="followup_other_goals">其他达标习惯（%1$d）</string>
+    <string name="followup_fill_metric">%1$s · 填写指标</string>
+    <string name="followup_metric_count">待处理（%1$d）</string>
+    <string name="followup_timer_goal">%1$s · 处理目标</string>
+    <string name="followup_timer_deliver">%1$s · 完成指标交付</string>
+    <string name="companion_timer_duration">计时已保存 · %1$s</string>
+    <string name="companion_metric_recorded">本条指标已记录</string>
+    <string name="login_formal_server_id">预期的服务器 UUID</string>
+    <string name="login_formal_server_id_hint">请输入管理员提供的 UUID 和可信 HTTPS 地址。</string>
+    <string name="login_register_phone">登记此手机</string>
+    <string name="login_register_phone_hint">向 %1$s 登记此安装并同步当前账户。</string>
+    <string name="login_formal_server_changed">服务器身份、版本或同步代次已改变。请向管理员核实地址，或使用副本恢复流程。</string>
+    <string name="login_formal_data_isolation">本机已有其他环境的数据。请使用独立安装连接正式服务。</string>
+    <string name="login_first_sync_title">完成首次同步</string>
+    <string name="login_first_sync_hint">这台手机已登记。返回登录页后，可以修改服务地址、选择账户或打开恢复。</string>
+    <string name="login_return_to_form">返回登录页</string>
+    <string name="login_bootstrap_required">请先在这台手机上完成首次同步，再打开账户。</string>
 </resources>

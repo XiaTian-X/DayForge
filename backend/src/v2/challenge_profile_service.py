@@ -10,7 +10,7 @@ from src.v2.challenge_models import (
     ActivityChallengeEventBinding,
     ActivityChallengeTimerBinding,
 )
-from src.v2.challenge_recovery import read_connection_challenges
+from src.v2.challenge_recovery import require_challenge_history
 from src.v2.challenge_round import (
     ChallengeRoundHead,
     ChallengeRoundRecord,
@@ -26,17 +26,6 @@ from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
 from src.v2.models import ActivityDetail, ActivityEvent, PlanNode, TimerSession
 from src.v2.schemas import SyncOperationRequest, TimerCommandRequest
-
-
-async def _histories(db: AsyncSession, owner: int):
-    from src.v2.challenge_recovery import require_challenge_history
-
-    await require_challenge_history(db, owner)
-    return await db.run_sync(
-        lambda current: read_connection_challenges(
-            current.connection(), owner_user_id=owner
-        )
-    )
 
 
 async def _activity(db: AsyncSession, owner: int, identity: str):
@@ -78,7 +67,7 @@ async def _known_head(
             "CHALLENGE_BINDING_MISMATCH", "Context belongs to another activity"
         )
     if histories is None:
-        histories = await _histories(db, owner)
+        histories = await require_challenge_history(db, owner)
     initial = initial_round_head(activity.public_id)
     actual, records = histories.get(
         activity.id,
@@ -112,7 +101,9 @@ async def _bound_head(
     db: AsyncSession, activity: PlanNode, binding
 ) -> ChallengeRoundHead:
     if binding is None:
-        return initial_round_head(activity.public_id)
+        raise DomainError(
+            "CHALLENGE_HISTORY_INVALID", "Original source birth is missing"
+        )
     source = require_internal(
         await db.get(ActivityChallengeRound, binding.round_id), "ChallengeRound"
     )
@@ -151,6 +142,8 @@ async def validate_operation_context(
     )
     row = await _activity(db, owner, str(identity))
     if row is None:
+        if operation.entity_type == "activity_event":
+            raise DomainError("ACTIVITY_NOT_FOUND", "Activity was not found")
         if operation.entity_type == "plan_node" and operation.action == "delete":
             goal = (
                 await db.execute(
@@ -195,7 +188,7 @@ async def validate_operation_context(
                         "The goal's child challenge set changed",
                         conflict=True,
                     )
-                histories = await _histories(db, owner)
+                histories = await require_challenge_history(db, owner)
                 for child, _ in children:
                     await _known_head(
                         db,
@@ -318,10 +311,10 @@ async def read_challenge_metadata(
 
     await db.run_sync(
         lambda current: read_connection_challenge_receipts(
-            current.connection(), owner_user_id=owner
+            current.connection(), owner_user_id=owner, require_complete=True
         )
     )
-    histories = await _histories(db, owner)
+    histories = await require_challenge_history(db, owner)
     nodes = (
         await db.execute(
             select(PlanNode, ActivityDetail)
@@ -404,8 +397,9 @@ async def read_challenge_metadata(
         node = activities.get(source.activity_node_id)
         if node is None:
             continue
-        if binding is not None and (
-            round_row is None
+        if (
+            binding is None
+            or round_row is None
             or (binding.owner_user_id, binding.activity_node_id) != (owner, node.id)
             or (round_row.owner_user_id, round_row.activity_node_id) != (owner, node.id)
         ):
@@ -413,14 +407,10 @@ async def read_challenge_metadata(
                 "CHALLENGE_HISTORY_INVALID",
                 "Original source has foreign birth evidence",
             )
-        head = (
-            initial_round_head(node.public_id)
-            if round_row is None
-            else ChallengeRoundHead(
-                activity_uuid=node.public_id,
-                round_uuid=round_row.public_id,
-                generation=round_row.generation,
-            )
+        head = ChallengeRoundHead(
+            activity_uuid=node.public_id,
+            round_uuid=round_row.public_id,
+            generation=round_row.generation,
         )
         births.append(
             ChallengeBirth(entity_type=kind, entity_uuid=source.public_id, head=head)
@@ -428,69 +418,3 @@ async def read_challenge_metadata(
     return ChallengeMetadata(
         challenge_contract=1, checkpoints=checkpoints, births=births
     )
-
-
-async def validate_legacy_replay(
-    db: AsyncSession, owner: int, original, context: ChallengeSourceContext, status: str
-) -> None:
-    """An old accepted source is at most baseline; never infer the current round."""
-    if status != "applied":
-        return
-    if isinstance(original, TimerCommandRequest):
-        timer = (
-            await db.execute(
-                select(TimerSession).where(
-                    col(TimerSession.owner_user_id) == owner,
-                    col(TimerSession.public_id) == str(original.session_id),
-                )
-            )
-        ).scalar_one_or_none()
-        if timer is None:
-            raise DomainError(
-                "CHALLENGE_RECEIPT_INVALID", "Accepted timer source is missing"
-            )
-        node = require_internal(
-            await db.get(PlanNode, timer.activity_node_id), "PlanNode"
-        )
-        actual = await _bound_head(
-            db, node, await db.get(ActivityChallengeTimerBinding, timer.id)
-        )
-    elif original.entity_type == "activity_event":
-        event = (
-            await db.execute(
-                select(ActivityEvent).where(
-                    col(ActivityEvent.owner_user_id) == owner,
-                    col(ActivityEvent.public_id) == str(original.entity_uuid),
-                )
-            )
-        ).scalar_one_or_none()
-        if event is None:
-            raise DomainError(
-                "CHALLENGE_RECEIPT_INVALID", "Accepted fact source is missing"
-            )
-        node = require_internal(
-            await db.get(PlanNode, event.activity_node_id), "PlanNode"
-        )
-        detail = require_internal(
-            await db.get(ActivityDetail, node.id), "ActivityDetail"
-        )
-        if detail.completion_policy != "recurring":
-            _require_no_head(context)
-            return
-        actual = await _bound_head(
-            db, node, await db.get(ActivityChallengeEventBinding, event.id)
-        )
-    else:
-        # Original structural receipts prove a mutation, not a new fact birth.
-        if context.head is not None and (
-            original.entity_type != "plan_node"
-            or context.head.activity_uuid != str(original.entity_uuid)
-        ):
-            raise DomainError(
-                "CHALLENGE_BINDING_MISMATCH", "Legacy structure has a foreign context"
-            )
-        return
-    if actual.generation != 0 or actual != context.head:
-        raise DomainError(
-            "CHALLENGE_BINDING_MISMATCH", "Legacy receipt cannot acquire a new birth"
-        )

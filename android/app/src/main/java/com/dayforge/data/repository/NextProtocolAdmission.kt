@@ -3,7 +3,6 @@ package com.dayforge.data.repository
 import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dayforge.data.local.CountCommandStorageInitialization
-import com.dayforge.data.local.CountCommandV20Schema
 import com.dayforge.data.local.entity.CountCommandRecoveryRootEntity
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.LocalSyncAccess
@@ -24,7 +23,7 @@ internal object NextProtocolAdmission {
             database.syncOutboxDao().hasProtocolNextRecovery() || database.syncOutboxDao().hasProtocolNextRequests()
     }
 
-    suspend fun requireRoundsOrEmpty(database: HabitDatabase, access: LocalSyncAccess?) {
+    suspend fun requireRoundsOrEmpty(database: HabitDatabase, access: LocalSyncAccess?, requireCommitted: Boolean = false) {
         check(database.inTransaction())
         val sql = database.openHelper.writableDatabase
         val contracts = sql.query("SELECT id, challengeContract FROM main.next_sync_state").use { c ->
@@ -65,6 +64,7 @@ internal object NextProtocolAdmission {
                     "SYNC_CONTROLLED_REBUILD_REQUIRED"
                 }
             }
+            require(!requireCommitted) { "SYNC_CHALLENGE_CHECKPOINT_MISSING" }
         }
     }
 
@@ -75,7 +75,7 @@ internal object NextProtocolAdmission {
      * the original empty scan. Unowned and older databases retain that original scan exactly.
      */
     private fun emptyGenesis(sql: SupportSQLiteDatabase, control: CountTrustRecoveryControl?): EmptyGenesis? {
-        if (control == null || sql.version != CountCommandV20Schema.VERSION) return null
+        if (control == null || sql.version !in 20..22) return null
         val fullControl = CountCommandRootAnchor.read(sql)
         require(fullControl.storage == control.storageId && fullControl.generation == control.generation &&
             fullControl.dirty == control.dirty) { "SYNC_CONTROLLED_REBUILD_REQUIRED" }

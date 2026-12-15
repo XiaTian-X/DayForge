@@ -27,8 +27,9 @@ abstract class G0InteractionFixture : G0SealedDomainFixture() {
             } }
         interactionHttp=http
         val current=access()
-        runtime=G0DeviceBoundMetricRuntime(current,operationOwner) {
-            beforeInitialization();builds++
+        runtime=G0DeviceBoundMetricRuntime(current,operationOwner,
+            beforeColdAdmissionForTest={beforeInitialization()}) {
+            builds++
             G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid,prepareColdInputs=false,admitRecurringReads=admitRecurringReads,retainRecurringResults=retainRecurringResults).also {
                 configureStoreForTest(it)
                 it.initialize(current,trustedDomainSchema(true));activeStore=it

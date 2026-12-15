@@ -27,9 +27,8 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
     private val historyReads = AtomicInteger()
     private val wholeMainReads = AtomicInteger()
     private val json = Json { encodeDefaults = true }
-    private var formal = false
-    private var extraMetadata = false
-    private var rejectResponse = false
+    @Volatile private var extraMetadata = false
+    @Volatile private var rejectResponse = false
     init { storage.queryCallback = object : RoomDatabase.QueryCallback {
         override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
             val text = sqlQuery.lowercase().replace("`", "").replace(Regex("\\s+"), "")
@@ -54,8 +53,7 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
     private fun canonical(type: String, uuid: String, body: JsonObject) = SyncV2Change(0, type, uuid, "upsert", 1,
         JsonObject(body + mapOf("public_id" to JsonPrimitive(uuid), "revision" to JsonPrimitive(1),
             "created_at" to JsonPrimitive(time), "updated_at" to JsonPrimitive(time), "deleted_at" to JsonNull)), time)
-    private suspend fun initialize(http: NextSyncHttp, rounds: Boolean) {
-        formal = rounds
+    private suspend fun initialize(http: NextSyncHttp) {
         register()
         db.withTransaction {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
@@ -65,14 +63,12 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
             db.habitDao().update(habit)
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
         }
-        if (rounds) {
-            val plans = db.habitDao().getVisibleHabitsOnce()
-            val meta = metadata()
-            merger(http).bootstrap(access(), null, RoundSyncBootstrapResponse(plans.map {
-                canonical("plan_node", it.uuid, NextStructureMapper.writePlan(it))
-            } + canonical("metric", metric.uuid, NextStructureMapper.writeMetric(metric)), 20, time,
-                listOf(OneTimeProjection(habit.uuid, OneTimeState(0, null, null))), 1, meta.checkpoints, meta.births))
-        }
+        val plans = db.habitDao().getVisibleHabitsOnce()
+        val meta = metadata()
+        merger(http).bootstrap(access(), null, RoundSyncBootstrapResponse(plans.map {
+            canonical("plan_node", it.uuid, NextStructureMapper.writePlan(it))
+        } + canonical("metric", metric.uuid, NextStructureMapper.writeMetric(metric)), 20, time,
+            listOf(OneTimeProjection(habit.uuid, OneTimeState(0, null, null))), 1, meta.checkpoints, meta.births))
         sessions.exclusive { db.withTransaction {
             CountTrustKernel(db, tokens, sessions).withOnceCapture(tokens.localCoreWriteAccess(), prepare = true) { capture ->
                 assertNotNull("Explicit original writer preparation must issue ONCE coverage", capture)
@@ -86,12 +82,15 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
         val command = OneTimeLocalCommand(habit.uuid, PendingOneTimeIntent(id(n), OneTimeIntent(id(n + 1000),
             if (state.completionEventUuid == null) "complete" else "undo", state.version, state.headEventUuid,
             state.completionEventUuid)), millis + n, "Asia/Shanghai")
-        if (formal) localOnce().appendRounds(producer().captureRounds(), command)
-        else localOnce().append(before.session, command)
+        localOnce().appendRounds(producer().captureRounds(), command)
         return requireNotNull(db.syncOutboxDao().getByOperationId(id(n)))
     }
     private fun respond(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
-        if (input.path.endsWith("/identity")) return reply(input)
+        if (input.path == "/api/v2/system/identity") return reply(input)
+        assertEquals("POST", input.method)
+        assertEquals("/api/v2/sync/rounds/push", input.target)
+        val request = json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8))
+        assertEquals(listOf(ChallengeSourceContext(request.operations.single().operationId, null)), request.contexts)
         val ordinary = if (rejectResponse) {
             val op = wireOperation(input)
             NextSyncPushResponse(listOf(NextSyncOperationResult(op.getValue("operation_id").jsonPrimitive.content,
@@ -104,13 +103,26 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
                 put("completion_event_uuid", if (intent.getValue("action") == JsonPrimitive("complete")) intent.getValue("event_uuid") else JsonNull)
             }))
         }.bytes.toString(Charsets.UTF_8))
-        return if (!formal) MaterialSocketServer.Reply(json.encodeToString(ordinary).toByteArray()) else {
-            val request = json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8))
-            assertNull(request.contexts.single().head); assertTrue(request.contexts.single().affectedHeads.isEmpty())
-            val meta = metadata()
-            MaterialSocketServer.Reply(json.encodeToString(RoundSyncPushResponse(ordinary.results, 1,
-                meta.checkpoints, meta.births)).toByteArray())
-        }
+        val meta = metadata()
+        return MaterialSocketServer.Reply(json.encodeToString(RoundSyncPushResponse(ordinary.results, 1,
+            meta.checkpoints, meta.births)).toByteArray())
+    }
+    private suspend fun assertFrozenPush(queue: SyncOutboxEntity, input: MaterialSocketServer.Input, intent: OneTimeIntent) {
+        val source = requireNotNull(roundOperationIntent(originalIntent(queue).intentJson))
+        val frozen = transmission(NEXT_OPERATION, queue.operationId)
+        assertEquals(id(4), source.capturedDeviceId)
+        assertEquals(queue.id, frozen.queueId)
+        assertEquals(queue.entityUuid, intent.eventUuid)
+        assertEquals(ChallengeSourceContext(queue.operationId, null), source.context)
+        assertEquals(queue.entityUuid, source.operation.entityUuid)
+        assertEquals("activity_event", source.operation.entityType)
+        assertEquals("upsert", source.operation.action)
+        assertNull(source.operation.baseRevision)
+        assertEquals(intent, json.decodeFromJsonElement<OneTimeIntent>(source.operation.payload.getValue("one_time")))
+        assertEquals(RoundSyncPushRequest(1, id(4), listOf(source.operation), listOf(source.context)),
+            json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8)))
+        assertArrayEquals(input.body, frozen.wireBytes)
+        assertEquals(nextRequestHash(input.body), frozen.wireHash)
     }
     private fun dirty(): Long = db.openHelper.writableDatabase.query("SELECT dirty FROM count_trust_control WHERE id=1").use {
         assertTrue(it.moveToFirst()); it.getLong(0)
@@ -138,32 +150,49 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
 
     @Test(timeout = 150_000) fun completeUndoCompleteSendAndAckRetainWarmStateAndColdExactReplay() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[kotlinx.coroutines.Job]))
-        val (http, server) = channel(::respond); initialize(http, rounds = false)
+        val (http, server) = channel(::respond); initialize(http)
         val rows = List(3) { append(70_100 + it).also { warm("append") } }
+        val intents = listOf(
+            OneTimeIntent(rows[0].entityUuid, "complete", 0, null, null),
+            OneTimeIntent(rows[1].entityUuid, "undo", 1, rows[0].entityUuid, rows[0].entityUuid),
+            OneTimeIntent(rows[2].entityUuid, "complete", 2, rows[1].entityUuid, null))
         rows.forEachIndexed { index, queue ->
             val source = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, queue.operationId))
             val birth = requireNotNull(db.completionFollowUpDao().submission(queue.operationId))
             val delivery = requireNotNull(store(http).send(access(), queue.operationId)); warm("send")
+            val pushes = server.requests.filter { it.path == "/api/v2/sync/rounds/push" }
+            assertEquals(index + 1, pushes.size)
+            assertFrozenPush(queue, pushes.last(), intents[index])
             assertEquals(queue, db.syncOutboxDao().getById(queue.id))
             assertEquals(source, db.nextRequestDao().origin(NEXT_OPERATION, queue.operationId))
             assertEquals(birth, db.completionFollowUpDao().submission(queue.operationId))
+            assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, queue.operationId))
             assertEquals(committed(), store(http).accept(delivery))
             val snapshot = warm("ACK")
-            assertEquals(index + 1, snapshot.confirmed.version)
+            assertEquals(OneTimeState(index + 1, queue.entityUuid, queue.entityUuid.takeIf { intents[index].action == "complete" }),
+                snapshot.confirmed)
             assertEquals(3, snapshot.queue.optimisticState.version)
             assertEquals(rows.drop(index + 1), db.syncOutboxDao().getActivityIntents(habit.uuid))
-            assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, queue.operationId))
+            val receipt = requireNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, queue.operationId))
+            val result = delivery.result.results.single()
+            assertEquals("applied", result.status)
+            assertEquals(1L, requireNotNull(result.revision))
+            assertEquals(queue.operationId, result.operationId)
+            assertEquals(NextRequestSql.immutableOriginHash(source), receipt.originHash)
+            assertEquals(delivery.transmissionProof, receipt.transmissionHash)
+            assertEquals(result, json.decodeFromString<NextSyncOperationResult>(receipt.resultJson))
         }
         val root = cleanRoot(); val before = exactMain(); val requests = server.requests.size
         storage.reopen(); assertEquals(root, cleanRoot()); warm("cold current read")
         rows.forEach { assertEquals(replayed(), store(http).sendAndAccept(access(), it.operationId)) }
         assertEquals(requests, server.requests.size); assertEquals(before, exactMain())
         assertEquals(3, count("completions")); assertEquals(3, count("next_acceptances")); assertEquals(0, count("sync_outbox"))
+        assertEquals(0, count("next_challenge_births"))
     }
 
     @Test(timeout = 150_000) fun formalDeliveryReplayKeepsMarkerButSavedSendEntryRemainsReadOnly() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[kotlinx.coroutines.Job]))
-        val (http, server) = channel(::respond); initialize(http, rounds = true)
+        val (http, server) = channel(::respond); initialize(http)
         val queue = append(70_200); val delivery = requireNotNull(store(http).send(access(), queue.operationId))
         wholeMainReads.set(0); historyReads.set(0)
         val firstStarted = android.os.SystemClock.elapsedRealtimeNanos()
@@ -193,7 +222,7 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
 
     @Test(timeout = 150_000) fun lateCompleteAckCannotOverwriteAlreadyCommittedUndoOrReplaceFrozenSources() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[kotlinx.coroutines.Job]))
-        val (http, _) = channel(::respond); initialize(http, rounds = true)
+        val (http, _) = channel(::respond); initialize(http)
         val complete = append(70_300); val delivery = requireNotNull(store(http).send(access(), complete.operationId))
         val undo = append(70_301); val source = requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION, undo.operationId))
         assertEquals(committed(), store(http).accept(delivery))
@@ -207,24 +236,37 @@ class OnceTrustAckTest : NextCoreRequestFixture() {
 
     @Test(timeout = 150_000) fun rejectedHeadMaintainsBlockedSuffixAndReadOnlySavedRejection() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[kotlinx.coroutines.Job]))
-        val (http, server) = channel(::respond); initialize(http, rounds = false)
+        val (http, server) = channel(::respond); initialize(http)
         val first = append(70_400); val second = append(70_401)
+        val successor = originalIntent(second)
         rejectResponse = true
         val result = store(http).sendAndAccept(access(), first.operationId)
-        assertTrue(result is NextOneTimeOutcome.Rejected)
+        val rejection = NextSyncOperationResult(first.operationId, "activity_event", first.entityUuid, "rejected",
+            errorCode = "INVALID_PAYLOAD")
+        assertEquals(NextOneTimeOutcome.Rejected(rejection), result)
+        val push = server.requests.single { it.path == "/api/v2/sync/rounds/push" }
+        assertFrozenPush(first, push, OneTimeIntent(first.entityUuid, "complete", 0, null, null))
+        val binding = requireNotNull(db.completionFollowUpDao().transmission(first.operationId))
+        assertEquals(rejection, json.decodeFromString<NextSyncOperationResult>(requireNotNull(binding.rejectionJson)))
         val snapshot = warm("rejection")
+        assertEquals(OneTimeState(0, null, null), snapshot.confirmed)
         assertEquals(listOf(first.operationId, second.operationId), snapshot.queue.blockedOperationIds)
         assertTrue(snapshot.queue.awaitingReplayOperationIds.isEmpty())
         assertEquals(0, count("next_acceptances")); assertEquals(2, count("completions"))
         val before = exactMain(); val requests = server.requests.size
         assertEquals(result, store(http).sendAndAccept(access(), first.operationId))
+        val drain = rejected { store(http).pushPending(access()) }
+        assertEquals(OneTimeLocalException.Reason.PENDING_REJECTED, (drain as OneTimeLocalException).reason)
         assertEquals(before, exactMain()); assertEquals(requests, server.requests.size)
+        assertEquals(successor, originalIntent(second))
+        assertNull(db.nextRequestDao().transmission(NEXT_OPERATION, second.operationId))
+        assertNull(db.completionFollowUpDao().transmission(second.operationId))
         assertEquals(second, db.syncOutboxDao().getById(second.id)); warm("saved rejection")
     }
 
     @Test(timeout = 150_000) fun legitimateAdditionalFormalMetadataKeepsOriginalAckAndExplicitDirtyFallback() = runBlocking<Unit> {
         storage.ownRecoveryMethod(requireNotNull(coroutineContext[kotlinx.coroutines.Job]))
-        val (http, _) = channel(::respond); initialize(http, rounds = true)
+        val (http, _) = channel(::respond); initialize(http)
         val queue = append(70_500); extraMetadata = true
         val delivery = requireNotNull(store(http).send(access(), queue.operationId)); val sent = cleanRoot()
         assertEquals(committed(), store(http).accept(delivery))

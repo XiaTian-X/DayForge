@@ -1,0 +1,42 @@
+<resources>
+    <string name="companion_check_already_recorded">Already recorded. No change.</string>
+    <string name="companion_check_waiting_for_card">Saved. Waiting for the list to update.</string>
+    <string name="companion_unchanged">No change</string>
+    <string name="companion_removing">Undoing…</string>
+    <string name="companion_unchanged_reading">No change. Reading progress…</string>
+    <string name="companion_unchanged_refresh">No change. Progress could not be refreshed.</string>
+    <string name="companion_recording">Saving…</string>
+    <string name="companion_confirmed">Saved on this device</string>
+    <string name="companion_count_saved_reading">Saved on this device. Reading progress…</string>
+    <string name="companion_count_undone_reading">Undone on this device. Reading progress…</string>
+    <string name="companion_removed">Undone</string>
+    <string name="companion_no_change">No new entry</string>
+    <string name="companion_verify">Save status needs checking</string>
+    <string name="companion_undo_refresh">Undone on this device. Progress could not be refreshed.</string>
+    <string name="companion_refresh">Saved. Progress could not be refreshed.</string>
+    <string name="companion_focusing">Timer running</string>
+    <string name="companion_resting">Timer paused</string>
+    <string name="companion_abandoned">Session discarded</string>
+    <string name="companion_move">Move companion</string>
+    <string name="companion_dock_header">Dock at page header</string>
+    <string name="companion_dock_card">Dock at %1$s</string>
+    <string name="companion_card_column">%1$s · %2$s</string>
+    <string name="companion_dock_duplicate">Dock at %1$s (position %2$d)</string>
+    <string name="companion_place">Tap an open spot</string>
+    <string name="companion_left">Place on the left</string>
+    <string name="companion_right">Place on the right</string>
+    <string name="companion_inspect">View record</string>
+    <string name="companion_problems">Review (%1$d)</string>
+    <string name="companion_check_saved">All written down!</string>
+    <string name="companion_count_saved">One more in the notebook.</string>
+    <string name="companion_time_saved">That session is in the book.</string>
+    <string name="companion_working">Got it!</string>
+    <plurals name="companion_goal_days">
+        <item quantity="one">%1$d qualifying day</item>
+        <item quantity="other">%1$d qualifying days</item>
+    </plurals>
+    <string name="companion_refresh_progress">Refresh progress for %1$s</string>
+    <string name="companion_not_recorded">Habit changed. This entry was not recorded.</string>
+    <string name="companion_review_child">%1$s · Review issue</string>
+    <string name="companion_week_saved">Saved · 7 days in a row</string>
+</resources>

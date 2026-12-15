@@ -51,10 +51,10 @@ class ReplicaRecoveryRootTest : NextCoreRequestFixture() {
         val recovery = withContext(Dispatchers.Main) { ReplicaRecoveryViewModel(actions).also { model = it; models.put("recovery", it) } }
         withTimeout(5_000) { recovery.state.first { it.checked && !it.busy } }
         compose.setContent {
-            ReplicaRecoveryRoot(gate, recovery) {
+            ReplicaRecoveryRoot(gate, recovery) { presentation ->
                 val currentEntry = LocalReplicaRecoveryEntry.current
                 SideEffect { entry = currentEntry }
-                ReplicaPresentationGate(gate) { permit ->
+                ReplicaPresentationGate(presentation, gate::retry) { permit ->
                     SideEffect { themeComposed++ }
                     ReplicaNavigationLifetime(permit) {
                         val reader: Reader = viewModel(factory = viewModelFactory {

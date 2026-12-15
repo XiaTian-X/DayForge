@@ -90,15 +90,15 @@ class CountTrustAckTest : NextCoreRequestFixture() {
     }
 
     @Test fun deltaAdapterMatchesAllBusinessRowsAndExactNativeEffects() = runBlocking<Unit> {
-        compare(request(completion()))
+        compare(request(completion(bootstrapRounds = true)))
     }
     @Test fun snapshotAdapterMatchesAllBusinessRowsAndExactNativeEffects() = runBlocking<Unit> {
-        val request = request(completion(countdown = true))
+        val request = request(completion(countdown = true, bootstrapRounds = true))
         assertEquals(JsonPrimitive("count_snapshot"), request.change.payload["event_type"])
         compare(request)
     }
     @Test fun checkInRetainedAfterCountModeChangeMatchesOriginal() = runBlocking<Unit> {
-        val request = request(completion(type = HabitType.CHECK_IN))
+        val request = request(completion(type = HabitType.CHECK_IN, bootstrapRounds = true))
         db.withTransaction {
             val sql = db.openHelper.writableDatabase
             sql.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
@@ -110,15 +110,15 @@ class CountTrustAckTest : NextCoreRequestFixture() {
         compare(request)
     }
     @Test fun lateAckAfterUndoKeepsDeletionAndOriginalDay() = runBlocking<Unit> {
-        val request = request(completion())
-        producer().write(local()) { db.completionDao().delete(requireNotNull(db.completionDao().getCompletionByUuid(request.change.entityUuid))) }
+        val request = request(completion(bootstrapRounds = true))
+        writeFixtureSource { db.completionDao().delete(requireNotNull(db.completionDao().getCompletionByUuid(request.change.entityUuid))) }
         compare(request)
         assertNull(db.completionDao().getCompletionByUuid(request.change.entityUuid))
         assertNotNull(db.countDayDao().get(habit.id, "2026-10-06"))
     }
     @Test fun newlyAcceptedTargetMustCloseExistingRevertEdgesWithinTheSameActivity() = runBlocking<Unit> {
-        val request = request(completion())
-        producer().write(local()) {
+        val request = request(completion(bootstrapRounds = true))
+        writeFixtureSource {
             db.completionDao().delete(requireNotNull(db.completionDao().getCompletionByUuid(request.change.entityUuid)))
         }
         val revertId = id(903)
@@ -158,10 +158,10 @@ class CountTrustAckTest : NextCoreRequestFixture() {
         assertNotNull(db.syncOutboxDao().getState("activity_event", request.change.entityUuid))
     }
     @Test fun revertUsesOriginalFallbackWithoutAdapterMutation() = runBlocking<Unit> {
-        val first = completion()
+        val first = completion(bootstrapRounds = true)
         val (core, accepted) = success(first)
         assertEquals(NextOperationAcceptance.COMMITTED, core.acceptOperation(accepted))
-        producer().write(local()) { db.completionDao().delete(requireNotNull(db.completionDao().getCompletionByUuid(first.entityUuid))) }
+        writeFixtureSource { db.completionDao().delete(requireNotNull(db.completionDao().getCompletionByUuid(first.entityUuid))) }
         val request = request(db.syncOutboxDao().getAll().single())
         db.withTransaction {
             val before = snapshot(request.change.entityUuid)
@@ -170,7 +170,7 @@ class CountTrustAckTest : NextCoreRequestFixture() {
         }
     }
     @Test fun globalHealthIsReadOnlyRejectsUnrelatedHeaderAndRetainsMaterializationFallback() = runBlocking<Unit> {
-        val request = request(completion())
+        val request = request(completion(bootstrapRounds = true))
         db.withTransaction { NextCommonFactStore(db).restoreInTransaction(listOf(request.change), request.device, request.queue.id, request.operation) }
         db.withTransaction {
             val before = snapshot(request.change.entityUuid)

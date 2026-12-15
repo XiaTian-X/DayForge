@@ -1,0 +1,41 @@
+<resources>
+    <string name="companion_check_already_recorded">已有记录，本次无变化</string>
+    <string name="companion_check_waiting_for_card">已保存，等待列表更新</string>
+    <string name="companion_unchanged">本次无变化</string>
+    <string name="companion_removing">正在撤销</string>
+    <string name="companion_unchanged_reading">本次无变化，正在读取进度</string>
+    <string name="companion_unchanged_refresh">本次无变化，进度暂未刷新</string>
+    <string name="companion_recording">正在保存</string>
+    <string name="companion_confirmed">已保存在本机</string>
+    <string name="companion_count_saved_reading">已保存在本机，正在读取进度</string>
+    <string name="companion_count_undone_reading">已撤销，正在读取进度</string>
+    <string name="companion_removed">已撤销</string>
+    <string name="companion_no_change">本次未新增</string>
+    <string name="companion_verify">保存情况待核实</string>
+    <string name="companion_undo_refresh">已撤销，进度暂未刷新</string>
+    <string name="companion_refresh">已保存，进度暂未刷新</string>
+    <string name="companion_focusing">正在计时</string>
+    <string name="companion_resting">计时已暂停</string>
+    <string name="companion_abandoned">本段计时已放弃</string>
+    <string name="companion_move">移动伙伴</string>
+    <string name="companion_dock_header">停靠在页眉</string>
+    <string name="companion_dock_card">停靠在%1$s</string>
+    <string name="companion_card_column">%1$s · %2$s</string>
+    <string name="companion_dock_duplicate">停靠在%1$s（第 %2$d 处）</string>
+    <string name="companion_place">点空白处摆放</string>
+    <string name="companion_left">停靠在左侧</string>
+    <string name="companion_right">停靠在右侧</string>
+    <string name="companion_inspect">查看记录</string>
+    <string name="companion_problems">待处理（%1$d）</string>
+    <string name="companion_check_saved">记好啦！</string>
+    <string name="companion_count_saved">本子上又添了一笔。</string>
+    <string name="companion_time_saved">这段专注记好啦。</string>
+    <string name="companion_working">收到！</string>
+    <plurals name="companion_goal_days">
+        <item quantity="other">本轮已达标 %1$d 天</item>
+    </plurals>
+    <string name="companion_refresh_progress">刷新%1$s的进度</string>
+    <string name="companion_not_recorded">习惯已变化，本次未记录</string>
+    <string name="companion_review_child">%1$s · 查看处理</string>
+    <string name="companion_week_saved">已保存 · 已连续 7 天</string>
+</resources>

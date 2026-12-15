@@ -1,32 +1,6 @@
 {
   "components": {
     "schemas": {
-      "ActiveTimerResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "server_time": {
-            "format": "date-time",
-            "title": "Server Time",
-            "type": "string"
-          },
-          "session": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TimerSessionResponse"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          }
-        },
-        "required": [
-          "server_time"
-        ],
-        "title": "ActiveTimerResponse",
-        "type": "object"
-      },
       "AppearanceCatalogPage": {
         "additionalProperties": false,
         "properties": {
@@ -520,6 +494,7 @@
             ]
           },
           "legacy_initial": {
+            "const": false,
             "default": false,
             "title": "Legacy Initial",
             "type": "boolean"
@@ -661,6 +636,96 @@
           "pack"
         ],
         "title": "DefaultPackUpdate",
+        "type": "object"
+      },
+      "DeviceEditingUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "structural_edit_enabled": {
+            "title": "Structural Edit Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "structural_edit_enabled"
+        ],
+        "title": "DeviceEditingUpdate",
+        "type": "object"
+      },
+      "DeviceRegisterRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "app_version": {
+            "anyOf": [
+              {
+                "maxLength": 50,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "App Version"
+          },
+          "challenge_contract": {
+            "const": 1,
+            "title": "Challenge Contract",
+            "type": "integer"
+          },
+          "device_class": {
+            "default": "interactive",
+            "enum": [
+              "interactive",
+              "hardware",
+              "automation"
+            ],
+            "title": "Device Class",
+            "type": "string"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Display Name"
+          },
+          "installation_id": {
+            "maxLength": 100,
+            "minLength": 8,
+            "title": "Installation Id",
+            "type": "string"
+          },
+          "platform": {
+            "enum": [
+              "android",
+              "ios",
+              "desktop",
+              "hardware",
+              "service"
+            ],
+            "title": "Platform",
+            "type": "string"
+          },
+          "protocol_version": {
+            "const": 5,
+            "title": "Protocol Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation_id",
+          "protocol_version",
+          "challenge_contract",
+          "platform"
+        ],
+        "title": "DeviceRegisterRequest",
         "type": "object"
       },
       "DeviceResponse": {
@@ -1492,76 +1557,6 @@
         "title": "NextActivityPayload",
         "type": "object"
       },
-      "NextDeviceRegisterRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "app_version": {
-            "anyOf": [
-              {
-                "maxLength": 50,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "App Version"
-          },
-          "device_class": {
-            "default": "interactive",
-            "enum": [
-              "interactive",
-              "hardware",
-              "automation"
-            ],
-            "title": "Device Class",
-            "type": "string"
-          },
-          "display_name": {
-            "anyOf": [
-              {
-                "maxLength": 100,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Display Name"
-          },
-          "installation_id": {
-            "maxLength": 100,
-            "minLength": 8,
-            "title": "Installation Id",
-            "type": "string"
-          },
-          "platform": {
-            "enum": [
-              "android",
-              "ios",
-              "desktop",
-              "hardware",
-              "service"
-            ],
-            "title": "Platform",
-            "type": "string"
-          },
-          "protocol_version": {
-            "const": 5,
-            "title": "Protocol Version",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "installation_id",
-          "protocol_version",
-          "platform"
-        ],
-        "title": "NextDeviceRegisterRequest",
-        "type": "object"
-      },
       "NextMetricPayload": {
         "additionalProperties": false,
         "properties": {
@@ -1776,42 +1771,6 @@
         "title": "NextPlanNodePayload",
         "type": "object"
       },
-      "NextSyncBootstrapResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "changes": {
-            "items": {
-              "$ref": "#/components/schemas/SyncChangeResponse"
-            },
-            "title": "Changes",
-            "type": "array"
-          },
-          "next_cursor": {
-            "title": "Next Cursor",
-            "type": "integer"
-          },
-          "one_time_checkpoints": {
-            "items": {
-              "$ref": "#/components/schemas/OneTimeProjection"
-            },
-            "title": "One Time Checkpoints",
-            "type": "array"
-          },
-          "server_time": {
-            "format": "date-time",
-            "title": "Server Time",
-            "type": "string"
-          }
-        },
-        "required": [
-          "changes",
-          "next_cursor",
-          "server_time",
-          "one_time_checkpoints"
-        ],
-        "title": "NextSyncBootstrapResponse",
-        "type": "object"
-      },
       "NextSyncOperationResult": {
         "additionalProperties": false,
         "properties": {
@@ -1952,82 +1911,6 @@
           "status"
         ],
         "title": "NextSyncOperationResult",
-        "type": "object"
-      },
-      "NextSyncPullResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "changes": {
-            "items": {
-              "$ref": "#/components/schemas/SyncChangeResponse"
-            },
-            "title": "Changes",
-            "type": "array"
-          },
-          "has_more": {
-            "title": "Has More",
-            "type": "boolean"
-          },
-          "next_cursor": {
-            "title": "Next Cursor",
-            "type": "integer"
-          },
-          "server_time": {
-            "format": "date-time",
-            "title": "Server Time",
-            "type": "string"
-          }
-        },
-        "required": [
-          "changes",
-          "next_cursor",
-          "has_more",
-          "server_time"
-        ],
-        "title": "NextSyncPullResponse",
-        "type": "object"
-      },
-      "NextSyncPushRequest": {
-        "additionalProperties": false,
-        "description": "Envelope only: invalid domain payloads receive per-operation rejections.",
-        "properties": {
-          "device_id": {
-            "format": "uuid",
-            "title": "Device Id",
-            "type": "string"
-          },
-          "operations": {
-            "items": {
-              "$ref": "#/components/schemas/SyncOperationRequest"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "title": "Operations",
-            "type": "array"
-          }
-        },
-        "required": [
-          "device_id",
-          "operations"
-        ],
-        "title": "NextSyncPushRequest",
-        "type": "object"
-      },
-      "NextSyncPushResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "results": {
-            "items": {
-              "$ref": "#/components/schemas/NextSyncOperationResult"
-            },
-            "title": "Results",
-            "type": "array"
-          }
-        },
-        "required": [
-          "results"
-        ],
-        "title": "NextSyncPushResponse",
         "type": "object"
       },
       "ObjectAppearance": {
@@ -2935,54 +2818,6 @@
         "title": "SyncOperationRequest",
         "type": "object"
       },
-      "TimerCommandBatchRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "commands": {
-            "items": {
-              "$ref": "#/components/schemas/TimerCommandRequest"
-            },
-            "maxItems": 100,
-            "minItems": 1,
-            "title": "Commands",
-            "type": "array"
-          },
-          "device_id": {
-            "format": "uuid",
-            "title": "Device Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "device_id",
-          "commands"
-        ],
-        "title": "TimerCommandBatchRequest",
-        "type": "object"
-      },
-      "TimerCommandBatchResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "results": {
-            "items": {
-              "$ref": "#/components/schemas/TimerCommandResult"
-            },
-            "title": "Results",
-            "type": "array"
-          },
-          "server_time": {
-            "format": "date-time",
-            "title": "Server Time",
-            "type": "string"
-          }
-        },
-        "required": [
-          "results",
-          "server_time"
-        ],
-        "title": "TimerCommandBatchResponse",
-        "type": "object"
-      },
       "TimerCommandRequest": {
         "additionalProperties": false,
         "properties": {
@@ -3421,12 +3256,6 @@
       }
     },
     "securitySchemes": {
-      "ApiTokenAuth": {
-        "description": "Token <account API token>",
-        "in": "header",
-        "name": "Authorization",
-        "type": "apiKey"
-      },
       "BearerAuth": {
         "scheme": "bearer",
         "type": "http"
@@ -3434,9 +3263,9 @@
     }
   },
   "info": {
-    "description": "Guarded production registration/sync/timer/appearance handlers are mounted, but the default and advertised server protocol remain v4. Activation requires coordinated backend/Android release and an explicitly confirmed empty baseline. Authentication remains in ../openapi.json. V5 registration and every sync/timer request require a single exact protocol header plus captured canonical server-instance/epoch headers. Fresh v5 timer starts require their original start_policy; existing receipts and v4 commands retain their original fingerprints. Appearance retains its existing body/query replica context. See D-014, D-016 and APPEARANCE_CONTRACT.md. Mounted handlers do not establish coordinated v5 activation or client readiness.",
-    "title": "DayForge v5 appearance and one-time delta (NOT ACTIVE)",
-    "version": "5-planned"
+    "description": "First-release protocol 5. Discovery validates the expected instance and epoch before registration. Sync and timer operations require a single protocol header and the captured replica context. Round commands bind immutable request, source and original challenge evidence. Appearance operations use the same authenticated account and their own scoped material context. See ../openapi.json for the full HTTP surface.",
+    "title": "DayForge protocol 5 operations",
+    "version": "5"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -3530,9 +3359,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Read owned metadata and advisory availability; requires sync.read"
@@ -3609,9 +3435,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Declare immutable asset metadata and reserve account quota; requires structure.write"
@@ -3740,9 +3563,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Owned asset variant only; never an arbitrary URL or bare hash; requires sync.read"
@@ -3871,9 +3691,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Bounded validated bytes; requires structure.write; no database transaction across streaming/decode; reauthorize before finalization"
@@ -3992,9 +3809,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Append-only owned metadata, frozen through_sequence; never a cross-account hash lookup"
@@ -4081,9 +3895,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Read the account default pack and current device role"
@@ -4151,9 +3962,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "The primary editor sets or clears the account default using its expected version"
@@ -4259,9 +4067,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Read owned immutable pack version; requires sync.read"
@@ -4348,9 +4153,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Declare immutable pack version; all asset descriptors must exactly match owned declarations; requires structure.write"
@@ -4437,9 +4239,6 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Account reservations include pending uploads; lowering limits does not erase existing metadata"
@@ -4488,7 +4287,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/NextDeviceRegisterRequest"
+                "$ref": "#/components/schemas/DeviceRegisterRequest"
               }
             }
           },
@@ -4533,16 +4332,13 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Explicit v5 registration bound to the captured replica; no existing device proof is required"
       }
     },
-    "/api/v2/sync/bootstrap": {
-      "get": {
+    "/api/v2/devices/{device_id}": {
+      "delete": {
         "parameters": [
           {
             "in": "header",
@@ -4580,7 +4376,7 @@
             }
           },
           {
-            "in": "query",
+            "in": "path",
             "name": "device_id",
             "required": true,
             "schema": {
@@ -4590,54 +4386,41 @@
           }
         ],
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NextSyncBootstrapResponse"
-                }
-              }
-            },
-            "description": "Success after durable acknowledgement; immutable retries return the same identity"
+          "204": {
+            "description": "Device revoked"
+          },
+          "400": {
+            "description": "Invalid replica context or requested permission change"
           },
           "401": {
             "description": "Authentication required"
           },
-          "403": {
-            "description": "Account or device capability denied"
-          },
           "404": {
-            "description": "Asset/pack not found in the authenticated account; other accounts are indistinguishable"
+            "description": "No active owned device"
           },
           "409": {
-            "description": "Identity/content conflict, stale server epoch, or pending content; inspect detail.code"
-          },
-          "413": {
-            "description": "Streaming or account quota limit exceeded"
+            "description": "Server instance or recovery epoch mismatch"
           },
           "422": {
-            "description": "Invalid metadata, content or path binding"
+            "description": "Invalid path, ambiguous JSON or invalid permission value"
           },
           "426": {
             "description": "Protocol v5 is not active/supported"
           },
           "503": {
-            "description": "Transient failure; retain original identity and retry after backoff"
+            "description": "Database busy. Recheck current permissions before retrying"
           }
         },
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "One snapshot of facts, task checkpoints and cursor"
+        "summary": "Revoke an owned device"
       }
     },
-    "/api/v2/sync/changes": {
-      "get": {
+    "/api/v2/devices/{device_id}/editing": {
+      "patch": {
         "parameters": [
           {
             "in": "header",
@@ -4675,83 +4458,67 @@
             }
           },
           {
-            "in": "query",
+            "in": "path",
             "name": "device_id",
             "required": true,
             "schema": {
               "format": "uuid",
               "type": "string"
             }
-          },
-          {
-            "in": "query",
-            "name": "cursor",
-            "required": true,
-            "schema": {
-              "maximum": 9223372036854775807,
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "maximum": 1000,
-              "minimum": 1,
-              "type": "integer"
-            }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceEditingUpdate"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NextSyncPullResponse"
+                  "$ref": "#/components/schemas/DeviceResponse"
                 }
               }
             },
-            "description": "Success after durable acknowledgement; immutable retries return the same identity"
+            "description": "Current permissions after the committed change"
+          },
+          "400": {
+            "description": "Invalid replica context or requested permission change"
           },
           "401": {
             "description": "Authentication required"
           },
-          "403": {
-            "description": "Account or device capability denied"
-          },
           "404": {
-            "description": "Asset/pack not found in the authenticated account; other accounts are indistinguishable"
+            "description": "No active owned device"
           },
           "409": {
-            "description": "Identity/content conflict, stale server epoch, or pending content; inspect detail.code"
-          },
-          "413": {
-            "description": "Streaming or account quota limit exceeded"
+            "description": "Server instance or recovery epoch mismatch"
           },
           "422": {
-            "description": "Invalid metadata, content or path binding"
+            "description": "Invalid path, ambiguous JSON or invalid permission value"
           },
           "426": {
             "description": "Protocol v5 is not active/supported"
           },
           "503": {
-            "description": "Transient failure; retain original identity and retry after backoff"
+            "description": "Database busy. Recheck current permissions before retrying"
           }
         },
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "Immutable incremental facts; task state is not a structural revision"
+        "summary": "Change editing permission on an owned device"
       }
     },
-    "/api/v2/sync/push": {
+    "/api/v2/devices/{device_id}/make-primary": {
       "post": {
         "parameters": [
           {
@@ -4788,63 +4555,56 @@
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
               "type": "string"
             }
+          },
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NextSyncPushRequest"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NextSyncPushResponse"
+                  "$ref": "#/components/schemas/DeviceResponse"
                 }
               }
             },
-            "description": "Success after durable acknowledgement; immutable retries return the same identity"
+            "description": "Current permissions after the committed change"
+          },
+          "400": {
+            "description": "Invalid replica context or requested permission change"
           },
           "401": {
             "description": "Authentication required"
           },
-          "403": {
-            "description": "Account or device capability denied"
-          },
           "404": {
-            "description": "Asset/pack not found in the authenticated account; other accounts are indistinguishable"
+            "description": "No active owned device"
           },
           "409": {
-            "description": "Identity/content conflict, stale server epoch, or pending content; inspect detail.code"
-          },
-          "413": {
-            "description": "Streaming or account quota limit exceeded"
+            "description": "Server instance or recovery epoch mismatch"
           },
           "422": {
-            "description": "Invalid metadata, content or path binding"
+            "description": "Invalid path, ambiguous JSON or invalid permission value"
           },
           "426": {
             "description": "Protocol v5 is not active/supported"
           },
           "503": {
-            "description": "Transient failure; retain original identity and retry after backoff"
+            "description": "Database busy. Recheck current permissions before retrying"
           }
         },
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "v5 sync push; payload type is selected by entity_type, not client metadata"
+        "summary": "Select an owned interactive device as primary"
       }
     },
     "/api/v2/sync/rounds/bootstrap": {
@@ -4943,12 +4703,9 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "Explicit challenge contract 1; shared original receipts and durable birth evidence; not default activation",
+        "summary": "Round contract 1 with original receipts and durable challenge evidence",
         "x-dayforge-challenge-contract": 1
       }
     },
@@ -5068,12 +4825,9 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "Explicit challenge contract 1; shared original receipts and durable birth evidence; not default activation",
+        "summary": "Round contract 1 with original receipts and durable challenge evidence",
         "x-dayforge-challenge-contract": 1
       }
     },
@@ -5165,12 +4919,9 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "Explicit challenge contract 1; shared original receipts and durable birth evidence; not default activation",
+        "summary": "Round contract 1 with original receipts and durable challenge evidence",
         "x-dayforge-challenge-contract": 1
       }
     },
@@ -5317,204 +5068,10 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Read-only current-scope recovery candidate; no registration, cursor or token-use writes; never an activation ticket",
         "x-dayforge-challenge-contract": 1
-      }
-    },
-    "/api/v2/timers/active": {
-      "get": {
-        "parameters": [
-          {
-            "in": "header",
-            "name": "X-DayForge-Protocol",
-            "required": true,
-            "schema": {
-              "enum": [
-                5
-              ],
-              "type": "integer"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-DayForge-Server-Instance",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "maxLength": 36,
-              "minLength": 36,
-              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-DayForge-Sync-Epoch",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "maxLength": 36,
-              "minLength": 36,
-              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ActiveTimerResponse"
-                }
-              }
-            },
-            "description": "Success after durable acknowledgement; immutable retries return the same identity"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Account or device capability denied"
-          },
-          "404": {
-            "description": "Asset/pack not found in the authenticated account; other accounts are indistinguishable"
-          },
-          "409": {
-            "description": "Identity/content conflict, stale server epoch, or pending content; inspect detail.code"
-          },
-          "413": {
-            "description": "Streaming or account quota limit exceeded"
-          },
-          "422": {
-            "description": "Invalid metadata, content or path binding"
-          },
-          "426": {
-            "description": "Protocol v5 is not active/supported"
-          },
-          "503": {
-            "description": "Transient failure; retain original identity and retry after backoff"
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
-          }
-        ],
-        "summary": "Read the active timer from the captured replica"
-      }
-    },
-    "/api/v2/timers/commands": {
-      "post": {
-        "parameters": [
-          {
-            "in": "header",
-            "name": "X-DayForge-Protocol",
-            "required": true,
-            "schema": {
-              "enum": [
-                5
-              ],
-              "type": "integer"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-DayForge-Server-Instance",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "maxLength": 36,
-              "minLength": 36,
-              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-DayForge-Sync-Epoch",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "maxLength": 36,
-              "minLength": 36,
-              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TimerCommandBatchRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TimerCommandBatchResponse"
-                }
-              }
-            },
-            "description": "Success after durable acknowledgement; immutable retries return the same identity"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Account or device capability denied"
-          },
-          "404": {
-            "description": "Asset/pack not found in the authenticated account; other accounts are indistinguishable"
-          },
-          "409": {
-            "description": "Identity/content conflict, stale server epoch, or pending content; inspect detail.code"
-          },
-          "413": {
-            "description": "Streaming or account quota limit exceeded"
-          },
-          "422": {
-            "description": "Invalid metadata, content or path binding"
-          },
-          "426": {
-            "description": "Protocol v5 is not active/supported"
-          },
-          "503": {
-            "description": "Transient failure; retain original identity and retry after backoff"
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
-          }
-        ],
-        "summary": "Full timer commands; replay namespace includes protocol and captured replica"
       }
     },
     "/api/v2/timers/rounds/active": {
@@ -5613,12 +5170,9 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "Explicit challenge contract 1; shared original receipts and durable birth evidence; not default activation",
+        "summary": "Round contract 1 with original receipts and durable challenge evidence",
         "x-dayforge-challenge-contract": 1
       }
     },
@@ -5710,12 +5264,9 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "Explicit challenge contract 1; shared original receipts and durable birth evidence; not default activation",
+        "summary": "Round contract 1 with original receipts and durable challenge evidence",
         "x-dayforge-challenge-contract": 1
       }
     },
@@ -5824,117 +5375,10 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
-        "summary": "Explicit challenge contract 1; shared original receipts and durable birth evidence; not default activation",
+        "summary": "Round contract 1 with original receipts and durable challenge evidence",
         "x-dayforge-challenge-contract": 1
-      }
-    },
-    "/api/v2/timers/{session_id}": {
-      "get": {
-        "parameters": [
-          {
-            "in": "header",
-            "name": "X-DayForge-Protocol",
-            "required": true,
-            "schema": {
-              "enum": [
-                5
-              ],
-              "type": "integer"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-DayForge-Server-Instance",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "maxLength": 36,
-              "minLength": 36,
-              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-DayForge-Sync-Epoch",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "maxLength": 36,
-              "minLength": 36,
-              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "session_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ActiveTimerResponse"
-                }
-              }
-            },
-            "description": "Success after durable acknowledgement; immutable retries return the same identity"
-          },
-          "401": {
-            "description": "Authentication required"
-          },
-          "403": {
-            "description": "Account or device capability denied"
-          },
-          "404": {
-            "description": "Asset/pack not found in the authenticated account; other accounts are indistinguishable"
-          },
-          "409": {
-            "description": "Identity/content conflict, stale server epoch, or pending content; inspect detail.code"
-          },
-          "413": {
-            "description": "Streaming or account quota limit exceeded"
-          },
-          "422": {
-            "description": "Invalid metadata, content or path binding"
-          },
-          "426": {
-            "description": "Protocol v5 is not active/supported"
-          },
-          "503": {
-            "description": "Transient failure; retain original identity and retry after backoff"
-          }
-        },
-        "security": [
-          {
-            "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
-          }
-        ],
-        "summary": "Read owned timer status from the captured replica"
       }
     },
     "/api/v2/timers/{session_id}/heartbeat": {
@@ -6034,14 +5478,11 @@
         "security": [
           {
             "BearerAuth": []
-          },
-          {
-            "ApiTokenAuth": []
           }
         ],
         "summary": "Heartbeat with unchanged control-generation rules and captured replica"
       }
     }
   },
-  "x-activation-state": "planned"
+  "x-activation-state": "first-release"
 }

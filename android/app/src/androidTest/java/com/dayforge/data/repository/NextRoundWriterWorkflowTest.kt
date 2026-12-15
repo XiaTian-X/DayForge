@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.NextSyncHttp
 import com.dayforge.data.api.dto.*
 import com.dayforge.data.appearance.MaterialSocketServer
+import com.dayforge.data.repository.RoundWorkflowNativeFault.Point
 import com.dayforge.data.local.entity.*
 import com.dayforge.data.model.*
 import com.dayforge.domain.model.*
@@ -24,6 +25,9 @@ import com.dayforge.ui.screens.creategoal.CreateGoalViewModel
 /** Real production creators/once/prompts/timer writer, file Room/auth/socket and cold retry. */
 @RunWith(AndroidJUnit4::class)
 class NextRoundWriterWorkflowTest : NextObjectEditorFixture() {
+    private val faults = RoundWorkflowNativeFault()
+    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, faults) } }
+
     private val json = Json { encodeDefaults = true }
     private val records = mutableListOf<ChallengeRoundRecord>()
     private val births = mutableListOf<ChallengeBirth>()
@@ -53,7 +57,6 @@ class NextRoundWriterWorkflowTest : NextObjectEditorFixture() {
     }
     private fun respond(input: MaterialSocketServer.Input): MaterialSocketServer.Reply {
         if (input.path.endsWith("/identity")) return reply(input)
-        if (input.path == "/api/v2/sync/push") return successReply(input)
         if (input.path.endsWith("/push")) {
             assertEquals("/api/v2/sync/rounds/push", input.path)
             val request = json.decodeFromString<RoundSyncPushRequest>(input.body.toString(Charsets.UTF_8))
@@ -206,14 +209,16 @@ class NextRoundWriterWorkflowTest : NextObjectEditorFixture() {
         acceptStructures(http); repo.logCompletion(app, taskId)
         val prompt = once.saveDraft(once.prompt(taskId)!!, mapOf(metric.id to ("42.125" to "retry")))
         val queues = db.syncOutboxDao().getAll()
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER prompt_source_fault BEFORE INSERT ON next_request_origins WHEN NEW.intentJson LIKE '%metric_observation%' BEGIN SELECT RAISE(ABORT,'prompt source'); END")
-        rejected { once.submit(prompt) }
+        val entry = prompt.snapshot.entries.single()
+        faults.expect(Point.PROMPT_ABORT, entry.operationId) { once.submit(prompt) }
         val frozen = db.completionFollowUpDao().prompt(prompt.eventUuid)!!
         assertNotNull(frozen.recordedAtMillis); assertEquals("pending", frozen.state)
         assertTrue(db.metricLogDao().getLogsByMetric(metric.id).first().isEmpty()); assertEquals(queues, db.syncOutboxDao().getAll())
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER prompt_source_fault")
+        assertNull(db.completionFollowUpDao().submission(entry.operationId))
+        assertNull(db.nextRequestDao().origin(NEXT_OPERATION, entry.operationId))
         storage.reopen(); onceRepository().submit(prompt)
         val observation = db.syncOutboxDao().getAll().single { it.recordType == "metric_log" }
+        assertEquals(entry.operationId, observation.operationId); assertEquals(entry.observationUuid, observation.entityUuid)
         assertEquals(frozen.recordedAtMillis, db.metricLogDao().getLogByUuid(observation.entityUuid)!!.date)
         assertNotNull(roundOperationIntent(originalIntent(observation).intentJson))
         onceRepository().submit(prompt); assertEquals(1, db.metricLogDao().getLogsByMetric(metric.id).first().size)
@@ -272,11 +277,14 @@ class NextRoundWriterWorkflowTest : NextObjectEditorFixture() {
     @Test fun timerLateSourceFaultRollsBackSessionSegmentsAndOriginalQueue() = runBlocking<Unit> {
         val (http, _) = channel(::respond); initialize(http)
         val ticket = writer().capture(timerHabit.id)!!
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER profile_timer_fault AFTER INSERT ON next_request_origins BEGIN UPDATE next_challenge_state SET metadataHash='bad'; END")
-        rejected { start(timerHabit, ticket) }
+        val checkpoint = db.nextChallengeDao().states().single()
+        faults.expect(Point.TIMER_METADATA, id(821)) { start(timerHabit, ticket) }
+        assertEquals(checkpoint, db.nextChallengeDao().states().single())
         assertNull(db.timeLogDao().getActiveTimeLog()); assertEquals(0, count("timer_segments")); assertEquals(0, count("next_request_origins"))
         assertEquals(0, count("timer_command_outbox")); assertEquals(2, count("next_challenge_rounds"))
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER profile_timer_fault"); start(timerHabit, ticket)
+        start(timerHabit, ticket)
+        assertEquals(id(821), db.timeLogDao().getPendingTimerCommands().single().commandId)
+        assertNotNull(roundTimerIntent(requireNotNull(db.nextRequestDao().origin(NEXT_TIMER, id(821))).intentJson))
     }
 
     @Test fun timerStartDisplayedHeadCannotFollowARealNewRoundAndDeclarationsAreStrict() = runBlocking<Unit> {
@@ -337,28 +345,22 @@ class NextRoundWriterWorkflowTest : NextObjectEditorFixture() {
         val before = db.syncOutboxDao().getAll()
         val originals = before.associate { it.operationId to originalIntent(it) }
         val last = prompt.snapshot.entries.last().operationId
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER late_prompt_fault AFTER INSERT ON next_request_origins WHEN NEW.requestId='$last' BEGIN UPDATE next_request_origins SET accountId='${id(9)}' WHERE intentJson LIKE '%metric_observation%' AND requestId!=NEW.requestId; END")
-        rejected { once.submit(prompt) }
-        assertEquals(0, count("metric_logs")); assertEquals(before, db.syncOutboxDao().getAll())
-        for ((id, row) in originals) assertEquals(row, db.nextRequestDao().origin(NEXT_OPERATION, id))
-        assertEquals("pending", db.completionFollowUpDao().prompt(prompt.eventUuid)!!.state)
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER late_prompt_fault")
         val first = prompt.snapshot.entries.first()
-        for (fault in listOf(
-            "UPDATE metric_logs SET value=11 WHERE uuid='${first.observationUuid}';",
-            "UPDATE local_fact_submissions SET payloadJson='{}' WHERE operationId='${first.operationId}';",
-            "UPDATE completion_metric_prompts SET state='pending' WHERE eventUuid='${prompt.eventUuid}';"
-        )) {
-            val table = if (fault.contains("completion_metric_prompts")) "completion_metric_prompts" else "next_request_origins"
-            val condition = if (table == "completion_metric_prompts") "AFTER UPDATE" else "AFTER INSERT"
-            val guard = if (table == "completion_metric_prompts") "NEW.state='saved'" else "NEW.requestId='$last'"
-            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER late_prompt_fault $condition ON $table WHEN $guard BEGIN $fault END")
-            rejected { once.submit(prompt) }
+        val attempts = listOf(
+            Triple(Point.FIRST_ORIGIN, last, id(9)),
+            Triple(Point.FIRST_VALUE, last, first.observationUuid),
+            Triple(Point.FIRST_SUBMISSION, last, first.operationId),
+            Triple(Point.SAVED_PROMPT, prompt.eventUuid, null)
+        )
+        for ((point, target, related) in attempts) {
+            faults.expect(point, target, related) { once.submit(prompt) }
             assertEquals(0, count("metric_logs")); assertEquals(before, db.syncOutboxDao().getAll())
             for ((id, row) in originals) assertEquals(row, db.nextRequestDao().origin(NEXT_OPERATION, id))
             assertEquals("pending", db.completionFollowUpDao().prompt(prompt.eventUuid)!!.state)
-            assertNull(db.completionFollowUpDao().submission(first.operationId))
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER late_prompt_fault")
+            for (entry in prompt.snapshot.entries) {
+                assertNull(db.completionFollowUpDao().submission(entry.operationId))
+                assertNull(db.nextRequestDao().origin(NEXT_OPERATION, entry.operationId))
+            }
         }
         once.submit(prompt); assertEquals(2, count("metric_logs"))
         assertEquals(setOf(10.0, 20.0), db.metricLogDao().getLogByUuid(first.observationUuid)!!.let {

@@ -12,7 +12,7 @@ import kotlinx.coroutines.channels.Channel
 /** Bounded G0 burst adapter over ORIGINAL unsealed fact send/ACK. No write retry, global
  * outbox scan, new credentials, or authority derived from the UI's committed-fact hint. */
 internal class G0CountSyncWorker(private val db:HabitDatabase,private val tokens:TokenManager,
-    private val sessions:AccountSessionCoordinator,private val requests:NextCoreRequestStore,
+    private val sessions:AccountSessionCoordinator,private val requests:G0StorageReference,
     private val captured:LocalSyncAccess,owner:CoroutineScope,private val capacity:Int=8) {
     data class Fact(val id:Long,val uuid:String,val habitUuid:String)
     class Attempt(val fact:Fact,val enqueued:Long) {

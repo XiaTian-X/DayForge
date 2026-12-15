@@ -181,17 +181,42 @@ class NextReplicaLocalFactProofReaderTest : NextCoreRequestFixture() {
             assertEquals(1, proof.submissions.size); assertEquals(0, count("metric_logs")) }
     }
     @Test fun actualFailedSubmitRetainsFrozenTimeAndPendingDraftWithoutPartialReceipts() = runBlocking<Unit> {
-        initialize(); val prompt = prompts().updateDraft(draft(), mapOf(metric.uuid to CompletionMetricInput("3")))
-        val selected = prompt.entries.single { it.metricUuid == metric.uuid }
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER proof_submit_fault BEFORE INSERT ON sync_outbox " +
-            "WHEN NEW.operationId='${selected.operationId}' BEGIN SELECT RAISE(ABORT,'failed submit'); END")
-        assertTrue(rejected { prompts().submit(prompt) }.message.orEmpty().contains("failed submit"))
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER proof_submit_fault")
+        val faults = OnceExistingFixtureFault()
+        storage.isolatedBuilder = { com.dayforge.data.local.HabitDatabaseProvider.build(it, storage.queryCallback, faults) }
+        storage.reopen()
+        initialize()
+        val prompt = prompts().updateDraft(draft(), mapOf(
+            metric.uuid to CompletionMetricInput("3"), spare.uuid to CompletionMetricInput("4")))
+        // Fail the second real outbox INSERT after the first observation has a receipt.
+        // The connection-local trigger leaves the signed main schema unchanged.
+        faults.arm(OnceExistingFixtureFault.Kind.LAST_OBSERVATION_ABORT, OnceExistingFixtureFault.Targets(
+            requestId = prompt.entries.last().operationId, priorRequestId = prompt.entries.first().operationId))
+        val failure = rejected { prompts().submit(prompt) }
+        assertTrue(failure.message.orEmpty().contains("outbox unavailable"))
+        faults.requireFailure(failure)
+        storage.reopen()
+        assertTrue(db.openHelper.writableDatabase.isOpen)
+        faults.requireColdRollback()
+        faults.clear()
         val config = configuration()
         unchanged { val proof = reader().read(config); val evidence = proof.prompts.single()
             assertTrue(proof.hasPendingDrafts); assertEquals(millis + 1000, evidence.row.recordedAtMillis)
             assertEquals("Asia/Shanghai", evidence.row.timezone); assertEquals(prompt.entries, evidence.entries)
             assertEquals(1, proof.submissions.size); assertTrue(evidence.observations.isEmpty()); assertEquals(0, count("metric_logs")) }
+        val retry = CompletionMetricPromptStore(db, tokens, sessions, now = { millis + 86_400_000 }, zone = { "UTC" })
+        val pending = retry.read(prompt.row.eventUuid)
+        val saved = retry.submit(pending)
+        assertFalse(saved.alreadyStored)
+        assertEquals(prompt.entries.map { it.observationUuid }, saved.observationUuids)
+        assertTrue(retry.submit(pending).alreadyStored)
+        assertEquals(prompt.entries.size, count("metric_logs"))
+        for (entry in prompt.entries) {
+            val log = requireNotNull(db.metricLogDao().getLogByUuid(entry.observationUuid))
+            assertEquals(millis + 1000, log.date)
+            assertEquals("Asia/Shanghai", log.recordedTimezone)
+            assertNotNull(db.completionFollowUpDao().submission(entry.operationId))
+            assertNotNull(db.nextRequestDao().origin(NEXT_OPERATION, entry.operationId))
+        }
     }
     @Test fun lostObservationResponseIsUnknownDespiteSavedLocalReceiptAndNeverTriggersNetworkOrRepair() = runBlocking<Unit> {
         initialize(); val prompt = saved()

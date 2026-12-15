@@ -294,6 +294,29 @@ class DeviceThemeRepositoryTest {
         } finally { observer.cancelAndJoin(); states.close() }
     }
 
+    @Test fun publishedPalettesReuseExactFileBytesAndDetectAChangedFileWithTheSameVersion() = runBlocking<Unit> {
+        val repository = repository()
+        val initial = repository.initialize().saved
+        val source = ValidatedTheme.parse(customBytes())
+        repository.install(source)
+        val choice = initial.selection.copy(light = source.ref())
+        val committed = repository.select(initial.revision, choice)
+        val loaded = repository.load()
+        assertSame(committed.light, loaded.light)
+        assertSame(committed.dark, loaded.dark)
+
+        val file = themeFile(choice.light)
+        file.writeText(file.readText().replace("#245EAC", "#123456"))
+        val changed = files.read(choice.light.themeId, choice.light.revision)
+        assertEquals(source.ref(), changed.ref())
+        assertNotEquals(source.definitionDigest(), changed.definitionDigest())
+        assertEquals(0xff123456.toInt(), changed.lightPalette.material.getValue("primary"))
+        assertEquals(0xff245eac.toInt(), committed.light.material.getValue("primary"))
+        val failure = assertThrows(ThemeCatalogException::class.java) { runBlocking { repository.load() } }
+        assertEquals("THEME_CONTENT_CHANGED", failure.code)
+        assertEquals(committed.saved, repository.savedSelection())
+    }
+
     @Test fun brokenUnusedPresetDoesNotPreventLoadingTheValidSavedChoice() = runBlocking<Unit> {
         val initial = repository().initialize()
         val unused = ThemeVersionRef(BuiltInTheme.NATURE.themeId, 1)

@@ -2,6 +2,7 @@ package com.dayforge.data.appearance
 
 import android.util.JsonReader
 import android.util.JsonToken
+import com.dayforge.data.export.requireImportMetricNumbers
 import com.dayforge.domain.model.ConfigBundle
 import com.dayforge.domain.model.ConfigSchedule
 import com.dayforge.domain.model.IconBlob
@@ -30,6 +31,15 @@ internal class ValidatedConfigBundle private constructor(
     private val blobs: Map<String, IconBlob>
 ) {
     fun exportBytes(): ByteArray = source.copyOf()
+
+    // Only new imports need today's write contract. Previously allocated journals must
+    // remain decodable from their original bytes for receipt verification and recovery.
+    private val writableNumbers by lazy {
+        val raw = configArchive { zip.read("manifest.json", CONFIG_MANIFEST_LIMIT) {} }
+        requireImportMetricNumbers(raw.toString(Charsets.UTF_8).removePrefix("\uFEFF"), legacy = false)
+    }
+
+    fun requireWritableNumbers() = writableNumbers
 
     suspend fun readBlob(sha256: String): ByteArray = withContext(Dispatchers.IO) {
         val blob = blobs[sha256] ?: throw ConfigBundleInputException("CONFIG_ENTRY_MISSING")

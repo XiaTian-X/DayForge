@@ -10,6 +10,12 @@ import pytest
 from sqlalchemy import Engine, event, text
 from sqlalchemy.exc import IntegrityError
 
+from src.storage.first_release import create_restore_asset_root
+from src.auth.models import User
+from src.v2.challenge_sync_contract import RoundSyncPushRequest
+from src.v2.replica_context import ReplicaIdentity
+from src.v2.service import process_push
+from tests.round_http_fixtures import initial_push
 from src.storage.logical_archive import export_archive, import_archive
 from src.storage.sqlite_maintenance import (
     StorageValidationError,
@@ -19,10 +25,8 @@ from src.storage.sqlite_maintenance import (
 )
 from src.v2.appearance import ObjectAppearance
 from src.v2.errors import DomainError
-from src.v2.event_mutations import mutate_activity_event
 from src.v2.models import (
     ActivityDetail,
-    ClientDevice,
     GoalDetail,
     PlanNode,
     TrackedMetric,
@@ -119,9 +123,9 @@ async def populated(engine):
 
 
 async def test_roles_and_account_assets_roundtrip_preserve_fact_projection(
-    runtime_engine, tmp_path
+    runtime_engine, tmp_path, runtime_release
 ):
-    factory, _ = await populated(runtime_engine)
+    factory, contexts = await populated(runtime_engine)
     async with factory.begin() as session:
         for owner in (1, 2):
             await set_node_appearance(
@@ -136,11 +140,22 @@ async def test_roles_and_account_assets_roundtrip_preserve_fact_projection(
             await set_metric_appearance(
                 session, owner, owner, appearance(role="metric.weight")
             )
-        device = await session.get(ClientDevice, 1)
-        assert device is not None
-        await mutate_activity_event(
-            session, 1, device, operation(), one_time_contract=True
+        owner = await session.get(User, 1)
+        assert owner is not None
+        body = {
+            "device_id": contexts[1].device_id,
+            "operations": [operation().model_dump(mode="json")],
+        }
+        result = await process_push(
+            owner,
+            RoundSyncPushRequest.model_validate(initial_push(body)),
+            session,
+            next_protocol=True,
+            replica=ReplicaIdentity(
+                runtime_release.server_instance_id, runtime_release.sync_epoch
+            ),
         )
+        assert result.results[0].status == "applied"
     async with factory.begin() as session:
         await set_node_appearance(session, 1, 12, appearance(role="task.custom"))
         detail = await session.get(ActivityDetail, 12)
@@ -156,13 +171,26 @@ async def test_roles_and_account_assets_roundtrip_preserve_fact_projection(
     source = Path(runtime_engine.url.database)
     assert inspect_database(source).valid
     url = str(runtime_engine.url.set(drivername="sqlite"))
-    bundle = export_archive(url, tmp_path / "source.zip")
+    bundle = export_archive(
+        url, tmp_path / "source.zip", asset_root=tmp_path / "runtime-material"
+    )
     target = tmp_path / "target.sqlite"
     target_url = migrate(target)
-    import_archive(target_url, bundle)
+    restored_assets = tmp_path / "restored-assets"
+    create_restore_asset_root(restored_assets, runtime_release.server_instance_id)
+    import_archive(
+        target_url,
+        bundle,
+        expected_instance_id=runtime_release.server_instance_id,
+        asset_root=restored_assets,
+    )
     assert inspect_database(target).valid
     assert (
-        read_bundle(export_archive(target_url, tmp_path / "again.zip"))["collections"]
+        read_bundle(
+            export_archive(
+                target_url, tmp_path / "again.zip", asset_root=restored_assets
+            )
+        )["collections"]
         == read_bundle(bundle)["collections"]
     )
     with closing(sqlite3.connect(target)) as connection:
@@ -173,14 +201,30 @@ async def test_roles_and_account_assets_roundtrip_preserve_fact_projection(
         assert connection.execute(
             "SELECT COUNT(*) FROM metric_appearances"
         ).fetchone() == (2,)
-    backup, _ = create_backup(source, tmp_path / "backups", apply_retention=False)
+    backup, _ = create_backup(
+        source,
+        tmp_path / "backups",
+        apply_retention=False,
+        asset_root=tmp_path / "runtime-material",
+    )
     physical = tmp_path / "physical.sqlite"
-    restore_backup(backup, physical)
+    physical_assets = tmp_path / "physical-assets"
+    create_restore_asset_root(physical_assets, runtime_release.server_instance_id)
+    restore_backup(
+        backup,
+        physical,
+        expected_instance_id=runtime_release.server_instance_id,
+        asset_root=physical_assets,
+    )
     assert inspect_database(physical).valid
     assert (
-        read_bundle(export_archive(f"sqlite:///{physical}", tmp_path / "physical.zip"))[
-            "collections"
-        ]
+        read_bundle(
+            export_archive(
+                f"sqlite:///{physical}",
+                tmp_path / "physical.zip",
+                asset_root=physical_assets,
+            )
+        )["collections"]
         == read_bundle(bundle)["collections"]
     )
 
@@ -221,14 +265,16 @@ async def test_asset_existing_only_in_another_account_is_not_resolved(runtime_en
 
 @pytest.mark.parametrize("case", ["purpose", "color", "foreign-asset"])
 async def test_modified_archive_rolls_back_identity_and_all_collections(
-    runtime_engine, tmp_path, case
+    runtime_engine, tmp_path, runtime_release, case
 ):
     factory, _ = await populated(runtime_engine)
     async with factory.begin() as session:
         await set_node_appearance(session, 1, 11, appearance())
         await set_metric_appearance(session, 1, 1, appearance(asset_id=ASSET))
     valid = export_archive(
-        str(runtime_engine.url.set(drivername="sqlite")), tmp_path / "valid.zip"
+        str(runtime_engine.url.set(drivername="sqlite")),
+        tmp_path / "valid.zip",
+        asset_root=tmp_path / "runtime-material",
     )
     bundle = read_bundle(valid)
     collection = (
@@ -258,11 +304,23 @@ async def test_modified_archive_rolls_back_identity_and_all_collections(
     bad = write_bundle(tmp_path / "bad.zip", bundle)
     target = tmp_path / "target.sqlite"
     url = migrate(target)
+    restore_root = tmp_path / "restored-assets"
+    create_restore_asset_root(restore_root, runtime_release.server_instance_id)
     before = database_dump(target)
     with pytest.raises((StorageValidationError, IntegrityError)):
-        import_archive(url, bad)
+        import_archive(
+            url,
+            bad,
+            expected_instance_id=runtime_release.server_instance_id,
+            asset_root=restore_root,
+        )
     assert database_dump(target) == before
-    import_archive(url, valid)
+    import_archive(
+        url,
+        valid,
+        expected_instance_id=runtime_release.server_instance_id,
+        asset_root=restore_root,
+    )
     assert inspect_database(target).valid
 
 
@@ -363,6 +421,7 @@ async def test_semantically_invalid_roles_or_colors_cannot_be_backed_up(
 
 async def test_outer_failure_rolls_back_appearance_and_downgrade_refuses_data(
     runtime_engine,
+    tmp_path,
 ):
     factory, _ = await populated(runtime_engine)
     before = await database_state(runtime_engine)
@@ -376,9 +435,29 @@ async def test_outer_failure_rolls_back_appearance_and_downgrade_refuses_data(
         await set_node_appearance(session, 1, 11, appearance())
     path = Path(runtime_engine.url.database)
     before_dump = database_dump(path)
-    with pytest.raises(RuntimeError, match="object appearance data exists"):
+    with pytest.raises(
+        RuntimeError, match="registered device protocol evidence exists"
+    ):
         command.downgrade(alembic_config(str(path)), "000000000003")
     assert database_dump(path) == before_dump
+
+    # Exercise the appearance guard at its own Alembic revision as well.
+    older = tmp_path / "appearance-downgrade.sqlite"
+    seed_source(migrate(older))
+    command.downgrade(alembic_config(str(older)), "000000000004")
+    with closing(sqlite3.connect(older)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        installed = db.execute(
+            "INSERT INTO plan_node_appearances (owner_user_id,node_id,icon_kind,icon_role,accent_color,icon_tint) "
+            "SELECT owner_user_id,id,'role','habit.water','#123456','object' FROM plan_nodes "
+            "WHERE node_kind='activity' ORDER BY id LIMIT 1"
+        )
+        assert installed.rowcount == 1
+        db.commit()
+    before_appearance = database_dump(older)
+    with pytest.raises(RuntimeError, match="object appearance data exists"):
+        command.downgrade(alembic_config(str(older)), "000000000003")
+    assert database_dump(older) == before_appearance
 
 
 def test_new_migration_failure_rolls_back_tables_indexes_and_all_previous_rows(

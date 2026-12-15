@@ -9,10 +9,9 @@ import com.dayforge.data.local.entity.MetricLogEntity
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.TimeLogEntity
 import com.dayforge.data.local.entity.TimeLogDayAllocationEntity
-import com.dayforge.data.local.entity.TimerCommandEntity
-import com.dayforge.data.local.entity.TimerSegmentEntity
 import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
+import com.dayforge.data.repository.SyncConflictNativeFault
 import com.dayforge.data.repository.SyncV2Merger
 import java.time.Instant
 import java.time.ZoneId
@@ -35,6 +34,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 @RunWith(AndroidJUnit4::class)
 class SyncV2OutboxTest {
     private lateinit var database: HabitDatabase
+    private val fault = SyncConflictNativeFault()
+
+    private fun openDatabase() = HabitDatabaseProvider.build(
+        ApplicationProvider.getApplicationContext(), nativeFactory = fault
+    ).also(HabitDatabaseProvider::setInstanceForTesting)
 
     @Before
     fun setup() {
@@ -42,7 +46,7 @@ class SyncV2OutboxTest {
         check(context.packageName == "com.dayforge.testbed")
         HabitDatabaseProvider.clearInstanceForTesting()
         context.deleteDatabase("habit_database")
-        database = HabitDatabaseProvider.getInstance(context)
+        database = openDatabase()
     }
 
     @After
@@ -66,16 +70,19 @@ class SyncV2OutboxTest {
 
     @Test
     fun failed_outbox_insert_rolls_back_the_business_insert() = runBlocking {
-        val sqlite = database.openHelper.writableDatabase
-        sqlite.execSQL("CREATE TRIGGER reject_outbox BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'test outbox failure'); END")
-        val failure = runCatching { database.habitDao().insert(testHabit()) }.exceptionOrNull()
+        val habit = testHabit()
+        check(database.openHelper.writableDatabase.isOpen)
+        fault.arm(SyncConflictNativeFault.Operation.BUSINESS_OUTBOX_INSERT, habit.uuid)
+        val failure = runCatching { database.habitDao().insert(habit) }.exceptionOrNull()
         assertTrue(failure is android.database.sqlite.SQLiteException)
+        fault.requireRejected(failure)
         reopenDatabase()
         assertNull(database.habitDao().getHabitByName("Water"))
         assertEquals(0, database.syncOutboxDao().count())
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_outbox")
-        database.habitDao().insert(testHabit())
+        fault.requireReleasedByReopen()
+        database.habitDao().insert(habit)
         assertNotNull(database.habitDao().getHabitByName("Water"))
+        assertEquals(habit.uuid, database.syncOutboxDao().getAll().single().entityUuid)
         assertEquals(1, database.syncOutboxDao().count())
     }
 
@@ -84,13 +91,14 @@ class SyncV2OutboxTest {
         val id = database.habitDao().insert(testHabit())
         val before = database.habitDao().getHabitById(id)!!
         val queue = database.syncOutboxDao().getAll()
-        database.openHelper.writableDatabase.execSQL("CREATE TRIGGER reject_outbox BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT, 'test outbox failure'); END")
+        fault.arm(SyncConflictNativeFault.Operation.BUSINESS_OUTBOX_INSERT, before.uuid)
         val failure = runCatching { database.habitDao().updateIsActive(id, false) }.exceptionOrNull()
         assertTrue(failure is android.database.sqlite.SQLiteException)
+        fault.requireRejected(failure)
         reopenDatabase()
         assertEquals(before, database.habitDao().getHabitById(id))
         assertEquals(queue, database.syncOutboxDao().getAll())
-        database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_outbox")
+        fault.requireReleasedByReopen()
         database.habitDao().updateIsActive(id, false)
         assertEquals(false, database.habitDao().getHabitById(id)!!.isActive)
         assertEquals(2, database.syncOutboxDao().count())
@@ -99,7 +107,7 @@ class SyncV2OutboxTest {
     private fun reopenDatabase() {
         database.close()
         HabitDatabaseProvider.clearInstanceForTesting()
-        database = HabitDatabaseProvider.getInstance(ApplicationProvider.getApplicationContext())
+        database = openDatabase()
     }
 
     @Test
@@ -187,21 +195,6 @@ class SyncV2OutboxTest {
         assertEquals(0, database.syncOutboxDao().count())
         database.habitDao().insert(testHabit().copy(name = "After clear"))
         assertEquals(1, database.syncOutboxDao().count())
-    }
-
-    @Test
-    fun accepting_server_timer_state_clears_every_command_for_the_session() = runBlocking {
-        val dao = database.timeLogDao()
-        val sessionUuid = UUID.randomUUID().toString()
-        dao.insertTimerCommand(timerCommand(sessionUuid, 1, "start"))
-        dao.insertTimerCommand(timerCommand(sessionUuid, 2, "stop").copy(deadLetteredAt = 1L))
-        dao.insertTimerCommand(timerCommand(UUID.randomUUID().toString(), 1, "start"))
-
-        dao.resolveRejectedTimerCommand(sessionUuid, removeLocalSession = false)
-
-        assertTrue(dao.getPendingTimerCommands(10).none { it.sessionUuid == sessionUuid })
-        assertTrue(dao.getRejectedTimerCommands().none { it.sessionUuid == sessionUuid })
-        assertEquals(1, dao.getPendingTimerCommands(10).size)
     }
 
     @Test
@@ -427,52 +420,6 @@ class SyncV2OutboxTest {
     }
 
     @Test
-    fun server_timer_recovery_atomically_clears_rejected_command_and_local_session() = runBlocking {
-        val habitId = database.habitDao().insert(
-            testHabit().copy(habitType = HabitType.TIMER, targetValue = 1)
-        )
-        val sessionUuid = UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
-        database.timeLogDao().insert(
-            TimeLogEntity(
-                habitId = habitId,
-                startTime = now - 60_000,
-                endTime = now,
-                durationSeconds = 60,
-                date = now,
-                uuid = sessionUuid
-            )
-        )
-        database.timeLogDao().insertTimerSegment(
-            TimerSegmentEntity(
-                sessionUuid = sessionUuid,
-                sequence = 1,
-                startedAt = now - 60_000,
-                endedAt = now
-            )
-        )
-        val commandId = database.timeLogDao().insertTimerCommand(
-            TimerCommandEntity(
-                sessionUuid = sessionUuid,
-                sequence = 2,
-                commandType = "stop",
-                occurredAt = now,
-                expectedControlGeneration = 1,
-                deadLetteredAt = now
-            )
-        )
-
-        database.timeLogDao().resolveRejectedTimerCommand(
-            sessionUuid,
-            removeLocalSession = true
-        )
-
-        assertEquals(null, database.timeLogDao().getRejectedTimerCommand(commandId))
-        assertEquals(null, database.timeLogDao().getTimeLogByUuid(sessionUuid))
-        assertTrue(database.timeLogDao().getTimerSegments(sessionUuid).isEmpty())
-    }
-
-    @Test
     fun dead_letter_no_longer_blocks_pending_queue_and_can_be_retried() = runBlocking {
         database.habitDao().insert(testHabit())
         val row = database.syncOutboxDao().getAll().single()
@@ -574,15 +521,4 @@ class SyncV2OutboxTest {
         database.syncOutboxDao(),
         database.syncConflictDao()
     )
-
-    private fun timerCommand(sessionUuid: String, sequence: Int, type: String) =
-        TimerCommandEntity(
-            sessionUuid = sessionUuid,
-            sequence = sequence,
-            commandType = type,
-            occurredAt = System.currentTimeMillis(),
-            expectedControlGeneration = if (type == "start") 0 else 1,
-            activityUuid = if (type == "start") UUID.randomUUID().toString() else null,
-            timezone = if (type == "start") "Asia/Shanghai" else null
-        )
 }

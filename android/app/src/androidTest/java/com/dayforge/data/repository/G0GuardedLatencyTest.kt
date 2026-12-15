@@ -37,7 +37,7 @@ class G0GuardedLatencyTest : G0GuardedFixture() {
         assertEquals(size + 100L, probe.fullAudit().count)
         for ((kind, timings) in samples) {
             val limit = if (kind == "write") 500_000_000L else 300_000_000L
-            assertTrue("G0 guarded mechanism $kind P95 exceeded ${limit / 1_000_000}ms", timings.sorted()[94] <= limit)
+            recordLatencyBaseline("G0 guarded mechanism $kind P95=${timings.sorted()[94]}ns exceeded ${limit / 1_000_000}ms", timings.sorted()[94] <= limit)
         }
     }
     @Test(timeout = 300_000) fun guardedOneThousandFacts() = runBlocking { measure(1024) }

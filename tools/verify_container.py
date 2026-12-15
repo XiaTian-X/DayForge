@@ -15,10 +15,13 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 
 DATABASE = "/app/data/dayforge-ci.sqlite"
+ASSET_ROOT = "/app/data/assets"
+BACKUPS = "/app/backups"
+RESTORED_COMMAND = "90000000-0000-4000-8000-000000000100"
 MARKER = "90000000-0000-4000-8000-000000000099"
 
 
@@ -85,11 +88,14 @@ def verify_png_vectors(path):
             with Image.open(BytesIO(data), formats=("PNG",)) as decoded:
                 decoded.load()
                 with decoded.convert("RGBA") as pixels:
-                    require(pixels.tobytes() == bytes(case["rgba"]), "PNG pixels changed")
+                    require(
+                        pixels.tobytes() == bytes(case["rgba"]), "PNG pixels changed"
+                    )
 
 
-def database_snapshot():
-    with closing(sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True)) as db:
+def database_snapshot(database=DATABASE):
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
         require(
             db.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
             "Integrity failed",
@@ -124,85 +130,138 @@ def database_snapshot():
         return {"tables": tables, "identity": identity, "epoch": epoch}
 
 
-def probe(stage):
-    if stage == "png":
-        verify_png_vectors(Path("/ci-contracts/next/png.json"))
-        return
-    if stage == "snapshot":
-        print(json.dumps(database_snapshot()))
-        return
-    if stage == "backup-path":
-        backups = list(Path("/app/data/backups").glob("dayforge-*.db"))
-        require(len(backups) == 1, "Expected one manual backup")
-        print(backups[0])
-        return
-    if stage == "corrupt-backup":
-        import shutil
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
-        source = next(Path("/app/data/backups").glob("dayforge-*.db"))
-        target = Path("/app/data/corrupt") / source.name
-        target.parent.mkdir()
-        shutil.copy2(source, target)
-        shutil.copy2(str(source) + ".manifest.json", str(target) + ".manifest.json")
-        with target.open("ab") as output:
-            output.write(b"intentional CI checksum fault")
-        print(target)
-        return
 
-    sys.path.insert(0, "/ci-scripts")
-    from sync_acceptance_fixture import AcceptanceClient, check_activity_payload
+def http_probe(
+    stage, client, username, password, journey_path, database, baseline=None
+):
+    from sync_acceptance_fixture import (
+        AcceptanceClient,
+        Replica,
+        check_activity_payload,
+        fixture_batch,
+    )
 
-    client = AcceptanceClient("http://127.0.0.1:8000")
-    if stage == "health":
-        require(client.request("GET", "/health") == {"status": "ok"}, "Health failed")
-        require(os.getuid() != 0, "Runtime must be non-root")
-        return
-    login = client.login(os.environ["ADMIN_USERNAME"], os.environ["ADMIN_PASSWORD"])
+    client.confirm_replica()
+    login = client.login(username, password)
     token = login["access_token"]
     device = client.register_device(token, "container-ci")
+    fixtures = json.loads(journey_path.read_text())
+    push, timer = fixtures["push"], fixtures["timer"]
+    batches = [
+        ("/api/v2/sync/rounds/push", push, 7),
+        ("/api/v2/timers/rounds/commands", timer, 4),
+    ]
+    for _, body, _ in batches:
+        body["device_id"] = device
+
+    def submit(path, body, owner=client, expected=(200,)):
+        return owner.request(
+            "POST", path, token=token, scoped=True, payload=body, expected=expected
+        )
+
+    def write_marker(identity, title):
+        operation = {
+            "operation_id": identity,
+            "entity_type": "plan_node",
+            "entity_uuid": identity,
+            "action": "upsert",
+            "base_revision": None,
+            "payload": check_activity_payload(title),
+        }
+        body = fixture_batch(device, [operation], {identity})
+        first = submit(batches[0][0], body)
+        require_statuses(first, "applied", 1)
+        replay = submit(batches[0][0], body)
+        require(
+            replay["results"] == [first["results"][0] | {"status": "already_applied"}],
+            "New command was not replayed exactly",
+        )
+
     if stage == "mutate":
-        response = client.request(
-            "POST",
-            "/api/v2/sync/push",
-            token=token,
-            payload={
-                "device_id": device,
-                "operations": [
-                    {
-                        "operation_id": MARKER,
-                        "entity_type": "plan_node",
-                        "entity_uuid": MARKER,
-                        "action": "upsert",
-                        "payload": check_activity_payload("After backup"),
-                    }
+        write_marker(MARKER, "After backup")
+        return None
+
+    captured = {
+        "device": device,
+        "instance": client.replica.instance,
+        "epoch": client.replica.epoch,
+        "body_sha256": [digest(body) for _, body, _ in batches],
+    }
+    if stage == "verify":
+        require(
+            baseline is not None
+            and all(
+                baseline[key] == captured[key]
+                for key in ("device", "instance", "body_sha256")
+            )
+            and baseline["epoch"] != captured["epoch"],
+            "Original replica or frozen request changed",
+        )
+        old = AcceptanceClient(
+            client.base_url,
+            ssl_context=client.ssl_context,
+            replica=Replica(baseline["instance"], baseline["epoch"]),
+        )
+        before_reject = database_snapshot(database)
+        for path, body, count in batches:
+            denial = submit(path, body, old, (409,))
+            require(
+                denial["detail"]["code"] == "SYNC_EPOCH_MISMATCH",
+                "Old epoch was admitted",
+            )
+            # An old command must not acquire a new receipt even if its body is
+            # replayed through a client that has already accepted the new epoch.
+            rejected = submit(path, body)
+            code = (
+                "COMMAND_ID_REUSED" if path == batches[1][0] else "OPERATION_ID_REUSED"
+            )
+            require(
+                len(rejected["results"]) == count
+                and all(item["error_code"] == code for item in rejected["results"]),
+                "Frozen commands were reassigned across recovery epochs",
+            )
+        after_reject = database_snapshot(database)
+        for table in (
+            "sync_operations",
+            "timer_commands",
+            "sync_changes",
+            "activity_events",
+            "metric_observations",
+        ):
+            require(
+                before_reject["tables"][table] == after_reject["tables"][table],
+                "Rejected replay changed durable facts",
+            )
+    else:
+        require(stage == "seed", "Unexpected HTTP probe stage")
+        for path, body, count in batches:
+            accepted = submit(path, body)
+            require_statuses(accepted, "applied", count)
+            replay = submit(path, body)
+            require(
+                replay["results"]
+                == [
+                    item | {"status": "already_applied"} for item in accepted["results"]
                 ],
-            },
-        )
-        require_statuses(response, "applied", 1)
-        return
-    for file, endpoint, count in (
-        ("push-all-entities.json", "/api/v2/sync/push", 7),
-        ("timer-commands.json", "/api/v2/timers/commands", 4),
-    ):
-        payload = json.loads((Path("/ci-contracts/sync-v2/client") / file).read_text())
-        payload["device_id"] = device
-        response = client.request("POST", endpoint, token=token, payload=payload)
-        require_statuses(
-            response, "applied" if stage == "seed" else "already_applied", count
-        )
-        replay = client.request("POST", endpoint, token=token, payload=payload)
-        require_statuses(replay, "already_applied", count)
-    snapshot = client.request(
-        "GET", f"/api/v2/sync/bootstrap?device_id={device}", token=token
-    )
+                "Same-epoch replay differs from original receipt",
+            )
+
+    snapshot = client.bootstrap(token, device)
     changes = snapshot["changes"]
-    require(not snapshot.get("has_more"), "Unexpected fixture pagination")
     require(
-        MARKER not in {item["entity_uuid"] for item in changes},
-        "Post-backup record survived restore",
+        len(changes) == len(push["operations"]) + 1
+        and {op["entity_uuid"] for op in push["operations"]}
+        <= {row["entity_uuid"] for row in changes}
+        and MARKER not in {row["entity_uuid"] for row in changes},
+        "Post-backup record survived or fixture snapshot was incomplete",
     )
     require(
-        {item["entity_type"] for item in changes}
+        {row["entity_type"] for row in changes}
         == {
             "plan_node",
             "metric",
@@ -212,25 +271,33 @@ def probe(stage):
         },
         "Missing entity type in HTTP bootstrap",
     )
-    # Timer sessions use their dedicated endpoint, not the fact bootstrap stream.
-    timer = client.request(
+    require(
+        len(snapshot["checkpoints"]) == 2
+        and all(row["head"]["generation"] == 0 for row in snapshot["checkpoints"]),
+        "Expected a captured initial round for each recurring activity",
+    )
+    session_id = timer["commands"][0]["session_id"]
+    session = client.request(
         "GET",
-        f"/api/v2/timers/80000000-0000-4000-8000-000000000001?device_id={device}",
+        f"/api/v2/timers/rounds/session/{session_id}?device_id={device}&challenge_contract=1",
         token=token,
+        scoped=True,
     )["session"]
     require(
-        timer is not None
-        and timer["state"] == "completed"
-        and timer["active_elapsed_ms"] == 60000
-        and timer["completed_event_id"] is not None,
-        "Completed timer missing",
+        session is not None
+        and session["state"] == "completed"
+        and session["active_elapsed_ms"] == 60000
+        and session["completed_event_id"] in {row["entity_uuid"] for row in changes},
+        "Missing committed timer completion fact",
     )
+    births = {row["entity_uuid"]: row["head"] for row in snapshot["births"]}
+    head = timer["contexts"][0]["head"]
     require(
-        timer["completed_event_id"] in {item["entity_uuid"] for item in changes},
-        "Timer completion fact missing from bootstrap",
+        births.get(session_id) == head
+        and births.get(session["completed_event_id"]) == head,
+        "Missing timer birth evidence",
     )
-    # Fixture processing must populate the recovery-sensitive collections, not just an empty DB.
-    snapshot = database_snapshot()
+    stored = database_snapshot(database)
     for name in (
         "users",
         "client_devices",
@@ -247,7 +314,67 @@ def probe(stage):
         "sync_changes",
         "entity_revision_snapshots",
     ):
-        require(snapshot["tables"][name]["rows"] > 0, f"Empty fixture table: {name}")
+        require(stored["tables"][name]["rows"] > 0, f"Empty fixture table: {name}")
+    if stage == "verify":
+        write_marker(RESTORED_COMMAND, "Committed after recovery")
+        changes = client.bootstrap(token, device)["changes"]
+        require(
+            sum(row["entity_uuid"] == RESTORED_COMMAND for row in changes) == 1,
+            "New epoch command missing",
+        )
+    return captured
+
+
+def probe(stage):
+    if stage == "png":
+        verify_png_vectors(Path("/ci-contracts/next/png.json"))
+        return
+    if stage == "snapshot":
+        print(json.dumps(database_snapshot()))
+        return
+    if stage in {"backup-path", "corrupt-backup"}:
+        import shutil
+
+        backups = list(Path(BACKUPS).glob("dayforge-*.db"))
+        require(len(backups) == 1, "Expected one manual backup")
+        source = backups[0]
+        if stage == "backup-path":
+            print(source)
+            return
+        target = Path(BACKUPS) / "corrupt" / source.name
+        target.parent.mkdir()
+        shutil.copy2(source, target)
+        shutil.copy2(str(source) + ".manifest.json", str(target) + ".manifest.json")
+        with target.open("ab") as output:
+            output.write(b"intentional CI checksum fault")
+        print(target)
+        return
+    sys.path.insert(0, "/ci-scripts")
+    from sync_acceptance_fixture import AcceptanceClient, Replica
+
+    client = AcceptanceClient(
+        "http://127.0.0.1:8000",
+        replica=Replica(
+            os.environ["DAYFORGE_EXPECTED_INSTANCE_ID"],
+            os.environ["DAYFORGE_EXPECTED_SYNC_EPOCH"],
+        ),
+    )
+    if stage == "health":
+        require(client.request("GET", "/health") == {"status": "ok"}, "Health failed")
+        client.confirm_replica()
+        require(os.getuid() != 0, "Runtime must be non-root")
+        return
+    proof = http_probe(
+        stage,
+        client,
+        os.environ["ADMIN_USERNAME"],
+        os.environ["ADMIN_PASSWORD"],
+        Path("/ci-contracts/next/first-release-journey.json"),
+        DATABASE,
+        json.loads(os.environ["DAYFORGE_CI_CAPTURE"]) if stage == "verify" else None,
+    )
+    if proof is not None:
+        print(json.dumps(proof))
 
 
 def run(image):
@@ -258,12 +385,19 @@ def run(image):
     root = Path(__file__).resolve().parents[1]
     name = "dayforge-ci-" + uuid4().hex
     volume = name + "-data"
+    backup_volume = name + "-backups"
     environment = dict(
         os.environ,
         JWT_SECRET_KEY=secrets.token_hex(32),
         ADMIN_USERNAME="container_admin",
         ADMIN_PASSWORD="Ci-" + secrets.token_hex(16),
     )
+    for variable in (
+        "DAYFORGE_EXPECTED_INSTANCE_ID",
+        "DAYFORGE_EXPECTED_SYNC_EPOCH",
+        "DAYFORGE_CI_CAPTURE",
+    ):
+        environment.pop(variable, None)
     source = Path(__file__).read_text()
     common = [
         "--network",
@@ -271,15 +405,19 @@ def run(image):
         "--mount",
         f"type=volume,src={volume},dst=/app/data",
         "--mount",
+        f"type=volume,src={backup_volume},dst={BACKUPS}",
+        "--mount",
         f"type=bind,src={root / 'backend/scripts'},dst=/ci-scripts,readonly",
         "--mount",
         f"type=bind,src={root / 'contracts'},dst=/ci-contracts,readonly",
         "-e",
         "JWT_SECRET_KEY",
         "-e",
-        "ADMIN_USERNAME",
+        f"ASSET_ROOT={ASSET_ROOT}",
         "-e",
-        "ADMIN_PASSWORD",
+        "DAYFORGE_EXPECTED_INSTANCE_ID",
+        "-e",
+        "DAYFORGE_EXPECTED_SYNC_EPOCH",
         "-e",
         "ENVIRONMENT=production",
         "-e",
@@ -316,7 +454,19 @@ def run(image):
     def inside(stage, online=False):
         if online:
             return docker(
-                "exec", "-i", name, "python", "-", "--probe", stage, input=source
+                "exec",
+                "-i",
+                "-e",
+                "ADMIN_USERNAME",
+                "-e",
+                "ADMIN_PASSWORD",
+                *(["-e", "DAYFORGE_CI_CAPTURE"] if stage == "verify" else []),
+                name,
+                "python",
+                "-",
+                "--probe",
+                stage,
+                input=source,
             )
         return docker(
             "run",
@@ -336,6 +486,11 @@ def run(image):
             "run",
             "--rm",
             *common,
+            *(
+                ["-e", "ADMIN_USERNAME", "-e", "ADMIN_PASSWORD"]
+                if command == "sqlite-first-install"
+                else []
+            ),
             image,
             "python",
             "-m",
@@ -343,6 +498,8 @@ def run(image):
             command,
             "--database",
             DATABASE,
+            "--asset-root",
+            ASSET_ROOT,
             *args,
             expected=expected,
             error_contains=error_contains,
@@ -357,18 +514,44 @@ def run(image):
                 time.sleep(1)
         raise RuntimeError("Container never became ready")
 
-    created = False
+    created_volumes = []
     try:
-        docker("volume", "create", "--label", "dayforge.scope=ci-verification", volume)
-        created = True
+        for target in (volume, backup_volume):
+            docker(
+                "volume", "create", "--label", "dayforge.scope=ci-verification", target
+            )
+            created_volumes.append(target)
+        # The hosted runner retains the trusted receipt outside both volumes.
+        # Restart can only use this captured identity or a verified restore receipt.
+        identity = json.loads(cli("sqlite-first-install"))
+        require(identity["protocol_version"] == 5, "Installer did not establish V5")
+        instance, epoch = identity["server_instance_id"], identity["sync_epoch"]
+        require(
+            str(UUID(instance)) == instance and str(UUID(epoch)) == epoch,
+            "Invalid installation receipt",
+        )
+        environment["DAYFORGE_EXPECTED_INSTANCE_ID"] = instance
+        environment["DAYFORGE_EXPECTED_SYNC_EPOCH"] = epoch
+        cli(
+            "sqlite-verify-startup",
+            "--expected-instance",
+            instance,
+            "--expected-epoch",
+            epoch,
+        )
         docker("run", "--detach", "--name", name, *common, image)
         ready()
         inside("png", online=True)
-        inside("seed", online=True)
+        captured = json.loads(inside("seed", online=True))
+        require(
+            captured["instance"] == instance and captured["epoch"] == epoch,
+            "Seed used another replica",
+        )
+        environment["DAYFORGE_CI_CAPTURE"] = json.dumps(captured)
         docker("stop", name)
         before = json.loads(inside("snapshot"))
         cli("sqlite-verify")
-        cli("sqlite-backup", "--backup-dir", "/app/data/backups", "--kind", "manual")
+        cli("sqlite-backup", "--backup-dir", BACKUPS, "--kind", "manual")
         backup = inside("backup-path")
         docker("start", name)
         ready()
@@ -381,6 +564,10 @@ def run(image):
             "sqlite-restore",
             "--backup-file",
             corrupt,
+            "--expected-instance",
+            instance,
+            "--safety-backup-dir",
+            BACKUPS,
             expected=1,
             error_contains="backup checksum mismatch",
         )
@@ -393,9 +580,9 @@ def run(image):
             "--rm",
             *common,
             image,
-            "sh",
-            "-c",
-            "alembic upgrade ci_invalid_revision && exec uvicorn src.main:app --host 0.0.0.0 --port 8000 --workers 1",
+            "alembic",
+            "upgrade",
+            "ci_invalid_revision",
             expected=1,
             error_contains="Can't locate revision identified by 'ci_invalid_revision'",
         )
@@ -403,22 +590,64 @@ def run(image):
             json.loads(inside("snapshot")) == changed,
             "Rejected upgrade changed live database",
         )
-        cli("sqlite-restore", "--backup-file", backup)
-        compare_restored(before, json.loads(inside("snapshot")))
+        receipt = cli(
+            "sqlite-restore",
+            "--backup-file",
+            backup,
+            "--expected-instance",
+            instance,
+            "--safety-backup-dir",
+            BACKUPS,
+        )
+        epochs = [
+            line.removeprefix("sync_epoch=")
+            for line in receipt.splitlines()
+            if line.startswith("sync_epoch=")
+        ]
+        require(
+            len(epochs) == 1
+            and str(UUID(epochs[0])) == epochs[0]
+            and epochs[0] != epoch,
+            "Missing, ambiguous or unchanged restore epoch",
+        )
+        after = json.loads(inside("snapshot"))
+        compare_restored(before, after)
+        require(
+            after["identity"] == instance and after["epoch"] == epochs[0],
+            "Restored target differs from receipt",
+        )
         cli("sqlite-verify")
-        docker("start", name)
+        cli(
+            "sqlite-verify-startup",
+            "--expected-instance",
+            instance,
+            "--expected-epoch",
+            epoch,
+            expected=1,
+            error_contains="recovery epoch mismatch",
+        )
+        cli(
+            "sqlite-verify-startup",
+            "--expected-instance",
+            instance,
+            "--expected-epoch",
+            epochs[0],
+        )
+        docker("rm", name)
+        environment["DAYFORGE_EXPECTED_SYNC_EPOCH"] = epochs[0]
+        docker("run", "--detach", "--name", name, *common, image)
         ready()
         inside("verify", online=True)
         print(
-            "PASS: native PNG decoding, non-root startup, migration, six-entity HTTP sync, timer replay, backup, rejected corruption/upgrade, restore and epoch rotation"
+            "PASS: native PNG decoding, non-root startup, first-release initialization, five-entity round sync, timer replay, backup, rejected corruption/upgrade, recovery and stale epoch rejection"
         )
     finally:
         subprocess.run(
             ["docker", "rm", "-f", name], capture_output=True, timeout=30, check=False
         )
-        if created:
+        if created_volumes:
             subprocess.run(
-                ["docker", "volume", "rm", volume],
+                ["docker", "volume", "rm", *created_volumes],
                 check=True,
                 capture_output=True,
                 timeout=30,

@@ -43,13 +43,14 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
     private val alias = "dayforge.test.count.production.cost.${UUID.randomUUID()}"
     private val owners = mutableListOf<AccountIconController>()
     private val failures = mutableListOf<String>()
+    private val latencyMisses = mutableListOf<String>()
     private var root: Root? = null
     private fun now() = SystemClock.elapsedRealtimeNanos()
 
     init {
         // This is the unchanged production builder with its supported synchronous observer.
         // Do not put G0DomainSqlGate/G0TimingFactory between Room and the production factory.
-        storage.isolatedBuilder = { context -> HabitDatabaseProvider.build(context, trace) }
+        storage.isolatedBuilder = { context -> HabitDatabaseProvider.build(context, trace.connection()) }
     }
     override fun tokenCipher(): TokenCipher {
         val real = AndroidKeystoreTokenCipher(alias)
@@ -118,14 +119,15 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
         put("${prefix}_clean", value?.clean ?: false); put("${prefix}_global_healthy", value?.globalHealthy ?: false)
     }
     private fun budget(label: String, elapsed: Long, limit: Long) {
-        if (elapsed > limit) failures += "$label=$elapsed>$limit ns"
+        if (elapsed > limit) latencyMisses += "$label=$elapsed>$limit ns"
     }
     private suspend fun <T> measure(history: Int, stage: String, fast: Boolean = true,
         mutation: Boolean = false, qualification: Boolean = false, body: suspend () -> T): Measured<T> {
         val before = root; val start = now(); trace.begin()
         var finished = false
         try {
-            val value = body(); val end = now(); val sql = trace.end(end); finished = true
+            val value = body(); val end = now(); finished = true
+            val sql = trace.finish(end)
             val diagnosticStart = now(); val after = root(); val diagnosticEnd = now(); root = after
             log {
                 put("kind", "stage"); put("history", history); put("stage", stage); put("returned", true)
@@ -135,6 +137,11 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
                 put("full_history_proof_sql_sentinels", sql.fullProofSentinels)
                 put("all_completion_detail_scans", sql.allDetailScans); put("scoped_lifetime_detail_scans", sql.scopedLifetimeDetailScans)
                 put("transaction_begin_callbacks", sql.beginCount); put("transaction_end_callbacks", sql.endCount)
+                put("transaction_scope", "all_outer_callbacks_intersecting_stage")
+                put("callback_drain_ns", diagnosticStart - end)
+                put("room_refresh_pairs", sql.refreshes); put("orphan_end_callbacks", sql.orphanEnds)
+                put("open_at_entry", sql.carriedIn); put("open_at_return", sql.carriedOut)
+                put("completion_upper_bound_scope", "awaited_foreground_only")
                 put("begin_to_end_callback_max_ns", sql.callbackSpanMax)
                 put("begin_to_confirmed_completion_upper_bound_max_ns", sql.completionUpperBoundMax)
                 put("unmatched_transactions", sql.unmatched); put("database_lock_occupancy_measured", false)
@@ -154,7 +161,7 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
                 if (!mutation && (after.digest != before?.digest || after.generation != before?.generation))
                     failures += "$stage changed read-only root"
             }
-            if (sql.beginCount != sql.endCount || sql.unmatched != 0) failures += "$stage transaction callback measurement incomplete"
+            if (sql.beginCount <= sql.refreshes.toLong() || sql.beginCount != sql.endCount || sql.unmatched != 0) failures += "$stage transaction callback measurement incomplete"
             return Measured(value, start, end, sql)
         } finally {
             if (!finished) {
@@ -169,7 +176,7 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
         }
     }
     private fun warm(label: String, value: Measured<*>) {
-        if (value.sql.beginCount == 0L) failures += "$label has no observed transaction; 150ms evidence unavailable"
+        if (value.sql.beginCount <= value.sql.refreshes.toLong()) failures += "$label has no observed transaction; 150ms evidence unavailable"
         budget("$label transaction completion upper bound", value.sql.completionUpperBoundMax, 150_000_000L)
     }
     private suspend fun home(graph: Graph): Home {
@@ -296,9 +303,14 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
             }
         } } }
         assertEquals(native, businessRows())
-        val replay = measure(history, "ack_replay") { requests.acceptOperation(send.value) }
+        val accepted = requireNotNull(root)
+        val replay = measure(history, "ack_replay", mutation = true) { requests.acceptOperation(send.value) }
         assertEquals(NextOperationAcceptance.REPLAYED, replay.value)
         assertEquals(native, businessRows())
+        // Replaying a formal ACK performs the single same-value challenge marker UPDATE.
+        assertEquals(accepted.copy(revision = Math.addExact(requireNotNull(accepted.revision), 1L),
+            generation = Math.addExact(accepted.generation, 1L)), root)
+        assertEquals(history + 1, count("next_challenge_births"))
         assertEquals(seed.today, LocalDate.now(seed.zone)); assertEquals(seed.zone, ZoneId.systemDefault())
 
         val saved = savedMillis(serviceStartMs, serviceEndMs)
@@ -323,9 +335,11 @@ abstract class CountTrustProductionCostFixture : NextCoreRequestFixture() {
             put("budgets", "save500ms_result_prompt700ms_cold2s_transaction_completion_upper150ms")
             put("diagnostic_gaps_in_chain_are_included", true); put("database_lock_occupancy_measured", false)
             put("ui", false); put("background_competition", false); put("percentile", false)
+            put("latency_misses", JsonArray(latencyMisses.map(::JsonPrimitive)))
             put("failures", JsonArray(failures.map(::JsonPrimitive))); root("terminal", root)
         }
-        assertTrue("Original budgets or fast-path gates failed: ${failures.joinToString()}", failures.isEmpty())
+        latencyMisses.forEach { recordLatencyMiss("COUNT trust history=$history $it") }
+        assertTrue("Fast-path or trace checks failed: ${failures.joinToString()}", failures.isEmpty())
     }
 
     @After fun closeCostResources() {

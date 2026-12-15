@@ -10,7 +10,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Same closed file image, original versus closed-SQL candidate. All 39 persistent tables;
+/** Same closed file image, original versus closed-SQL candidate. All persistent tables, including production witnesses;
  * only actual generated shadow clocks are normalized, with type and execution-window checks.
  */
 @RunWith(AndroidJUnit4::class)
@@ -54,8 +54,10 @@ class G0PureMetricDifferentialTest : G0SealedDomainFixture() {
         val candidateStart = System.currentTimeMillis(); operation(candidate); clockWindow = candidateStart..System.currentTimeMillis()
         // Read final persistent output through an independent cold original connection, not a
         // privileged escape hatch in the sealed candidate. No further candidate use is allowed.
-        storage.isolatedBuilder = null; storage.reopen()
-        val actual = state(); assertEquals(39,actual.size); assertEquals(reference,actual)
+        reopenG0Reference()
+        val actual = state()
+        assertEquals(G0PersistentCheckpoint.columns.keys + G0ProductionWitnessColumns.tableNames, actual.keys)
+        assertEquals(reference,actual)
         Log.i("G0ShortDifferential","case=$label tables=${actual.size} equal=true")
     }
     private suspend fun edit(candidate: G0ShortMetricStore?, name: String, operation: Int, at: Long) {
@@ -71,7 +73,7 @@ class G0PureMetricDifferentialTest : G0SealedDomainFixture() {
         val (http,_) = channel { successReply(it) }
         compare("write-send-ack-replay") { candidate ->
             edit(candidate,"Same definition",980,millis)
-            val delivery = requireNotNull(if(candidate == null) sender(http).sendOperation(access(),id(980)) else candidate.send(http,access(),id(980)))
+            val delivery = requireNotNull(if(candidate == null) historicalReference(http).sendOperation(access(),id(980)) else candidate.send(http,access(),id(980)))
             val result = if(candidate == null) sender(http).acceptOperation(delivery) else candidate.acknowledge(delivery)
             assertEquals(NextOperationAcceptance.COMMITTED,result)
             assertEquals(NextOperationAcceptance.REPLAYED,if(candidate == null) sender(http).acceptOperation(delivery) else candidate.acknowledge(delivery))
@@ -85,7 +87,7 @@ class G0PureMetricDifferentialTest : G0SealedDomainFixture() {
         val (http,_) = channel { successReply(it) }
         compare("old-ack-newer-local") { candidate ->
             edit(candidate,"Earlier",982,millis)
-            val delivery = requireNotNull(if(candidate == null) sender(http).sendOperation(access(),id(982)) else candidate.send(http,access(),id(982)))
+            val delivery = requireNotNull(if(candidate == null) historicalReference(http).sendOperation(access(),id(982)) else candidate.send(http,access(),id(982)))
             edit(candidate,"Later",983,millis+1)
             assertEquals(NextOperationAcceptance.COMMITTED,if(candidate == null) sender(http).acceptOperation(delivery) else candidate.acknowledge(delivery))
         }
@@ -95,10 +97,10 @@ class G0PureMetricDifferentialTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         compare("successor-rebase-ack") { candidate ->
             edit(candidate,"First",984,millis)
-            val first=requireNotNull(if(candidate==null) sender(http).sendOperation(access(),id(984)) else candidate.send(http,access(),id(984)))
+            val first=requireNotNull(if(candidate==null) historicalReference(http).sendOperation(access(),id(984)) else candidate.send(http,access(),id(984)))
             edit(candidate,"Second",985,millis+1)
             assertEquals(NextOperationAcceptance.COMMITTED,if(candidate==null) sender(http).acceptOperation(first) else candidate.acknowledge(first))
-            val second=requireNotNull(if(candidate==null) sender(http).sendOperation(access(),id(985)) else candidate.send(http,access(),id(985)))
+            val second=requireNotNull(if(candidate==null) historicalReference(http).sendOperation(access(),id(985)) else candidate.send(http,access(),id(985)))
             if(candidate==null) replacementFromOriginal=second.requestId
             assertEquals(replacementFromOriginal,second.requestId)
             assertEquals(NextOperationAcceptance.COMMITTED,if(candidate==null) sender(http).acceptOperation(second) else candidate.acknowledge(second))

@@ -76,7 +76,7 @@ internal class G0PersistentCheckpoint(private val file: File, private val alias:
         val actual=sql.query(SCHEMA_SQL).use { c -> buildList { while(c.moveToNext())
             add(listOf("main")+(0..3).map { if(c.isNull(it)) null else c.getString(it) }) } }
         check(actual==expectedSchema.filter { it[0]=="main" }) { "G0_CHECKPOINT_SCHEMA" }
-        check(actual.filter { it[1]=="table" }.map { it[2] }.toSet()==columns.keys) { "G0_CHECKPOINT_TABLES" }
+        G0ProductionWitnessColumns.requireEmptyWitnesses(sql, actual, columns.keys)
         val trace=G0PhaseTrace.current.get()
         suspend fun integrity() { sql.query(INTEGRITY_SQL).use {
             check(it.moveToFirst() && it.getString(0)=="ok" && !it.moveToNext()) { "G0_CHECKPOINT_INTEGRITY" }

@@ -29,7 +29,7 @@ class G0SpeculativePreparationTest : G0SealedDomainFixture() {
             } finally { sql.endTransaction() }
         }
     }
-    private fun original() { storage.isolatedBuilder=null;storage.reopen() }
+    private fun original() { reopenG0Reference() }
     @Test fun preparationUsesNoSqlButCommitStillHasTwoFreshAuthentications() = runBlocking<Unit> {
         val store=owner();val trace=G0PhaseTrace(driverTiming=false)
         store.afterPrepareForTest={ assertEquals(0,trace.count("tx_begin_outer")) }
@@ -66,7 +66,7 @@ class G0SpeculativePreparationTest : G0SealedDomainFixture() {
     }
     @Test fun sharedColdProofPreservesOriginalWritePermissionRejection() = runBlocking<Unit> {
         register();val row=editMetric("Accepted")
-        val (http,_)=channel { successReply(it) };val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val (http,_)=channel { successReply(it) };val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         tokens.saveDeviceRegistration(id(4),setOf("sync.read"),true,2)
         val current=access()

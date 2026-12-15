@@ -112,7 +112,7 @@ class G0OriginalValidatorDifferentialTest : G0DomainFixture() {
 
     @Test fun actualAckAndExactReplayHaveIdenticalReceiptRetirementAndNoExtraHttp() = runBlocking<Unit> {
         register(); val row = observation(); val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
         suspend fun accept(scheduled: Boolean) = if (scheduled) bridge().acknowledge(http, delivery) else sender(http).acceptOperation(delivery)
         shadowClockKey = "metric_observation" to row.entityUuid
         compare("ack-commit", true, ::accept)
@@ -124,7 +124,7 @@ class G0OriginalValidatorDifferentialTest : G0DomainFixture() {
 
     @Test fun missingParentIsNotTreatedAsAuthorizedDeletion() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         db.withTransaction {
             db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
             db.metricDao().delete(metric)
@@ -136,7 +136,7 @@ class G0OriginalValidatorDifferentialTest : G0DomainFixture() {
 
     @Test fun coherentlyChangedResponseCannotChangeImmutableFact() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val result = delivery.result.results.single()
         val changed = delivery.copy(result = delivery.result.copy(results = listOf(result.copy(
             entity = JsonObject(requireNotNull(result.entity) + ("value" to JsonPrimitive(99)))))))
@@ -146,7 +146,7 @@ class G0OriginalValidatorDifferentialTest : G0DomainFixture() {
 
     @Test fun lateReceiptTriggerCannotRewriteOriginalEvidence() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         db.openHelper.writableDatabase.execSQL("CREATE TRIGGER g0_late_origin_fault AFTER INSERT ON next_acceptances BEGIN UPDATE next_request_origins SET intentJson='{}' WHERE requestId='${row.operationId}'; END")
         shadowClockKey = "metric_observation" to row.entityUuid
         compare("ack-late-origin", false) { if (it) bridge().acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
@@ -155,7 +155,7 @@ class G0OriginalValidatorDifferentialTest : G0DomainFixture() {
 
     @Test fun recreatedOutboxAfterReceiptIsRejectedAsNegativeDependencyViolation() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         sender(http).acceptOperation(delivery)
         db.syncOutboxDao().insert(row)
         compare("ack-recreated-outbox", false) { if (it) bridge().acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
@@ -164,7 +164,7 @@ class G0OriginalValidatorDifferentialTest : G0DomainFixture() {
 
     @Test fun oldAccountDeliveryIsRejectedBeforeAnyMainTableWrite() = runBlocking<Unit> {
         register(); val row = observation(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         tokens.saveLoginSession("synthetic-new", "synthetic-new-refresh", "member", id(999), false)
         val outcome = compare("ack-old-account", false) { if (it) bridge().acknowledge(http, delivery) else sender(http).acceptOperation(delivery) }
         assertTrue(outcome.writes.isEmpty()); assertUnaccepted(row)

@@ -2,7 +2,7 @@
 
 These primitives neither authenticate a device nor commit/acknowledge an operation.
 The v5 mutation path must append the fact, journal and replay result in the same
-transaction; the currently active v4 router does not call them.
+transaction.
 """
 
 from dataclasses import dataclass

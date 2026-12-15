@@ -15,7 +15,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
-import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -44,9 +43,25 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         }
     }
 
-    @After fun releasePurePlanning() {
-        releasePlanning?.countDown(); releasePlanning = null
-        if (planningMocked) unmockkObject(CountAddNativePlan.Companion)
+    // MockK's object cancellation belongs to the registering thread. The runner's timed test
+    // body can run on a different thread from @After. Drain its children before restoring real B.
+    private fun planningTest(body: suspend CoroutineScope.() -> Unit) {
+        try {
+            runBlocking {
+                try { body() } finally { releasePlanning?.countDown() }
+            }
+        } finally {
+            // A runner interrupt may end runBlocking before its cancelled body resumes.
+            releasePlanning?.countDown()
+            if (planningMocked) unmockkObject(CountAddNativePlan.Companion)
+        }
+    }
+
+    private fun installPlanningMock() {
+        if (!planningMocked) {
+            mockkObject(CountAddNativePlan.Companion)
+            planningMocked = true
+        }
     }
 
     private suspend fun ticket(habit: HabitEntity) = requireNotNull(editor.habit(habit.id).authority)
@@ -55,7 +70,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
      * native closed-effect reads plus public committed facts establish the actual C route.
      */
     private fun observePurePlanning() {
-        mockkObject(CountAddNativePlan.Companion); planningMocked = true
+        installPlanningMock()
         every { CountAddNativePlan.prepare(any(), any(), any(), any(), any(), any(), any(),
             any(), any(), any(), any(), any(), any()) } answers {
             planningCalls.incrementAndGet(); plannedAt = arg(3); plannedZone = arg(4)
@@ -66,8 +81,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
     private fun pausePurePlanning(): CompletableDeferred<Unit> {
         val entered = CompletableDeferred<Unit>()
         val release = CountDownLatch(1); releasePlanning = release
-        mockkObject(CountAddNativePlan.Companion)
-        planningMocked = true
+        installPlanningMock()
         every { CountAddNativePlan.prepare(any(), any(), any(), any(), any(), any(), any(),
             any(), any(), any(), any(), any(), any()) } answers {
             planningCalls.incrementAndGet(); plannedAt = arg(3); plannedZone = arg(4)
@@ -92,7 +106,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         assertEquals(expected, CountHistoryReader(db, tokens, sessions).readSummary(current).totalQuantity)
     }
 
-    @Test fun publicRepositorySelectsClosedTypedFirstDayAndExistingDayPath() = runBlocking<Unit> {
+    @Test fun publicRepositorySelectsClosedTypedFirstDayAndExistingDayPath() = planningTest {
         val habit = openCountAddPlanInputs().first()
         observePurePlanning()
         val repository = creatingHabits()
@@ -109,7 +123,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         assertEquals(2, db.syncOutboxDao().getAll().count { it.recordType == "completion" })
     }
 
-    @Test fun completedCountdownReturnsOriginalZeroWithoutAllocatingOrChangingAnyMainContent() = runBlocking<Unit> {
+    @Test fun completedCountdownReturnsOriginalZeroWithoutAllocatingOrChangingAnyMainContent() = planningTest {
         val habit = openCountAddPlanInputs(countdown = true).first()
         val first = creatingHabits().logCompletion(app, habit.id, authority = ticket(habit))
         assertTrue(first > 0)
@@ -122,7 +136,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         images.assertUnchanged(before)
     }
 
-    @Test fun unsupportedValueUsesOriginalProducerOnceWithoutPurePlanningOrClosedEffects() = runBlocking<Unit> {
+    @Test fun unsupportedValueUsesOriginalProducerOnceWithoutPurePlanningOrClosedEffects() = planningTest {
         val habit = openCountAddPlanInputs().first()
         observePurePlanning()
         val beforeClosed = nativeSpy.countAddClosedEffectReads()
@@ -135,11 +149,11 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         assertOriginalCount(habit, 2)
     }
 
-    @Test fun existingOuterRoomWriterKeepsOriginalPathAcrossDispatcherAndCompleteRollback() = runBlocking<Unit> {
+    @Test fun existingOuterRoomWriterKeepsOriginalPathAcrossDispatcherAndCompleteRollback() = planningTest {
         val habit = openCountAddPlanInputs().first(); val authority = ticket(habit)
         val images = CountConsumerReadFixtureAssertions(db, tokens, sessions); val before = images.capture()
         val beforeClosed = nativeSpy.countAddClosedEffectReads()
-        mockkObject(CountAddNativePlan.Companion); planningMocked = true
+        installPlanningMock()
         every { CountAddNativePlan.prepare(any(), any(), any(), any(), any(), any(), any(),
             any(), any(), any(), any(), any(), any()) } answers {
             planningCalls.incrementAndGet()
@@ -171,7 +185,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         images.assertUnchanged(before)
     }
 
-    @Test fun realSourceSendAndAckPreserveTypedRootAndCurrentCount() = runBlocking<Unit> {
+    @Test fun realSourceSendAndAckPreserveTypedRootAndCurrentCount() = planningTest {
         val habit = openCountAddPlanInputs().first()
         val result = editor.addCountPrepared(habit, ticket(habit), null, Instant.now(), ZoneId.systemDefault())
         assertTrue(result is CountAddExecutor.Result.Committed && result.id > 0)
@@ -184,7 +198,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         assertOriginalCount(habit, 1)
     }
 
-    @Test fun cancellationAfterRealFactAndSourceWritesRollsBackAndAllowsFreshRetry() = runBlocking<Unit> {
+    @Test fun cancellationAfterRealFactAndSourceWritesRollsBackAndAllowsFreshRetry() = planningTest {
         val habit = openCountAddPlanInputs().first(); val authority = ticket(habit)
         val images = CountConsumerReadFixtureAssertions(db, tokens, sessions); val before = images.capture()
         supervisorScope {
@@ -202,7 +216,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         assertOriginalCount(habit, 1)
     }
 
-    @Test fun relevantConcurrentChangeRejectsPreparedPlanBeforeAnySecondFact() = runBlocking<Unit> {
+    @Test fun relevantConcurrentChangeRejectsPreparedPlanBeforeAnySecondFact() = planningTest {
         val habit = openCountAddPlanInputs().first(); val authority = ticket(habit)
         val entered = pausePurePlanning()
         val attempt = async(Dispatchers.IO) {
@@ -259,7 +273,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         }
     }
 
-    @Test fun sameHabitPreviousCountAckBetweenAAndCReportsExactInvalidationAndCommitsOnce() = runBlocking<Unit> {
+    @Test fun sameHabitPreviousCountAckBetweenAAndCReportsExactInvalidationAndCommitsOnce() = planningTest {
         val habit = openCountAddPlanInputs().first()
         assertTrue(creatingHabits().logCompletion(app, habit.id) > 0)
         val previousSource = db.syncOutboxDao().getAll().single { it.recordType == "completion" }
@@ -315,7 +329,7 @@ class CountAddExecutorTest : CountTrustFormalProfileFixture() {
         assertEquals(NextOperationAcceptance.REPLAYED, requests.acceptOperation(delivery))
     }
 
-    @Test fun oldRootCanBeActuallyCollectedWhileBHasOnlyValuesAndCRebasesOnCurrentAckRoot() = runBlocking<Unit> {
+    @Test fun oldRootCanBeActuallyCollectedWhileBHasOnlyValuesAndCRebasesOnCurrentAckRoot() = planningTest {
         val habits = openCountAddPlanInputs(); val target = habits.first(); val other = habits.last()
         val authority = ticket(target)
         val oldRoot = db.withTransaction { requireNotNull(CountTrustSeal.read(sql)).root.digest }

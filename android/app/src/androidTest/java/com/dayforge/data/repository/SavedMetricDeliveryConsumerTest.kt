@@ -140,10 +140,10 @@ class SavedMetricDeliveryConsumerTest {
     }
 
     private suspend fun prepare(entry: Entry) {
-        hilt.inject(); coordinator = injectedCoordinator; epochs.connect(); epochs.login()
+        hilt.inject(); coordinator = injectedCoordinator; epochs.connect()
         val server = FormalCountJourneyServer(entry == Entry.NESTED).also { peer = it }
-        preferences.setServerUrl(server.server.origin.toString()); preferences.setRemoteServerUrl(null)
-        sync.sync().getOrThrow()
+        epochs.loginAt(server)
+        epochs.confirmPeer(sync)
         epochs.current { graph ->
             habit = requireNotNull(graph.habitDao.getHabitByUuid(server.selected.uuid))
             assertNotNull(habit.appearance); assertNotNull(habit.planMetadata)
@@ -390,7 +390,23 @@ class SavedMetricDeliveryConsumerTest {
     }
 
     @Test(timeout = 150_000) fun dashboardContinuesOriginalSavedMetricChild() = runBlocking { runScene(Entry.DASHBOARD, Action.CONTINUE) }
-    @Test(timeout = 150_000) fun dashboardDefersOriginalSavedMetricChild() = runBlocking { runScene(Entry.DASHBOARD, Action.LATER) }
+    @Test(timeout = 150_000) fun dashboardDefersOriginalSavedMetricChild() = runBlocking<Unit> {
+        runScene(Entry.DASHBOARD, Action.LATER)
+        val child = requireNotNull(prompt.submittedCommand).reference
+        val original = requireNotNull(prompt.submitted).associate { it.metricId to (it.value.toString() to it.note) }
+        epochs.current { graph ->
+            val current = graph.widgetFactReader.read(requireNotNull(graph.habitDao.getVisibleHabitById(habit.id)))
+            coordinator.showCompletionPrompt(current, coordinator.capturePagePrompt(invite = true),
+                command = parent, restorePending = true)
+        }
+        val invited = coordinator.invitations.value.single().prompt
+        assertNull(coordinator.postCheckInState.value)
+        assertEquals(child, requireNotNull(invited.factPrompt).restoredChild)
+        assertTrue(invited.restoredCommitted)
+        assertEquals(original, requireNotNull(invited.countInputDraft).committedInputs())
+        originalGroup(child, pending = true)
+        assertEquals(1, native.trace.ends.count { it.kind == CountJourneyNativeTrace.Kind.METRIC_T1 })
+    }
     @Test(timeout = 150_000) fun nestedContinuesOriginalSavedMetricChild() = runBlocking { runScene(Entry.NESTED, Action.CONTINUE) }
     @Test(timeout = 150_000) fun nestedDefersOriginalSavedMetricChild() = runBlocking { runScene(Entry.NESTED, Action.LATER) }
     @Test(timeout = 150_000) fun detailContinuesOriginalSavedMetricChild() = runBlocking { runScene(Entry.DETAIL, Action.CONTINUE) }

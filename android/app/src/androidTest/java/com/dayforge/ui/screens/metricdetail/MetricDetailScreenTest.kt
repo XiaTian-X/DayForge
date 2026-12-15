@@ -21,6 +21,8 @@ import com.dayforge.domain.model.ObjectAppearance
 import com.dayforge.ui.components.LocalAccountIcons
 import com.dayforge.ui.components.ObjectIconFixture
 import com.dayforge.ui.screens.settings.IconLibraryFixture
+import com.dayforge.ui.theme.LocalResolvedTheme
+import com.dayforge.ui.theme.toComposeColors
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
@@ -68,24 +70,52 @@ class MetricDetailScreenTest {
             viewModel = MetricDetailViewModel(context, db.metricDao(), db.metricLogDao(),
                 db.habitMetricLinkDao(), db.habitDao(), repository, SavedStateHandle(mapOf("metricId" to id)))
         }
+        // The installed asset has an original red PNG in light mode and a green
+        // SVG in dark mode. Exercise both explicitly on the same metric and owner.
+        val light = fixture.theme()
+        val dark = fixture.theme(true)
+        val theme = mutableStateOf(light)
         compose.setContent {
-            if (typedDisplayed.value) CompositionLocalProvider(LocalAccountIcons provides fixture.controller) {
-                MaterialTheme { MetricDetailScreen(id, {}, {}, viewModel = requireNotNull(viewModel)) }
+            if (typedDisplayed.value) CompositionLocalProvider(
+                LocalAccountIcons provides fixture.controller,
+                LocalResolvedTheme provides theme.value
+            ) {
+                MaterialTheme(colorScheme = theme.value.toComposeColors()) {
+                    MetricDetailScreen(id, {}, {}, viewModel = requireNotNull(viewModel))
+                }
             }
         }
         compose.waitUntil(5000) { viewModel?.uiState?.value?.isLoading == false }
         val image = compose.onNodeWithTag("object-icon:${metric.uuid}", useUnmergedTree = true)
-        compose.waitUntil(5000) {
+        fun centerPixel(): Int {
             val pixels = image.captureToImage().toPixelMap()
-            pixels[pixels.width / 2, pixels.height / 2].toArgb() == IconLibraryFixture.red
+            return pixels[pixels.width / 2, pixels.height / 2].toArgb()
         }
-        image.assertWidthIsEqualTo(androidx.compose.ui.unit.Dp(56f)).assertHeightIsEqualTo(androidx.compose.ui.unit.Dp(56f))
-        compose.onNodeWithText(metric.name).assertIsDisplayed()
-        runBlocking {
-            assertEquals(metric.copy(id = id), db.metricDao().getMetricById(id))
-            assertEquals(outbox, db.syncOutboxDao().count())
-            assertTrue(db.metricLogDao().getAllLogsForMetric(id).isEmpty())
+        fun verifyHero(expected: Int) {
+            var actual: Int? = null
+            try {
+                compose.waitUntil(5000) {
+                    actual = centerPixel()
+                    actual == expected
+                }
+            } catch (failure: ComposeTimeoutException) {
+                failure.addSuppressed(AssertionError("dark=${theme.value.dark} expected=$expected actual=$actual " +
+                    "draws=${fixture.draws.get()} validations=${fixture.validations.get()}"))
+                throw failure
+            }
+            image.assertIsDisplayed()
+            assertEquals(expected, centerPixel())
+            image.assertWidthIsEqualTo(androidx.compose.ui.unit.Dp(56f)).assertHeightIsEqualTo(androidx.compose.ui.unit.Dp(56f))
+            compose.onNodeWithText(metric.name).assertIsDisplayed()
+            runBlocking {
+                assertEquals(metric.copy(id = id), db.metricDao().getMetricById(id))
+                assertEquals(outbox, db.syncOutboxDao().count())
+                assertTrue(db.metricLogDao().getAllLogsForMetric(id).isEmpty())
+            }
         }
+        verifyHero(IconLibraryFixture.red)
+        compose.runOnIdle { theme.value = dark }
+        verifyHero(IconLibraryFixture.green)
     }
 
     private fun showMetric(targetDirection: String? = null, targetUpper: Double? = null): Long {

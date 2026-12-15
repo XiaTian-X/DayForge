@@ -17,6 +17,7 @@
     <string name="replica_display_title">Checking the local replica</string>
     <string name="replica_display_pending">Replica recovery is incomplete. Business data cannot be displayed or changed yet. Original data and archives are retained. Rechecking only reads local state; it does not perform recovery.</string>
     <string name="replica_display_retry">Recheck local state</string>
+    <string name="navigation_local_check_failed">Could not read the account data on this device. You can check again while offline.</string>
     <string name="count_rule_unknown_quantity">Recorded: %1$d · daily target unavailable</string>
     <string name="count_rule_unknown_history">Some past counts lack their original daily rule. Quantities are preserved, but these days are not classified as achieved or failed.</string>
     <string name="theme_custom_version">Custom · v%1$d · %2$s</string>
@@ -78,7 +79,8 @@
     <string name="action_done">Done</string>
     <string name="action_close">Close</string>
     <string name="action_retry">Retry</string>
-    <string name="data_read_failed">Could not read your data. Nothing has been changed. Retry after checking your account or synchronization status.</string>
+    <string name="data_read_failed">Could not load your data. Reload and check your records before trying the action again.</string>
+    <string name="detail_read_reopen">You can also go back and reopen the details to check your records.</string>
     <string name="theme_load_failed">Theme could not be loaded. Your saved selection and personal data have been preserved.</string>
     <string name="theme_unavailable">Unavailable / recovery required</string>
     <string name="theme_loading">Loading theme…</string>
@@ -173,8 +175,6 @@
     <string name="settings_about_section">About</string>
     <string name="settings_server_address">Server Address</string>
     <string name="settings_server_address_hint">IP:Port or URL</string>
-    <string name="settings_token_validity">Token Validity</string>
-    <string name="settings_token_validity_days">days</string>
     <string name="settings_export_config">Export Config</string>
     <string name="settings_import_config">Import Config</string>
     <string name="settings_logout">Log Out</string>
@@ -410,19 +410,14 @@
     <string name="login_server_address_label">Server Address</string>
     <string name="login_remote_server_address_label">Remote HTTPS address (optional)</string>
     <string name="login_remote_server_address_hint">Used on mobile data or when the local server is unavailable</string>
-    <string name="login_server_address_hint">IP:Port or URL (leave empty for default)</string>
-    <string name="login_server_http_warning">HTTP is not encrypted. Use it only on a trusted home network; prefer HTTPS for remote access.</string>
-    <string name="login_reset_default">Reset to Default</string>
-    <string name="login_save">Save</string>
+    <string name="login_server_address_hint">Enter the HTTPS host and optional port provided by your administrator.</string>
     <string name="login_sync_data_title">Sync Data?</string>
     <string name="login_sync_data_message">Upload local changes and download the latest data from the server?</string>
     <string name="login_sync_data_hint">You can sync manually later in Settings</string>
     <string name="login_sync_button">Sync</string>
     <string name="login_sync_failed">Sync failed: %1$s. Retry, or skip and sync later in Settings.</string>
     <string name="login_local_data_title">Local Data Found</string>
-    <string name="login_local_data_unowned_message">This device has data that is not assigned to an account. Merge it into %1$s, discard it, or cancel login.</string>
     <string name="login_local_data_other_account_message">This device has unsynced data belonging to another account. It cannot be merged into this account. Discard it only if you no longer need it, or cancel login.</string>
-    <string name="login_local_data_merge">Merge into this account</string>
     <string name="login_local_data_discard">Discard local data</string>
     <!-- Login errors -->
     <string name="login_error_enter_username">Please enter username</string>
@@ -544,10 +539,7 @@
     <string name="sync_conflict_use_local">Use local version and retry</string>
     <string name="sync_rejected_unknown_error">The server rejected this change.</string>
     <string name="sync_rejected_timer_command">Timer %1$s · %2$s</string>
-    <string name="sync_rejected_timer_use_server">Use server state</string>
-    <string name="sync_rejected_timer_cancel_title">Resolve with the server state?</string>
-    <string name="sync_rejected_timer_cancel_message">If the server timer is still active on this device, it will be cancelled. The rejected local timer record will then be cleared or replaced by the completed server record. This cannot be undone.</string>
-    <string name="sync_rejected_timer_cancel_confirm">Resolve and sync</string>
+    <string name="sync_historical_timer_read_only">This timer command belongs to an earlier sync protocol and is kept on this device for reference.</string>
     <string name="sync_rejected_retry">Retry</string>
     <string name="sync_rejected_discard">Discard</string>
     <string name="sync_rejected_discard_title">Discard this change?</string>
@@ -1102,7 +1094,7 @@
     <string name="token_screen_title">API Tokens</string>
     <string name="token_create">Create Token</string>
     <string name="token_empty">No API tokens</string>
-    <string name="token_empty_hint">Create a token to access the API</string>
+    <string name="token_empty_hint">Allow one source to append readings to one metric</string>
     <string name="token_delete">Delete token</string>
     <string name="token_delete_title">Delete Token</string>
     <string name="token_delete_message">Delete token \"%1$s\"? This cannot be undone.</string>
@@ -1110,8 +1102,16 @@
     <string name="token_last_used">Last used: %1$s</string>
     <string name="token_create_title">Create API Token</string>
     <string name="token_name_label">Token Name</string>
-    <string name="token_expires_label">Expires In (days)</string>
-    <string name="token_expires_placeholder">Leave empty for no expiry</string>
+    <string name="token_expires_label">Expires in days (1–90)</string>
+    <string name="token_unavailable">Cannot verify grants. Check the connection and server version. Older tokens may still have full access.</string>
+    <string name="token_issue_unknown">Issuance could not be confirmed. Review the list and revoke any unexpected grant before trying again.</string>
+    <string name="token_revoke_unknown">Revocation could not be confirmed. Reopen the grant list to check.</string>
+    <string name="token_scope_hint">Append readings to one metric only. The token cannot read account data or manage devices.</string>
+    <string name="token_no_targets">Requires protocol 5, an active metric and a registered hardware or automation source. Ask the administrator to provision a source, then register it for this account.</string>
+    <string name="token_device">Choose source</string>
+    <string name="token_metric">Choose metric</string>
+    <string name="token_inactive">Currently unavailable. Some grants can become active again. Revoke to stop access permanently.</string>
+    <string name="token_grant_summary">Append only · Source %1$s · Metric %2$s · Expires %3$s</string>
     <string name="action_create">Create</string>
     <string name="token_created_title">Token Created</string>
     <string name="token_created_message">Your new API token has been created. Copy it now — you won\'t see it again.</string>
@@ -1386,6 +1386,23 @@
         <item quantity="one">%1$d older result is preserved. Its outcome cannot be determined here; it cannot be continued or ended from this list.</item>
         <item quantity="other">%1$d older results are preserved. Their outcome cannot be determined here; they cannot be continued or ended from this list.</item>
     </plurals>
-    <string name="settings_count_companion_title">Count companion</string>
+    <string name="settings_count_companion_title">Count red panda (this device, home counts only)</string>
     <string name="settings_count_companion_summary">Show a red panda beside the count while recording and after it is saved.</string>
+    <string name="followup_other_goals">Other goals (%1$d)</string>
+    <string name="followup_fill_metric">%1$s · Enter metrics</string>
+    <string name="followup_metric_count">Pending (%1$d)</string>
+    <string name="followup_timer_goal">%1$s · Decide goal</string>
+    <string name="followup_timer_deliver">%1$s · Finish delivery</string>
+    <string name="companion_timer_duration">Time saved · %1$s</string>
+    <string name="companion_metric_recorded">This measurement was recorded</string>
+    <string name="login_formal_server_id">Expected server UUID</string>
+    <string name="login_formal_server_id_hint">Use the UUID and HTTPS address supplied by your administrator.</string>
+    <string name="login_register_phone">Register this phone</string>
+    <string name="login_register_phone_hint">Register this installation with %1$s and sync this account.</string>
+    <string name="login_formal_server_changed">The server identity, supported release, or sync generation changed. Verify the address with your administrator or use replica recovery.</string>
+    <string name="login_formal_data_isolation">This installation already contains data from another environment. Use a separate installation to connect to the official server.</string>
+    <string name="login_first_sync_title">Finish the first sync</string>
+    <string name="login_first_sync_hint">This phone is registered. You can return to sign-in to change the server address, choose an account, or open recovery.</string>
+    <string name="login_return_to_form">Back to sign-in</string>
+    <string name="login_bootstrap_required">Finish the first sync on this phone to open your account.</string>
 </resources>

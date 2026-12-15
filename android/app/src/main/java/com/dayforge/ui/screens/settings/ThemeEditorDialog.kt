@@ -23,7 +23,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.dayforge.R
 import com.dayforge.data.appearance.ValidatedTheme
 import com.dayforge.domain.appearance.ThemeColorField
@@ -61,7 +60,9 @@ internal fun ThemeEditorDialog(
     val requestClose = {
         if (!state.busy) { if (draft.changed || state.locked) discard = true else onCancel() }
     }
-    Dialog(onDismissRequest = requestClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    // Keep the host window's height constraint. Compose 1.7 also substitutes the full
+    // display height when opting out of platform width, clipping the bar after IME dismissal.
+    Dialog(onDismissRequest = requestClose) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             Scaffold(modifier = Modifier.widthIn(max = 840.dp).fillMaxSize().imePadding(),
                 topBar = { TopAppBar(title = { Text(stringResource(if (state.preview == null) R.string.color_theme_edit else R.string.theme_editor_preview)) },

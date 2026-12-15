@@ -1,4 +1,4 @@
-"""Protocol-next one-time check contract; not enabled by the v4 sync router yet.
+"""One-time action and state contracts used by protocol 5 rounds.
 
 This reducer has no storage or permission authority. Callers must authenticate,
 resolve the account's activity, replay operation IDs, and atomically persist the

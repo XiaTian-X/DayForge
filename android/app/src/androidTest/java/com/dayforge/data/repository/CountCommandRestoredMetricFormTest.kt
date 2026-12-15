@@ -59,6 +59,8 @@ class CountCommandRestoredMetricFormTest : NextObjectEditorFixture() {
         fresh.showCountPrompt(displayIdentity, current.name, parent, restorePending = true)
         val state = requireNotNull(fresh.postCheckInState.value)
         assertEquals(reference.commandId, state.restoredChildId)
+        assertFalse(state.restoredCommitted)
+        assertTrue(requireNotNull(state.countInputDraft).committedInputs().isEmpty())
         val restored = requireNotNull(state.restoredInputs[metric.id])
         assertEquals((-0.0).toRawBits(), requireNotNull(com.dayforge.util.NumericInputUtils.parseFiniteDouble(restored.first)).toRawBits())
         assertEquals("frozen note", restored.second); assertEquals(beforeRead, image())
@@ -88,6 +90,14 @@ class CountCommandRestoredMetricFormTest : NextObjectEditorFixture() {
             listOf(MetricValueDraft(metric.id, 3.0, "original definition")), System.currentTimeMillis(), original.source,
             preferenceOwner(), original.habit, listOf(currentMetric), parent).command)
         val input = row(child.reference).intent.text()
+        val restoredCoordinator = coordinator()
+        restoredCoordinator.showCountPrompt(identity, habit.name, parent, restorePending = true,
+            page = restoredCoordinator.capturePagePrompt(invite = true))
+        val invited = restoredCoordinator.invitations.value.single().prompt
+        assertEquals(child.reference, requireNotNull(invited.habitPrompt).restoredChild)
+        assertTrue(invited.restoredCommitted)
+        assertEquals(mapOf(metric.id to ("3.0" to "original definition")),
+            requireNotNull(invited.countInputDraft).committedInputs())
         creatingMetrics().updateMetric(currentMetric.copy(unit = currentMetric.unit + "-changed"))
         reopen()
         val fresh = coordinator(); val current = requireNotNull(db.habitDao().getVisibleHabitById(habit.id))

@@ -48,7 +48,7 @@ Android 和后端分别从其最终 tag 使用 `git archive` 导入，因此没�
 
 - 在确认没有真实数据和受支持旧客户端后，Android Room 的开发历史 3–24 被替换为 schema `1`；对新旧导出 JSON 去除版本号和 identity hash 后逐项比较，表、字段、索引和外键完全一致。
 - 后端 6 段开发期 Alembic 历史被替换为由最终 SQLModel metadata 生成的 revision `000000000001`；空库升级后执行 `alembic check`，并验证同步序列不会在清空表后复用。
-- 旧 Android 测试数据通过高版本到 schema `1` 的 downgrade fallback 重建；旧后端 SQLite 文件必须删除后重建，不能 stamp、恢复或继续使用。
+- 2026 年 9 月的开发基线重置采用了 Android 从高版本降至 schema `1` 的测试数据重建策略，后端按新基线创建了空库。当前首发保留原开发库、原手机安装及测试资料，在独立目录创建正式实例。[当前部署步骤](docs/DEPLOYMENT.md)
 - 本次只完成本地 JVM、构建和后端自动化验证；按用户决定未执行 Android 真机或 instrumentation 验收，Docker/NAS 验证亦未执行。
 
 本文件只保留到新仓库首个稳定基线完成。之后迁移证据应放入对应 GitHub Release，文件可删除或归档。

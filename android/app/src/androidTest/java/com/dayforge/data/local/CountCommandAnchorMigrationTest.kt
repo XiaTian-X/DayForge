@@ -1,5 +1,7 @@
 package com.dayforge.data.local
 
+import com.dayforge.data.repository.projectCountFixtureToV19
+
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.repository.CountCommandRootAnchor
@@ -25,7 +27,7 @@ class CountCommandAnchorMigrationTest : CountCommandMigrationFixture() {
         }
         val current = openCurrent(); val sql = current.openHelper.writableDatabase
         val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(after)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(after)).contents)
         CountCommandStorageInitialization.verifyMandatory(sql)
         val original = current.withTransaction { CountCommandRootAnchor.read(sql) }
         var ordinaryInvalidation = false
@@ -57,7 +59,7 @@ class CountCommandAnchorMigrationTest : CountCommandMigrationFixture() {
         }
         CountCommandStorageInitialization.verifyMandatory(sql)
         val proof = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(proof)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(proof)).contents)
         val reopened = openCurrent()
         assertEquals(proof.contents, reopened.withTransaction { NextReplicaStorageProof(reopened).readInTransaction().contents })
     }
@@ -76,13 +78,13 @@ class CountCommandAnchorMigrationTest : CountCommandMigrationFixture() {
         }
         val current = openCurrent(); val sql = current.openHelper.writableDatabase
         val after = current.withTransaction { NextReplicaStorageProof(current).readInTransaction() }
-        assertEquals(before.contents, requireNotNull(NextReplicaV19StorageView.project(after)).contents)
+        assertEquals(before.contents, requireNotNull(projectCountFixtureToV19(after)).contents)
         assertEquals(retained, current.withTransaction { CountTrustSeal.read(sql) })
         CountCommandStorageInitialization.verifyMandatory(sql)
         sql.query("SELECT sql FROM sqlite_master WHERE name=?", arrayOf(CountCommandControlSchema.GUARD)).use {
             assertTrue(it.moveToFirst()); val actual = it.getString(0)
             assertTrue(actual.contains("new.`dirty` = 1 AND NEW.commandRootHash IS OLD.commandRootHash"))
-            assertEquals(before.contents.getValue("schema"), requireNotNull(NextReplicaV19StorageView.project(after)).contents.getValue("schema"))
+            assertEquals(before.contents.getValue("schema"), requireNotNull(projectCountFixtureToV19(after)).contents.getValue("schema"))
         }
     }
 }

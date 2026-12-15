@@ -1,9 +1,10 @@
 """Service-instance identity used to validate local/proxy endpoint failover."""
 
-from sqlalchemy.exc import IntegrityError
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col, select
 
+from src.storage.first_release import ReleaseIdentity
+from src.storage.release_marker import CAPABILITY
 from src.v2.models import ServerInstance, utc_now
 from src.v2.schemas import ServerIdentityResponse
 
@@ -19,33 +20,31 @@ CAPABILITIES = [
 ]
 
 
-async def get_or_create_server_identity(session: AsyncSession) -> ServerInstance:
+async def server_identity_response(
+    session: AsyncSession, release: ReleaseIdentity | None = None
+) -> ServerIdentityResponse:
+    # Only migrations initialize identity. A missing row may mean corruption.
+    # A missing identity cannot be recreated from a public discovery request.
     identity = await session.get(ServerInstance, 1)
-    if identity is not None:
-        return identity
-
-    try:
-        async with session.begin_nested():
-            identity = ServerInstance(id=1)
-            session.add(identity)
-            await session.flush()
-    except IntegrityError:
-        result = await session.execute(
-            select(ServerInstance).where(col(ServerInstance.id) == 1)
-        )
-        identity = result.scalar_one()
-    return identity
-
-
-async def server_identity_response(session: AsyncSession) -> ServerIdentityResponse:
-    identity = await get_or_create_server_identity(session)
+    if identity is None:
+        raise HTTPException(status_code=503, detail="SERVER_IDENTITY_UNAVAILABLE")
+    if release is not None and (
+        identity.instance_uuid,
+        identity.sync_epoch,
+        identity.protocol_version,
+    ) != (release.server_instance_id, release.sync_epoch, release.protocol_version):
+        raise HTTPException(status_code=503, detail="SERVER_IDENTITY_UNAVAILABLE")
     return ServerIdentityResponse.model_validate(
         {
             "server_instance_id": identity.instance_uuid,
             "sync_epoch": identity.sync_epoch,
             "protocol_version": identity.protocol_version,
             "capabilities": (
-                [*CAPABILITIES, "appearance_default_pack_v1"]
+                [
+                    *CAPABILITIES,
+                    "appearance_default_pack_v1",
+                    *([CAPABILITY] if release is not None else []),
+                ]
                 if identity.protocol_version == 5
                 else CAPABILITIES
             ),
@@ -54,4 +53,4 @@ async def server_identity_response(session: AsyncSession) -> ServerIdentityRespo
     )
 
 
-__all__ = ["CAPABILITIES", "get_or_create_server_identity", "server_identity_response"]
+__all__ = ["CAPABILITIES", "server_identity_response"]

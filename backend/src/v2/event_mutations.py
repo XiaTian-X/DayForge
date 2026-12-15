@@ -14,6 +14,7 @@ from src.v2.change_log import append_change
 from src.v2.challenge_storage import bind_created_event
 from src.v2.encoding import canonical_json
 from src.v2.entity_snapshots import serialize_activity_event_with_allocations
+from src.v2.write_validation import validate_new_payload
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
 from src.v2.models import ActivityDetail, ActivityEvent, ClientDevice, PlanNode
@@ -81,7 +82,8 @@ async def mutate_activity_event(
             NextActivityEventPayload if one_time_contract else ActivityEventPayload
         ).model_validate(operation.payload)
     except ValidationError as exc:
-        raise DomainError("INVALID_PAYLOAD", str(exc)) from exc
+        raise DomainError("INVALID_PAYLOAD", "Invalid operation payload") from exc
+    validate_new_payload(payload)
 
     activity = await get_plan_node(
         session, user_id, str(payload.activity_uuid), include_deleted=one_time_contract

@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.data.local.TimerMetricStopV21Schema
+
 import com.dayforge.domain.service.CountCommandCostTiming
 import com.dayforge.domain.service.CompletionActionTiming
 import com.dayforge.domain.service.CountCommandCostTiming.Step
@@ -1875,7 +1877,9 @@ internal class CountCommandStore(private val database: HabitDatabase, private va
             it.getString(0).also { _ -> require(!it.moveToNext()) }
         }
         com.dayforge.data.local.CountCommandPrimarySchema.requireStatisticsPreflight(sql)
-        val schema = CountCommandCostTiming.measure(Step.OPEN_SCHEMA_NATIVE) { owner.schemaSnapshot() }
+        val schema = CountCommandCostTiming.measure(Step.OPEN_SCHEMA_NATIVE) {
+            TimerMetricStopV21Schema.commandSchema(sql.version, owner.schemaSnapshot())
+        }
         // Exact new objects; retained old bytes enter full hash/MAC.
         CountCommandCostTiming.measure(Step.OPEN_SCHEMA_SHAPE) { CountCommandV20Schema.previousSchema(schema) }
         val hash = CountCommandCostTiming.measure(Step.OPEN_SCHEMA_HASH) { com.dayforge.data.local.CountCommandPrimarySchema.hash(schema) }

@@ -28,13 +28,25 @@ import org.junit.runner.RunWith
 class CountDisplayFormalBatchTest : NextObjectEditorFixture() {
     private val spy = CountDisplayNativeSpy()
     private val calls = AtomicInteger()
+    @Volatile private var observeDisplay = false
+    @Volatile private var denyAccess = false
     private val alias = "dayforge.test.display-formal.${UUID.randomUUID()}"
     init { storage.isolatedBuilder = { spy.build(it) } }
     override fun tokenCipher(): TokenCipher {
         val real = AndroidKeystoreTokenCipher(alias)
         return object : TokenCipher {
             override fun encrypt(value: String) = real.encrypt(value)
-            override fun decrypt(value: String): String? { calls.incrementAndGet(); return real.decrypt(value) }
+            override fun decrypt(value: String): String? {
+                val plaintext = real.decrypt(value)
+                if (observeDisplay) {
+                    // Never record the credentials. A refresh decryption cannot stand in
+                    // for successful access decryption in a local read.
+                    check(plaintext == "synthetic-first") { "Unexpected display credential" }
+                    calls.incrementAndGet()
+                    if (denyAccess) return null
+                }
+                return plaintext
+            }
         }
     }
     @After fun removeKey() { KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) } }
@@ -91,10 +103,15 @@ class CountDisplayFormalBatchTest : NextObjectEditorFixture() {
         val assertion = CountConsumerReadFixtureAssertions(db, tokens, sessions); val image = assertion.capture()
         val dashboard = DashboardReadRepository(db, tokens, sessions, ReplicaPresentationRepository(db, tokens, sessions),
             counts, CheckHistoryReader(db, tokens, sessions))
-        calls.set(0); spy.begin()
-        val batch = try { dashboard.read(ZonedDateTime.now()).also { assertTrue(dashboard.publish(it) { }) } }
-            finally { assertEquals(1, spy.end()) }
-        assertEquals(8, calls.get()) // Original entry, round guards, final display and publication.
+        calls.set(0); spy.begin(); observeDisplay = true
+        val dashboardScans: Int
+        val batch = try {
+            dashboard.read(ZonedDateTime.now()).also {
+                assertEquals(6, calls.get())
+                assertTrue(dashboard.publish(it) { assertEquals(7, calls.get()) })
+            }
+        } finally { observeDisplay = false; dashboardScans = spy.end() }
+        val dashboardDecryptions = calls.get()
         assertEquals(expected, batch.counts)
         val checks = CheckHistoryReader(db, tokens, sessions)
         val status = HabitStatusCalculator(FailureChecker(db.completionDao(), db.timeLogDao(), counts, checks),
@@ -108,13 +125,59 @@ class CountDisplayFormalBatchTest : NextObjectEditorFixture() {
         val widgets = WidgetFactReader(db, tokens, sessions, preferences, counts)
         val snapshot = widgets.read(habit)
         assertEquals(fact.uuid, snapshot.claim.completionUuid)
-        calls.set(0); spy.begin()
+        calls.set(0); spy.begin(); observeDisplay = true
         var published: WidgetFactSnapshot? = null
-        try { widgets.readCompletionPlanAndPublish(snapshot, read = { current, _ -> current }) { published = it } }
-        finally { assertEquals(1, spy.end()) }
-        assertEquals(7, calls.get()) // This is the actual prompt reader; coordinator preference reads are separate.
+        val promptScans: Int
+        try {
+            widgets.readCompletionPlanAndPublish(snapshot, read = { current, _ ->
+                assertEquals(5, calls.get())
+                current
+            }) { assertEquals(6, calls.get()); published = it }
+        } finally { observeDisplay = false; promptScans = spy.end() }
+        val promptDecryptions = calls.get()
         assertEquals(snapshot.claim, requireNotNull(published).claim)
         assertEquals(expected.getValue(habit.id), requireNotNull(published).count)
         assertion.assertUnchanged(image)
+        // A missing catalog proof must still fail. Only redundant scans are an optimization concern.
+        assertTrue("Missing dashboard catalog proof", dashboardScans > 0)
+        assertTrue("Missing prompt catalog proof", promptScans > 0)
+        recordLatencyBaseline("Catalog scans dashboard=$dashboardScans prompt=$promptScans baseline=1/1",
+            dashboardScans == 1 && promptScans == 1)
+        // Core entry, round capture, round recheck, registered validation, participant
+        // and final snapshot guard. The dashboard additionally fences later publication.
+        // Registered validation uses access only, unlike a full HTTP credential snapshot.
+        assertEquals("Real access checks for the two consumers",
+            mapOf("dashboardDecryptions" to 7, "promptDecryptions" to 6),
+            mapOf("dashboardDecryptions" to dashboardDecryptions, "promptDecryptions" to promptDecryptions))
+    }
+
+    @Test fun failedFreshAccessCannotPublishEitherConsumer() = runBlocking<Unit> {
+        seed()
+        val counts = CountHistoryReader(db, tokens, sessions)
+        val dashboard = DashboardReadRepository(db, tokens, sessions, ReplicaPresentationRepository(db, tokens, sessions),
+            counts, CheckHistoryReader(db, tokens, sessions))
+        val widgets = WidgetFactReader(db, tokens, sessions, preferences, counts)
+        val batch = dashboard.read(ZonedDateTime.now())
+        val snapshot = widgets.read(habit)
+        val assertions = CountConsumerReadFixtureAssertions(db, tokens, sessions)
+        val before = assertions.capture()
+        observeDisplay = true
+        try {
+            denyAccess = true
+            assertFalse(dashboard.publish(batch) { fail("Published after credentials became unavailable") })
+            assertEquals(1, calls.get())
+            val entry = rejected { dashboard.read(ZonedDateTime.now()) }
+            assertEquals("RECURRING_READ_ACCESS_REQUIRED", entry.message)
+            denyAccess = false
+            val exit = rejected {
+                widgets.readCompletionPlanAndPublish(snapshot, read = { current, _ ->
+                    denyAccess = true
+                    current
+                }) { fail("Published after the prompt's final authorization failed") }
+            }
+            assertTrue(denyAccess)
+            assertEquals("RECURRING_READ_SESSION_CHANGED", exit.message)
+        } finally { observeDisplay = false; denyAccess = false }
+        assertions.assertUnchanged(before)
     }
 }

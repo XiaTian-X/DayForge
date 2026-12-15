@@ -1,0 +1,455 @@
+diff --git a/android/app/src/androidTest/AndroidManifest.xml b/android/app/src/androidTest/AndroidManifest.xml
+index 20fbcee060c1e83d6d6d19a5f9194a73d6b74b88..c2263de4edf947b45fecea582e0a1a073db0ee42 100644
+--- a/android/app/src/androidTest/AndroidManifest.xml
++++ b/android/app/src/androidTest/AndroidManifest.xml
+@@ -34,4 +34,10 @@
+         android:targetProcesses="com.dayforge.testbed"
+         android:functionalTest="true"
+         android:handleProfiling="false" />
++    <instrumentation
++        android:name="com.dayforge.CompanionSwitchRestartDriver"
++        android:targetPackage="com.dayforge.testbed"
++        android:targetProcesses="com.dayforge.testbed"
++        android:functionalTest="true"
++        android:handleProfiling="false" />
+ </manifest>
+diff --git a/android/app/src/androidTest/java/com/dayforge/CompanionSwitchRestartDriver.kt b/android/app/src/androidTest/java/com/dayforge/CompanionSwitchRestartDriver.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..eba277f234547940bbf41dada8e52e48114d913c
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/CompanionSwitchRestartDriver.kt
+@@ -0,0 +1,82 @@
++package com.dayforge
++
++import android.app.Activity
++import android.app.Application
++import android.content.Context
++import android.os.Bundle
++import android.os.Process
++import android.util.AtomicFile
++import androidx.test.runner.MonitoringInstrumentation
++import com.dayforge.widget.IsolatedWidgetRefreshRule
++import dagger.hilt.android.testing.HiltTestApplication
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withTimeout
++import org.json.JSONObject
++import org.junit.rules.RuleChain
++import org.junit.runner.Description
++import org.junit.runners.model.Statement
++import java.io.File
++import java.security.MessageDigest
++import java.util.UUID
++
++/** Three independent host-launched invocations over the same private testbed installation.
++ * This driver has no JUnit test identities. A receipt is committed only after every UI and native check returns.
++ */
++class CompanionSwitchRestartDriver : MonitoringInstrumentation() {
++    private lateinit var args: Bundle
++    override fun newApplication(cl: ClassLoader?, className: String?, context: Context?): Application =
++        super.newApplication(cl, HiltTestApplication::class.java.name, context)
++
++    override fun onCreate(arguments: Bundle?) {
++        args = Bundle(requireNotNull(arguments))
++        super.onCreate(arguments)
++        start()
++    }
++
++    override fun onStart() {
++        super.onStart()
++        val result = Bundle()
++        var status = Activity.RESULT_CANCELED
++        try {
++            check(targetContext.packageName == "com.dayforge.testbed" && context.packageName == "com.dayforge.testbed.test")
++            val run = requireNotNull(args.getString("run"))
++            require(UUID.fromString(run).toString() == run)
++            val phases = listOf("legacy_prepare", "legacy_recover_account_prepare", "account_recover")
++            val phase = requireNotNull(args.getString("phase")).also { require(it in phases) }
++            val index = phases.indexOf(phase)
++            val directory = File(targetContext.noBackupFilesDir, "companion-switch-restart/$run")
++            if (index == 0) check(!directory.exists() && directory.mkdirs()) else check(directory.isDirectory)
++            val current = AtomicFile(File(directory, "$phase.json"))
++            check(!current.baseFile.exists())
++            val previous = phases.take(index).map { name ->
++                val bytes = AtomicFile(File(directory, "$name.json")).readFully()
++                val value = JSONObject(bytes.decodeToString())
++                check(value.getString("run") == run && value.getString("phase") == name)
++                value to MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
++            }
++            val pids = previous.map { it.first.getInt("pid") } + Process.myPid()
++            check(pids.distinct() == pids)
++            previous.zipWithNext().forEach { (a, b) -> check(b.first.getString("previous_sha256") == a.second) }
++            val data = JSONObject().put("run", run).put("phase", phase).put("pid", Process.myPid())
++                .put("prior_pids", org.json.JSONArray(pids.dropLast(1)))
++                .put("previous_sha256", previous.lastOrNull()?.second ?: JSONObject.NULL)
++            val fixture = CompanionSwitchRestartFixture()
++            val test = object : Statement() {
++                override fun evaluate() {
++                    runBlocking { withTimeout(150_000) { fixture.exercise(run, phase, previous.lastOrNull()?.first, data, directory) } }
++                }
++            }
++            RuleChain.outerRule(IsolatedWidgetRefreshRule()).around(fixture.hilt).around(fixture.compose)
++                .apply(test, Description.createTestDescription(CompanionSwitchRestartFixture::class.java, phase)).evaluate()
++            val bytes = data.toString().encodeToByteArray()
++            val out = current.startWrite()
++            try { out.write(bytes); current.finishWrite(out) }
++            catch (error: Throwable) { current.failWrite(out); throw error }
++            result.putString("df_companion_off", bytes.decodeToString())
++            status = Activity.RESULT_OK
++        } catch (error: Throwable) {
++            android.util.Log.e("CompanionSwitchRestart", "Original isolated phase failed", error)
++            result.putString("df_companion_off_error", error.javaClass.name)
++        } finally { finish(status, result) }
++    }
++}
+diff --git a/android/app/src/androidTest/java/com/dayforge/CompanionSwitchRestartFixture.kt b/android/app/src/androidTest/java/com/dayforge/CompanionSwitchRestartFixture.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f775de6ec204d6dbea52e442d80c1e4939c887dc
+--- /dev/null
++++ b/android/app/src/androidTest/java/com/dayforge/CompanionSwitchRestartFixture.kt
+@@ -0,0 +1,346 @@
++package com.dayforge
++
++import android.content.ComponentName
++import android.content.Intent
++import android.graphics.Bitmap
++import androidx.compose.ui.graphics.asAndroidBitmap
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.semantics.SemanticsProperties
++import androidx.compose.ui.state.ToggleableState
++import androidx.compose.ui.test.*
++import androidx.compose.ui.test.junit4.createEmptyComposeRule
++import androidx.datastore.preferences.core.booleanPreferencesKey
++import androidx.lifecycle.Lifecycle
++import androidx.room.withTransaction
++import androidx.test.platform.app.InstrumentationRegistry
++import com.dayforge.data.companion.CompanionLibrary
++import com.dayforge.data.companion.CompanionMode
++import com.dayforge.data.local.DataStoreProvider
++import com.dayforge.data.local.DatabaseRuntimeHost
++import com.dayforge.data.local.PreferencesManager
++import com.dayforge.data.local.TokenManager
++import com.dayforge.data.model.HabitSchedule
++import com.dayforge.data.model.HabitType
++import com.dayforge.domain.model.IconReference
++import com.dayforge.domain.model.ObjectAppearance
++import com.dayforge.domain.service.AccountSessionCoordinator
++import com.dayforge.domain.service.DeviceThemeController
++import com.dayforge.sync.AutoSyncCoordinator
++import dagger.hilt.android.testing.BindValue
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import io.mockk.mockk
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeout
++import org.json.JSONObject
++import java.io.File
++import java.security.MessageDigest
++import java.util.UUID
++import javax.inject.Inject
++
++/** Called solely by the dedicated process driver. Only scheduling outside the real account/Room/UI path is isolated. */
++@HiltAndroidTest
++class CompanionSwitchRestartFixture {
++    internal val hilt = HiltAndroidRule(this)
++    internal val compose = createEmptyComposeRule()
++    @BindValue @JvmField val syncWake: AutoSyncCoordinator = mockk(relaxUnitFun = true)
++    @Inject internal lateinit var tokens: TokenManager
++    @Inject internal lateinit var sessions: AccountSessionCoordinator
++    @Inject internal lateinit var host: DatabaseRuntimeHost
++    @Inject internal lateinit var preferences: PreferencesManager
++    @Inject internal lateinit var library: CompanionLibrary
++    @Inject internal lateinit var themes: DeviceThemeController
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private val app get() = instrumentation.targetContext
++    private val key = booleanPreferencesKey("count_companion_enabled")
++    private lateinit var run: String
++    private var owner: MainActivity? = null
++    private lateinit var directory: File
++    private val captures = JSONObject()
++
++    private fun capture(name: String, node: SemanticsNodeInteraction) {
++        val activity = mainOwner()
++        val window = compose.runOnUiThread {
++            check(activity.lifecycle.currentState == Lifecycle.State.RESUMED && activity.window.decorView.hasWindowFocus())
++            System.identityHashCode(activity.window.decorView)
++        }
++        val image = node.assertIsDisplayed().captureToImage().asAndroidBitmap()
++        val file = File(directory, "$name.png")
++        check(file.createNewFile())
++        try {
++            file.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
++            val bytes = file.readBytes()
++            captures.put(name, JSONObject().put("file", file.name).put("width", image.width).put("height", image.height)
++                .put("window", window).put("sha256", MessageDigest.getInstance("SHA-256")
++                    .digest(bytes).joinToString("") { "%02x".format(it) }))
++        } finally { image.recycle() }
++    }
++
++    private fun id(role: String) = UUID.nameUUIDFromBytes("$run/$role".encodeToByteArray()).toString()
++    private suspend fun session(account: String) = requireNotNull(tokens.localFactAccess()).session.also {
++        check(it.authentication.userId == id(account))
++        if (account == "A") check(it.serverInstanceId == null && it.syncEpoch == null)
++        else check(it.serverInstanceId == id("server") && it.syncEpoch == id("epoch"))
++    }
++
++    private suspend fun login(account: String) {
++        check(tokens.localFactAccess() == null)
++        sessions.exclusive {
++            tokens.saveLoginSession("synthetic-access", "synthetic-refresh", "member", id(account), false)
++            tokens.getOrCreateInstallationId()
++            if (account != "A") {
++                tokens.saveServerIdentity(id("server"), id("epoch"))
++                tokens.saveDeviceRegistration(id("device"), setOf("sync.read", "structure.write", "facts.append", "timer.control"), true, 1)
++            }
++        }
++        session(account)
++    }
++
++    private suspend fun changeAccount(from: String, to: String) {
++        session(from)
++        check(owner == null)
++        host.withGraph(DatabaseRuntimeHost.Work.CONTROL) { graph ->
++            host.withLocalDataReset {
++                sessions.exclusive {
++                    tokens.clearAuthenticationTokens()
++                    graph.habitRepository.clearAllData(app)
++                    preferences.clearAccountScopedPreferences()
++                    preferences.clearLastSyncTimestamp()
++                    tokens.clearSyncState()
++                }
++            }
++        }
++        login(to)
++    }
++
++    private suspend fun seedCount(account: String) {
++        session(account)
++        host.withGraph { graph ->
++            val actual = graph.habitRepository.createHabit("Switch $account", "", HabitType.COUNTING, 0, "#476476",
++                HabitSchedule.Daily, targetValue = 20, isCountdown = true, predefinedUuid = id("count-$account"),
++                appearance = ObjectAppearance(IconReference.Role("habit.custom"), "#476476", "object"),
++                completionPolicy = "recurring", creationAuthority = graph.nextObjectCreator.capture())
++            check(graph.habitDao.getHabitById(actual)?.uuid == id("count-$account"))
++            check(graph.completionDao.getAllCompletionsOnce().isEmpty())
++        }
++    }
++
++    private fun awaitNode(match: SemanticsMatcher, timeout: Long = 12_000): SemanticsNodeInteraction {
++        compose.waitUntil(timeout) {
++            compose.onAllNodes(match, useUnmergedTree = true).fetchSemanticsNodes(atLeastOneRootRequired = false).size == 1
++        }
++        return compose.onNode(match, useUnmergedTree = true)
++    }
++    private fun mainOwner() = requireNotNull(owner)
++    private fun label(resource: Int) = mainOwner().getString(resource)
++    private fun click(match: SemanticsMatcher) {
++        awaitNode(match and isEnabled() and hasClickAction()).assertIsDisplayed().performTouchInput { click(center) }
++    }
++    private fun title(resource: Int) = hasText(label(resource))
++    private fun tab(resource: Int) {
++        val match = title(resource) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
++        // Merged NavigationBarItems carry the rendered label and click action on the same node.
++        compose.waitUntil(15_000) { compose.onAllNodes(match and hasClickAction()).fetchSemanticsNodes(false).size == 1 }
++        compose.onNode(match).assertIsDisplayed().performTouchInput { click(center) }
++        compose.waitUntil(12_000) { compose.onAllNodes(match and isSelected()).fetchSemanticsNodes(false).size == 1 }
++    }
++    private fun openSettings() {
++        tab(R.string.tab_profile)
++        val row = title(R.string.profile_settings) and hasClickAction()
++        compose.waitUntil(12_000) { compose.onAllNodes(hasScrollToIndexAction()).fetchSemanticsNodes(false).size == 1 }
++        compose.onNode(hasScrollToIndexAction()).performScrollToNode(row)
++        compose.onNode(row).assertIsDisplayed().performTouchInput { click(center) }
++        awaitNode(hasTestTag("settings-list"))
++    }
++    private fun scrollSetting(tag: String) {
++        awaitNode(hasTestTag("settings-list")).performScrollToNode(hasTestTag(tag))
++        awaitNode(hasTestTag(tag)).assertIsDisplayed()
++    }
++    private suspend fun deviceFlag() = DataStoreProvider.get(app).data.first()[key]
++    private suspend fun oldSwitch(want: Boolean, touch: Boolean = false) {
++        val tag = hasTestTag("settings-count-companion")
++        val match = tag and SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState,
++            if (want) ToggleableState.On else ToggleableState.Off)
++        if (touch) click(tag)
++        awaitNode(match).assertIsDisplayed()
++        check(deviceFlag() == want && preferences.countCompanionEnabled.first() == want)
++    }
++    private fun accountSummary(off: Boolean, captureName: String) {
++        val text = if (off) mainOwner().getString(R.string.companion_selection,
++            label(R.string.companion_panda), label(R.string.companion_quiet), label(R.string.companion_off))
++        else label(R.string.companion_legacy_enabled)
++        capture(captureName, awaitNode(hasText(text)).performScrollTo())
++    }
++
++    private fun back() = instrumentation.runOnMainSync { mainOwner().onBackPressedDispatcher.onBackPressed() }
++    private fun openAccountSettings() {
++        openSettings()
++        scrollSetting("settings-companion-library")
++        click(hasTestTag("settings-companion-library"))
++        awaitNode(hasTestTag("companion-disable")).performScrollTo()
++    }
++    private fun openHome() {
++        check(owner == null)
++        val intent = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
++        owner = instrumentation.startActivitySync(intent) as MainActivity
++        val o = mainOwner()
++        compose.waitUntil(30_000) {
++            compose.runOnUiThread { o.lifecycle.currentState == Lifecycle.State.RESUMED && o.window.decorView.hasWindowFocus() }
++        }
++        tab(R.string.dashboard_tab_habits)
++    }
++    private fun closeHome() {
++        val o = owner ?: return
++        instrumentation.runOnMainSync { o.finish() }
++        compose.waitUntil(12_000) { compose.runOnUiThread { o.isDestroyed } }
++        owner = null
++    }
++
++    private suspend fun accountState(account: String, off: Boolean): JSONObject {
++        val current = session(account)
++        val access = library.capture(current) { true }
++        val catalog = library.catalog(access)
++        check(catalog.entries.isEmpty() && catalog.generation == if (off) 1L else 0L)
++        val selection = catalog.selection
++        if (off) check(selection != null && selection.generation == 1L && selection.generation == catalog.generation &&
++            selection.mode == CompanionMode.OFF && selection.appearance == null && selection.personality == null)
++        else check(selection == null)
++        return JSONObject().put("owner", access.owner).put("generation", catalog.generation)
++            .put("selection_generation", selection?.generation ?: JSONObject.NULL)
++            .put("mode", selection?.mode?.name ?: JSONObject.NULL).put("appearance", JSONObject.NULL)
++            .put("personality", JSONObject.NULL).put("device_key", deviceFlag())
++    }
++    private suspend fun homeCount(account: String, panda: Boolean): JSONObject {
++        val uuid = id("count-$account")
++        val card = hasTestTag("dashboard-habit-$uuid")
++        awaitNode(card, 30_000).assertIsDisplayed()
++        val within = hasAnyAncestor(card)
++        val action = hasText(label(R.string.action_check_in)) and hasClickAction() and isEnabled() and within
++        val saved = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label(R.string.count_action_saved_add)) and within
++        val allArt = hasTestTag("count-companion-saved")
++        val allWriting = hasTestTag("count-companion-recording")
++        val art = allArt and within
++        val unified = listOf("companion-viewport", "companion-character", "companion-bubble", "companion-quiet",
++            "companion-header-receipt").map(::hasTestTag).reduce { a, b -> a or b }
++        // The original action is a merged labelled button; the decorative art has its own unmerged node.
++        fun displayed(match: SemanticsMatcher) = compose.onAllNodes(match, useUnmergedTree = true).fetchSemanticsNodes(false).size
++        compose.waitUntil(30_000) { compose.onAllNodes(action).fetchSemanticsNodes(false).size == 1 }
++        val legacy = allWriting or allArt
++        val unexpected = unified or (if (panda) legacy and !within else legacy)
++        var samples = 0
++        fun checkHome() {
++            check(displayed(unexpected) == 0) { "Unexpected companion on the original COUNT page" }
++            samples++
++        }
++        checkHome()
++        check(displayed(allArt or allWriting) == 0)
++        compose.onNode(action).assertIsDisplayed().performTouchInput { click(center) }
++        compose.waitUntil(45_000) {
++            checkHome()
++            displayed(saved) == 1 && displayed(art) == if (panda) 1 else 0
++        }
++        awaitNode(saved).assertIsDisplayed()
++        val actualSavedPanda = displayed(art) == 1
++        check(actualSavedPanda == panda)
++        if (actualSavedPanda) awaitNode(art).assertIsDisplayed()
++        capture("count-$account-saved", awaitNode(card))
++        checkHome()
++        val native = host.withGraph(DatabaseRuntimeHost.Work.CONTROL) { g -> g.database.withTransaction {
++            val row = g.completionDao.getAllCompletionsOnce().single()
++            val pending = g.syncOutboxDao.getAll().single { it.recordType == "completion" }
++            check(row.habitUuid == uuid && row.value == 1 && pending.entityUuid == row.uuid)
++            JSONObject().put("fact", row.uuid).put("outbox", pending.operationId)
++        } }
++        return native.put("habit", uuid).put("outcome", "SAVED_ADD").put("saved_panda", actualSavedPanda)
++            .put("fact_count", 1).put("completion_outbox_count", 1).put("original_touches", 1)
++            .put("home_samples", samples).put("unified_present_in_samples", false)
++    }
++
++    internal suspend fun exercise(nonce: String, phase: String, previous: JSONObject?, out: JSONObject, evidenceDirectory: File) {
++        hilt.inject()
++        run = nonce
++        directory = evidenceDirectory
++        out.put("ui", captures)
++        themes.current()
++        preferences.setFilterMode("all")
++        preferences.setBatteryGuidanceShown()
++        try {
++            when (phase) {
++                "legacy_prepare" -> {
++                    check(deviceFlag() == null)
++                    login("A")
++                    val a = session("A")
++                    seedCount("A")
++                    openHome(); openSettings(); scrollSetting("settings-count-companion")
++                    val toggle = hasTestTag("settings-count-companion")
++                    awaitNode(toggle and SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.Off)).assertIsDisplayed()
++                    oldSwitch(true, touch = true)
++                    capture("A-device-on", awaitNode(toggle))
++                    oldSwitch(false, touch = true)
++                    capture("A-device-off", awaitNode(toggle))
++                    out.put("account", id("A")).put("auth_generation", a.authentication.generation)
++                        .put("device_transitions", org.json.JSONArray(listOf(false,true,false))).put("server_epoch_absent", true)
++                }
++                "legacy_recover_account_prepare" -> {
++                    val a = session("A")
++                    check(previous!!.getString("auth_generation") == a.authentication.generation && deviceFlag() == false)
++                    openHome(); openSettings(); scrollSetting("settings-count-companion"); oldSwitch(false)
++                    capture("A-device-reopened-off", awaitNode(hasTestTag("settings-count-companion")))
++                    back(); tab(R.string.dashboard_tab_habits)
++                    out.put("a_count", homeCount("A", false)).put("a_auth_generation", a.authentication.generation)
++                    openSettings(); scrollSetting("settings-count-companion"); oldSwitch(true, touch = true)
++                    closeHome(); changeAccount("A", "B")
++                    val b = session("B")
++                    val before = accountState("B", false)
++                    check(before.getBoolean("device_key"))
++                    openHome(); openAccountSettings()
++                    accountSummary(false, "B-account-inherited")
++                    val disabled = hasTestTag("companion-disable")
++                    awaitNode(disabled).performScrollTo().assertIsEnabled()
++                    click(disabled)
++                    withTimeout(8_000) { while (library.selection(library.capture(b) { true })?.mode != CompanionMode.OFF) delay(20) }
++                    awaitNode(disabled).assertIsNotEnabled()
++                    accountSummary(true, "B-account-off")
++                    val after = accountState("B", true)
++                    check(after.getBoolean("device_key") && before.getString("owner") == after.getString("owner"))
++                    out.put("b_auth_generation", b.authentication.generation).put("b_before", before).put("b_after", after)
++                        .put("a_reopened_off", true).put("b_disable_touches", 1)
++                }
++                "account_recover" -> {
++                    val b = session("B")
++                    val before = accountState("B", true)
++                    val old = requireNotNull(previous)
++                    val saved = old.getJSONObject("b_after")
++                    check(old.getString("b_auth_generation") == b.authentication.generation && before.getBoolean("device_key"))
++                    for (field in listOf("generation", "selection_generation"))
++                        check(saved.getLong(field) == before.getLong(field)) { "Cold account revision changed: $field" }
++                    for (field in listOf("owner", "mode", "appearance", "personality", "device_key"))
++                        check(saved.get(field) == before.get(field)) { "Cold account selection changed: $field" }
++                    seedCount("B")
++                    openHome(); openAccountSettings()
++                    awaitNode(hasTestTag("companion-disable")).assertIsDisplayed().assertIsNotEnabled()
++                    accountSummary(true, "B-account-reopened-off")
++                    back(); back(); tab(R.string.dashboard_tab_habits)
++                    out.put("b_count", homeCount("B", false))
++                    closeHome(); changeAccount("B", "C")
++                    val c = accountState("C", false)
++                    check(c.getBoolean("device_key") && c.getString("owner") != before.getString("owner"))
++                    seedCount("C")
++                    openHome(); openAccountSettings()
++                    awaitNode(hasTestTag("companion-disable")).assertIsEnabled()
++                    accountSummary(false, "C-account-inherited")
++                    back(); back(); tab(R.string.dashboard_tab_habits)
++                    out.put("c_count", homeCount("C", true)).put("c_state", accountState("C", false))
++                        .put("b_reopened", before).put("b_auth_generation", b.authentication.generation)
++                }
++                else -> error("Unknown switch-restart phase")
++            }
++        } finally {
++            closeHome()
++        }
++    }
++}

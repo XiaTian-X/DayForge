@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.domain.model.isContractName
+import com.dayforge.domain.model.MetricWriteRules
 import androidx.room.withTransaction
 import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.HabitDatabase
@@ -20,7 +22,8 @@ internal class IndependentMetricExecutor(private val database: HabitDatabase, pr
     suspend fun capture(metric: MetricEntity, authority: ObjectEditAuthority?, value: Double,
         note: String, at: Long): IndependentMetricAttempt {
         CountCommandEntryBoundary.requireTopLevel(database)
-        require(value.isFinite()) { "Metric value must be finite" }
+        require(MetricWriteRules.accepts(value)) { "Metric value must round-trip through synchronized storage" }
+        require(isContractName(metric.unit, 50))
         val zone = ZoneId.systemDefault().id
         val opaque = tokens.localOpaqueMetricAccess()
         if (opaque != null) {
@@ -200,8 +203,12 @@ internal class IndependentMetricExecutor(private val database: HabitDatabase, pr
 
     private fun construct(intent: CountCommandRecords.Intent, metric: MetricEntity): MetricLogEntity {
         val input = IndependentMetricInput.input(intent)
+        // A proven unexecuted command still creates a new observation. Committed recovery
+        // reads its immutable evidence without reaching this writer.
+        val value = IndependentMetricInput.value(input)
+        require(MetricWriteRules.accepts(value) && isContractName(metric.unit, 50))
         return MetricLogEntity(metricId = metric.id, date = CountCommandRecords.integer(input, "recorded_at"),
-            value = IndependentMetricInput.value(input), unit = metric.unit, note = CountCommandRecords.text(input, "note"),
+            value = value, unit = metric.unit, note = CountCommandRecords.text(input, "note"),
             recordedTimezone = CountCommandRecords.text(input, "timezone"), uuid = CountCommandRecords.uuid(input, "reserved_fact_uuid"))
     }
 
@@ -220,6 +227,7 @@ internal class IndependentMetricExecutor(private val database: HabitDatabase, pr
                 val row = requireNotNull(database.metricDao().getMetricById(attempt.metric.id)) { "OBJECT_WRITE_NOT_FOUND" }
                 require(row.uuid == attempt.metric.uuid && row.appearance == null) { "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED" }
                 NextMetricDeletionStore(database).requireWritable(row.uuid)
+                require(isContractName(row.unit, 50))
                 val draft = MetricLogEntity(metricId = row.id, date = attempt.recordedAt, value = attempt.value,
                     unit = row.unit, note = attempt.note, recordedTimezone = attempt.timezone)
                 val value = draft.copy(id = database.metricLogDao().insertAll(listOf(draft)).single())

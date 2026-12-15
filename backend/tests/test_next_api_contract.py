@@ -1,4 +1,4 @@
-"""Shared protocol-v5 vectors; live routes remain v4 until the coordinated cutover."""
+"""Shared protocol 5 vectors and the OpenAPI contract for the first-release routes."""
 
 from copy import deepcopy
 import json
@@ -221,7 +221,7 @@ def test_zero_history_item_needs_zero_checkpoint_and_recurring_cannot_have_proof
         NextSyncBootstrapResponse.model_validate(raw)
 
 
-def test_live_v4_models_still_reject_new_fields_and_pull_validates_immutable_proof():
+def test_legacy_models_reject_v5_fields_and_pull_validates_immutable_proof():
     for model, name in (
         (PlanNodePayload, "task"),
         (MetricPayload, "metric"),
@@ -244,7 +244,7 @@ def test_live_v4_models_still_reject_new_fields_and_pull_validates_immutable_pro
         NextSyncPullResponse.model_validate(raw)
 
 
-def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
+def test_guarded_openapi_is_reproducible_has_no_dangling_refs_and_matches_mounted_routes():
     import subprocess
     import sys
     from src.main import app
@@ -262,13 +262,22 @@ def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
     assert result.returncode == 0, result.stdout + result.stderr
     document = json.loads((root / "contracts/next/openapi.json").read_text())
     assert (
-        document["openapi"] == "3.1.0" and document["x-activation-state"] == "planned"
+        document["openapi"] == "3.1.0"
+        and document["x-activation-state"] == "first-release"
     )
-    # Appearance now has guarded production routes, while online sync is v4.
-    live = app.openapi()["paths"]
-    assert live["/api/v2/sync/push"]["post"]["requestBody"]["content"][
+    # Mounted paths do not establish which protocol a deployed instance accepts.
+    live_contract = app.openapi()
+    for contract in (live_contract, document):
+        context = contract["components"]["schemas"]["ChallengeSourceContext"]
+        marker = context["properties"]["legacy_initial"]
+        assert "legacy_initial" not in context["required"]
+        assert marker["type"] == "boolean"
+        assert marker["default"] is False and marker["const"] is False
+    live = live_contract["paths"]
+    assert "/api/v2/sync/push" not in live
+    assert live["/api/v2/sync/rounds/push"]["post"]["requestBody"]["content"][
         "application/json"
-    ]["schema"] == {"$ref": "#/components/schemas/SyncPushRequest"}
+    ]["schema"] == {"$ref": "#/components/schemas/RoundSyncPushRequest"}
     for path, operations in live.items():
         if "/appearance/" in path:
             for operation in operations.values():
@@ -276,8 +285,10 @@ def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
                     field["name"] == "X-DayForge-Protocol" and field["required"]
                     for field in operation["parameters"]
                 )
-    for path in document["paths"].values():
-        for operation in path.values():
+    for name, methods in document["paths"].items():
+        assert set(methods) <= set(live[name])
+        for operation in methods.values():
+            assert operation["security"] == [{"BearerAuth": []}]
             protocol = [
                 item
                 for item in operation["parameters"]
@@ -309,8 +320,9 @@ def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
                         item["schema"]["minLength"] == item["schema"]["maxLength"] == 36
                     )
                     assert "a-f" in item["schema"]["pattern"]
-    registration = document["components"]["schemas"]["NextDeviceRegisterRequest"]
-    assert "protocol_version" in registration["required"]
+    registration = document["components"]["schemas"]["DeviceRegisterRequest"]
+    assert {"protocol_version", "challenge_contract"}.issubset(registration["required"])
+    assert registration["properties"]["challenge_contract"]["const"] == 1
     assert registration["properties"]["protocol_version"]["const"] == 5
 
     def visit(value):
@@ -326,9 +338,9 @@ def test_planned_openapi_is_reproducible_has_no_dangling_refs_and_is_not_live():
 
     visit(document)
     assert {
-        "/api/v2/sync/push",
-        "/api/v2/sync/bootstrap",
-        "/api/v2/sync/changes",
+        "/api/v2/sync/rounds/push",
+        "/api/v2/sync/rounds/bootstrap",
+        "/api/v2/sync/rounds/changes",
         "/api/v2/appearance/catalog",
         "/api/v2/appearance/quota",
         "/api/v2/appearance/default-pack",

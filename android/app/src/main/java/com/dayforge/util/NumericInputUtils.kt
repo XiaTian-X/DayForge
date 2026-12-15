@@ -1,5 +1,6 @@
 package com.dayforge.util
 
+import com.dayforge.domain.model.MetricWriteRules
 import java.math.BigDecimal
 import java.text.DecimalFormatSymbols
 import java.util.Locale
@@ -31,7 +32,7 @@ object NumericInputUtils {
     }
 
     internal fun validOptionalTargets(lower: String, upper: String): Boolean =
-        listOf(lower, upper).all { it.isBlank() || parseFiniteDouble(it) != null }
+        listOf(lower, upper).all { it.isBlank() || MetricWriteRules.parse(it) != null }
 
     /** Apply the field's existing precision only to complete, ordinary decimal edits.
      * An incomplete draft and other spellings accepted by the storage parser keep their text. */
@@ -39,7 +40,7 @@ object NumericInputUtils {
         val trimmed = text.trim()
         val decimal = trimmed.removePrefix("+")
         if (decimal.any { it !in '0'..'9' && it != '.' && it != '-' } ||
-            parseFiniteDouble(trimmed) == null) return text
+            MetricWriteRules.parse(trimmed) == null) return text
         val filtered = filterNumericInput(decimal, decimalPlaces)
         // At zero precision, truncating a leading-dot fraction must still produce a signed value.
         val result = if (filtered.isEmpty() || filtered == "-") filtered + "0" else filtered

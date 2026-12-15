@@ -243,6 +243,8 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
 
     @Test fun realMetricCreationKeepsRangeAggregationAndLinksThroughHttpAcceptance() = runBlocking<Unit> {
         register()
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val ticket = creator.capture()
         val model = withContext(Dispatchers.Main) { own(CreateMetricViewModel(app, creatingMetrics(), db.metricDao(), db.habitDao())) }
         withContext(Dispatchers.Main) {
@@ -269,10 +271,9 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
         assertEquals(2, saved.decimalPlaces); assertEquals(ticket.instant.toEpochMilli(), saved.createdAt)
         assertEquals(appearance("metric.weight"), saved.appearance)
         assertEquals(2, count("next_request_origins"))
-        val (http, server) = channel { successReply(it) }
         val row = db.syncOutboxDao().getAll().first { it.recordType == "metric" }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), row.operationId))
-        assertEquals(1, server.requests.count { it.path.endsWith("/push") })
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
+        assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
         storage.reopen()
         val accepted = db.metricDao().getMetricById(saved.id)!!
         // Metric creation time is server-owned in v5 (unlike plan creation_timestamp).

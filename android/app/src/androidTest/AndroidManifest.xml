@@ -28,4 +28,10 @@
         android:targetProcesses="com.dayforge.testbed"
         android:functionalTest="true"
         android:handleProfiling="false" />
+    <instrumentation
+        android:name="com.dayforge.TimerMetricStopProcessDriver"
+        android:targetPackage="com.dayforge.testbed"
+        android:targetProcesses="com.dayforge.testbed"
+        android:functionalTest="true"
+        android:handleProfiling="false" />
 </manifest>

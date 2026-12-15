@@ -153,29 +153,19 @@ class CreationSourcePhysicalTest {
     }
 
     @Test fun visibleMetricCreationKeepsNewEditsAcrossEachRealNameLookup() = runBlocking<Unit> {
-        val previousLocal = preferences.serverUrl.first()
-        val previousRemote = preferences.remoteServerUrl.first()
-        val previousActive = preferences.activeServerUrl.first()
         FormalCountJourneyServer(false).use { peer ->
-            try {
-                preferences.setServerUrl(peer.server.origin.toString())
-                preferences.setRemoteServerUrl(null)
-                sync.sync().getOrThrow()
-                assertEquals(1, peer.server.requests.count { it.path == "/api/v2/devices/register" })
-                assertEquals(1, peer.server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
-                val access = requireNotNull(epochs.tokens.localSyncAccess())
-                val cursor = epochs.current { it.database.nextSyncStateDao().rows().single() }
-                assertEquals(1, cursor.challengeContract)
-                assertEquals(access.session.authentication.userId, cursor.accountId)
-                assertEquals(access.session.serverInstanceId, cursor.serverInstanceId)
-                assertEquals(access.session.syncEpoch, cursor.syncEpoch)
-                assertEquals(access.deviceId, cursor.deviceId)
-                exerciseMetricCreationForm()
-            } finally {
-                preferences.setServerUrl(previousLocal)
-                preferences.setRemoteServerUrl(previousRemote)
-                preferences.setActiveServerUrl(previousActive)
-            }
+            epochs.loginAt(peer)
+            epochs.confirmPeer(sync)
+            assertEquals(1, peer.server.requests.count { it.path == "/api/v2/devices/register" })
+            assertEquals(1, peer.server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
+            val access = requireNotNull(epochs.tokens.localSyncAccess())
+            val cursor = epochs.current { it.database.nextSyncStateDao().rows().single() }
+            assertEquals(1, cursor.challengeContract)
+            assertEquals(access.session.authentication.userId, cursor.accountId)
+            assertEquals(access.session.serverInstanceId, cursor.serverInstanceId)
+            assertEquals(access.session.syncEpoch, cursor.syncEpoch)
+            assertEquals(access.deviceId, cursor.deviceId)
+            exerciseMetricCreationForm()
         }
     }
 

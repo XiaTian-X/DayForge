@@ -13,7 +13,7 @@ class G0CountAdmissionSafetyTest:G0CountDashboardFixture() {
     private suspend fun until(block:()->Boolean)=withTimeout(10_000) {while(!block()) delay(1)}
     @Test fun queuedAckAndWriteInvalidationsNeedTwoReferenceAuditsButOneCandidateAudit()=runBlocking<Unit> {
         configureAction();increment(actions());val (http,_)=channel {successReply(it)}
-        val prior=requireNotNull(sender(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
+        val prior=requireNotNull(historicalReference(http).sendOperation(access(),db.syncOutboxDao().getAll().single().operationId))
         val image=storage.snapshotClosedDatabase()
         for(coalesce in listOf(false,true)) {
             restoreForJourney(image);val requests=sender(http)

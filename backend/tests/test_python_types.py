@@ -137,14 +137,14 @@ def test_admin_and_device_boundaries_return_typed_models(type_cache):
         "from sqlalchemy.ext.asyncio import AsyncSession\n"
         "from src.auth.models import User\n"
         "from src.admin.router import _household_response\n"
-        "from src.tokens.admin_router import create_user_token\n"
+        "from src.tokens.grants import issue\n"
         "from src.tokens.schemas import TokenCreate\n"
         "from src.v2.device_service import to_device_response\n"
         "from src.v2.models import Household, ClientDevice\n"
-        "async def check(session: AsyncSession, user: User, home: Household, device: ClientDevice) -> None:\n"
+        "async def check(session: AsyncSession, user: User, home: Household, device: ClientDevice, target: TokenCreate) -> None:\n"
         "    assert_type((await _household_response(session, home)).household_id, UUID)\n"
         "    assert_type((await to_device_response(session, device)).device_id, UUID)\n"
-        "    assert_type((await create_user_token(1, TokenCreate(name='probe'), user, session)).id, int)\n"
+        "    assert_type((await issue(session, user, target)).id, int)\n"
     )
     result = run_mypy(source, type_cache)
     assert result.returncode == 0, result.stdout + result.stderr

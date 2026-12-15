@@ -32,7 +32,8 @@ data class HabitWithStats(
     val checkActionIdentity: com.dayforge.domain.model.CheckActionIdentity? = null,
     val countSummary: com.dayforge.domain.model.CountSummary? = countHistory?.summary,
     val countDisplay: com.dayforge.domain.model.CountDisplayProjection? = null,
-    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
+    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null,
+    val progressReadGeneration: Long = 0L
 ) {
     init {
         require(countHistory == null || countSummary == countHistory.summary) { "COUNT_DISPLAY_INPUT_CHANGED" }

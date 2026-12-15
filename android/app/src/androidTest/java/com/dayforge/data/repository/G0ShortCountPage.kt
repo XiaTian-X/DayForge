@@ -152,11 +152,12 @@ internal class G0ShortCountPage(private val store:G0ShortCountStore,tokens:Token
 }
 
 @Composable
-internal fun G0ShortCountScreen(page:G0ShortCountPage,seen:G0ScreenObservation,detachOnDispose:Boolean=false) {
+internal fun G0ShortCountScreen(page:G0ShortCountPage,seen:G0ScreenObservation,detachOnDispose:Boolean=false,
+    showIncrement:Boolean=true) {
     key(page) {
         val state=page.state.collectAsState().value
         DisposableEffect(page,detachOnDispose) {onDispose {if(detachOnDispose)page.detach() else page.close()}}
-        MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.padding(24.dp)) {
+        MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.safeDrawingPadding().padding(24.dp)) {
             Box(Modifier.fillMaxWidth().height(12.dp).onGloballyPositioned {seen.placed(it.boundsInWindow())}.drawWithContent {
                 if(state.phase==G0ShortCountPage.Phase.CLOSED || page.live() && (state.view==null || state.view.valid())) {
                     seen.drawn(state.version);val width=size.width/26
@@ -178,7 +179,7 @@ internal fun G0ShortCountScreen(page:G0ShortCountPage,seen:G0ScreenObservation,d
                     else->" "
                 })
             }
-            Button(onClick={seen.clicked("increment");page.increment()},
+            if(showIncrement)Button(onClick={seen.clicked("increment");page.increment()},
                 enabled=page.live() && state.phase in setOf(G0ShortCountPage.Phase.READY,G0ShortCountPage.Phase.RESULT) && view!=null,
                 modifier=Modifier.onGloballyPositioned {seen.bounds["increment"]=it.boundsInWindow()}) {Text("记录一次")}
         }}}

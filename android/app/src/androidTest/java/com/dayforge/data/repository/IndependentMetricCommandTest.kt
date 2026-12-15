@@ -47,14 +47,15 @@ class IndependentMetricCommandTest : NextObjectEditorFixture() {
 
     @Test(timeout = 150_000) fun ordinaryRealAckAndReplayThenColdResolutionKeepOriginalFactAndOutcome() = runBlocking<Unit> {
         register()
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val saved = editingMetrics().executeIndependentValue(capture())
         val reference = requireNotNull(saved.reference)
         val before = CountCommandStore(db, tokens, sessions).resolve(reference.native()).historical.outcome!!.text()
         val row = db.syncOutboxDao().getAll().single()
-        val (http, server) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), row.operationId))
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), row.operationId))
-        assertEquals(1, server.requests.count { it.path.endsWith("/push") })
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
+        assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), row.operationId))
+        assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
         cold()

@@ -7,14 +7,14 @@ import org.junit.Assert.*
 
 abstract class G0CountIndependentFixture:G0CountDashboardFixture() {
     private val workers=mutableListOf<G0CountSyncWorker>()
-    internal suspend fun worker(http:NextSyncHttp,capacity:Int=8)=G0CountSyncWorker(db,tokens,sessions,sender(http),access(),journeyOwner,capacity).also {workers+=it}
+    internal suspend fun worker(http:NextSyncHttp,capacity:Int=8)=G0CountSyncWorker(db,tokens,sessions,historicalReference(http),access(),journeyOwner,capacity).also {workers+=it}
     internal suspend fun fact(id:Long):G0CountSyncWorker.Fact {
         val row=requireNotNull(db.completionDao().getCompletionById(id))
         return G0CountSyncWorker.Fact(row.id,row.uuid,requireNotNull(row.habitUuid))
     }
     internal suspend fun seedFact():G0CountSyncWorker.Fact {
         val result=increment(actions())
-        val uuid=requireNotNull(result.followUp?.claim?.completionUuid)
+        val uuid=requireNotNull(result.followUp.claim.completionUuid)
         return fact(requireNotNull(db.completionDao().getCompletionByUuid(uuid)).id)
     }
     internal fun knownResult(flow:G0CountJourney):G0CountSyncWorker.Fact {

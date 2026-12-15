@@ -13,7 +13,7 @@ import org.junit.runner.RunWith
 class CountNodeGcRecoveryTest : CountNodeGcFixture() {
     @Test fun frozenFenceAndActiveStageLeaveEveryRootNodeAndCommandByteUntouched() = runBlocking<Unit> {
         ready(); orphan(300)
-        retainedCommandResult()
+        val receipt = retainedNoEffectReceipt()
         val access = access()
         val fence = NextReplicaFenceEntity(id(701), id(1), id(2), id(3), id(704), access.session.authentication.generation,
             requireNotNull(access.deviceId), requireNotNull(access.capabilityRevision).toLong(), "a".repeat(64))
@@ -23,7 +23,24 @@ class CountNodeGcRecoveryTest : CountNodeGcFixture() {
         nativeAssertions().assertUnchanged(before)
         NextReplicaWriteFence(db).closeBeforeCommit(fence)
         val stage = tokens.replicaStageFixture()
-        NextReplicaStageStore(db, tokens, sessions).begin(stage)
+        val stages = NextReplicaStageStore(db, tokens, sessions)
+        val commands = CountCommandStore(db, tokens, sessions)
+        val pending = commands.resolve(receipt.reference).historical
+        assertEquals(CountCommandRecords.Delivery.RESULT_PENDING, pending.status.delivery)
+        assertEquals(receipt.outcome.text(), requireNotNull(pending.outcome).text())
+        before = nativeAssertions().capture()
+        val refused = runCatching { stages.begin(stage) }.exceptionOrNull()
+        assertTrue(refused is IllegalArgumentException)
+        assertEquals("SYNC_RECOVERY_REVIEW_REQUIRED", refused?.message)
+        assertNull(tokens.activeReplicaStage())
+        nativeAssertions().assertUnchanged(before)
+
+        commands.markDelivered(receipt.reference)
+        val delivered = commands.resolve(receipt.reference).historical
+        assertEquals(pending.intent.text(), delivered.intent.text())
+        assertEquals(receipt.outcome.text(), requireNotNull(delivered.outcome).text())
+        assertEquals(CountCommandRecords.Delivery.DELIVERED, delivered.status.delivery)
+        assertEquals(stage, stages.begin(stage))
         before = nativeAssertions().capture()
         assertEquals(CountTrustNodeCollector.Status.DEFERRED, nextSlice(collector()).status)
         nativeAssertions().assertUnchanged(before); assertEquals(stage, tokens.activeReplicaStage())

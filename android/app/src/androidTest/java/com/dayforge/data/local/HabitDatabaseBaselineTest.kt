@@ -83,10 +83,11 @@ class HabitDatabaseBaselineTest {
             "next_config_import_payloads",
             "next_recovery_audits",
             "next_abandoned_requests",
-            "next_recovery_audit_payloads"
+            "next_recovery_audit_payloads",
+            "timer_metric_stops"
         )
 
-        assertEquals(20, sqlite.version)
+        assertCurrentHabitSchema(sqlite)
         assertTrue(tables.containsAll(expectedTables))
         sqlite.query("SELECT identity_hash FROM room_master_table WHERE id=42").use { cursor ->
             assertTrue(cursor.moveToFirst())

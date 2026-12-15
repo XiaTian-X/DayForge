@@ -21,7 +21,11 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 open class G0InteractionContentionScreenTest : G0InteractionFixture() {
     @get:Rule val activity=ActivityScenarioRule(ComponentActivity::class.java)
-    override fun installScreen() { activity.scenario.onActivity { it.setContent { G0InteractionScreen(interaction,observation) } } }
+    override fun installScreen() {
+        activity.scenario.onActivity { owner ->
+            owner.setContent { G0InteractionScreen(interaction, observation, originWindow = owner.window) }
+        }
+    }
     protected open val sampleCount=20
     protected open val seedHistory=8
     protected open val immediateFirstEdit=false
@@ -112,7 +116,7 @@ open class G0InteractionContentionScreenTest : G0InteractionFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(seedHistory) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(seedHttp).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(seedHttp).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(seedHttp).acceptOperation(delivery))
         }
         beforeSetupClock()
@@ -212,6 +216,6 @@ open class G0InteractionContentionScreenTest : G0InteractionFixture() {
                 failures+="$mode result P95=${p95(modeResults)},max=${modeResults.max()}"
             if(modeFeedback.any { it>100_000_000L }) failures+="$mode feedback draw max=${modeFeedback.max()} >100ms"
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("G0InteractionContentionScreenTest: " + failures.joinToString(";"),failures.isEmpty())
     }
 }

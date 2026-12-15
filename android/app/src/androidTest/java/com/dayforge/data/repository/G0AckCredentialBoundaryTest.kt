@@ -17,7 +17,7 @@ class G0AckCredentialBoundaryTest : G0DomainFixture() {
     @Test fun unusedRefreshDamageDoesNotBlockAckButAccessIsCheckedTwice() = runBlocking<Unit> {
         register(); val row = editMetric("ACK credentials")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         dataStore.edit { it[stringPreferencesKey("refresh_token")] = "enc:v1:broken" }
         val trace = G0PhaseTrace()
         trace.run { assertEquals(NextOperationAcceptance.COMMITTED, bridge(true).acknowledge(http, delivery)) }
@@ -30,7 +30,7 @@ class G0AckCredentialBoundaryTest : G0DomainFixture() {
     @Test fun accessFailureAtFinalRollsBackAllAckWrites() = runBlocking<Unit> {
         register(); val row = editMetric("Final failure")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val image = storage.snapshotClosedDatabase(); storage.reopen()
         for (split in listOf(false, true)) {
             if (split) { storage.restoreClosedDatabase(image); storage.reopen() }
@@ -52,7 +52,7 @@ class G0AckCredentialBoundaryTest : G0DomainFixture() {
     @Test fun lostOuterCommitStillRequiresColdReceiptRecovery() = runBlocking<Unit> {
         register(); val row = editMetric("Lost commit")
         val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val requests = server.requests.size
         faultTargetAck = row.operationId; faults.failAfterNextEnd.set(true)
         val trace = G0PhaseTrace()
@@ -85,7 +85,7 @@ class G0AckCredentialBoundaryTest : G0DomainFixture() {
     @Test fun generationChangedBetweenEntryAndFinalCannotCommit() = runBlocking<Unit> {
         register(); val row = editMetric("Generation change")
         val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val trace = G0PhaseTrace().apply {
             beforeFinal = { dataStore.edit { it[stringPreferencesKey("auth_session_generation")] = id(991) } }
         }

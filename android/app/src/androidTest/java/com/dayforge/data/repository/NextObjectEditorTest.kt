@@ -73,6 +73,8 @@ class NextObjectEditorTest : NextObjectEditorFixture() {
 
     @Test fun typedMetricEditorSavesFrozenIntentAndRealHttpAcceptanceThenColdReopens() = runBlocking<Unit> {
         register()
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
         val model = withContext(Dispatchers.Main) { own(EditMetricViewModel(app, db.metricDao(), editingMetrics(),
             SavedStateHandle(mapOf("metricId" to metric.id)))) }
         withTimeout(5000) { model.uiState.first { it.isLoaded } }
@@ -92,12 +94,11 @@ class NextObjectEditorTest : NextObjectEditorFixture() {
         val row = db.syncOutboxDao().getAll().single()
         val origin = originalIntent(row)
         assertEquals(5, origin.protocol); assertEquals(id(1), origin.accountId)
-        assertEquals("metric.changed", Json.parseToJsonElement(origin.intentJson).jsonObject
-            .getValue("payload").jsonObject.getValue("appearance").jsonObject.getValue("icon").jsonObject
-            .getValue("role").jsonPrimitive.content)
-        val (http, server) = channel { successReply(it) }
-        assertNotNull(sender(http).sendAndAcceptOperation(access(), row.operationId))
-        assertEquals(1, server.requests.count { it.path.endsWith("/push") })
+        val payload = requireNotNull(roundOperationIntent(origin.intentJson)).operation.payload
+        assertEquals("metric.changed", payload.getValue("appearance").jsonObject
+            .getValue("icon").jsonObject.getValue("role").jsonPrimitive.content)
+        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), row.operationId))
+        assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/push" })
         assertTrue(db.syncOutboxDao().getAll().isEmpty())
         assertNotNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
         storage.reopen()

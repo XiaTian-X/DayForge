@@ -25,23 +25,24 @@ internal fun ReplicaPresentationGate(controller: ReplicaPresentationController,
 @Composable
 internal fun ReplicaPresentationGate(state: ReplicaPresentationState, retry: () -> Unit,
     content: @Composable (ReplicaDisplayPermit) -> Unit) {
-    when (state) {
-        is ReplicaPresentationState.Open -> key(state.permit.lifetime) {
-            Box(Modifier.fillMaxSize().drawWithContent { if (state.permit.canRender()) drawContent() }) {
-                content(state.permit)
+    val permit = (state as? ReplicaPresentationState.Open)?.permit
+    if (permit != null && permit.canRender()) {
+        key(permit.lifetime) {
+            Box(Modifier.fillMaxSize().drawWithContent { if (permit.canRender()) drawContent() }) {
+                content(permit)
             }
         }
-        else -> MaterialTheme {
+    } else {
+        MaterialTheme {
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
                     Text(stringResource(R.string.replica_display_title), style = MaterialTheme.typography.titleLarge)
                     Spacer(Modifier.height(12.dp))
-                    if (state == ReplicaPresentationState.Checking) CircularProgressIndicator()
-                    else {
+                    if (state is ReplicaPresentationState.Pending) {
                         Text(stringResource(R.string.replica_display_pending))
                         Spacer(Modifier.height(12.dp))
                         TextButton(onClick = retry) { Text(stringResource(R.string.replica_display_retry)) }
-                    }
+                    } else CircularProgressIndicator()
                 }
             }
         }

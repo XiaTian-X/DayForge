@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Seed and verify a real Sync V2 Android acceptance fixture."""
+"""Seed and verify a first-release protocol 5 Android acceptance fixture."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
+import ssl
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import UUID, uuid5
 
 
 GOAL_UUID = "10000000-0000-4000-8000-000000000001"
@@ -55,10 +58,68 @@ REMOTE_UPDATE_UUID = "60000000-0000-4000-8000-000000000001"
 REMOTE_DELETE_UUID = "60000000-0000-4000-8000-000000000002"
 
 
+@dataclass(frozen=True)
+class Replica:
+    instance: str
+    epoch: str
+
+    def __post_init__(self):
+        if any(str(UUID(item)) != item for item in (self.instance, self.epoch)):
+            raise ValueError("Expected a canonical instance and epoch")
+
+    def headers(self):
+        return {
+            "X-DayForge-Protocol": "5",
+            "X-DayForge-Server-Instance": self.instance,
+            "X-DayForge-Sync-Epoch": self.epoch,
+        }
+
+
+def appearance(role):
+    return {
+        "icon": {"kind": "role", "role": role},
+        "accent_color": "#2196F3",
+        "icon_tint": "object",
+    }
+
+
+def initial_source(activity):
+    return {
+        "activity_uuid": activity,
+        "round_uuid": str(uuid5(UUID(activity), "dayforge.challenge.initial.v1")),
+        "generation": 0,
+    }
+
+
+def fixture_batch(device_id, operations, recurring_ids):
+    """These fixed fixtures own initial rounds and never submit a restart."""
+    contexts = []
+    for operation in operations:
+        kind = operation["entity_type"]
+        activity = None
+        if kind == "plan_node":
+            activity = operation["entity_uuid"]
+        elif kind == "activity_event":
+            activity = operation["payload"]["activity_uuid"]
+        contexts.append(
+            {
+                "source_uuid": operation["operation_id"],
+                "head": initial_source(activity) if activity in recurring_ids else None,
+            }
+        )
+    return {
+        "challenge_contract": 1,
+        "device_id": device_id,
+        "operations": operations,
+        "contexts": contexts,
+    }
+
+
 def check_activity_payload(title: str) -> dict[str, Any]:
     return {
         "node_kind": "activity",
         "title": title,
+        "appearance": appearance("habit.water"),
         "parent_uuid": None,
         "activity": {
             "tracking_mode": "check",
@@ -72,8 +133,16 @@ def check_activity_payload(title: str) -> dict[str, Any]:
 
 
 class AcceptanceClient:
-    def __init__(self, base_url: str):
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        replica: Replica | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
+        self.ssl_context = ssl_context
+        self.replica = replica
 
     def request(
         self,
@@ -83,9 +152,14 @@ class AcceptanceClient:
         payload: dict[str, Any] | None = None,
         token: str | None = None,
         expected: tuple[int, ...] = (200,),
+        scoped: bool = False,
     ) -> Any:
         body = json.dumps(payload).encode() if payload is not None else None
         headers = {"Content-Type": "application/json"}
+        if scoped:
+            if self.replica is None:
+                raise ValueError("An independently captured replica is required")
+            headers.update(self.replica.headers())
         if token:
             headers["Authorization"] = f"Bearer {token}"
         request = Request(
@@ -95,7 +169,7 @@ class AcceptanceClient:
             method=method,
         )
         try:
-            with urlopen(request, timeout=10) as response:
+            with urlopen(request, timeout=10, context=self.ssl_context) as response:
                 status = response.status
                 raw = response.read()
         except HTTPError as error:
@@ -106,11 +180,39 @@ class AcceptanceClient:
             raise RuntimeError(f"{method} {path} returned {status}: {parsed}")
         return parsed
 
+    def confirm_replica(self):
+        discovered = self.request("GET", "/api/v2/system/identity")
+        if (
+            self.replica is None
+            or discovered["server_instance_id"] != self.replica.instance
+            or discovered["sync_epoch"] != self.replica.epoch
+            or discovered["protocol_version"] != 5
+            or "dayforge_first_release_v1" not in discovered["capabilities"]
+        ):
+            raise ValueError(
+                "Discovered peer differs from the captured first-release replica"
+            )
+
     def login(self, username: str, password: str) -> dict[str, Any]:
         return self.request(
             "POST",
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             payload={"username": username, "password": password},
+        )
+
+    def push(self, token, device, operations, recurring_ids):
+        return self.request(
+            "POST",
+            "/api/v2/sync/rounds/push",
+            token=token,
+            scoped=True,
+            payload=fixture_batch(device, operations, recurring_ids),
+        )
+
+    def bootstrap(self, token, device):
+        query = urlencode({"device_id": device, "challenge_contract": 1})
+        return self.request(
+            "GET", f"/api/v2/sync/rounds/bootstrap?{query}", token=token, scoped=True
         )
 
     def register_device(self, token: str, installation_id: str) -> str:
@@ -118,9 +220,11 @@ class AcceptanceClient:
             "POST",
             "/api/v2/devices/register",
             token=token,
+            scoped=True,
             payload={
                 "installation_id": installation_id,
-                "protocol_version": 4,
+                "protocol_version": 5,
+                "challenge_contract": 1,
                 "platform": "android",
                 "device_class": "interactive",
                 "app_version": "2.0-e2e",
@@ -130,12 +234,20 @@ class AcceptanceClient:
         return response["device_id"]
 
 
+def fixture_client(args):
+    client = AcceptanceClient(
+        args.base_url, replica=Replica(args.expected_instance, args.expected_epoch)
+    )
+    client.confirm_replica()
+    return client
+
+
 def seed(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     admin = client.login(args.admin_username, args.admin_password)
     client.request(
         "POST",
-        "/api/v1/admin/users",
+        "/api/v2/admin/users",
         token=admin["access_token"],
         payload={
             "username": args.member_username,
@@ -146,59 +258,58 @@ def seed(args: argparse.Namespace) -> None:
     )
     member = client.login(args.member_username, args.member_password)
     device_id = client.register_device(member["access_token"], "e2e-fixture-writer")
-    response = client.request(
-        "POST",
-        "/api/v2/sync/push",
-        token=member["access_token"],
-        payload={
-            "device_id": device_id,
-            "operations": [
-                {
-                    "operation_id": GOAL_OPERATION_UUID,
-                    "entity_type": "plan_node",
-                    "entity_uuid": GOAL_UUID,
-                    "action": "upsert",
-                    "base_revision": None,
-                    "payload": {
-                        "node_kind": "goal",
-                        "title": GOAL_TITLE,
-                        "goal": {
-                            "evaluation_policy": {
-                                "schema_version": 1,
-                                "type": "manual",
-                            }
-                        },
+    response = client.push(
+        member["access_token"],
+        device_id,
+        [
+            {
+                "operation_id": GOAL_OPERATION_UUID,
+                "entity_type": "plan_node",
+                "entity_uuid": GOAL_UUID,
+                "action": "upsert",
+                "base_revision": None,
+                "payload": {
+                    "node_kind": "goal",
+                    "appearance": appearance("goal.focus"),
+                    "title": GOAL_TITLE,
+                    "goal": {
+                        "evaluation_policy": {
+                            "schema_version": 1,
+                            "type": "manual",
+                        }
                     },
                 },
-                {
-                    "operation_id": ACTIVITY_OPERATION_UUID,
-                    "entity_type": "plan_node",
-                    "entity_uuid": ACTIVITY_UUID,
-                    "action": "upsert",
-                    "base_revision": None,
-                    "payload": {
-                        "node_kind": "activity",
-                        "title": ACTIVITY_TITLE,
-                        "parent_uuid": GOAL_UUID,
-                        "activity": {
-                            "tracking_mode": "check",
-                            "recurrence_rule": {
-                                "schema_version": 1,
-                                "type": "daily",
-                                "interval": 1,
-                            },
-                            "completion_policy": "recurring",
-                            "target_value": "1",
-                            "failure_policy": {
-                                "schema_version": 1,
-                                "type": "strict",
-                            },
-                            "timezone": "Asia/Shanghai",
+            },
+            {
+                "operation_id": ACTIVITY_OPERATION_UUID,
+                "entity_type": "plan_node",
+                "entity_uuid": ACTIVITY_UUID,
+                "action": "upsert",
+                "base_revision": None,
+                "payload": {
+                    "node_kind": "activity",
+                    "title": ACTIVITY_TITLE,
+                    "appearance": appearance("habit.water"),
+                    "parent_uuid": GOAL_UUID,
+                    "activity": {
+                        "tracking_mode": "check",
+                        "recurrence_rule": {
+                            "schema_version": 1,
+                            "type": "daily",
+                            "interval": 1,
                         },
+                        "completion_policy": "recurring",
+                        "target_value": "1",
+                        "failure_policy": {
+                            "schema_version": 1,
+                            "type": "strict",
+                        },
+                        "timezone": "Asia/Shanghai",
                     },
                 },
-            ],
-        },
+            },
+        ],
+        {ACTIVITY_UUID},
     )
     statuses = [item["status"] for item in response["results"]]
     if any(status not in {"applied", "already_applied"} for status in statuses):
@@ -207,11 +318,11 @@ def seed(args: argparse.Namespace) -> None:
 
 
 def create_empty_member(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     admin = client.login(args.admin_username, args.admin_password)
     client.request(
         "POST",
-        "/api/v1/admin/users",
+        "/api/v2/admin/users",
         token=admin["access_token"],
         payload={
             "username": args.member_username,
@@ -229,7 +340,7 @@ def create_empty_member(args: argparse.Namespace) -> None:
 
 
 def seed_remote_mutations(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     member = client.login(args.member_username, args.member_password)
     device_id = client.register_device(
         member["access_token"], "e2e-remote-mutation-writer"
@@ -252,11 +363,11 @@ def seed_remote_mutations(args: argparse.Namespace) -> None:
             "payload": check_activity_payload("服务端删除测试"),
         },
     ]
-    response = client.request(
-        "POST",
-        "/api/v2/sync/push",
-        token=member["access_token"],
-        payload={"device_id": device_id, "operations": operations},
+    response = client.push(
+        member["access_token"],
+        device_id,
+        operations,
+        {REMOTE_UPDATE_UUID, REMOTE_DELETE_UUID},
     )
     statuses = [result["status"] for result in response["results"]]
     if any(status not in {"applied", "already_applied"} for status in statuses):
@@ -265,7 +376,7 @@ def seed_remote_mutations(args: argparse.Namespace) -> None:
 
 
 def apply_remote_mutations(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     member = client.login(args.member_username, args.member_password)
     device_id = client.register_device(
         member["access_token"], "e2e-remote-mutation-writer"
@@ -288,11 +399,11 @@ def apply_remote_mutations(args: argparse.Namespace) -> None:
             "payload": {},
         },
     ]
-    response = client.request(
-        "POST",
-        "/api/v2/sync/push",
-        token=member["access_token"],
-        payload={"device_id": device_id, "operations": operations},
+    response = client.push(
+        member["access_token"],
+        device_id,
+        operations,
+        {REMOTE_UPDATE_UUID, REMOTE_DELETE_UUID},
     )
     statuses = [result["status"] for result in response["results"]]
     if any(status not in {"applied", "already_applied"} for status in statuses):
@@ -301,11 +412,11 @@ def apply_remote_mutations(args: argparse.Namespace) -> None:
 
 
 def seed_feature_matrix(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     admin = client.login(args.admin_username, args.admin_password)
     client.request(
         "POST",
-        "/api/v1/admin/users",
+        "/api/v2/admin/users",
         token=admin["access_token"],
         payload={
             "username": args.member_username,
@@ -352,9 +463,8 @@ def seed_feature_matrix(args: argparse.Namespace) -> None:
                 "payload": {
                     "node_kind": "activity",
                     "title": title,
-                    "description": "由 Sync V2 API 创建的真实设备验收数据",
-                    "icon": "work" if tracking_mode == "duration" else "calculate",
-                    "color_hex": "#2196F3",
+                    "description": "首发协议真机验收数据",
+                    "appearance": appearance("habit.water"),
                     "status": "active",
                     "visibility": "private",
                     "parent_uuid": None,
@@ -379,8 +489,7 @@ def seed_feature_matrix(args: argparse.Namespace) -> None:
                     "target_direction": "decrease",
                     "target_value": "65.0",
                     "target_value_upper": None,
-                    "icon": "health",
-                    "color_hex": "#4CAF50",
+                    "appearance": appearance("metric.weight"),
                     "status": "active",
                 },
             },
@@ -398,7 +507,7 @@ def seed_feature_matrix(args: argparse.Namespace) -> None:
                     "local_date": "2026-08-12",
                     "timezone": "Asia/Shanghai",
                     "note": "API 同步验收记录",
-                    "source_type": "api",
+                    "source_type": "app",
                 },
             },
             {
@@ -418,11 +527,11 @@ def seed_feature_matrix(args: argparse.Namespace) -> None:
             },
         ]
     )
-    response = client.request(
-        "POST",
-        "/api/v2/sync/push",
-        token=member["access_token"],
-        payload={"device_id": device_id, "operations": operations},
+    response = client.push(
+        member["access_token"],
+        device_id,
+        operations,
+        {item[0] for item in FEATURE_ACTIVITIES},
     )
     statuses = [item["status"] for item in response["results"]]
     if any(status not in {"applied", "already_applied"} for status in statuses):
@@ -441,15 +550,10 @@ def seed_feature_matrix(args: argparse.Namespace) -> None:
 
 
 def verify_check_in(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     member = client.login(args.member_username, args.member_password)
     device_id = client.register_device(member["access_token"], "e2e-fixture-verifier")
-    query = urlencode({"device_id": device_id})
-    snapshot = client.request(
-        "GET",
-        f"/api/v2/sync/bootstrap?{query}",
-        token=member["access_token"],
-    )
+    snapshot = client.bootstrap(member["access_token"], device_id)
     changes = snapshot["changes"]
     nodes = {
         change["entity_uuid"]: change
@@ -482,17 +586,12 @@ def verify_check_in(args: argparse.Namespace) -> None:
 
 
 def verify_feature_matrix(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     member = client.login(args.member_username, args.member_password)
     device_id = client.register_device(
         member["access_token"], "e2e-feature-matrix-verifier"
     )
-    query = urlencode({"device_id": device_id})
-    snapshot = client.request(
-        "GET",
-        f"/api/v2/sync/bootstrap?{query}",
-        token=member["access_token"],
-    )
+    snapshot = client.bootstrap(member["access_token"], device_id)
     changes = {change["entity_uuid"]: change for change in snapshot["changes"]}
     actual_modes = []
     for (
@@ -540,35 +639,32 @@ def verify_feature_matrix(args: argparse.Namespace) -> None:
 
 
 def enable_feature_metric_prompt(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     member = client.login(args.member_username, args.member_password)
     device_id = client.register_device(
-        member["access_token"], "e2e-metric-prompt-writer"
+        member["access_token"], "e2e-feature-matrix-writer"
     )
-    response = client.request(
-        "POST",
-        "/api/v2/sync/push",
-        token=member["access_token"],
-        payload={
-            "device_id": device_id,
-            "operations": [
-                {
-                    "operation_id": "50000000-0000-4000-8000-000000000001",
-                    "entity_type": "activity_metric_link",
-                    "entity_uuid": FEATURE_LINK_UUID,
-                    "action": "upsert",
-                    "base_revision": 1,
-                    "payload": {
-                        "activity_uuid": FEATURE_ACTIVITIES[0][0],
-                        "metric_uuid": FEATURE_METRIC_UUID,
-                        "coefficient": "1",
-                        "show_in_activity_detail": True,
-                        "prompt_on_complete": True,
-                        "is_active": True,
-                    },
-                }
-            ],
-        },
+    response = client.push(
+        member["access_token"],
+        device_id,
+        [
+            {
+                "operation_id": "50000000-0000-4000-8000-000000000001",
+                "entity_type": "activity_metric_link",
+                "entity_uuid": FEATURE_LINK_UUID,
+                "action": "upsert",
+                "base_revision": 1,
+                "payload": {
+                    "activity_uuid": FEATURE_ACTIVITIES[0][0],
+                    "metric_uuid": FEATURE_METRIC_UUID,
+                    "coefficient": "1",
+                    "show_in_activity_detail": True,
+                    "prompt_on_complete": True,
+                    "is_active": True,
+                },
+            }
+        ],
+        set(),
     )
     result = response["results"][0]
     if result["status"] not in {"applied", "already_applied"}:
@@ -589,17 +685,12 @@ def enable_feature_metric_prompt(args: argparse.Namespace) -> None:
 
 
 def verify_feature_results(args: argparse.Namespace) -> None:
-    client = AcceptanceClient(args.base_url)
+    client = fixture_client(args)
     member = client.login(args.member_username, args.member_password)
     device_id = client.register_device(
         member["access_token"], "e2e-feature-result-verifier"
     )
-    query = urlencode({"device_id": device_id})
-    snapshot = client.request(
-        "GET",
-        f"/api/v2/sync/bootstrap?{query}",
-        token=member["access_token"],
-    )
+    snapshot = client.bootstrap(member["access_token"], device_id)
     events_by_activity: dict[str, list[dict[str, Any]]] = {
         entity_uuid: [] for entity_uuid, *_ in FEATURE_ACTIVITIES
     }
@@ -679,6 +770,8 @@ def parse_args() -> argparse.Namespace:
             "verify-feature-results",
         ),
     )
+    parser.add_argument("--expected-instance", required=True)
+    parser.add_argument("--expected-epoch", required=True)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--admin-username", default="e2e_admin")
     parser.add_argument("--admin-password", default="AdminPassword123!")

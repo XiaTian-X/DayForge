@@ -11,6 +11,7 @@ from sqlmodel import col, select
 
 from src.v2.change_log import append_change
 from src.v2.entity_snapshots import serialize_link
+from src.v2.write_validation import validate_new_payload
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
 from src.v2.metric_mutations import get_metric
@@ -80,7 +81,8 @@ async def mutate_link(
     try:
         payload = ActivityMetricLinkPayload.model_validate(operation.payload)
     except ValidationError as exc:
-        raise DomainError("INVALID_PAYLOAD", str(exc)) from exc
+        raise DomainError("INVALID_PAYLOAD", "Invalid operation payload") from exc
+    validate_new_payload(payload)
     activity = await get_plan_node(
         session, user_id, str(payload.activity_uuid), include_deleted=False
     )
@@ -141,6 +143,10 @@ async def mutate_link(
         existing.revision += 1
         existing.updated_at = utc_now()
         link = existing
+    await session.flush()
+    await session.refresh(link)
+    if link.coefficient != payload.coefficient:
+        raise DomainError("INVALID_PAYLOAD", "Coefficient changed in storage")
     entity = serialize_link(link, activity.public_id, metric.public_id)
     await append_change(
         session,

@@ -44,7 +44,7 @@ internal class RetainedV19Donor private constructor(
     /** Called once while creating NEW19 tables, BEFORE old dirty/outbox callbacks exist. */
     fun copyOriginalBusinessIntoNew19(sql: SupportSQLiteDatabase) {
         check(!consumed && originalHost.lifecycleEnded && !originalDatabase.isOpen)
-        assertEquals(20, originalImage.getValue("user_version").jsonPrimitive.int)
+        assertEquals(RemoteTimerTerminalMigration.VERSION, originalImage.getValue("user_version").jsonPrimitive.int)
         for (table in BUSINESS) {
             val target = columnNames(sql, table)
             assertEquals("Historical business columns changed: $table", columns.getValue(table), target)
@@ -150,15 +150,22 @@ internal class RetainedV19Donor private constructor(
                 val access = requireNotNull(tokens.localSyncAccess())
                 graph.database.withTransaction {
                     val sql = graph.database.openHelper.writableDatabase
-                    assertEquals(20, sql.version)
+                    assertCurrentHabitSchema(sql)
+                    RemoteTimerTerminalMigration.requireEmpty(sql)
                     val state = NextChallengeStore(graph.database).activeInTransaction(access).first
                     assertEquals(1, state.challengeContract)
                     assertEquals(access.session.authentication.userId, state.accountId)
                     val authenticated = CountCommandStorageInitialization.verifyRootAnchor(sql)
                     assertEquals(CountCommandRootCodec.Mode.EMPTY, authenticated.header.mode)
-                    val original = CountCommandMigrationFixture.snapshot(sql).contents
+                    val observed = CountCommandMigrationFixture.snapshot(sql)
+                    val previous = requireNotNull(NextReplicaV21StorageView.project(observed))
+                    assertEquals(TimerMetricStopV21Schema.ROOM_V21, previous.contents.getValue("tables").jsonObject
+                        .getValue("room_master_table").jsonArray.single().jsonObject.getValue("identity_hash").jsonObject
+                        .getValue("value").jsonPrimitive.content)
+                    val original = observed.contents
                     val tables = original.getValue("tables").jsonObject
-                    assertEquals(expected19 + COMMAND20 + AUXILIARY + "room_master_table", tables.keys)
+                    assertEquals(expected19 + COMMAND20 + AUXILIARY + "room_master_table" + TimerMetricStopMigration.TABLE + RemoteTimerTerminalMigration.TABLE, tables.keys)
+                    assertTrue(tables.getValue(TimerMetricStopMigration.TABLE).jsonArray.isEmpty())
                     for (table in COMMAND20 - "count_command_recovery_roots" + "count_command_results")
                         assertTrue("Donor cannot erase a current command: $table", tables.getValue(table).jsonArray.isEmpty())
                     for (table in listOf("sync_outbox", "timer_command_outbox", "next_request_origins", "next_acceptances",
@@ -189,7 +196,7 @@ internal class RetainedV19Donor private constructor(
                 // migrations/callback writes and must observe the EXACT previously frozen DB.
                 var closedSql: SupportSQLiteDatabase? = null
                 FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(context).name("habit_database")
-                    .callback(object : SupportSQLiteOpenHelper.Callback(20) {
+                    .callback(object : SupportSQLiteOpenHelper.Callback(RemoteTimerTerminalMigration.VERSION) {
                         override fun onCreate(db: SupportSQLiteDatabase) = error("Closed donor must exist")
                         override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = error("No donor upgrade")
                     }).build()).use { helper ->

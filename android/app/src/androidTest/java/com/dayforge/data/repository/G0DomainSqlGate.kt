@@ -424,7 +424,8 @@ internal class G0DomainSqlGate(
         if (cold != null || coldOwner.get() != null) {
             requireCold(cold ?: deny(), db)
             if (!query) deny()
-            val types = reads[sql] ?: coldCertificateReads[sql] ?: if (recurringReads)
+            val types = if (sql == G0ProductionWitnessColumns.presenceSql) ""
+                else reads[sql] ?: coldCertificateReads[sql] ?: if (recurringReads)
                 G0RecurringSqlCatalog.reads[sql] ?: coldRecurringProofReads[sql] else null
             if (types == null || args.size != types.length) deny(nextRequestHash(sql.toByteArray()))
             args.zip(types.toList()).forEach { (arg, type) ->
@@ -452,7 +453,11 @@ internal class G0DomainSqlGate(
         val token = active()
         if (!db.inTransaction()) throw Denied()
         if (!query && token.writesClosed) throw Denied()
-        val types = if (query) reads[sql] ?: if(recurringReads && token.phase==Phase.READ) G0RecurringSqlCatalog.reads[sql] else null else writes[sql]?.takeIf { it.first == token.phase }?.second
+        val types = when {
+            !query -> writes[sql]?.takeIf { it.first == token.phase }?.second
+            token.phase == Phase.READ && sql == G0ProductionWitnessColumns.presenceSql -> ""
+            else -> reads[sql] ?: if (recurringReads && token.phase == Phase.READ) G0RecurringSqlCatalog.reads[sql] else null
+        }
         if (types == null || args.size != types.length) throw Denied(nextRequestHash(sql.toByteArray()))
         args.zip(types.toList()).forEach { (arg, type) ->
             if (when (type) { 'I' -> arg !is Long && arg !is Int; 'S' -> arg !is String; 'V' -> arg != null && arg !is String && arg !is Long && arg !is Int && arg !is Double && arg !is ByteArray; else -> true }) throw Denied()

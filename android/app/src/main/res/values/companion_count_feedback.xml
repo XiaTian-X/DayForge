@@ -1,0 +1,10 @@
+<resources>
+    <plurals name="companion_count_entries">
+        <item quantity="one">%1$d entry saved</item>
+        <item quantity="other">%1$d entries saved</item>
+    </plurals>
+    <plurals name="companion_remaining_days">
+        <item quantity="one">%1$d qualifying day to go</item>
+        <item quantity="other">%1$d qualifying days to go</item>
+    </plurals>
+</resources>

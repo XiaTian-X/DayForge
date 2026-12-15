@@ -50,6 +50,7 @@ fun CreateGoalScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                actions = { com.dayforge.ui.companion.QuietCompanion() },
                 title = { Text(stringResource(R.string.create_goal_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {

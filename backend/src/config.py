@@ -1,9 +1,10 @@
 """Configuration management for the backend application."""
 
 import warnings
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Optional
-from pydantic import model_validator
+from pydantic import PositiveInt, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 
@@ -29,21 +30,27 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore"
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # Database settings
     DATABASE_TYPE: str = "sqlite"
     DATABASE_URL: Optional[str] = None
     SQLITE_DB_PATH: str = "./dev.db"
-    # Optional private, pre-created root. Absence disables bytes, not ordinary sync.
+    # Formal startup requires an initialized private root and an off-volume identity.
     ASSET_ROOT: Path | None = None
+    DAYFORGE_EXPECTED_INSTANCE_ID: str | None = None
+    DAYFORGE_EXPECTED_SYNC_EPOCH: str | None = None
 
     # JWT settings
     JWT_SECRET_KEY: str = DEFAULT_JWT_SECRET
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: PositiveInt = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: PositiveInt = 30
 
     # Runtime environment and optional explicit admin bootstrap.
     ENVIRONMENT: str = "development"
@@ -58,13 +65,26 @@ class Settings(BaseSettings):
         "http://localhost:4200",
     ]
 
+    @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES", "REFRESH_TOKEN_EXPIRE_DAYS")
+    @classmethod
+    def require_representable_expiry(cls, value: int, info: ValidationInfo) -> int:
+        unit = (
+            timedelta(minutes=1)
+            if info.field_name == "ACCESS_TOKEN_EXPIRE_MINUTES"
+            else timedelta(days=1)
+        )
+        remaining = datetime.max.replace(tzinfo=UTC) - datetime.now(UTC)
+        if value > remaining // unit:
+            raise ValueError("Token expiration exceeds the UTC datetime range")
+        return value
+
     @model_validator(mode="after")
     def validate_runtime_settings(self):
         """Fail closed for unsupported storage and unsafe production secrets."""
         build_database_adapter(
             self.DATABASE_TYPE, self.DATABASE_URL, self.SQLITE_DB_PATH
         )
-        is_production = self.ENVIRONMENT.lower() == "production"
+        development = self.ENVIRONMENT.strip().lower() == "development"
         if self.ASSET_ROOT is not None and (
             not self.ASSET_ROOT.is_absolute()
             or self.ASSET_ROOT == Path("/")
@@ -77,11 +97,23 @@ class Settings(BaseSettings):
             )
         if self.ADMIN_PASSWORD and len(self.ADMIN_PASSWORD) < 12:
             raise ValueError("ADMIN_PASSWORD must contain at least 12 characters")
-        if is_production and self.JWT_SECRET_KEY == DEFAULT_JWT_SECRET:
+        if not development and self.JWT_SECRET_KEY.strip() == DEFAULT_JWT_SECRET:
             raise ValueError(
                 "JWT_SECRET_KEY must be explicitly configured in production"
             )
-        if self.JWT_SECRET_KEY == DEFAULT_JWT_SECRET and not is_production:
+        if not development:
+            minimum = {"HS256": 32, "HS384": 48, "HS512": 64}.get(self.JWT_ALGORITHM)
+            if minimum is None:
+                raise ValueError("Unsupported production JWT_ALGORITHM")
+            key = self.JWT_SECRET_KEY.strip()
+            if (
+                key == "replace-with-at-least-32-random-bytes"
+                or len(key.encode()) < minimum
+            ):
+                raise ValueError(
+                    f"JWT_SECRET_KEY requires at least {minimum} random bytes in production"
+                )
+        if self.JWT_SECRET_KEY == DEFAULT_JWT_SECRET and development:
             warnings.warn(
                 "WARNING: Using default JWT_SECRET_KEY. "
                 "This is allowed for local development only.",

@@ -229,9 +229,19 @@ class MetricOwnerPhysicalSourceTest {
         }) { assertTrue(oldClick()) }
         assertEquals(before, proof())
         openRecord(); compose.onNode(recordButton()).assertIsEnabled().performClick()
+        // The input starts a write and a separate same-snapshot reader publishes the log.
+        // Keep the original single click and observe admission, durable outcome and publication.
+        compose.waitUntil(10_000) { freshModel.uiState.value.let { it.isRecording || it.metricSaved } }
+        compose.waitUntil(30_000) { !freshModel.uiState.value.isRecording }
+        val saved = freshModel.uiState.value
+        assertFalse(saved.sourceExpired); assertFalse(saved.metricSaveUnknown)
+        assertEquals(fresh.uuid, saved.metric?.uuid)
+        assertTrue(saved.metricSaved)
+        assertEquals(12.5, requireNotNull(saved.metricSavedValue), 0.0)
         compose.waitUntil(10_000) { freshModel.uiState.value.let { !it.isRecording && it.logs.size == 1 } }
         runBlocking { epochs.current { graph ->
             val row = graph.metricLogDao.getAllLogsForMetric(fresh.id).single()
+            assertEquals(row, freshModel.uiState.value.logs.single())
             assertEquals(fresh.id, row.metricId); assertEquals(fresh.uuid, graph.metricDao.getMetricById(row.metricId)?.uuid)
             assertEquals(12.5, row.value, 0.0)
             assertEquals("physical source", row.note)

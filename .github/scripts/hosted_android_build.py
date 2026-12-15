@@ -9,12 +9,13 @@ import signal
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 
 from tools.run_android_tests import Gate, check_global_arguments, digest, verification_lock
 
 
 TASKS = {
-    "app": ("lintDebug", "assembleDebug"),
+    "app": ("lintDebug", "assembleDebug", "processReleaseMainManifest"),
     "instrumentation": ("assembleDeviceTest", "assembleDeviceTestAndroidTest"),
 }
 JVM_CLASSES = {
@@ -22,6 +23,28 @@ JVM_CLASSES = {
     "org.jetbrains.kotlin.daemon.KotlinCompileDaemon": "kotlin",
     "worker.org.gradle.process.internal.worker.GradleWorkerMain": "gradle-worker",
 }
+
+
+def verify_release_manifest(build):
+    path = build / "intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml"
+    root = ET.parse(path).getroot()
+    android = "{http://schemas.android.com/apk/res/android}"
+    package = "com.dayforge.mobile"
+    application = root.find("application")
+    if root.get("package") != package or application is None:
+        raise ValueError("Release must have its own installable package")
+    if (application.get(android + "name") != "com.dayforge.DayForgeApplication"
+            or application.get(android + "allowBackup") != "false"
+            or application.get(android + "usesCleartextTraffic") != "false"
+            or application.get(android + "networkSecurityConfig") is not None):
+        raise ValueError("Unexpected release application or transport/backup policy")
+    activities = {item.get(android + "name") for item in application.findall("activity")}
+    if "com.dayforge.MainActivity" not in activities:
+        raise ValueError("Release launcher missing from the original code namespace")
+    for provider in application.findall("provider"):
+        if not all(name.startswith(package + ".") for name in provider.get(android + "authorities", "").split(";")):
+            raise ValueError("Provider authority outside the release package")
+    return path
 
 
 def kotlin_startup_heap(args):
@@ -137,7 +160,7 @@ def build(gate, lane):
         name = element["outputFile"]
         if metadata["applicationId"] != "com.dayforge" or Path(name).name != name or not name.endswith(".apk"):
             raise ValueError("Unexpected debug APK metadata")
-        outputs = [apk_dir / name, gate.build / "reports/lint-results-debug.xml"]
+        outputs = [apk_dir / name, gate.build / "reports/lint-results-debug.xml", verify_release_manifest(gate.build)]
     manifest = {str(p.relative_to(gate.build)): digest(p) for p in outputs}
     (gate.run / "outputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
 

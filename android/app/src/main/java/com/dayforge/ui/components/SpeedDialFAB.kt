@@ -1,5 +1,6 @@
 package com.dayforge.ui.components
 
+import com.dayforge.ui.companion.companionBounds
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -61,7 +62,7 @@ fun SpeedDialFAB(
     modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = modifier,
+        modifier = modifier.companionBounds(),
         horizontalAlignment = Alignment.End
     ) {
         // Animated items appear above the FAB

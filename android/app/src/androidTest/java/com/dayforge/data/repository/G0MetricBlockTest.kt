@@ -19,7 +19,7 @@ class G0MetricBlockTest : G0DomainFixture() {
         assertEquals(1, localView.sync.value.pending); assertEquals(1, count("next_request_origins"))
         val row = db.syncOutboxDao().getAll().single()
         val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val trace = G0PhaseTrace(driverTiming = false)
         trace.run { assertEquals(NextOperationAcceptance.COMMITTED, runtime.acknowledge(delivery)) }
         assertEquals(2, trace.count("decrypt_access")); assertEquals(0, trace.count("decrypt_refresh"))
@@ -41,7 +41,7 @@ class G0MetricBlockTest : G0DomainFixture() {
         register(); val blocks = G0MetricBlocks(db, metric.uuid); val runtime = blockRuntime(blocks)
         runtime.write(local()) { db.metricDao().update(metric.copy(name = "First", updatedAt = millis)) }
         val row = db.syncOutboxDao().getAll().single(); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         runtime.write(local()) { db.metricDao().update(db.metricDao().getMetricById(metric.id)!!.copy(name = "Later", updatedAt = millis + 1)) }
         val later = blocks.publishedForTest()!!
         assertEquals(2, later.sync.value.pending)
@@ -54,7 +54,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun rawSuccessorRewriteCannotHideBehindTruePendingBoolean() = runBlocking<Unit> {
         register(); val row = editMetric("Sent"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val successor = editMetric("Successor")
         val change = NextOrdinaryResultMapper.validate(decodeNextOperationIntent(originalIntent(row).intentJson),
             delivery.result.results.single(), delivery.access.deviceId!!)
@@ -75,7 +75,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun nameAbsenceSourceReceiptAndUnrelatedRangesAreDistinguished() = runBlocking<Unit> {
         register(); val row = editMetric("Sent"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val base = NextOrdinaryResultMapper.validate(decodeNextOperationIntent(originalIntent(row).intentJson),
             delivery.result.results.single(), delivery.access.deviceId!!)
         val change = base.copy(payload = JsonObject(base.payload + ("name" to JsonPrimitive("Proposed"))))
@@ -108,7 +108,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun lateAckTriggerAndFinalAccessFailureRollBackAndPublishNothing() = runBlocking<Unit> {
         register(); val row = editMetric("Sent"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val image = storage.snapshotClosedDatabase()
         for (case in listOf("late-metric", "late-unrelated", "final-auth")) {
             storage.restoreClosedDatabase(image); storage.reopen(); unreadableAccess = false
@@ -133,7 +133,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun finalAuthFailureCannotPublishCandidate() = runBlocking<Unit> {
         register(); val row = editMetric("Sent"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val blocks = G0MetricBlocks(db, metric.uuid); val runtime = blockRuntime(blocks)
         val trace = G0PhaseTrace(driverTiming = false).apply { beforeFinal = { unreadableAccess = true } }
         assertTrue(rejected { trace.run { runtime.acknowledge(delivery) } } is NextRequestException)
@@ -143,7 +143,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun unknownCommitDiscardsBlocksAndColdOriginalReceiptRecoversExactlyOnce() = runBlocking<Unit> {
         register(); val row = editMetric("Sent"); val (http, server) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId)); val requests = server.requests.size
         val blocks = G0MetricBlocks(db, metric.uuid); val runtime = blockRuntime(blocks)
         faultTargetAck = row.operationId; faults.failAfterNextEnd.set(true)
         assertEquals("G0_COMMIT_RESULT_LOST", rejected { runtime.acknowledge(delivery) }.message)
@@ -197,7 +197,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun identityTransitionDuringFinalCannotPublishOldCandidate() = runBlocking<Unit> {
         register(); val row = editMetric("Transition"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val blocks = G0MetricBlocks(db, metric.uuid); val runtime = blockRuntime(blocks)
         val reserved = CompletableDeferred<Unit>()
         authority.onTransitionForTest = { reserved.complete(Unit) }
@@ -228,7 +228,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun retainedMultiRowFaultFixtureFailsAtUniqueConstraintBeforeBlockFinal() = runBlocking<Unit> {
         register(); val row = editMetric("Original failing fixture"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), row.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), row.operationId))
         val blocks = G0MetricBlocks(db, metric.uuid)
         db.openHelper.writableDatabase.execSQL("CREATE TRIGGER g0_retained_bad_fixture AFTER INSERT ON next_acceptances BEGIN UPDATE habits SET name='Late mutation'; END")
         val failure = rejected { blockRuntime(blocks).acknowledge(delivery) }
@@ -248,7 +248,7 @@ class G0MetricBlockTest : G0DomainFixture() {
 
     @Test fun ignoredOldRevisionDoesNotDependOnItsUnusedIncomingName() = runBlocking<Unit> {
         register(); val first = editMetric("First"); val (http, _) = channel { successReply(it) }
-        val delivery = requireNotNull(sender(http).sendOperation(access(), first.operationId))
+        val delivery = requireNotNull(historicalReference(http).sendOperation(access(), first.operationId))
         sender(http).acceptOperation(delivery)
         val row = editMetric("Local latest")
         val original = NextOrdinaryResultMapper.validate(decodeNextOperationIntent(originalIntent(first).intentJson),
@@ -275,7 +275,7 @@ class G0MetricBlockTest : G0DomainFixture() {
             if (input.path.endsWith("/identity")) successReply(input)
             else successReply(input, revision = (wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L) + 1)
         }
-        sender(http).sendAndAcceptOperation(access(), first.operationId)
+        historicalReference(http).sendAndAcceptOperation(access(), first.operationId)
         val blocks = G0MetricBlocks(db, metric.uuid); val runtime = blockRuntime(blocks)
         // Existing receipt is only the injector's eligibility anchor. Arm INSIDE the local
         // business transaction, so nested DAO ends cannot consume the actual outer-end fault.
@@ -294,13 +294,13 @@ class G0MetricBlockTest : G0DomainFixture() {
         assertNotNull(db.nextRequestDao().origin(NEXT_OPERATION, stableId))
         assertEquals("Unknown local result", db.metricDao().getMetricById(metric.id)!!.name)
         val requests = server.requests.size
-        assertEquals(NextOperationAcceptance.COMMITTED, sender(http).sendAndAcceptOperation(access(), stableId))
+        assertEquals(NextOperationAcceptance.COMMITTED, historicalReference(http).sendAndAcceptOperation(access(), stableId))
         val sent = server.requests.drop(requests)
         assertEquals("One public identity check plus exactly one business push", 2, sent.size)
         assertEquals(1, sent.count { it.path.endsWith("/identity") })
         assertEquals(1, sent.count { it.path.endsWith("/push") })
         val afterSend = server.requests.size
-        assertEquals(NextOperationAcceptance.REPLAYED, sender(http).sendAndAcceptOperation(access(), stableId))
+        assertEquals(NextOperationAcceptance.REPLAYED, historicalReference(http).sendAndAcceptOperation(access(), stableId))
         assertEquals("Receipt replay performs no further HTTP", afterSend, server.requests.size)
         assertEquals(2, count("next_acceptances")); assertEquals(2, count("next_request_origins")); assertEquals(0, count("sync_outbox"))
     }

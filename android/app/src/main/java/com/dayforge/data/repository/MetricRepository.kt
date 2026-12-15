@@ -1,5 +1,7 @@
 package com.dayforge.data.repository
 
+import com.dayforge.domain.model.isContractName
+import com.dayforge.domain.model.MetricWriteRules
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 
@@ -79,6 +81,20 @@ class MetricRepository @Inject constructor(
         endExclusive: Long
     ): List<MetricLogEntity> =
         metricLogDao.getLogsInRange(metricId, startInclusive, endExclusive)
+
+    internal suspend fun recentLinkedMetricHistory(claim: HabitPreferenceClaim): List<String> = database.withTransaction {
+        val habit = habitDao.getVisibleHabitById(claim.habitId)
+        check(habit != null && habit.uuid == claim.habitUuid && habit.habitType == com.dayforge.data.model.HabitType.TIMER) {
+            "TIMER_LEGACY_REMINDER_CHANGED"
+        }
+        linkDao.getVisibleLinksForHabit(habit.id).filter { it.isActive && it.habitUuid == habit.uuid }.flatMap { link ->
+            val metric = metricDao.getVisibleMetricById(link.metricId)?.takeIf { it.uuid == link.metricUuid } ?: return@flatMap emptyList()
+            metricLogDao.recentForReview(link.metricId).map { log ->
+                val time = java.time.Instant.ofEpochMilli(log.date).atZone(java.time.ZoneId.of(log.recordedTimezone)).toLocalDateTime()
+                "${metric.name}  $time  ${log.value} ${log.unit}  ${log.note}"
+            }
+        }
+    }
 
     fun observeLinkedMetricSnapshots(): Flow<List<LinkedMetricSnapshot>> =
         linkDao.observeLinkedMetricSnapshots()
@@ -174,7 +190,10 @@ class MetricRepository @Inject constructor(
     suspend fun updateAggregationType(metricId: Long, aggregationType: String, expectedMetricUuid: String? = null) {
         val metric = requireNotNull(metricDao.getMetricById(metricId))
         if (expectedMetricUuid != null) check(metric.uuid == expectedMetricUuid) { "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED" }
-        mutate(listOf(metric)) { metricDao.updateAggregationType(metricId, aggregationType) }
+        mutate(listOf(metric), readCurrentMetrics = true) { current ->
+            validateTargets(current.getValue(metricId))
+            metricDao.updateAggregationType(metricId, aggregationType)
+        }
     }
 
     suspend fun deleteMetric(metric: MetricEntity, authority: ObjectEditAuthority? = null) {
@@ -267,7 +286,8 @@ class MetricRepository @Inject constructor(
     internal suspend fun recordLegacyPromptValues(
         values: List<MetricValueDraft>, recordedAt: Long,
         claim: HabitPreferenceClaim, preferences: HabitPreferenceRepository,
-        habit: com.dayforge.data.local.entity.HabitEntity, metrics: List<MetricEntity>
+        habit: com.dayforge.data.local.entity.HabitEntity, metrics: List<MetricEntity>,
+        timerStop: TimerMetricStop? = null, neverAskAgain: Boolean = false
     ): List<Long> {
         require(habit.appearance == null && metrics.isNotEmpty() && metrics.all { it.appearance == null }) {
             "METRIC_PROMPT_MIXED_PROTOCOL"
@@ -286,7 +306,7 @@ class MetricRepository @Inject constructor(
                     check(link.isActive && link.promptOnComplete && link.habitUuid == habit.uuid &&
                         link.metricUuid == original.uuid) { "METRIC_PROMPT_LINK_CHANGED" }
                 }
-                recordValues(values, recordedAt).also {
+                recordValuesWithReceipt(values, recordedAt, timerStop = timerStop, timerNeverAsk = neverAskAgain).value.also {
                     // A rejected refresh can invalidate credentials without the account mutex.
                     // Keep the actual rows and their outbox entries inside this final fence.
                     preferences.requireWidgetWriteInTransaction(claim)
@@ -339,7 +359,8 @@ class MetricRepository @Inject constructor(
         promptTimer: com.dayforge.domain.model.TimerActionAuthority? = null,
         promptCompletionSource: Boolean = false,
         parentCommand: CountCommandReceipt? = null,
-        preparedCommand: NextObjectEditor.CountAttempt? = null
+        preparedCommand: NextObjectEditor.CountAttempt? = null,
+        timerStop: TimerMetricStop? = null, timerNeverAsk: Boolean = false
     ): CountMutationResult<List<Long>> {
         var acquiredCommand = preparedCommand
         try {
@@ -382,6 +403,12 @@ class MetricRepository @Inject constructor(
         val ids = mutate(targets, authority, structural = false, readCurrentMetrics = true,
             prepareMetricSourceRead = promptCompletionSource && promptHabit?.habitType == com.dayforge.data.model.HabitType.COUNTING,
             command = command) { currentMetrics ->
+            val stop = (timerStop?.let { requireNotNull(timerWriter).requireStopInTransaction(it, append = true) }
+                ?: promptTimer?.let { requireNotNull(timerWriter).stopForSourceInTransaction(it) })?.also { current ->
+                check(!timerNeverAsk || current.supportsNeverAsk) { "TIMER_PREFERENCE_BINDING_UNAVAILABLE" }
+                check(!current.goalPending && current.metricStage in setOf("pending", "inactive")) { "TIMER_METRICS_ALREADY_HANDLED" }
+                check(current.source == promptTimer && (promptHabit == null || current.habitUuid == promptHabit.uuid))
+            }
             val timerAccess = promptTimer?.let { source ->
                 check(authority?.session == source.session()) { "TIMER_PROMPT_STALE_ACCOUNT" }
                 requireNotNull(timerWriter).completionInTransaction(requireNotNull(promptHabit).id, source)
@@ -423,8 +450,9 @@ class MetricRepository @Inject constructor(
             }
             val legacyAllocation = CountCommandLegacyMetricExecutor.allocation(database)
             val logs = values.map { input ->
-                require(input.value.isFinite()) { "Metric value must be finite" }
+                require(MetricWriteRules.accepts(input.value)) { "Metric value must round-trip through synchronized storage" }
                 val metric = currentMetrics.getValue(input.metricId)
+                require(isContractName(metric.unit, 50))
                 MetricLogEntity(
                     metricId = input.metricId,
                     date = recordedAt,
@@ -441,6 +469,16 @@ class MetricRepository @Inject constructor(
                 logs, currentMetrics, requireNotNull(promptHabit), requireNotNull(promptFact)) else null
             val commandAllocation = NextCoreLocalIntentStore.prepareCommandMetrics(database, logs, currentMetrics)
             val saved = if (logs.isEmpty()) emptyList() else metricLogDao.insertAll(logs)
+            if (stop != null) {
+                val receipt = StopMetricSubmission(logs.map { log ->
+                    val metric = currentMetrics.getValue(log.metricId)
+                    StopMetricSubmission.Entry(metric.uuid, log.uuid, metric.name, log.value, log.unit, log.note)
+                }, timerNeverAsk)
+                val encoded = kotlinx.serialization.json.Json.encodeToString(StopMetricSubmission.serializer(), receipt)
+                check(database.timerMetricStopDao().save(stop.sessionUuid, encoded) == 1) { "TIMER_METRICS_ALREADY_HANDLED" }
+                val current = requireNotNull(timerWriter).requireStopInTransaction(stop, append = true)
+                check(current.metricStage == "saved" && current.row.submission == encoded)
+            }
             legacyAllocation?.inserted(saved)
             NextCoreLocalIntentStore.bindCommandIds(database, commandAllocation, saved)
             CountTrustKernel.bindMetricBatch(database, metricTicket, saved)
@@ -522,7 +560,7 @@ class MetricRepository @Inject constructor(
     /** Original immutable child inputs, used only to restore an explicitly opened form.
      * This is not execution/definition authority and does not set submittedCommand. */
     internal class RestoredMetricInput private constructor(val reference: CountCommandReference,
-        private val saved: List<JsonObject>, private val legacy: Boolean) {
+        private val saved: List<JsonObject>, private val legacy: Boolean, val committed: Boolean) {
         fun inputs(metrics: List<MetricEntity>): Map<Long, Pair<String, String>> {
             require(saved.isNotEmpty() && saved.map { CountCommandRecords.integer(it, "metric_id") }.distinct().size == saved.size)
             return java.util.Collections.unmodifiableMap(saved.associate { item ->
@@ -541,7 +579,7 @@ class MetricRepository @Inject constructor(
         companion object {
             fun from(reference: CountCommandReference, row: CountCommandRowPlan.Aggregate): RestoredMetricInput = RestoredMetricInput(reference,
                 row.intent.body().getValue("input").jsonObject.getValue("metrics").jsonArray.map { it.jsonObject },
-                CountCommandLegacyInput.isLegacy(row.intent))
+                CountCommandLegacyInput.isLegacy(row.intent), row.status.execution == CountCommandRecords.Execution.APPLIED)
         }
     }
     internal suspend fun restoredMetricInput(parent: CountCommandReceipt): RestoredMetricInput? {
@@ -677,8 +715,10 @@ class MetricRepository @Inject constructor(
     }
 
     private fun validateTargets(metric: MetricEntity) {
-        require(metric.targetValue?.isFinite() != false && metric.targetValueUpper?.isFinite() != false) {
-            "Metric targets must be finite"
+        require(isContractName(metric.name, 100) &&
+            isContractName(metric.unit, 50))
+        require(listOfNotNull(metric.targetValue, metric.targetValueUpper).all { MetricWriteRules.accepts(it) }) {
+            "Metric targets must round-trip through synchronized storage"
         }
         if (metric.targetDirection == "range") {
             val lower = requireNotNull(metric.targetValue) { "Range targets require a lower value" }

@@ -7,12 +7,12 @@ import com.dayforge.domain.model.isContractUuid
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.time.Instant
+import java.time.format.DateTimeParseException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.Authenticator
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,14 +22,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /** Public identity and explicit login only. No bearer, cookies, refresh, redirects or cache.
  * Every request joins actual socket shutdown on cancellation; response/error bytes are bounded.
  */
-internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: MaterialHttpRoute) : AutoCloseable {
+internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: MaterialHttpRoute) {
     private val builder = shared.newBuilder().also {
         it.interceptors().clear(); it.networkInterceptors().clear()
     }
-    private val client = route.bind(builder).authenticator(Authenticator.NONE)
+    private val client = route.bind(builder).directCredentialCalls()
         .cookieJar(okhttp3.CookieJar.NO_COOKIES).cache(null)
         .connectionPool(ConnectionPool(1, 1, TimeUnit.MINUTES))
-        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .connectTimeout(4, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS)
         .build()
     @Volatile private var closed = false
@@ -37,17 +36,27 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
     suspend fun identity(): ServerIdentityResponse = value(
         Request.Builder().url(route.origin.newBuilder().encodedPath(MaterialHttpRoute.IDENTITY_PATH).build()).get().build(),
         ServerIdentityResponse.serializer()).also {
-        require(isContractUuid(it.serverInstanceId) && isContractUuid(it.syncEpoch) && it.protocolVersion > 0 &&
+        val valid = isContractUuid(it.serverInstanceId) && isContractUuid(it.syncEpoch) && it.protocolVersion > 0 &&
             it.capabilities.size <= 256 && it.capabilities.distinct().size == it.capabilities.size &&
-            it.capabilities.all { capability -> capability.isNotBlank() && capability.length <= 256 }) { "SYNC_RECOVERY_IDENTITY_INVALID" }
-        Instant.parse(it.serverTime)
+            it.capabilities.all { capability -> capability.isNotBlank() && capability.length <= 256 }
+        if (!valid) throw NextSyncReplyInvalid()
+        try {
+            Instant.parse(it.serverTime)
+        } catch (_: DateTimeParseException) {
+            throw NextSyncReplyInvalid()
+        }
     }
 
-    suspend fun login(username: String, password: String): TokenResponse {
+    suspend fun requireHealthy() {
+        val health = value(Request.Builder().url(route.origin.resolve("/health")!!).get().build(), HealthResponse.serializer())
+        check(health.status == "ok") { "FORMAL_SERVER_NOT_READY" }
+    }
+
+    suspend fun login(username: String, password: String, encoder: Json = Json): TokenResponse {
         require(username.isNotBlank() && password.isNotEmpty()) { "SYNC_RECOVERY_LOGIN_INPUT_INVALID" }
-        val bytes = Json.encodeToString(LoginRequest(username, password)).toByteArray(Charsets.UTF_8)
+        val bytes = encoder.encodeToString(LoginRequest(username, password)).toByteArray(Charsets.UTF_8)
         require(bytes.size <= 16_384) { "SYNC_RECOVERY_LOGIN_INPUT_INVALID" }
-        return value(Request.Builder().url(route.authBaseUrl().newBuilder().addPathSegments("auth/login").build())
+        return value(Request.Builder().url(route.origin.newBuilder().encodedPath(LOGIN_PATH).build())
             .post(bytes.toRequestBody("application/json".toMediaType())).build(), TokenResponse.serializer()).also {
             require(materialTokenSafe(it.accessToken) && materialTokenSafe(it.refreshToken) &&
                 it.tokenType == "bearer" && isContractUuid(it.userId) && it.username.isNotBlank()) { "SYNC_RECOVERY_LOGIN_RESPONSE_INVALID" }
@@ -57,9 +66,10 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
     private suspend fun <T> value(request: Request, serializer: KSerializer<T>): T = supervisorScope {
         check(!closed && route.matches(request.url)) { "SYNC_RECOVERY_CONNECTION_CLOSED" }
         currentCoroutineContext().ensureActive()
+        val cancellation = MaterialCallCancellation(requireNotNull(currentCoroutineContext()[Job]))
         val call = client.newCall(request.newBuilder().header("Accept-Encoding", "identity").build())
         val worker = async(Dispatchers.IO) { withContext(NonCancellable) {
-            call.execute().use { response ->
+            cancellation.execute(call).use { response ->
                 if (response.code != 200) throw NextSyncHttpFailure(response.code, null)
                 if (response.header("Content-Encoding")?.let { it != "identity" } == true) throw NextSyncReplyInvalid()
                 requireSyncJsonType(response)
@@ -79,15 +89,13 @@ internal class ReplicaRecoveryHttp(shared: OkHttpClient, private val route: Mate
                 output.toByteArray()
             }
         } }
-        val bytes = try { worker.await() } finally {
-            call.cancel()
-            withContext(NonCancellable) { worker.join() }
-        }
+        val bytes = worker.awaitHttpResult(cancellation)
         check(!closed) { "SYNC_RECOVERY_CONNECTION_CLOSED" }
         val caller = currentCoroutineContext()
         decodeSyncReply(bytes, REPLY_LIMIT, serializer, { caller.ensureActive() })
     }
 
-    override fun close() { closed = true; client.connectionPool.evictAll() }
+    suspend fun <T> use(block: suspend (ReplicaRecoveryHttp) -> T): T =
+        withPrivateHttpPool(client.connectionPool, invalidate = { closed = true }) { block(this) }
     private companion object { const val REPLY_LIMIT = 65_536 }
 }

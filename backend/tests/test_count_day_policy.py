@@ -13,7 +13,8 @@ from src.auth.models import User
 from src.auth.service import account_token_claims, create_access_token
 from src.v2.count_policy import CountDayPolicy
 from src.v2.models import ActivityEvent
-from src.v2.next_sync_contract import NextSyncBootstrapResponse
+from src.v2.challenge_sync_contract import RoundSyncBootstrapResponse
+from tests.round_http_fixtures import initial_push
 from tests.account_fixtures import account_password_hash
 from tests.test_http_commit_boundary import database_state, runtime_http as runtime_http
 from tests.test_next_structural_sync import node, operation
@@ -186,10 +187,12 @@ async def test_edit_up_and_down_undo_all_new_day_and_original_replay(
         "status": "already_applied",
     }
     response = await client.get(
-        "/api/v2/sync/bootstrap", headers=headers, params=dict(device_id=device)
+        "/api/v2/sync/rounds/bootstrap",
+        headers=headers,
+        params=dict(device_id=device, challenge_contract=1),
     )
     assert response.status_code == 200, response.text
-    snapshot = NextSyncBootstrapResponse.model_validate(response.json())
+    snapshot = RoundSyncBootstrapResponse.model_validate(response.json())
     assert (
         next(
             item.payload
@@ -346,26 +349,36 @@ async def test_legacy_unknown_day_cannot_be_adopted_even_after_undo(
                 timezone="Asia/Shanghai",
             )
         )
-    if undone:
-        undo = operation(
-            dict(
-                activity_uuid=activity,
-                event_type="revert",
-                reverts_event_uuid=identity,
-                occurred_at="2026-10-08T02:00:00Z",
-                local_date="2026-10-08",
-                timezone="Asia/Shanghai",
-            ),
-            identity=str(uuid4()),
-            kind="activity_event",
-        )
-        assert (await push(client, headers, device, [undo]))[0]["status"] == "applied"
+        if undone:
+            await session.flush()
+            original_id = (
+                await session.execute(
+                    text("SELECT id FROM activity_events WHERE public_id=:id"),
+                    {"id": identity},
+                )
+            ).scalar_one()
+            session.add(
+                ActivityEvent(
+                    public_id=str(uuid4()),
+                    owner_user_id=owner,
+                    activity_node_id=node_id,
+                    event_type="revert",
+                    reverts_event_id=original_id,
+                    occurred_at=datetime(2026, 10, 8, 2, tzinfo=UTC),
+                    local_date=date(2026, 10, 8),
+                    timezone="Asia/Shanghai",
+                )
+            )
     before = await database_state(engine)
-    rejected = (await push(client, headers, device, [fact(activity)]))[0]
-    assert (
-        rejected["status"] == "rejected"
-        and rejected["error_code"] == "COUNT_DAY_POLICY_UNKNOWN"
+    request = initial_push(dict(device_id=device, operations=[fact(activity)]))
+    response = await client.post(
+        "/api/v2/sync/rounds/push", headers=headers, json=request
     )
+    assert (
+        response.status_code == 400
+        and response.json()["detail"]["code"] == "CHALLENGE_RECEIPT_INVALID"
+    )
+    assert await database_state(engine) == before
     async with engine.connect() as connection:
         assert (
             await connection.execute(text("SELECT COUNT(*) FROM activity_count_days"))
@@ -377,9 +390,6 @@ async def test_legacy_unknown_day_cannot_be_adopted_even_after_undo(
                 )
             )
         ).scalar_one() == 1
-    # Only the rejection receipt may change, never the original unknown fact.
-    after = await database_state(engine)
-    assert after["activity_events"] == before["activity_events"]
 
 
 async def test_missing_known_day_is_invalid_not_unknown_and_cannot_capture_new_rule(
@@ -494,9 +504,9 @@ async def test_original_day_fact_change_log_and_receipt_rollback_on_real_commit_
         )
     before = await database_state(engine)
     response = await client.post(
-        "/api/v2/sync/push",
+        "/api/v2/sync/rounds/push",
         headers=headers,
-        json=dict(device_id=device, operations=[original]),
+        json=initial_push(dict(device_id=device, operations=[original])),
     )
     assert response.status_code == 500 and "applied" not in response.text
     assert await database_state(engine) == before
@@ -532,7 +542,9 @@ async def test_bootstrap_does_not_confirm_corrupt_or_missing_day_evidence(
             )
     before = await database_state(engine)
     response = await client.get(
-        "/api/v2/sync/bootstrap", headers=headers, params=dict(device_id=device)
+        "/api/v2/sync/rounds/bootstrap",
+        headers=headers,
+        params=dict(device_id=device, challenge_contract=1),
     )
     assert (
         response.status_code != 200

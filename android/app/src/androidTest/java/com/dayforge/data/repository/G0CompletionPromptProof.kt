@@ -55,7 +55,8 @@ internal class G0CompletionPromptProof private constructor(
         // The complete one-member directory proves no link for the other household card.
         if(source.habit.uuid!=link.habitUuid || preference.neverAsk)return null
         require(source.habit.id==link.habitId) { "METRIC_PROMPT_LINK_CHANGED" }
-        val infos=Collections.unmodifiableList(listOf(LinkedMetricInfo(metric.name,metric.id,null,metric.unit,metric.decimalPlaces)))
+        val infos=Collections.unmodifiableList(listOf(LinkedMetricInfo(metric.name,metric.id,null,
+            metric.unit,metric.decimalPlaces,metricUuid=metric.uuid,latestUnit="")))
         // latestValue=null is backed by the original cold empty metric_logs proof and
         // this profile's unchanged table witness, not absence in a filtered join.
         return Prepared(source,infos,current)

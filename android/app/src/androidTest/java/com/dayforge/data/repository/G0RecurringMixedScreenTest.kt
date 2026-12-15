@@ -35,7 +35,7 @@ open class G0RecurringMixedScreenTest:G0InteractionContentionScreenTest() {
         readAdapter.traceForTest=readTrace
         recurring=G0RecurringInteractionSession(readAdapter,operationOwner,interaction.state)
         activity.scenario.onActivity { screen ->
-            screen.setContent { Column(Modifier.fillMaxSize()) {
+            screen.setContent { Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 G0RecurringPane(recurring,recurringSeen)
                 Box(Modifier.weight(1f)) { G0InteractionScreen(interaction,observation) }
             } }

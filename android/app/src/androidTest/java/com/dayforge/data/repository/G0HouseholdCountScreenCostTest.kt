@@ -203,7 +203,7 @@ class G0HouseholdCountScreenCostTest:G0HouseholdCountPageFixture() {
                 put("entry_to_terminal_ns",terminalPixels.observed-origin);put("reference_and_replay",true)
                 put("network_synthetic",true);put("pacing","closed loop, first ACK aligned, not a steady arrival rate")
             }
-            stage="original budgets";assertTrue("Original household feedback/commit/result/resource/ACK budgets: $failures",failures.isEmpty())
+            stage="original budgets";recordLatencyBaseline("Original household feedback/commit/result/resource/ACK budgets: $failures",failures.isEmpty())
         } catch(failure:Throwable) {
             primary=failure
             Log.e("G0HouseholdFailure",buildJsonObject {

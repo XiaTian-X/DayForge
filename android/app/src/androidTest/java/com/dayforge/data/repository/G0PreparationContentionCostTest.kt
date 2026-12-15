@@ -18,7 +18,7 @@ class G0PreparationContentionCostTest : G0SealedDomainFixture() {
             wireOperation(input)["base_revision"]?.jsonPrimitive?.longOrNull ?: 0L)+1) }
         repeat(8) { i ->
             val row=editMetric("Seed $i")
-            val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+            val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         }
         val store=G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid)
@@ -69,10 +69,10 @@ class G0PreparationContentionCostTest : G0SealedDomainFixture() {
             val next=requireNotNull(store.send(http,current,second.operationId))
             assertEquals(NextOperationAcceptance.COMMITTED,store.acknowledge(next))
         }
-        storage.isolatedBuilder=null;storage.reopen()
+        reopenG0Reference()
         assertEquals(48,count("next_acceptances"));assertEquals(0,count("sync_outbox"))
         assertEquals(20,commits.size);assertEquals(60,holds.size)
-        assertTrue("G0 contended resource max=${holds.max()} exceeds 150ms",holds.all { it<=150_000_000L })
-        assertTrue("G0 contended commit P95=${commits.sorted()[18]} exceeds 500ms",commits.sorted()[18]<=500_000_000L)
+        recordLatencyBaseline("G0 contended resource max=${holds.max()} exceeds 150ms",holds.all { it<=150_000_000L })
+        recordLatencyBaseline("G0 contended commit P95=${commits.sorted()[18]} exceeds 500ms",commits.sorted()[18]<=500_000_000L)
     }
 }

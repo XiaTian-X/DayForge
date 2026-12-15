@@ -27,7 +27,6 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.dayforge.data.model.SyncProgress
 import com.dayforge.data.local.entity.SyncOutboxEntity
 import com.dayforge.data.local.entity.SyncConflictEntity
-import com.dayforge.data.local.entity.TimerCommandEntity
 import com.dayforge.ui.screens.recovery.LocalReplicaRecoveryEntry
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -37,9 +36,6 @@ import java.util.Locale
  */
 private class RejectedChangeConfirmation(val frame: com.dayforge.data.model.SyncProblemFrame?,
     val row: SyncOutboxEntity, val session: com.dayforge.data.local.LocalDataSession?)
-private class RejectedTimerConfirmation(val frame: com.dayforge.data.model.SyncProblemFrame?,
-    val row: TimerCommandEntity, val session: com.dayforge.data.local.LocalDataSession?)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -50,7 +46,8 @@ fun SettingsScreen(
     onNavigateToAdmin: () -> Unit = {},
     onNavigateToToken: () -> Unit = {},
     modifier: Modifier = Modifier,
-    onNavigateToIcons: () -> Unit = {}
+    onNavigateToIcons: () -> Unit = {},
+    onNavigateToCompanion: () -> Unit = {}
 ) {
     val openReplicaRecovery = LocalReplicaRecoveryEntry.current
     val syncProgress by viewModel.syncProgress.collectAsState()
@@ -86,7 +83,6 @@ fun SettingsScreen(
     val rejectedTimerCommands = legacyProblems?.timers.orEmpty()
     var showRejectedChanges by remember { mutableStateOf(false) }
     var rejectedChangeToDiscard by remember { mutableStateOf<RejectedChangeConfirmation?>(null) }
-    var rejectedTimerToCancel by remember { mutableStateOf<RejectedTimerConfirmation?>(null) }
 
     // Capture immutable frames in this composition. Stored callbacks must never consult a
     // delegated State getter later and adopt another picker/preview/account request.
@@ -134,6 +130,7 @@ fun SettingsScreen(
     var showCardColorStyleDialog by remember { mutableStateOf(false) }
 
     // Global notifications enabled state (NOTIFY-04)
+    val legacyCompanion = viewModel.legacyCompanionSession.collectAsState().value
     val countCompanionEnabled by viewModel.countCompanionEnabled.collectAsState(initial = false)
     val globalNotificationsEnabled by viewModel.globalNotificationsEnabled.collectAsState()
 
@@ -276,15 +273,12 @@ fun SettingsScreen(
             if (legacyProblems == null || legacyProblems.session != original.session ||
                 original.frame?.isCurrent() == false || original.row !in legacyProblems.changes) rejectedChangeToDiscard = null
         }
-        rejectedTimerToCancel?.let { original ->
-            if (legacyProblems == null || legacyProblems.session != original.session ||
-                original.frame?.isCurrent() == false || original.row !in legacyProblems.timers) rejectedTimerToCancel = null
-        }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
+                actions = { com.dayforge.ui.companion.QuietCompanion() },
                 title = { Text(stringResource(R.string.settings_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
@@ -457,10 +451,16 @@ fun SettingsScreen(
             }
 
             item {
-                Card(modifier = Modifier.fillMaxWidth()) {
+                if (legacyCompanion == null) Card(onClick = onNavigateToCompanion,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-companion-library")) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(stringResource(R.string.companion_title), style = MaterialTheme.typography.bodyLarge)
+                        Text(stringResource(R.string.companion_entry_summary), style = MaterialTheme.typography.bodySmall)
+                    }
+                } else Card(modifier = Modifier.fillMaxWidth()) {
                     Row(modifier = Modifier.fillMaxWidth().testTag("settings-count-companion")
                         .toggleable(value = countCompanionEnabled, role = Role.Switch,
-                            onValueChange = viewModel::setCountCompanionEnabled).padding(16.dp),
+                            onValueChange = { viewModel.setLegacyCompanion(legacyCompanion, it) }).padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(stringResource(R.string.settings_count_companion_title), style = MaterialTheme.typography.bodyLarge)
@@ -1081,11 +1081,6 @@ fun SettingsScreen(
             },
             onDismiss = { showRejectedChanges = false },
             onRetry = { id -> rejectedChanges.singleOrNull { it.id == id }?.let { viewModel.retryRejectedChangeFrom(problemFrame, it) } },
-            onRetryTimerCommand = { id -> rejectedTimerCommands.singleOrNull { it.id == id }?.let { viewModel.retryRejectedTimerCommandFrom(problemFrame, it) } },
-            onCancelTimerAndUseServer = {
-                showRejectedChanges = false
-                rejectedTimerToCancel = RejectedTimerConfirmation(problemFrame, it, legacyProblems?.session)
-            },
             onUseServer = { id -> syncConflicts.singleOrNull { it.id == id }?.let { viewModel.resolveConflictUseServerFrom(problemFrame, it) } },
             onUseLocal = { id -> syncConflicts.singleOrNull { it.id == id }?.let { viewModel.resolveConflictUseLocalFrom(problemFrame, it) } },
             onDiscard = {
@@ -1114,28 +1109,6 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { if (rejectedChangeToDiscard === confirmation) rejectedChangeToDiscard = null }) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            }
-        )
-    }
-    rejectedTimerToCancel?.takeIf { legacyProblems != null && legacyProblems.session == it.session &&
-        it.frame?.isCurrent() != false && it.row in legacyProblems.timers }?.let { confirmation ->
-        val command = confirmation.row
-        AlertDialog(
-            onDismissRequest = { if (rejectedTimerToCancel === confirmation) rejectedTimerToCancel = null },
-            title = { Text(stringResource(R.string.sync_rejected_timer_cancel_title)) },
-            text = { Text(stringResource(R.string.sync_rejected_timer_cancel_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (rejectedTimerToCancel === confirmation) {
-                        rejectedTimerToCancel = null
-                        viewModel.cancelRejectedTimerCommandAndUseServerFrom(confirmation.frame, command)
-                    }
-                }) { Text(stringResource(R.string.sync_rejected_timer_cancel_confirm)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { if (rejectedTimerToCancel === confirmation) rejectedTimerToCancel = null }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }

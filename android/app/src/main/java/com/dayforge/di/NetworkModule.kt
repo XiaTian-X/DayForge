@@ -3,8 +3,9 @@ package com.dayforge.di
 import com.dayforge.BuildConfig
 import com.dayforge.data.api.AdminApi
 import com.dayforge.data.api.AuthApi
-import com.dayforge.data.api.SyncV2Api
 import com.dayforge.data.api.TokenApi
+import com.dayforge.data.api.directCredentialCalls
+import com.dayforge.data.api.grantAwareCalls
 import com.dayforge.data.api.SelectedNetworkTransport
 import com.dayforge.data.api.authenticator.TokenAuthenticator
 import com.dayforge.data.api.interceptor.AuthInterceptor
@@ -30,7 +31,7 @@ import javax.inject.Singleton
 object NetworkModule {
 
     // Default base URL - overridden by BaseUrlInterceptor when user sets custom server
-    private const val BASE_URL = "http://localhost:8000/api/v1/"
+    private const val BASE_URL = "https://dayforge.invalid/"
 
     /**
      * Provides JSON serializer for Retrofit.
@@ -44,7 +45,7 @@ object NetworkModule {
 
     /**
      * Provides AuthApi with a simple client (no authenticator to avoid circular dependency).
-     * Used for login, health check, and token refresh endpoints.
+     * Used for an explicit refresh on the verified service.
      */
     @Provides
     @Singleton
@@ -54,6 +55,7 @@ object NetworkModule {
         selectedTransport: SelectedNetworkTransport
     ): AuthApi {
         val client = OkHttpClient.Builder()
+            .directCredentialCalls()
             .socketFactory(selectedTransport.socketFactory)
             .dns(selectedTransport.dns)
             .addInterceptor(BaseUrlInterceptor(preferencesManager))
@@ -89,6 +91,8 @@ object NetworkModule {
         selectedTransport: SelectedNetworkTransport
     ): OkHttpClient {
         return OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .socketFactory(selectedTransport.socketFactory)
             .dns(selectedTransport.dns)
             .addInterceptor(BaseUrlInterceptor(preferencesManager))
@@ -118,25 +122,19 @@ object NetworkModule {
         return Retrofit.Builder()
             .baseUrl(BASE_URL)
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
-            .client(client)
+            .callFactory(grantAwareCalls(client))
             .build()
     }
 
     @Provides
     @Singleton
-    fun provideSyncV2Api(retrofit: Retrofit): SyncV2Api {
-        return retrofit.create(SyncV2Api::class.java)
-    }
-
-    @Provides
-    @Singleton
-    fun provideAdminApi(retrofit: Retrofit): AdminApi {
+    internal fun provideAdminApi(retrofit: Retrofit): AdminApi {
         return retrofit.create(AdminApi::class.java)
     }
 
     @Provides
     @Singleton
-    fun provideTokenApi(retrofit: Retrofit): TokenApi {
+    internal fun provideTokenApi(retrofit: Retrofit): TokenApi {
         return retrofit.create(TokenApi::class.java)
     }
 }

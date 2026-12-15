@@ -9,10 +9,13 @@ import com.dayforge.data.appearance.AccountIconNamespace
 import com.dayforge.data.appearance.ReplicaPackIntent
 import com.dayforge.data.appearance.ReplicaIconV5Comparison
 import com.dayforge.data.local.ReplicaArchiveLimits
-import com.dayforge.data.appearance.strictAppearanceJson
+import com.dayforge.data.appearance.requireStrictAppearanceJson
 import com.dayforge.data.appearance.ICON_OPEN_CLOEXEC
 import com.dayforge.domain.model.isContractUuid
 import java.io.*
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Collections
@@ -24,8 +27,47 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
+
+/** Only for the private, owned entry bytes already checked against the archive receipt.
+ * Scan the entire encoding first, just as the old strict decoder did. Android's duplicate
+ * and Unicode checks and the tree parser then read those same bytes, never a reopened path.
+ */
+internal fun readArchiveObject(
+    bytes: ByteArray, limit: Int, checkpoint: () -> Unit, fail: (String) -> Nothing
+): JsonObject {
+    if (bytes.size > limit) fail("LIMIT")
+    val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+    val input = ByteBuffer.wrap(bytes)
+    val scratch = CharBuffer.allocate(8192)
+    val buffer: java.nio.Buffer = scratch
+    while (true) {
+        checkpoint()
+        buffer.clear()
+        val result = decoder.decode(input, scratch, true)
+        if (result.isError) fail("UTF8")
+        if (result.isUnderflow) break
+    }
+    buffer.clear()
+    if (input.hasRemaining() || !decoder.flush(scratch).isUnderflow) fail("UTF8")
+    // Strip exactly one leading UTF-8 BOM for parsing. Physical accounting uses all bytes.
+    val start = if (bytes.size >= 3 && bytes[0] == 0xef.toByte() && bytes[1] == 0xbb.toByte() &&
+        bytes[2] == 0xbf.toByte()) 3 else 0
+    fun source() = object : ByteArrayInputStream(bytes, start, bytes.size - start) {
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            checkpoint()
+            return super.read(buffer, offset, length)
+        }
+    }
+    requireStrictAppearanceJson(InputStreamReader(source(), decoder.reset()), checkpoint, fail)
+    val value = source().use { Json.decodeFromStream(JsonElement.serializer(), it) }
+    checkpoint()
+    return value as JsonObject
+}
 
 internal data class ReplicaArchiveEntry(val name: String, val byteLength: Long, val contentHash: String)
 
@@ -245,20 +287,19 @@ internal class ReplicaPrivateArchiveStore(filesDirectory: File, private val io: 
             require(hash(content.digest()) == entry.contentHash) { "SYNC_ARCHIVE_CONTENT_INVALID" }
             if (checkBusinessBudget) {
                 val bytes = requireNotNull(captured)
-                val text = strictAppearanceJson(bytes, ReplicaStorageBudget.RAW_LIMIT.toInt(), checkpoint) {
+                val contents = readArchiveObject(bytes, ReplicaStorageBudget.RAW_LIMIT.toInt(), checkpoint) {
                     error("SYNC_ARCHIVE_BUSINESS_$it")
                 }
-                ReplicaStorageBudget.requireWithin(Json.parseToJsonElement(text).let { it as JsonObject }, entry.byteLength)
+                ReplicaStorageBudget.requireWithin(contents, entry.byteLength)
             } else if (checkIcons) iconFrame = requireNotNull(captured)
         }
         require(input.readInt() == 0 && input.read() == -1 && hash(digest.digest()) == receipt.contentHash) { "SYNC_ARCHIVE_CONTENT_INVALID" }
         val after = Os.fstat(fd); verify(); checkpoint()
         require(after.st_dev == before.st_dev && after.st_ino == before.st_ino && after.st_size == before.st_size) { "SYNC_ARCHIVE_FILE_CHANGED" }
         val bytes = iconFrame ?: return null
-        val text = strictAppearanceJson(bytes, ReplicaArchiveLimits.RAW_ICON_BYTES.toInt(), checkpoint) {
+        val contents = readArchiveObject(bytes, ReplicaArchiveLimits.RAW_ICON_BYTES.toInt(), checkpoint) {
             error("SYNC_ARCHIVE_ICON_$it")
         }
-        val contents = Json.parseToJsonElement(text) as JsonObject
         ReplicaIconV5Comparison.requireWithinBudget(contents, bytes.size.toLong())
         return if (captureIcons) ReplicaPackIntent.fromArchive(receipt.namespace, contents, checkpoint) else null
     }

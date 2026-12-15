@@ -13,7 +13,6 @@ from fastapi import (
     Request,
     Security,
 )
-from fastapi.security import APIKeyHeader, HTTPBearer
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
@@ -24,7 +23,7 @@ from starlette.requests import ClientDisconnect
 from src.appearance.input import ImageInputError
 from src.appearance.png_structure import PngValidationError
 from src.appearance.svg_path import SvgValidationError
-from src.auth.dependencies import authenticate_header
+from src.auth.dependencies import access_bearer, authenticate_header
 from src.auth.models import User
 from src.database import get_session
 from src.storage.asset_files import AssetFileError
@@ -225,7 +224,7 @@ class AppearanceRoute(APIRoute):
                 lifecycle = request.app.state.appearance
                 lifecycle.require_open()
                 async with lifecycle.sessions() as session:
-                    await authenticate_header(header, session, record_token_use=False)
+                    await authenticate_header(header, session)
                     await require_next_server(session, protocols)
                 request.state.appearance_header = header
                 request.state.appearance_protocols = protocols
@@ -298,14 +297,7 @@ router = APIRouter(
             "description": "Temporarily unavailable; retain original identity and retry with backoff"
         },
     },
-    dependencies=[
-        Security(HTTPBearer(auto_error=False, scheme_name="AppearanceBearer")),
-        Security(
-            APIKeyHeader(
-                name="Authorization", auto_error=False, scheme_name="AppearanceApiToken"
-            )
-        ),
-    ],
+    dependencies=[Security(access_bearer)],
 )
 
 

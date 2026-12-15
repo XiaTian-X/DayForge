@@ -13,7 +13,7 @@ from src.auth.schemas import UserLogin
 
 
 class TestLoginEndpoint:
-    """Test POST /api/v1/auth/login endpoint."""
+    """Test POST /api/v2/auth/login endpoint."""
 
     async def test_legacy_login_upgrades_hash_without_changing_session_version(
         self, async_session, test_client
@@ -23,7 +23,7 @@ class TestLoginEndpoint:
         async_session.add(user)
         await async_session.commit()
         response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "legacy", "password": "legacy password"},
         )
         assert response.status_code == 200
@@ -45,7 +45,7 @@ class TestLoginEndpoint:
         async_session.add(user)
         await async_session.commit()
         response = await test_client.post(
-            "/api/v1/auth/login", json={"username": "legacy", "password": password}
+            "/api/v2/auth/login", json={"username": "legacy", "password": password}
         )
         assert response.status_code == expected
         await async_session.refresh(user)
@@ -61,7 +61,7 @@ class TestLoginEndpoint:
         await async_session.commit()
         for supplied, expected in [(password, 200), ("x" * 72 + "different", 401)]:
             response = await test_client.post(
-                "/api/v1/auth/login", json={"username": "long", "password": supplied}
+                "/api/v2/auth/login", json={"username": "long", "password": supplied}
             )
             assert response.status_code == expected
 
@@ -98,7 +98,7 @@ class TestLoginEndpoint:
         await async_session.commit()
 
         response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "loginuser", "password": "password123"},
         )
         assert response.status_code == 200
@@ -120,7 +120,7 @@ class TestLoginEndpoint:
         await async_session.commit()
 
         response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "wrongpassuser", "password": "wrongpassword"},
         )
         assert response.status_code == 401
@@ -128,7 +128,7 @@ class TestLoginEndpoint:
     async def test_login_nonexistent_user(self, test_client):
         """Test login with non-existent username returns 401."""
         response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "nonexistent", "password": "anypassword"},
         )
         assert response.status_code == 401
@@ -143,7 +143,7 @@ class TestLoginEndpoint:
         await async_session.commit()
 
         response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "tokenuser", "password": "password123"},
         )
         assert response.status_code == 200
@@ -168,7 +168,7 @@ class TestLoginEndpoint:
         await async_session.commit()
 
         response = await test_client.post(
-            "/api/v1/auth/login",
+            "/api/v2/auth/login",
             json={"username": "inactiveuser", "password": "password123"},
         )
         assert response.status_code == 403

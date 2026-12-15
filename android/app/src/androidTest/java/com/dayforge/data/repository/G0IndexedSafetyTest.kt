@@ -51,6 +51,7 @@ class G0IndexDifferentialSafetyTest:G0IndexFixture() {
     }
     @Test fun missingDayAndExtraSourceRemainRejectedWithIndexedSearch()=runBlocking<Unit> {
         configureAction();seedFact();equalReads();val image=storage.snapshotClosedDatabase()
+        storage.reopen()
         db.withTransaction {db.openHelper.writableDatabase.execSQL("DELETE FROM count_days WHERE habitId=?",arrayOf(habit.id))}
         sameRejection();restoreForJourney(image)
         val row=db.syncOutboxDao().getAll().single();val origin=requireNotNull(db.nextRequestDao().origin(NEXT_OPERATION,row.operationId))
@@ -61,7 +62,7 @@ class G0IndexDifferentialSafetyTest:G0IndexFixture() {
         configureAction();val first=seedFact();val second=seedFact()
         val firstRow=db.syncOutboxDao().getEntityIntents("completion",first.uuid).single()
         val secondRow=db.syncOutboxDao().getEntityIntents("completion",second.uuid).single()
-        val (http,_)=channel {successReply(it)};val requests=sender(http)
+        val (http,_)=channel {successReply(it)};val requests=historicalReference(http)
         for(candidate in G0CandidateIndexes.Mode.entries) {
             mode(candidate)
             val error=rejectWithoutChanges {requests.sendOperation(access(),secondRow.operationId)}
@@ -78,10 +79,10 @@ class G0IndexDifferentialSafetyTest:G0IndexFixture() {
     }
     @Test fun actualUnknownAckCommitIsRecoveredByOnlyTheOriginalRequestForBothPlans()=runBlocking<Unit> {
         configureAction();seedFact();val (http,_)=channel {successReply(it)}
-        val row=db.syncOutboxDao().getAll().single();val sent=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val row=db.syncOutboxDao().getAll().single();val sent=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         val image=storage.snapshotClosedDatabase();var expected:Map<String,List<String>>?=null
         for(candidate in listOf(G0CandidateIndexes.Mode.NONE,G0CandidateIndexes.Mode.BOTH)) {
-            restoreForJourney(image);mode(candidate);val requests=sender(http);val trace=G0PhaseTrace(driverTiming=false)
+            restoreForJourney(image);mode(candidate);val requests=historicalReference(http);val trace=G0PhaseTrace(driverTiming=false)
             endFaults.failAfterNextEndIn(trace)
             val wallBefore=System.currentTimeMillis()
             val failure=try {trace.run {requests.acceptOperation(sent)};null} catch(e:Exception) {e}

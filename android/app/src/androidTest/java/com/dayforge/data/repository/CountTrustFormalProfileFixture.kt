@@ -181,7 +181,7 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
                 assertNull(input.headers["authorization"])
                 MaterialSocketServer.Reply(buildJsonObject {
                     put("server_instance_id", id(2)); put("sync_epoch", id(3)); put("protocol_version", 5)
-                    put("capabilities", JsonArray(listOf(JsonPrimitive("sync.read")))); put("server_time", serverInstant)
+                    put("capabilities", JsonArray(listOf("sync.read", "dayforge_first_release_v1").map(::JsonPrimitive))); put("server_time", serverInstant)
                 }.toString().toByteArray())
             } else {
                 assertEquals("5", input.headers["x-dayforge-protocol"])
@@ -218,11 +218,12 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         http = configured.first; server = configured.second
         val monitor = mockk<NetworkMonitor>()
         coEvery { monitor.localNetworks() } returns emptyList()
-        val legacy = mockk<IncrementalSyncRepository>(relaxed = true)
+        val legacy = mockk<SyncProblemRepository>(relaxed = true)
         val resolver = EndpointResolver(monitor, preferences, tokens, json, SelectedNetworkTransport())
-        BusinessSyncRepository(legacy, resolver, db, tokens, sessions, http,
-            NextSyncRuntime(db, tokens, sessions, http, preferences)).sync()
-        coVerify(exactly = 0) { legacy.syncForAuthentication(any(), any(), any()) }
+        val business = BusinessSyncRepository(resolver, db, tokens, sessions, http,
+            NextSyncRuntime(db, tokens, sessions, http, preferences))
+        confirmFixtureRegistration(SyncManager(legacy, business)).getOrThrow()
+        io.mockk.confirmVerified(legacy)
         assertEquals(1, server.requests.count { it.path == "/api/v2/devices/register" })
         assertEquals(1, server.requests.count { it.path == "/api/v2/sync/rounds/bootstrap" })
         assertEquals(1, db.nextSyncStateDao().rows().single().challengeContract)
@@ -401,41 +402,6 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         return image
     }
     private fun assertSameDay() { assertEquals(zone, ZoneId.systemDefault()); assertEquals(today, LocalDate.now(zone)) }
-    private fun assertReplayMarkerOnly(before: JsonObject, after: JsonObject, header: CountTrustSeal.Header?) {
-        val tables = before.getValue("tables").jsonObject
-        val row = tables.getValue("count_trust_control").jsonArray.single().jsonObject
-        fun integer(name: String): Long {
-            val value = row.getValue(name).jsonObject
-            assertEquals(android.database.Cursor.FIELD_TYPE_INTEGER, value.getValue("sqlite_type").jsonPrimitive.int)
-            return value.getValue("value").jsonPrimitive.long
-        }
-        assertEquals(1L, integer("id")); assertTrue(integer("dirty") in 0L..1L)
-        val storage = row.getValue("storageId").jsonObject
-        assertEquals(android.database.Cursor.FIELD_TYPE_STRING, storage.getValue("sqlite_type").jsonPrimitive.int)
-        assertTrue(isContractUuid(storage.getValue("value").jsonPrimitive.content))
-        fun updated(name: String, value: Long) = JsonObject(row.getValue(name).jsonObject + ("value" to JsonPrimitive(value)))
-        val expectedRow = JsonObject(row + mapOf("generation" to updated("generation", Math.addExact(integer("generation"), 1L)),
-            "dirty" to updated("dirty", if (header == null) 1L else 0L)))
-        // Actual formal replay still executes one same-value challenge marker UPDATE.
-        // Preserve every other typed control member, all schema/rows and all four other local tables.
-        val expectedTables = tables.toMutableMap()
-        expectedTables["count_trust_control"] = JsonArray(listOf(expectedRow))
-        if (header != null) {
-            // The same semantic directory is retained; only the exact committed generation,
-            // revision and corresponding MAC may advance. No arbitrary root/node changes.
-            val expectedHeader = CountTrustSeal().prepare(header.binding, header.schemaHash, header.root,
-                Math.addExact(header.revision, 1L), Math.addExact(header.generation, 1L))
-            val oldRoot = tables.getValue("count_trust_root").jsonArray.single().jsonObject
-            fun changed(name: String, value: JsonPrimitive) = JsonObject(oldRoot.getValue(name).jsonObject + ("value" to value))
-            val root = JsonObject(oldRoot + mapOf(
-                "generation" to changed("generation", JsonPrimitive(expectedHeader.generation)),
-                "revision" to changed("revision", JsonPrimitive(expectedHeader.revision)),
-                "mac" to changed("mac", JsonPrimitive(expectedHeader.mac().joinToString("") { "%02x".format(it.toInt() and 255) }))))
-            expectedTables["count_trust_root"] = JsonArray(listOf(root))
-        }
-        val expected = JsonObject(before + ("tables" to JsonObject(expectedTables)))
-        assertEquals(expected, after)
-    }
 
     internal suspend fun requireFormalPersistentReuse() {
         openFormal(8)
@@ -2676,9 +2642,20 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
             graph.habits.logCompletion(app, habit.id, 1, widgetClaim = requireNotNull(widgetClaim), countIdentity = identity)
         } else graph.service.incrementCount(app, habit.id, identity)
         val before = contents()
+        val registration = if (widgetFallback) null else {
+            // Calibrate the raw native snapshot against the original full Room oracle in the
+            // same quiescent transaction before any new command/intent/late source UPDATE.
+            db.withTransaction {
+                val native = com.dayforge.data.local.CountCommandMigrationFixture.snapshot(db.openHelper.writableDatabase)
+                checkMainImage("native_snapshot_format", NextReplicaStorageProof(db).readInTransaction().contents, native.contents)
+                checkMainImage("before_T0", before, native.contents)
+            }
+            spy.observeSourceRegistration()
+        }
         spy.armAfterNextRateFault(field)
         val failure = try { perform(); null }
             catch (error: Exception) { if (error is kotlinx.coroutines.CancellationException) throw error; error }
+            finally { if (registration != null) spy.stopObservingSourceRegistration() }
         val observed = spy.finishRateFault()
         assertTrue("The real rate UPDATE and late source UPDATE must each affect exactly one row", observed.injected)
         assertTrue("Expected original source refusal; got ${failure?.javaClass?.simpleName}:${failure?.message}", failure is NextRequestException)
@@ -2695,13 +2672,96 @@ abstract class CountTrustFormalProfileFixture : NextObjectEditorFixture() {
         assertEquals(0, window.count(SourceWindowNativeSpy.Kind.JOURNAL_HEADERS_UNBOUNDED))
         assertEquals(0, window.count(SourceWindowNativeSpy.Kind.JOURNAL_CELLS_FULL))
         assertEquals(0, window.count(SourceWindowNativeSpy.Kind.SOURCE_ROW_FULL))
-        assertTrue("The complete typed raw image must roll back exactly", before == contents())
-        assertTrue(qualification().qualified)
-        val retry = perform()
-        if (widgetFallback) assertTrue("The same original widget entry must accept the legitimate retry", (retry as Long) > 0L)
-        else assertTrue((retry as CheckInResult.Success).recorded)
+        if (widgetFallback) {
+            assertTrue("The complete typed raw image must roll back exactly", before == contents())
+            assertTrue(qualification().qualified)
+            assertTrue("The same original widget entry must accept the legitimate retry", (perform() as Long) > 0L)
+        } else {
+            val committed = requireNotNull(registration).requireCommit()
+            CountSourceRegistrationWitness.checkFresh(before, committed)
+            checkMainImage("after_T1_refusal", committed.image, contents())
+            assertTrue(qualification().qualified)
+            verifyColdSourceRecovery(committed, field, registration.faultTimeNs())
+        }
         assertEquals(1, count("completions")); assertEquals(1, count("sync_outbox")); assertEquals(1, count("next_request_origins"))
         assertTrue(qualification().qualified)
+    }
+
+    private fun checkMainImage(phase: String, expected: JsonObject, actual: JsonObject) {
+        if (actual == expected) return
+        val a = expected.getValue("tables").jsonObject
+        val b = actual.getValue("tables").jsonObject
+        val changed = (a.keys + b.keys).filter { a[it] != b[it] }.sorted()
+        fun signature(value: JsonElement?) = value?.let { "${it.jsonArray.size}:${syncPayloadHash(it.toString())}" } ?: "missing"
+        val differences = changed.joinToString { "$it=${signature(a[it])}->${signature(b[it])}" }
+        fail("$phase changed full native main: schema=${expected - "tables" != actual - "tables"}, tables=$differences")
+    }
+
+    private suspend fun verifyColdSourceRecovery(registration: CountSourceRegistrationWitness.Committed,
+        field: SourceWindowNativeSpy.LateSourceField, faultTimeNs: Long) {
+        // Reconstruct the actual DB/Owner/repositories from the retained native file, without
+        // relogin, a new command identity, a synthetic outcome, or starting a second COUNT.
+        storage.reopen()
+        editor = NextObjectEditor(db, tokens, sessions, icons)
+        creator = NextObjectCreator(db, tokens, sessions, icons)
+        checkMainImage("cold_after_T1_refusal", registration.image, contents())
+        assertEquals(0, count("completions"))
+        assertEquals(0, count("sync_outbox"))
+        assertEquals(0, count("next_request_origins"))
+        val store = CountCommandStore(db, tokens, sessions)
+        val page = store.discover(8)
+        assertTrue(page.complete)
+        val entry = page.commands.single()
+        val ref = CountCommandReference.from(entry.reference)
+        val historical = entry.historical
+        assertEquals(CountCommandStore.LocationScope.CURRENT, entry.scope)
+        assertEquals(registration.commandId, ref.commandId)
+        assertEquals(CountCommandRecords.Action.COUNT_ADD, historical.intent.action)
+        assertEquals(CountCommandRecords.Execution.PREPARED, historical.status.execution)
+        assertEquals(CountCommandRecords.Delivery.PENDING_RESOLUTION, historical.status.delivery)
+        assertNull(historical.outcome)
+        assertEquals(requireNotNull(tokens.localCoreWriteAccess()).session.authentication.userId, historical.intent.namespace.account)
+        val input = historical.intent.body().getValue("input").jsonObject
+        assertEquals(habit.uuid, CountCommandRecords.uuid(input, "habit_uuid"))
+        assertEquals(1L, CountCommandRecords.integer(input, "quantity"))
+        val reservedFact = CountCommandRecords.uuid(input, "reserved_fact_uuid")
+        val fresh = graph()
+        val result = fresh.habits.resumeCountCommand(app, ref)
+        assertTrue("The original COUNT recovery must finish the prepared +1", result is CountCommandRecovery.HistoricalCommitted)
+        val receipt = (result as CountCommandRecovery.HistoricalCommitted).receipt
+        assertEquals(ref, receipt.reference)
+        assertTrue(receipt.recorded)
+        val fact = db.completionDao().getAllCompletionsOnce().single()
+        assertEquals(reservedFact, fact.uuid)
+        assertEquals(receipt.factUuid, fact.uuid)
+        assertEquals(habit.uuid, fact.habitUuid)
+        assertEquals(1, fact.value)
+        val source = db.syncOutboxDao().getAll().single()
+        assertEquals("completion", source.recordType)
+        assertEquals(fact.uuid, source.entityUuid)
+        assertEquals(habit.uuid, source.referenceUuid)
+        assertEquals(1, count("next_request_origins"))
+        sessions.exclusive { db.withTransaction {
+            val origin = originalIntent(source)
+            assertEquals(source.operationId, origin.requestId)
+            assertEquals(source.id, origin.queueId)
+            assertEquals(access().session.authentication.userId, origin.accountId)
+            assertEquals(origin, NextOriginalRequestProofStore(db).liveOrigin(access(), NEXT_OPERATION, source.operationId))
+        } }
+        assertEquals(1, count("count_command_intents"))
+        assertEquals(1, count("count_command_results"))
+        val recovered = contents()
+        val repeat = fresh.habits.resumeCountCommand(app, ref) as CountCommandRecovery.HistoricalCommitted
+        assertEquals(ref, repeat.receipt.reference)
+        assertEquals(fact.uuid, repeat.receipt.factUuid)
+        checkMainImage("same_receipt_read_again", recovered, contents())
+        record("durable_count_source_rollback") {
+            put("fault", field.name); put("command", ref.commandId); put("fact", fact.uuid); put("request", source.operationId)
+            put("T0_end_return_ns", registration.endReturnedNs); put("T1_fault_ns", faultTimeNs)
+            put("native_after_T0_sha256", syncPayloadHash(registration.image.toString()))
+            put("native_after_recovery_sha256", syncPayloadHash(recovered.toString()))
+            put("original_T1_rolled_back", true); put("native_reopened", true); put("repeat_image_unchanged", true)
+        }
     }
 
     internal suspend fun countSourcePrivateScopeRejects(mode: String) {

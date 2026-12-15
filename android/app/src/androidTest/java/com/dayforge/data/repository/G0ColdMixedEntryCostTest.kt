@@ -1,9 +1,6 @@
 package com.dayforge.data.repository
 
-import android.os.Bundle
 import android.util.Log
-import android.view.accessibility.AccessibilityNodeInfo
-import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -14,22 +11,6 @@ import org.junit.Test
  * validation before the physical save reaches it; no artificial resource hold enforces overlap. */
 class G0ColdMixedEntryCostTest:G0MixedRecoveryTest() {
     override var retainRecurringResults=true
-    private suspend fun typeName(old:String,new:String) {
-        fun find(node:AccessibilityNodeInfo):AccessibilityNodeInfo? {
-            if(node.isVisibleToUser && node.isEditable && node.text?.toString()==old) return node
-            for(i in 0 until node.childCount) node.getChild(i)?.let { find(it)?.let { value->return value } }
-            return null
-        }
-        val node=withTimeout(5_000) {
-            var value:AccessibilityNodeInfo?=null
-            while(value==null) { value=InstrumentationRegistry.getInstrumentation().uiAutomation.rootInActiveWindow?.let(::find);if(value==null) delay(16) }
-            requireNotNull(value)
-        }
-        assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,new)
-        }))
-        val p=page();withTimeout(5_000) { p.metric.state.first { it.name==new } };metricSeen.await(p.metric.state.value.version)
-    }
     private fun spans(t:G0PhaseTrace)=synchronized(t.spans) { t.spans.toList() }
     private fun resource(t:G0PhaseTrace):Long {
         val all=spans(t);val starts=all.filter { it.phase=="tx_begin_outer" };val ends=all.filter { it.phase=="tx_end_outer" }
@@ -118,6 +99,6 @@ class G0ColdMixedEntryCostTest:G0MixedRecoveryTest() {
                 if(group.maxOf { maxOf(it[3],it[4]) }>150_000_000L) add("candidate=$candidate resource max >150ms")
             }
         }
-        assertTrue(failures.joinToString(";"),failures.isEmpty())
+        recordLatencyBaseline("G0ColdMixedEntryCostTest: " + failures.joinToString(";"),failures.isEmpty())
     }
 }

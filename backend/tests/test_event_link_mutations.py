@@ -99,6 +99,8 @@ async def test_fact_link_rejection_is_cached_without_appending_history(
     candidate.update(operation_id=str(uuid4()), entity_uuid=str(uuid4()))
     if case == "delete":
         candidate = deletion(candidate if kind == "link" else operations[index])
+        if kind == "event":
+            candidate["payload"] = {"activity_uuid": operations[0]["entity_uuid"]}
     elif case == "existing":
         candidate["entity_uuid"] = operations[index]["entity_uuid"]
     elif case == "positive-base":
@@ -107,7 +109,9 @@ async def test_fact_link_rejection_is_cached_without_appending_history(
             # Avoid the existing endpoint pair so this exercises base validation.
             assert (await submit(deletion(operations[index])))[0]["status"] == "applied"
     elif case == "invalid-payload":
-        candidate["payload"] = {}
+        candidate["payload"] = (
+            {"activity_uuid": operations[0]["entity_uuid"]} if kind == "event" else {}
+        )
     elif case in {"missing-activity", "missing-metric"}:
         candidate["payload"][
             "activity_uuid" if case == "missing-activity" else "metric_uuid"
@@ -154,7 +158,12 @@ async def test_count_integer_boundaries_and_fact_precision(fact_context, event_t
     assert (await submit(count))[0]["status"] == "applied"
     values = ["-2147483648", "2147483647", "0", "1.5", "-2147483649", "2147483648"]
     operations = [
-        event_operation(count["entity_uuid"], event_type=event_type, value=value)
+        event_operation(
+            count["entity_uuid"],
+            event_type=event_type,
+            value=value,
+            count_policy={"target_value": 1, "is_countdown": False},
+        )
         for value in values
     ]
     results = await submit(*operations)

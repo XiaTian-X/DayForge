@@ -19,7 +19,7 @@ class IndependentMetricProjectionChainTest : NextObjectEditorFixture() {
             requireNotNull(captured.authority), metric.uuid))
     }
     @Test(timeout = 150_000) fun plainActualAppendSendAckAndSavedReplayKeepFiniteCurrentResult() = runBlocking<Unit> {
-        register(); tokens.getOrCreateInstallationId(); reader().overview()
+        startFixtureRounds(); reader().overview()
         val saved = save(7.125); assertNotNull(saved.reference); assertEquals(0L, dirty())
         assertEquals("COUNT_BUTTON_COMMAND_REQUIRED", runCatching {
             com.dayforge.ui.CountButtonModel.committed(CountCommandReceipt(requireNotNull(saved.commit)))

@@ -1,5 +1,6 @@
 package com.dayforge.data.appearance
 
+import com.dayforge.data.api.pinTestServer
 import android.database.sqlite.SQLiteDatabase
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
@@ -381,9 +382,9 @@ class AccountIconRecoveryDatabaseTest {
         val client = OkHttpClient.Builder().addInterceptor(BaseUrlInterceptor(preferencesManager)).addInterceptor(AuthInterceptor(tokens))
             .authenticator(TokenAuthenticator(tokens, preferencesManager, SelectedNetworkTransport())).build()
         try {
-            MaterialSocketServer { input, _ ->
+            MaterialSocketServer(tls = true) { input, _ ->
                 if (input.path.endsWith("/identity")) MaterialSocketServer.Reply(
-                    """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":5,"capabilities":["sync.read","structure.write"],"server_time":"2026-10-12T00:00:00Z"}""".toByteArray())
+                    """{"server_instance_id":"${id(2)}","sync_epoch":"${id(3)}","protocol_version":5,"capabilities":["sync.read","structure.write","dayforge_first_release_v1"],"server_time":"2026-10-12T00:00:00Z"}""".toByteArray())
                 else {
                     assertEquals("Bearer synthetic-access", input.headers["authorization"])
                     when {
@@ -396,7 +397,7 @@ class AccountIconRecoveryDatabaseTest {
                     }
                 }
             }.use { server ->
-                preferencesManager.setServerUrl(server.origin.toString())
+                preferencesManager.pinTestServer(server.origin, id(2))
                 val processor = AccountIconTransferProcessor(metadata, store, transfers)
                 val batch = processor.run(context, AccountIconHttp(client, tokens, server.origin))
                 assertTrue(batch.supported); assertEquals(5, batch.completed); assertFalse(batch.stopped)

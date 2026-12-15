@@ -18,6 +18,7 @@ from src.v2.replica_context import ReplicaIdentity, replay_replica
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
 from src.v2.merge import MERGE_PATHS, merge_structural_payload
+from src.v2.metric_history import require_current_metric_numbers, snapshot_numbers
 from src.v2.metric_mutations import mutate_metric, mutate_observation
 from src.v2.plan_node_mutations import mutate_plan_node
 from src.v2.event_mutations import mutate_activity_event
@@ -58,7 +59,6 @@ from src.v2.challenge_sync_contract import (
 )
 from src.v2.challenge_profile_service import (
     validate_operation_context,
-    validate_legacy_replay,
 )
 from src.v2.challenge_receipts import (
     receipt_context,
@@ -77,6 +77,10 @@ async def _prepare_three_way_merge(
     *,
     next_protocol: bool = False,
 ) -> tuple[SyncOperationRequest, Optional[tuple[int, dict[str, Any]]]]:
+    # Also covers exact-base writes, conflicts and repeated tombstones below.
+    metric_structure = operation.entity_type in {"metric", "activity_metric_link"}
+    if metric_structure:
+        await require_current_metric_numbers(session, user_id, operation)
     if (
         operation.entity_type not in MERGE_PATHS
         or operation.action != "upsert"
@@ -105,6 +109,8 @@ async def _prepare_three_way_merge(
         )
     )
     base_snapshot = snapshot_result.scalar_one_or_none()
+    if base_snapshot is not None and metric_structure:
+        snapshot_numbers(base_snapshot, deleted_at=None)
     return merge_structural_payload(
         operation,
         current_revision=current_revision,
@@ -343,15 +349,6 @@ async def process_push(
         previous = previous_result.scalar_one_or_none()
         if previous is not None:
             require_receipt_owner(previous.user_id, user_id)
-            if (
-                context is not None
-                and previous.challenge_context_json is None
-                and previous.request_hash == request_hash
-                and context.legacy_initial
-            ):
-                await validate_legacy_replay(
-                    session, user_id, operation, context, previous.status
-                )
             results.append(
                 _replay_result(
                     operation,
@@ -404,15 +401,6 @@ async def process_push(
                 )
             else:
                 require_receipt_owner(raced.user_id, user_id)
-                if (
-                    context is not None
-                    and raced.challenge_context_json is None
-                    and raced.request_hash == request_hash
-                    and context.legacy_initial
-                ):
-                    await validate_legacy_replay(
-                        session, user_id, operation, context, raced.status
-                    )
                 results.append(
                     _replay_result(
                         operation,

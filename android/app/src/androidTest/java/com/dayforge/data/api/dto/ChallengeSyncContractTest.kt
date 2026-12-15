@@ -2,6 +2,10 @@ package com.dayforge.data.api.dto
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.dayforge.data.api.matchesFirstRelease
+import com.dayforge.data.repository.NextCommonFactMapper
+import com.dayforge.data.repository.NextStructureMapper
+import java.time.Instant
 import com.dayforge.domain.model.*
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -11,8 +15,9 @@ import org.junit.runner.RunWith
 /** Shared portable wire, original identities and complete lineage; not server authority. */
 @RunWith(AndroidJUnit4::class)
 class ChallengeSyncContractTest {
-    private fun fixture(name: String) = InstrumentationRegistry.getInstrumentation().context.assets.open("next/$name.json")
+    private fun asset(path: String) = InstrumentationRegistry.getInstrumentation().context.assets.open(path)
         .bufferedReader().use { Json.parseToJsonElement(it.readText()).jsonObject }
+    private fun fixture(name: String) = asset("next/$name.json")
     private val wire by lazy { fixture("challenge-sync") }
     private val rounds by lazy { fixture("challenge-rounds") }
     private val json = Json { encodeDefaults = true }
@@ -56,6 +61,138 @@ class ChallengeSyncContractTest {
         assertEquals(original, wire.getValue("timer_request"))
     }
 
+    @Test fun firstReleaseJourneyKeepsAllOperationsAndOrderedTimerPreconditions() {
+        val journey = fixture("first-release-journey")
+        val operations = setOf("push", "delete-goal", "conflict-create", "conflict-remote", "conflict-stale", "account-a", "account-b")
+        assertEquals(operations + "timer", journey.keys)
+        for (key in operations) {
+            val raw = journey.getValue(key)
+            val request = Json.decodeFromJsonElement<RoundSyncPushRequest>(raw)
+            assertEquals(raw, Json.encodeToJsonElement(request))
+            assertEquals(request.operations.map { it.operationId }.toSet(), request.contexts.map { it.sourceUuid }.toSet())
+        }
+        val timer = Json.decodeFromJsonElement<RoundTimerCommandBatchRequest>(journey.getValue("timer"))
+        assertEquals(journey.getValue("timer"), Json.encodeToJsonElement(timer))
+        assertEquals(listOf("start", "pause", "resume", "stop"), timer.commands.map { it.commandType })
+        assertEquals(listOf(1, 2, 3, 4), timer.commands.map { it.sequence })
+        assertEquals(60_000L, timer.commands.last().activeElapsedMs)
+        val raw = journey.getValue("account-a").jsonObject
+        val op = raw.getValue("operations").jsonArray.single().jsonObject
+        val missingId = replace(raw, "operations", JsonArray(listOf(JsonObject(op - "operation_id"))))
+        invalid { Json.decodeFromJsonElement<RoundSyncPushRequest>(missingId) }
+    }
+
+    private fun withEmptyRoundMetadata(body: JsonObject) = JsonObject(body + mapOf(
+        "challenge_contract" to JsonPrimitive(1), "checkpoints" to JsonArray(emptyList()), "births" to JsonArray(emptyList())))
+
+    @Test fun completedTimerReceiptRoundTripsWithItsActualStopAndBothBirths() {
+        val journey = Json.decodeFromJsonElement<RoundTimerCommandBatchRequest>(fixture("first-release-journey").getValue("timer"))
+        val stop = journey.commands.single { it.commandType == "stop" }
+        val context = journey.contextFor(stop.commandId)
+        val request = journey.copy(commands = listOf(stop), contexts = listOf(context))
+        val head = requireNotNull(context.head)
+        val metadata = ChallengeMetadata(1, listOf(ChallengeCheckpoint(head, listOf(ChallengeRoundRecord(head, null, null, null)))),
+            listOf(ChallengeBirth("timer_session", stop.sessionId, head), ChallengeBirth("activity_event", stop.sessionId, head)))
+        val original = asset("sync-v2/server/timer-commands-response.json")
+        val wireReply = JsonObject(original + Json.encodeToJsonElement(metadata).jsonObject)
+        val reply = Json.decodeFromJsonElement<RoundTimerCommandBatchResponse>(wireReply)
+        validateRoundTimerBinding(request, reply)
+        val result = reply.results.single()
+        assertEquals("applied", result.status)
+        val timer = requireNotNull(result.session)
+        assertEquals("completed", timer.state)
+        assertEquals(stop.sessionId, timer.completedEventId)
+        assertEquals(stop.occurredAt, timer.endedAt)
+        assertEquals(stop.activeElapsedMs, timer.activeElapsedMs)
+        assertEquals(request.deviceId, timer.controllerDeviceId)
+        assertEquals(stop.sequence + 1, timer.nextCommandSequence)
+        val encoded = Json.encodeToJsonElement(reply)
+        assertEquals(wireReply, encoded)
+        assertEquals(reply, Json.decodeFromJsonElement<RoundTimerCommandBatchResponse>(encoded))
+    }
+
+    @Test fun overlappingTitleConflictKeepsBaseRemoteAndLocalAgainstOriginalRequest() {
+        val request = Json.decodeFromJsonElement<RoundSyncPushRequest>(fixture("first-release-journey").getValue("conflict-stale"))
+        val wireReply = withEmptyRoundMetadata(asset("sync-v2/server/conflict-response.json"))
+        val ack = Json.decodeFromJsonElement<RoundSyncPushResponse>(wireReply)
+        validateRoundResultBinding(request, ack)
+        val conflict = ack.results.single()
+        assertEquals("conflict", conflict.status)
+        assertEquals("REVISION_CONFLICT", conflict.errorCode)
+        assertEquals("overlapping_fields", conflict.conflictKind)
+        assertEquals(listOf("title"), conflict.conflictingFields)
+        assertEquals(2L, conflict.revision)
+        assertEquals("Original title", requireNotNull(conflict.baseEntity).getValue("title").jsonPrimitive.content)
+        assertEquals("Remote title", requireNotNull(conflict.entity).getValue("title").jsonPrimitive.content)
+        assertEquals("Local title", requireNotNull(conflict.localEntity).getValue("title").jsonPrimitive.content)
+        val encoded = Json.encodeToJsonElement(ack)
+        assertEquals(wireReply, encoded)
+        assertEquals(ack, Json.decodeFromJsonElement<RoundSyncPushResponse>(encoded))
+    }
+
+    @Test fun formalPullMapsCrossDayObservationAndValidatesCompleteGoalTombstone() {
+        val pages = fixture("first-release-cross-day-pages")
+        fun page(key: String, cursor: Long, more: Boolean): SyncV2Change {
+            val response = Json.decodeFromJsonElement<RoundSyncPullResponse>(pages.getValue(key))
+            assertEquals(cursor, response.nextCursor)
+            assertEquals(more, response.hasMore)
+            return response.changes.single().also { assertEquals(cursor, it.sequence) }
+        }
+        val definition = page("metric", 4, true)
+        val metric = NextStructureMapper.readMetric(definition.payload, definition.entityUuid, definition.revision)
+        val observation = page("observation", 6, true)
+        // Room supplies a positive FK when it inserts the independently validated definition.
+        val log = NextCommonFactMapper.observation(observation, metric.copy(id = 1L))
+        assertEquals(observation.entityUuid, log.uuid)
+        assertEquals(1L, log.metricId)
+        assertEquals("app", observation.payload.getValue("source_type").jsonPrimitive.content)
+        assertEquals(requireNotNull(observation.originDeviceId), observation.payload.getValue("source_device_id").jsonPrimitive.content)
+        assertEquals(60.5, log.value, 0.0)
+        assertEquals("kg", log.unit)
+        assertEquals(Instant.parse("2026-01-01T07:30:00Z").toEpochMilli(), log.date)
+        assertEquals("America/Los_Angeles", log.recordedTimezone)
+        assertEquals("2025-12-31", log.recordedLocalDate)
+        val removed = page("tombstone", 10, false)
+        assertEquals("delete", removed.operation)
+        assertEquals("plan_node", removed.entityType)
+        assertEquals("goal", removed.payload.getValue("node_kind").jsonPrimitive.content)
+        val delete = Json.decodeFromJsonElement<RoundSyncPushRequest>(fixture("first-release-journey").getValue("delete-goal"))
+        assertEquals(delete.operations.single().entityUuid, removed.entityUuid)
+        NextStructureMapper.validateTombstone(removed.payload, removed.entityType, removed.entityUuid, removed.revision)
+    }
+
+    @Test fun missingBaseConflictPreservesTheLocalAndRemoteVersions() {
+        val request = Json.decodeFromJsonElement<RoundSyncPushRequest>(fixture("first-release-journey").getValue("conflict-stale"))
+        val prior = asset("sync-v2/server/conflict-response.json").getValue("results").jsonArray.single().jsonObject
+        val result = JsonObject((prior - "base_entity") + mapOf("error_code" to JsonPrimitive("BASE_SNAPSHOT_UNAVAILABLE"),
+            "conflict_kind" to JsonPrimitive("base_snapshot_unavailable"), "conflicting_fields" to JsonArray(emptyList()),
+            "message" to JsonPrimitive("The edit base is no longer available for a safe merge")))
+        val ack = Json.decodeFromJsonElement<RoundSyncPushResponse>(withEmptyRoundMetadata(buildJsonObject {
+            put("results", JsonArray(listOf(result)))
+        }))
+        validateRoundResultBinding(request, ack)
+        val conflict = ack.results.single()
+        assertEquals("conflict", conflict.status)
+        assertEquals("BASE_SNAPSHOT_UNAVAILABLE", conflict.errorCode)
+        assertEquals("base_snapshot_unavailable", conflict.conflictKind)
+        assertNull(conflict.baseEntity)
+        assertEquals("Remote title", conflict.entity?.getValue("title")?.jsonPrimitive?.content)
+        assertEquals("Local title", conflict.localEntity?.getValue("title")?.jsonPrimitive?.content)
+    }
+
+    @Test fun retiredEnvelopesAndPriorEpochCannotAuthorizeTheCurrentReplica() {
+        invalid { Json.decodeFromJsonElement<RoundSyncPushRequest>(asset("sync-v2/client/push-all-entities.json")) }
+        invalid { Json.decodeFromJsonElement<RoundSyncBootstrapResponse>(asset("sync-v2/server/bootstrap-response.json")) }
+        invalid { Json.decodeFromJsonElement<RoundSyncPullResponse>(asset("sync-v2/server/pull-with-tombstone-response.json")) }
+        invalid { Json.decodeFromJsonElement<RoundSyncPushResponse>(asset("sync-v2/server/push-applied-response.json")) }
+        invalid { Json.decodeFromJsonElement<RoundTimerCommandBatchResponse>(asset("sync-v2/server/timer-commands-response.json")) }
+        val before = Json.decodeFromJsonElement<ServerIdentityResponse>(asset("sync-v2/server/identity-before-response.json"))
+        val after = Json.decodeFromJsonElement<ServerIdentityResponse>(asset("sync-v2/server/identity-after-epoch-reset-response.json"))
+        assertEquals(before.serverInstanceId, after.serverInstanceId)
+        assertNotEquals(before.syncEpoch, after.syncEpoch)
+        for (identity in listOf(before, after)) assertFalse(identity.matchesFirstRelease(identity.serverInstanceId, identity.syncEpoch))
+    }
+
     @Test fun explicitProfileRejectsMissingCoercibleUnknownAndOutOfRangeMarkers() {
         val push = wire.getValue("fact_request").jsonObject
         val timer = wire.getValue("timer_request").jsonObject
@@ -81,10 +218,24 @@ class ChallengeSyncContractTest {
         invalid { source.copy(legacyInitial = true) }
         invalid { source.copy(head = head(0), legacyInitial = true, affectedHeads = listOf(head(1))) }
         invalid { source.copy(affectedHeads = List(1001) { head(0) }) }
-        val legacy = source.copy(head = head(0), legacyInitial = true)
-        assertEquals(legacy, Json.decodeFromJsonElement<ChallengeSourceContext>(json.encodeToJsonElement(legacy)))
-        invalid { Json.decodeFromJsonElement<ChallengeSourceContext>(replace(json.encodeToJsonElement(legacy).jsonObject,
-            "legacy_initial", JsonPrimitive("true"))) }
+        val firstPush = Json.decodeFromJsonElement<RoundSyncPushRequest>(fixture("first-release-journey").getValue("push"))
+        val firstFact = firstPush.operations.single { it.entityType == "activity_event" }
+        val initial = firstPush.contextFor(firstFact.operationId)
+        assertEquals(0, requireNotNull(initial.head).generation)
+        assertFalse(initial.legacyInitial)
+        val single = firstPush.copy(operations = listOf(firstFact), contexts = listOf(initial))
+        val envelope = json.encodeToJsonElement(single).jsonObject
+        val context = envelope.getValue("contexts").jsonArray.single().jsonObject
+        fun decode(changed: JsonObject) = Json.decodeFromJsonElement<RoundSyncPushRequest>(
+            replace(envelope, "contexts", JsonArray(listOf(changed))))
+        assertEquals(JsonPrimitive(false), context.getValue("legacy_initial"))
+        assertEquals(single, decode(context))
+        assertEquals(single, decode(JsonObject(context - "legacy_initial")))
+        for (marker in listOf(JsonPrimitive(true), JsonPrimitive("true"), JsonPrimitive("false"))) {
+            invalid { decode(replace(context, "legacy_initial", marker)) }
+        }
+        invalid { decode(replace(context, "source_uuid", JsonPrimitive("not-a-uuid"))) }
+        invalid { decode(replace(context, "source_uuid", JsonPrimitive(firstFact.entityUuid))) }
     }
 
     @Test fun restartCannotUseDeleteMergeDifferentIdentityOrAnExternalBirth() {

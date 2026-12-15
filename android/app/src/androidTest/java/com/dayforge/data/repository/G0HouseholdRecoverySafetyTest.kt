@@ -232,17 +232,34 @@ class G0HouseholdRecoverySafetyTest:G0HouseholdRecoveryFixture() {
         val seed=seedHouseholdAccepted();val refreshes=AtomicInteger()
         val (http,server)=channel {input->when {
             input.path.endsWith("/identity")->reply(input)
+            input.path=="/g0/reference/push"->{
+                assertNull(input.headers["authorization"])
+                successReply(input)
+            }
             input.path.endsWith("/auth/refresh")->{refreshes.incrementAndGet();MaterialSocketServer.Reply(
                 """{"access_token":"fresh-access","refresh_token":"fresh-refresh","user_id":"${id(1)}","username":"member","is_admin":false}""".toByteArray())}
-            else->MaterialSocketServer.Reply("{}".toByteArray(),status=401)
+            else->{
+                assertEquals("/api/v2/sync/rounds/changes",input.path)
+                assertNotNull(input.headers["authorization"])
+                MaterialSocketServer.Reply("{}".toByteArray(),status=401)
+            }
         }}
         val old=RecoveryHarness(http)
         try {
             old.runtime.beforeSyncBatchForTest={awaitCancellation()}
             val page=old.open();val saved=save(page,seed.habits[0].uuid)
             val recovery=old.recovery()
+            // The isolated push must never carry credentials or trigger a refresh. Challenge
+            // this recovery job on a real authenticated v5 request before it can admit the ACK.
+            val captured=access()
+            recovery.beforeAcceptForTest={ requestId ->
+                assertEquals(saved.requestId,requestId)
+                requireNotNull(http.session(captured,requireFirstRelease=true) { it.roundPull(0L) })
+            }
             val outcome=withTimeout(20_000) {runCatching {recovery.run()}}
             assertTrue(outcome.isFailure);assertEquals(1,refreshes.get())
+            assertEquals(1,server.requests.count {it.path=="/g0/reference/push"})
+            assertTrue(server.requests.any {it.path=="/api/v2/sync/rounds/changes"})
             assertTrue(recovery.drained && old.runtime.drained);assertFalse(old.connection.busy())
             assertEquals(9,pageRowCount("completions"));assertEquals(1,pageRowCount("sync_outbox"))
             assertEquals(8,pageRowCount("next_acceptances"))

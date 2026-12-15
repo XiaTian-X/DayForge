@@ -12,6 +12,7 @@ import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.R
+import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.PhysicalDatabaseRule
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.entity.CompletionEntity
@@ -35,6 +36,7 @@ import io.mockk.*
 import java.io.IOException
 import javax.inject.Inject
 import kotlinx.coroutines.*
+import kotlinx.coroutines.selects.select
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -53,7 +55,6 @@ class WidgetSummaryEntryTest {
     @Inject lateinit var creator: NextObjectCreator
     @Inject lateinit var tokens: TokenManager
     @Inject lateinit var sessions: AccountSessionCoordinator
-    @Inject lateinit var calculator: HabitStatusCalculator
     @Inject lateinit var publisher: WidgetDisplayPublisher
     private val app get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val db get() = storage.database
@@ -100,8 +101,17 @@ class WidgetSummaryEntryTest {
         habits.updateHabit(ticket.value!!.copy(targetValue = 1, isCountdown = false), editAuthority = ticket.authority)
         val progress = glanceId(); val motivation = glanceId(); val untouched = glanceId()
         updateAppWidgetState(app, untouched) { it[ProgressWidget.COMPLETED_COUNT_KEY] = 777 }
+        // Observe the actual first read before warming anything. Only a complete,
+        // authenticated issuance may change the native image. The other widget
+        // and the warm pair must leave even the derived proof bytes untouched.
+        val qualification = CountReadQualificationFixtureAssertions(db, tokens, sessions)
+        val initial = qualification.beginBeforeFirstRead()
+        val original = proof()
+        ProgressWidget.refreshWidgetData(app, progress)
+        val issued = qualification.verifyFirstRetry(initial)
         val before = proof()
-        refresh(progress, motivation)
+        if (issued == initial) assertEquals(original, before)
+        MotivationWidget.refreshWidgetData(app, motivation)
         val p = ProgressWidget().getAppWidgetState<Preferences>(app, progress)
         val m = MotivationWidget().getAppWidgetState<Preferences>(app, motivation)
         assertEquals(true, p[ProgressWidget.DATA_LOADED_KEY]); assertEquals(false, p[ProgressWidget.READ_FAILED_KEY])
@@ -112,7 +122,12 @@ class WidgetSummaryEntryTest {
         assertTrue(m[MotivationWidget.MESSAGE_KEY] in listOf(app.getString(R.string.motivation_3days_1),
             app.getString(R.string.motivation_3days_2)))
         assertEquals(777, ProgressWidget().getAppWidgetState<Preferences>(app, untouched)[ProgressWidget.COMPLETED_COUNT_KEY])
+        qualification.assertUnchanged(issued)
         assertEquals(before, proof())
+        refresh(progress, motivation)
+        qualification.assertUnchanged(issued)
+        assertEquals(before, proof())
+        assertEquals(777, ProgressWidget().getAppWidgetState<Preferences>(app, untouched)[ProgressWidget.COMPLETED_COUNT_KEY])
         habits.logCompletion(app, count)
         refresh(progress, motivation)
         assertEquals(2, ProgressWidget().getAppWidgetState<Preferences>(app, progress)[ProgressWidget.COMPLETED_COUNT_KEY])
@@ -124,6 +139,8 @@ class WidgetSummaryEntryTest {
         habits.logCompletion(app, check)
         val progress = glanceId(); val motivation = glanceId()
         refresh(progress, motivation)
+        val qualification = CountReadQualificationFixtureAssertions(db, tokens, sessions)
+        val healthy = qualification.capture()
         db.openHelper.writableDatabase.execSQL("UPDATE completions SET value=CAST(value AS BLOB)")
         val damaged = proof()
         refresh(progress, motivation)
@@ -133,6 +150,7 @@ class WidgetSummaryEntryTest {
         assertEquals(false, m[MotivationWidget.DATA_LOADED_KEY]); assertEquals(true, m[MotivationWidget.READ_FAILED_KEY])
         assertEquals(damaged, proof())
         db.openHelper.writableDatabase.execSQL("UPDATE completions SET value=1")
+        val repaired = qualification.beginAfterActualRepair(healthy)
         val restored = proof()
         mockkConstructor(ProgressWidget::class, MotivationWidget::class)
         try {
@@ -150,32 +168,57 @@ class WidgetSummaryEntryTest {
                 assertEquals(1, state[MotivationWidget.COMPLETED_TODAY_KEY])
             }
             val retry = WidgetTimerRefreshCallback()
-            for ((kind, widgetId) in listOf("progress" to progress, "motivation" to motivation)) {
+            suspend fun reload(kind: String, widgetId: androidx.glance.GlanceId) {
                 retry.onAction(app, widgetId, actionParametersOf(ActionParameters.Key<String>("widget") to kind))
             }
+            reload("progress", progress)
             coVerify(exactly = 1) { anyConstructed<ProgressWidget>().update(app, progress) }
+            val issued = qualification.verifyFirstRetry(repaired)
+            val verified = proof()
+            if (issued == repaired) assertEquals(restored, verified)
+            reload("motivation", motivation)
             coVerify(exactly = 1) { anyConstructed<MotivationWidget>().update(app, motivation) }
+            qualification.assertUnchanged(issued)
+            assertEquals(verified, proof())
+            reload("progress", progress)
+            reload("motivation", motivation)
+            coVerify(exactly = 2) { anyConstructed<ProgressWidget>().update(app, progress) }
+            coVerify(exactly = 2) { anyConstructed<MotivationWidget>().update(app, motivation) }
+            qualification.assertUnchanged(issued)
+            assertEquals(verified, proof())
         } finally { unmockkConstructor(ProgressWidget::class, MotivationWidget::class) }
-        assertEquals(restored, proof())
     }
 
     @Test fun accountReplacementRejectsActualLateSummaryAndItsSourceFailure() = runBlocking<Unit> {
         val check = create(HabitType.CHECK_IN)
         habits.logCompletion(app, check)
         val original = requireNotNull(habits.getHabitById(check))
-        val before = proof()
+        var before = proof()
         // Suspend only after the real calculator/account/Room read. No fake stats or authority.
         mockkObject(WidgetEntryPoint.Companion)
         val gated = mockk<HabitStatusCalculator>()
         try {
-            every { WidgetEntryPoint.calculator(app.applicationContext, db) } returns gated
+            // The publisher owns a Host epoch. The fixed fixture Room can point
+            // to the same file without being the calculator's actual Room.
+            every { WidgetEntryPoint.calculator(app.applicationContext, any()) } answers {
+                val graph = WidgetEntryPoint.from(app).bound()
+                assertSame(graph.database, secondArg<HabitDatabase>())
+                assertSame(graph.habitStatusCalculator, callOriginal())
+                gated
+            }
             for (motivation in listOf(false, true)) for (fail in listOf(false, true)) {
                 sessions.exclusive { tokens.saveLoginSession("synthetic-summary", "synthetic-refresh", "member", id(1), false) }
+                assertEquals(before, proof())
+                val qualification = CountReadQualificationFixtureAssertions(db, tokens, sessions)
+                val initial = qualification.beginBeforeFirstRead()
+                val authority = requireNotNull(tokens.localCoreWriteAccess())
                 val entered = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
                 coEvery { gated.calculate(any(), any(), any()) } coAnswers {
-                    val stats = calculator.calculate(firstArg(), secondArg(), thirdArg())
+                    val actual = WidgetEntryPoint.from(app).habitStatusCalculator()
+                    val stats = actual.calculate(firstArg(), secondArg(), thirdArg())
                     assertEquals(original, stats.habit)
-                    entered.complete(Unit); release.await()
+                    assertTrue("Only one real read per summary", entered.complete(Unit))
+                    release.await()
                     if (fail) throw IOException("old summary source unavailable")
                     stats
                 }
@@ -185,7 +228,20 @@ class WidgetSummaryEntryTest {
                     else ProgressWidget.refreshWidgetData(app, widgetId)
                 }
                 try {
-                    withTimeout(5000) { entered.await() }
+                    withTimeout(5000) {
+                        select<Unit> {
+                            entered.onAwait { }
+                            reading.onAwait { error("Summary returned before its real calculator barrier") }
+                        }
+                    }
+                    // Authenticate any initial qualification BEFORE switching
+                    // accounts. No change of any kind is allowed after this point.
+                    assertEquals(authority, tokens.localCoreWriteAccess())
+                    val issued = qualification.verifyFirstRetry(initial)
+                    val prepared = proof()
+                    if (issued == initial) assertEquals(before, prepared)
+                    else assertTrue("Only the first real read may qualify", !motivation && !fail)
+                    before = prepared
                     sessions.exclusive {
                         tokens.saveLoginSession("synthetic-other", "synthetic-refresh", "other", id(50), false)
                         updateAppWidgetState(app, widgetId) {
@@ -206,9 +262,12 @@ class WidgetSummaryEntryTest {
                         else ProgressWidget().getAppWidgetState<Preferences>(app, widgetId)
                     assertEquals(123, state[if (motivation) MotivationWidget.COMPLETED_TODAY_KEY else ProgressWidget.COMPLETED_COUNT_KEY])
                     assertEquals(false, state[if (motivation) MotivationWidget.READ_FAILED_KEY else ProgressWidget.READ_FAILED_KEY])
+                    assertEquals(true, state[if (motivation) MotivationWidget.DATA_LOADED_KEY else ProgressWidget.DATA_LOADED_KEY])
+                    qualification.assertUnchanged(issued)
                     assertEquals(before, proof())
                 } finally { release.complete(Unit); reading.cancelAndJoin() }
             }
+            coVerify(exactly = 4) { gated.calculate(any(), any(), any()) }
         } finally { unmockkObject(WidgetEntryPoint.Companion) }
     }
 

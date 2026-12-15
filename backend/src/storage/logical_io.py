@@ -100,7 +100,7 @@ def read_collections(
         archive.read("manifest.json", limit=MANIFEST_LIMIT), limit=MANIFEST_LIMIT
     )
     version = manifest.get("format_version")
-    if type(version) is not int or version not in (1, 2, 3, 4):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5):
         raise StorageValidationError("unsupported logical archive version")
     specifications = manifest.get("collections")
     if (

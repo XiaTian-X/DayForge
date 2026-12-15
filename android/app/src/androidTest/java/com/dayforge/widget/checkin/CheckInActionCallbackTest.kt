@@ -2,8 +2,11 @@ package com.dayforge.widget.checkin
 
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import android.appwidget.AppWidgetManager
 import android.content.Context
+import android.content.Intent
 import androidx.glance.GlanceId
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.action.ActionParameters
 import androidx.glance.action.actionParametersOf
 import androidx.work.ExistingWorkPolicy
@@ -19,11 +22,16 @@ import com.dayforge.data.model.HabitSchedule
 import com.dayforge.data.model.HabitType
 import com.dayforge.data.repository.HabitRepository
 import com.dayforge.data.local.TokenManager
+import com.dayforge.data.repository.LegacyWidgetFactClaim
 import com.dayforge.data.repository.LegacyWidgetFactWorkflow
+import com.dayforge.data.repository.NextReplicaStorageProof
 import com.dayforge.data.repository.LegacyWidgetRestartClaim
 import com.dayforge.domain.service.AccountSessionCoordinator
 import com.dayforge.widget.WidgetRefreshScheduler
 import io.mockk.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.runBlocking
 import javax.inject.Inject
@@ -35,19 +43,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.runner.RunWith
 
 /**
- * Real callback tests: original display claims route through the account-owned fact transaction.
- *
- * Test coverage:
- * - CHECK-04: Widget can handle increment action for counting habits
- * - CHECK-05: Widget can handle decrement action for counting habits
- * - Missing habitId returns early without error
- * - Missing action defaults to "toggle"
- *
- * Production Hilt/Room is shared with the callback; assertions inspect committed data and outbox.
+ * CHECK uses the original display claim. A cached COUNT callback can only request a
+ * refresh. A fresh user action must enter the real per-tap task before Room changes.
  */
 @HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
-class CheckInActionCallbackTest {
+class CheckInActionCallbackTest : CountWidgetTaskObserver() {
     @get:org.junit.Rule(order = 0) val hilt = HiltAndroidRule(this)
     @get:org.junit.Rule(order = 1) val storage = com.dayforge.data.local.PhysicalDatabaseRule()
 
@@ -90,12 +91,16 @@ class CheckInActionCallbackTest {
         database.close()
     }
 
-    private suspend fun parameters(habitId: Long, action: String, includeAction: Boolean = true): ActionParameters {
+    private suspend fun capture(habitId: Long, action: String): LegacyWidgetFactClaim {
         val identity = sessions.exclusive { database.withTransaction {
             LegacyWidgetRestartClaim.displayed(requireNotNull(habitDao.getVisibleHabitById(habitId)),
                 requireNotNull(tokens.localCoreWriteAccess()), com.dayforge.data.local.LocalReplicaIdentity.readInTransaction(database))
         } }
-        val proof = workflow.capture(identity).forAction(action).encode()
+        return workflow.capture(identity).forAction(action)
+    }
+
+    private suspend fun parameters(habitId: Long, action: String, includeAction: Boolean = true): ActionParameters {
+        val proof = capture(habitId, action).encode()
         return if (includeAction) actionParametersOf(ActionParameters.Key<Long>("habitId") to habitId,
             ActionParameters.Key<String>("action") to action, CheckInActionCallback.LEGACY_PROOF to proof)
         else actionParametersOf(ActionParameters.Key<Long>("habitId") to habitId, CheckInActionCallback.LEGACY_PROOF to proof)
@@ -129,61 +134,97 @@ class CheckInActionCallbackTest {
         assertEquals("Should have 1 completion after toggle", 1, count)
     }
 
-    // ==================== CHECK-04: Increment action ====================
+    private suspend fun countingHabit() = habitDao.insert(HabitEntity(
+        name = "Counting Habit", description = "Test", habitType = HabitType.COUNTING,
+        iconResId = 1, colorHex = "#2196F3", schedule = HabitSchedule.Daily,
+        targetValue = 5, isCountdown = false
+    ))
+
+    private suspend fun databaseHash() = database.withTransaction {
+        NextReplicaStorageProof(database).readInTransaction().hash
+    }
+
+    // The old action is reusable, so even a valid proof must leave facts, outbox and
+    // command storage unchanged. Check the actual scheduler request separately from
+    // the later tap. LegacyWidgetCallbackMigrationTest also checks the visible notice.
+    private suspend fun rejectCachedCount(habitId: Long, action: String) {
+        val params = parameters(habitId, action)
+        // A malformed payload takes the generic expiry path, which also requests refresh.
+        val rendered = LegacyWidgetFactClaim.decode(requireNotNull(params[CheckInActionCallback.LEGACY_PROOF]))
+        assertEquals(habitId, rendered.identity.habitId)
+        assertEquals(action, rendered.action)
+        val glanceId = requireNotNull(GlanceAppWidgetManager(context).getGlanceIdBy(
+            Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 73)
+        ))
+        val before = databaseHash()
+        clearMocks(workManager, answers = false)
+        callback.onAction(context, glanceId, params)
+        instrumentation.waitForIdleSync()
+        assertEquals("Cached COUNT changed the database", before, databaseHash())
+        assertEquals("Cached COUNT started a task or follow-up", 0, size())
+        verify(exactly = 1) {
+            workManager.enqueueUniqueWork(WidgetRefreshScheduler.WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE, any<OneTimeWorkRequest>())
+        }
+    }
+
+    private suspend fun rejectThenRunFreshCount(habitId: Long, action: String) = withContext(Dispatchers.Default) {
+        // Use real time for Android lifecycle waits inside runTest.
+        observeTasks()
+        try {
+            rejectCachedCount(habitId, action)
+            val fresh = capture(habitId, action)
+            clearMocks(workManager, answers = false)
+            val known = completeFresh(CountWidgetActionActivity.legacyIntent(context, fresh),
+                expectPrompt = action == "increment")
+            val commandId = requireNotNull(known.intent.data?.authority)
+            database.withTransaction {
+                for (table in listOf("count_command_intents", "count_command_results")) {
+                    database.openHelper.writableDatabase.query("SELECT commandId FROM `$table`").use {
+                        assertTrue(it.moveToFirst())
+                        assertEquals(commandId, it.getString(0))
+                        assertFalse(it.moveToNext())
+                    }
+                }
+            }
+            verify(atLeast = 1) {
+                workManager.enqueueUniqueWork(WidgetRefreshScheduler.WORK_NAME,
+                    ExistingWorkPolicy.APPEND_OR_REPLACE, any<OneTimeWorkRequest>())
+            }
+        } finally {
+            withContext(NonCancellable) { finishObservedTasks() }
+        }
+    }
 
     @Test
     fun testOnAction_incrementAction_incrementsCountAndRefreshes() = runTest {
-        // Create a test COUNTING habit
-        val habitId = habitDao.insert(HabitEntity(
-            name = "Counting Habit",
-            description = "Test",
-            habitType = HabitType.COUNTING,
-            iconResId = 1,
-            colorHex = "#2196F3",
-            schedule = HabitSchedule.Daily,
-            targetValue = 5
-        ))
-
-        // Create mock GlanceId and ActionParameters
-        val glanceId = mockk<GlanceId>(relaxed = true)
-        val parameters = parameters(habitId, "increment")
-
-        // Execute callback
-        callback.onAction(context, glanceId, parameters)
-
-        // Verify count was incremented
+        val habitId = countingHabit()
+        assertEquals(0, repository.getTodayCompletionCount(habitId))
+        rejectThenRunFreshCount(habitId, "increment")
         val count = repository.getTodayCompletionCount(habitId)
         assertEquals("Should have count of 1 after increment", 1, count)
+        val added = completionDao.getAllCompletionsOnce().single()
+        val queued = database.syncOutboxDao().getAll().single { it.recordType == "completion" }
+        assertEquals("upsert", queued.action)
+        assertEquals(added.uuid, queued.entityUuid)
     }
-
-    // ==================== CHECK-05: Decrement action ====================
 
     @Test
     fun testOnAction_decrementAction_decrementsCountAndRefreshes() = runTest {
-        // Create a test COUNTING habit
-        val habitId = habitDao.insert(HabitEntity(
-            name = "Counting Habit",
-            description = "Test",
-            habitType = HabitType.COUNTING,
-            iconResId = 1,
-            colorHex = "#2196F3",
-            schedule = HabitSchedule.Daily,
-            targetValue = 5
-        ))
-
-        // First increment to have something to decrement
+        val habitId = countingHabit()
         repository.logCompletion(context, habitId, 1)
-
-        // Create mock GlanceId and ActionParameters
-        val glanceId = mockk<GlanceId>(relaxed = true)
-        val parameters = parameters(habitId, "decrement")
-
-        // Execute callback
-        callback.onAction(context, glanceId, parameters)
-
-        // Verify count was decremented (1 -> 0)
+        assertEquals(1, repository.getTodayCompletionCount(habitId))
+        val original = completionDao.getAllCompletionsOnce().single().uuid
+        // Ordinary legacy COUNT removes the displayed completion. A countdown minus
+        // would instead record progress and is covered by CountWidgetTaskEntryTest.
+        rejectThenRunFreshCount(habitId, "decrement")
         val count = repository.getTodayCompletionCount(habitId)
         assertEquals("Should have count of 0 after decrement", 0, count)
+        assertTrue(completionDao.getAllCompletionsOnce().isEmpty())
+        val queued = database.syncOutboxDao().getAll().filter { it.recordType == "completion" }
+        assertEquals(2, queued.size)
+        assertEquals(original, queued.single { it.action == "upsert" }.entityUuid)
+        assertEquals(original, queued.single { it.action == "delete" }.entityUuid)
     }
 
     // ==================== Edge case: Missing habitId ====================

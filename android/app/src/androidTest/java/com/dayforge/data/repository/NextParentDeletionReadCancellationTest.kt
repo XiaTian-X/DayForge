@@ -99,16 +99,22 @@ class NextParentDeletionReadCancellationTest : NextCoreRequestFixture() {
     }
 
     private suspend fun cancelAndRetry(target: ParentRead) = coroutineScope {
-        val child = observation()
         register()
-        val (http, server) = channel { successReply(it) }
+        val (http, server) = channel { fixtureRoundSuccessReply(it) }
+        establishFixtureRounds(http)
+        val child = observation()
         val store = sender(http)
         val delivery = requireNotNull(store.sendOperation(access(), child.operationId))
-        // Exercise the supported historical hard-delete layout using the journalled producer.
-        producer().write(local()) { db.metricDao().delete(metric) }
+        // A historical hard delete removes the parent row immediately. Journal that actual
+        // deletion under the displayed round, keeping the child delivery outstanding.
+        writeFixtureSource { db.metricDao().delete(requireNotNull(db.metricDao().getMetricByUuid(metric.uuid))) }
         val parent = db.syncOutboxDao().getEntityIntents("metric", metric.uuid).single { it.action == "delete" }
         val parentOrigin = originalIntent(parent)
+        assertNull(db.metricDao().getMetricByUuid(metric.uuid))
+        assertEquals(parent.operationId, requireNotNull(roundOperationIntent(parentOrigin.intentJson)).context.sourceUuid)
+        assertEquals(child.operationId, requireNotNull(roundOperationIntent(originalIntent(child).intentJson)).context.sourceUuid)
         val sent = transmission(NEXT_OPERATION, child.operationId).wireBytes.copyOf()
+        assertArrayEquals(sent, server.requests.single { it.path == "/api/v2/sync/rounds/push" }.body)
         val requests = server.requests.size
         val before = db.withTransaction { NextReplicaStorageProof(db).readInTransaction().contents }
         val task = async(start = CoroutineStart.LAZY) { store.acceptOperation(delivery) }

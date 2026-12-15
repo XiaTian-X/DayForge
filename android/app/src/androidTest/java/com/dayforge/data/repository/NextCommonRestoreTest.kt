@@ -2,12 +2,18 @@ package com.dayforge.data.repository
 
 import android.content.Context
 import android.database.Cursor
+import android.database.sqlite.SQLiteConstraintException
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.room.withTransaction
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.SupportSQLiteStatement
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.data.api.dto.*
+import com.dayforge.data.local.HabitDatabaseProvider
 import com.dayforge.data.local.PhysicalDatabaseRule
 import com.dayforge.data.local.CountTrustRuntime
 import com.dayforge.data.local.CountTrustSchema
@@ -27,6 +33,7 @@ import com.dayforge.domain.service.AccountSessionCoordinator
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
@@ -142,12 +149,9 @@ class NextCommonRestoreTest {
         val before = durable()
         assertTrue(runCatching { snapshot(parent, counted, unknown) }.isFailure)
         assertEquals(before, durable())
-        db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER damage_count_day AFTER INSERT ON sync_entity_state
-            BEGIN UPDATE count_days SET targetValue=11; END""")
         val withFault = durable()
-        assertTrue(runCatching { restore(snapshot(parent, counted)) }.isFailure)
+        expectFault(RestoreFault.DAMAGE_SHADOW_DAY) { restore(snapshot(parent, counted)) }
         assertEquals(withFault, durable())
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER damage_count_day")
         restore(snapshot(parent, counted))
         val habit = requireNotNull(db.habitDao().getHabitByUuid(activityId))
         assertEquals(10, db.countDayDao().get(habit.id, "2026-09-28")!!.targetValue)
@@ -159,13 +163,11 @@ class NextCommonRestoreTest {
         val response = snapshot(activity(), counted)
         val context = sync().context()
         val stage = sync().beginRecovery(context, null)
-        for (fault in listOf("UPDATE count_days SET targetValue=11;", "DELETE FROM count_days;")) {
-            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER damage_count_checkpoint AFTER UPDATE ON next_recovery_state BEGIN $fault END")
+        for (fault in listOf(RestoreFault.DAMAGE_CHECKPOINT_DAY, RestoreFault.REMOVE_CHECKPOINT_DAY)) {
             val before = durable()
-            assertTrue(runCatching { sync().acceptRecovery(context, stage, response) }.isFailure)
+            expectFault(fault) { sync().acceptRecovery(context, stage, response) }
             assertEquals(before, durable())
             assertEquals(stage, sync().recoveryState(context))
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER damage_count_checkpoint")
             storage.reopen()
             assertTrue(db.countDayDao().observeAll().first().isEmpty())
             assertEquals(stage, sync().recoveryState(context))
@@ -255,6 +257,21 @@ class NextCommonRestoreTest {
     private val observationId = "84000000-0000-4000-8000-000000000004"
     private val linkId = "84000000-0000-4000-8000-000000000005"
     private val undoId = "84000000-0000-4000-8000-000000000006"
+
+    private val faults = RestoreNativeFault(linkId, checkId)
+    init {
+        storage.isolatedBuilder = { HabitDatabaseProvider.build(it, storage.queryCallback, nativeFactory = faults) }
+    }
+    private suspend fun expectFault(fault: RestoreFault, operation: suspend () -> Unit) {
+        faults.arm(fault)
+        val result = runCatching { operation() }
+        assertTrue(fault.name, result.isFailure)
+        val failure = requireNotNull(result.exceptionOrNull())
+        if (failure is CancellationException || failure is Error) throw failure
+        faults.requireRollback(failure)
+        requireNotNull(CountTrustRuntime.forDatabase(db)).requireUsable()
+    }
+
     private fun activity(id: String = activityId) = recurring(task(id, id)).let { it.copy(payload = JsonObject(it.payload +
         ("appearance" to Json.parseToJsonElement("""{"icon":{"kind":"role","role":"habit.custom"},"accent_color":"#123456","icon_tint":"theme"}""")))) }
     private fun source(time: String = stamp, day: String = "2026-09-28") = buildJsonObject {
@@ -313,7 +330,10 @@ class NextCommonRestoreTest {
 
     private fun control(image: RestoreRawImage): Map<String, RestoreNativeCell> =
         image.getValue("count_trust_control").single().also { row ->
-            assertEquals(setOf("id", "storageId", "generation", "dirty"), row.keys)
+            assertEquals(setOf("id", "storageId", "generation", "dirty", "commandRootHash"), row.keys)
+            val anchor = row.getValue("commandRootHash")
+            assertEquals(Cursor.FIELD_TYPE_STRING, anchor.type)
+            assertTrue((anchor.value as String).matches(Regex("[0-9a-f]{64}")))
             assertEquals(RestoreNativeCell(Cursor.FIELD_TYPE_INTEGER, 1L), row.getValue("id"))
             assertEquals(Cursor.FIELD_TYPE_STRING, row.getValue("storageId").type)
             assertTrue(com.dayforge.domain.model.isContractUuid(row.getValue("storageId").value as String))
@@ -493,24 +513,19 @@ class NextCommonRestoreTest {
     }
 
     @Test fun lateShadowFailureRollsBackStructuresOnceProjectionAllFactsAndFlagsThenRetries() = runBlocking {
-        val sql = db.openHelper.writableDatabase
-        sql.execSQL("CREATE TRIGGER fail_common_shadow BEFORE INSERT ON sync_entity_state WHEN NEW.entityUuid='$linkId' BEGIN SELECT RAISE(ABORT,'synthetic'); END")
         val before = durable()
-        assertTrue(runCatching { restore(all()) }.isFailure)
+        expectFault(RestoreFault.ABORT_LINK_SHADOW) { restore(all()) }
         assertEquals(before, durable()); storage.reopen()
         assertEquals(before, durable())
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_common_shadow")
         restore(all()); assertEquals(2, db.completionDao().countAll())
     }
 
     @Test fun silentAllocationOrFactInsertFailureIsDetectedAndFullyRolledBack() = runBlocking {
-        for (table in listOf("timelog_day_allocations", "metric_logs", "habit_metric_links", "completions")) {
-            val onlyOrdinary = if (table == "completions") "WHEN NEW.uuid='$checkId'" else ""
-            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER ignore_common BEFORE INSERT ON $table $onlyOrdinary BEGIN SELECT RAISE(IGNORE); END")
+        for (fault in listOf(RestoreFault.IGNORE_ALLOCATIONS, RestoreFault.IGNORE_METRIC,
+            RestoreFault.IGNORE_LINK, RestoreFault.IGNORE_COMPLETION)) {
             val before = durable()
-            assertTrue(table, runCatching { restore(all()) }.isFailure)
+            expectFault(fault) { restore(all()) }
             assertEquals(before, durable())
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER ignore_common")
         }
         restore(all())
         assertEquals(2, db.completionDao().countAll())
@@ -653,11 +668,10 @@ class NextCommonRestoreTest {
 
     @Test fun allocationReplacementFailurePreservesExistingStructuresFactsAndDays() = runBlocking {
         restore(all())
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER block_days BEFORE DELETE ON timelog_day_allocations BEGIN SELECT RAISE(ABORT,'synthetic'); END")
         val before = durable()
         val changed = all().copy(changes = all().changes.map { if (it.entityUuid == activityId) revise(it, fields = arrayOf("title" to JsonPrimitive("renamed"))) else it })
-        assertTrue(runCatching { restore(changed) }.isFailure); assertEquals(before, durable())
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER block_days")
+        expectFault(RestoreFault.ABORT_DELETE_ALLOCATION) { restore(changed) }
+        assertEquals(before, durable())
         restore(changed)
         assertEquals("renamed", db.habitDao().getHabitByUuid(activityId)!!.name)
         assertEquals(listOf(29999L, 30001L), db.timeLogDao().getDayAllocations(durationId).map { it.durationMillis })
@@ -701,13 +715,11 @@ class NextCommonRestoreTest {
     @Test fun checkpointAbortOrSilentIgnoreRollsBackAllBusinessDataAndRetriesTheSameStage() = runBlocking {
         val context = sync().context()
         var stage = sync().beginRecovery(context, null)
-        for (failure in listOf("ABORT,'synthetic'", "IGNORE")) {
-            db.openHelper.writableDatabase.execSQL("CREATE TRIGGER fail_checkpoint BEFORE UPDATE ON next_recovery_state BEGIN SELECT RAISE($failure); END")
+        for (fault in listOf(RestoreFault.ABORT_CHECKPOINT, RestoreFault.IGNORE_CHECKPOINT)) {
             val before = durable()
-            assertTrue(runCatching { sync().acceptRecovery(context, stage, all()) }.isFailure)
+            expectFault(fault) { sync().acceptRecovery(context, stage, all()) }
             assertEquals(before, durable()); storage.reopen(); assertEquals(before, durable())
             assertEquals(stage, sync().recoveryState(context))
-            db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_checkpoint")
             val accepted = sync().acceptRecovery(context, stage, all())
             assertEquals(2, db.completionDao().countAll())
             stage = sync().beginRecovery(context, accepted)
@@ -717,11 +729,9 @@ class NextCommonRestoreTest {
     @Test fun lateEntityFailureCannotAdvanceTheRecoveryCandidateCursor() = runBlocking {
         val context = sync().context()
         val stage = sync().beginRecovery(context, null)
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER fail_recovery_link BEFORE INSERT ON sync_entity_state WHEN NEW.entityUuid='$linkId' BEGIN SELECT RAISE(ABORT,'synthetic'); END")
         val before = durable()
-        assertTrue(runCatching { sync().acceptRecovery(context, stage, all()) }.isFailure)
+        expectFault(RestoreFault.ABORT_LINK_SHADOW) { sync().acceptRecovery(context, stage, all()) }
         assertEquals(before, durable()); assertEquals(stage, sync().recoveryState(context))
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER fail_recovery_link")
         assertEquals(20L, sync().acceptRecovery(context, stage, all()).candidateCursor)
     }
 
@@ -848,11 +858,9 @@ class NextCommonRestoreTest {
 
     @Test fun silentBeginFailureMalformedStateAndExhaustedGenerationCannotResetRecovery() = runBlocking {
         val context = sync().context()
-        db.openHelper.writableDatabase.execSQL("CREATE TRIGGER ignore_recovery_begin BEFORE INSERT ON next_recovery_state BEGIN SELECT RAISE(IGNORE); END")
         val empty = durable()
-        assertTrue(runCatching { sync().beginRecovery(context, null) }.isFailure)
+        expectFault(RestoreFault.IGNORE_BEGIN) { sync().beginRecovery(context, null) }
         assertEquals(empty, durable())
-        db.openHelper.writableDatabase.execSQL("DROP TRIGGER ignore_recovery_begin")
         val stage = sync().beginRecovery(context, null)
         val accepted = sync().acceptRecovery(context, stage, all())
         val exhausted = accepted.copy(generation = Long.MAX_VALUE)
@@ -872,5 +880,157 @@ class NextCommonRestoreTest {
         assertTrue(runCatching { sync().recoveryState(context) }.isFailure)
         assertEquals(1, db.nextRecoveryDao().update(exhausted))
         assertEquals(exhausted, sync().recoveryState(context))
+    }
+}
+
+private enum class RestoreFault(val event: String, val table: String) {
+    ABORT_LINK_SHADOW("BEFORE INSERT", "sync_entity_state"),
+    ABORT_DELETE_ALLOCATION("BEFORE DELETE", "timelog_day_allocations"),
+    ABORT_CHECKPOINT("BEFORE UPDATE", "next_recovery_state"),
+    IGNORE_CHECKPOINT("BEFORE UPDATE", "next_recovery_state"),
+    IGNORE_BEGIN("BEFORE INSERT", "next_recovery_state"),
+    IGNORE_ALLOCATIONS("BEFORE INSERT", "timelog_day_allocations"),
+    IGNORE_METRIC("BEFORE INSERT", "metric_logs"),
+    IGNORE_LINK("BEFORE INSERT", "habit_metric_links"),
+    IGNORE_COMPLETION("BEFORE INSERT", "completions"),
+    DAMAGE_SHADOW_DAY("AFTER INSERT", "sync_entity_state"),
+    DAMAGE_CHECKPOINT_DAY("AFTER UPDATE", "next_recovery_state"),
+    REMOVE_CHECKPOINT_DAY("AFTER UPDATE", "next_recovery_state");
+
+    fun matches(sql: String): Boolean = when (this) {
+        ABORT_DELETE_ALLOCATION -> sql == "DELETE FROM timelog_day_allocations WHERE sessionUuid = ?"
+        ABORT_LINK_SHADOW, DAMAGE_SHADOW_DAY, IGNORE_ALLOCATIONS -> sql.startsWith("INSERT OR REPLACE INTO `$table` (")
+        IGNORE_BEGIN, IGNORE_METRIC, IGNORE_LINK, IGNORE_COMPLETION -> sql.startsWith("INSERT OR ABORT INTO `$table` (")
+        else -> sql.startsWith("UPDATE OR ABORT `$table` SET ")
+    }
+}
+
+/** A fixed SQLite actor beneath the production owner. The TEMP trigger and its witness
+ * are created inside the actual restore transaction and disappear with its rollback.
+ * No main schema changes, raw handles or alternate writers are exposed to tests. */
+private class RestoreNativeFault(private val linkId: String, private val checkId: String) : SupportSQLiteOpenHelper.Factory {
+    init {
+        require(com.dayforge.domain.model.isContractUuid(linkId) && com.dayforge.domain.model.isContractUuid(checkId))
+    }
+
+    private class Attempt(val fault: RestoreFault) {
+        @Volatile var abort: SQLiteConstraintException? = null
+        @Volatile var hits = 0L
+        @Volatile var ended = false
+    }
+    private val selected = AtomicReference<Attempt?>()
+    private val writer = ThreadLocal<Attempt>()
+
+    fun arm(fault: RestoreFault) = check(selected.compareAndSet(null, Attempt(fault)))
+
+    fun requireRollback(failure: Throwable) {
+        val attempt = requireNotNull(selected.getAndSet(null))
+        fun evidence(condition: Boolean) {
+            if (!condition) throw AssertionError("Missing native rollback evidence for ${attempt.fault}", failure)
+        }
+        evidence(attempt.ended)
+        when (attempt.fault) {
+            RestoreFault.ABORT_LINK_SHADOW, RestoreFault.ABORT_DELETE_ALLOCATION, RestoreFault.ABORT_CHECKPOINT ->
+                evidence(generateSequence(failure) { it.cause }.any { it === attempt.abort })
+            else -> {
+                val expectedHits = if (attempt.fault == RestoreFault.IGNORE_ALLOCATIONS) 2L else 1L
+                evidence(attempt.hits == expectedHits && failure is IllegalStateException && failure.message == "Check failed.")
+            }
+        }
+    }
+
+    private fun install(raw: SupportSQLiteDatabase, attempt: Attempt) {
+        check(raw.inTransaction() && !attempt.ended)
+        val fault = attempt.fault
+        val filter = when (fault) {
+            RestoreFault.ABORT_LINK_SHADOW -> "WHEN NEW.entityUuid='$linkId'"
+            RestoreFault.DAMAGE_SHADOW_DAY -> "WHEN NEW.entityUuid='$checkId'"
+            RestoreFault.IGNORE_COMPLETION -> "WHEN NEW.uuid='$checkId'"
+            else -> ""
+        }
+        val body = when (fault) {
+            RestoreFault.ABORT_LINK_SHADOW, RestoreFault.ABORT_DELETE_ALLOCATION, RestoreFault.ABORT_CHECKPOINT ->
+                "SELECT RAISE(ABORT,'synthetic ${fault.name}');"
+            RestoreFault.DAMAGE_SHADOW_DAY, RestoreFault.DAMAGE_CHECKPOINT_DAY, RestoreFault.REMOVE_CHECKPOINT_DAY -> {
+                val damage = if (fault == RestoreFault.REMOVE_CHECKPOINT_DAY) "DELETE FROM count_days" else "UPDATE count_days SET targetValue=11"
+                "INSERT INTO restore_hits SELECT targetValue FROM count_days WHERE firstEventUuid='$checkId'; $damage;"
+            }
+            else -> "INSERT INTO restore_hits VALUES(1); SELECT RAISE(IGNORE);"
+        }
+        raw.execSQL("CREATE TEMP TABLE restore_hits(original INTEGER NOT NULL)")
+        raw.execSQL("CREATE TEMP TRIGGER restore_fault ${fault.event} ON main.${fault.table} $filter BEGIN $body END")
+        writer.set(attempt)
+    }
+
+    private fun scalar(raw: SupportSQLiteDatabase, sql: String): Long = raw.query(sql).use {
+        check(it.moveToFirst() && it.getType(0) == Cursor.FIELD_TYPE_INTEGER)
+        it.getLong(0).also { _ -> check(!it.moveToNext()) }
+    }
+
+    private fun <T> execute(raw: SupportSQLiteDatabase, attempt: Attempt, action: () -> T): T {
+        if (writer.get() == null) install(raw, attempt)
+        check(writer.get() === attempt && raw.inTransaction())
+        val result = try {
+            action()
+        } catch (failure: SQLiteConstraintException) {
+            if (failure.message?.contains("synthetic ${attempt.fault.name}") == true) attempt.abort = failure
+            throw failure
+        }
+        // The trigger filters out earlier shadows and the one-time completion. For an
+        // ignored list insert, verify every original statement SQLite actually ignored.
+        val hits = scalar(raw, "SELECT count(*) FROM temp.restore_hits")
+        if (hits != attempt.hits) {
+            check(hits == attempt.hits + 1)
+            if (attempt.fault.event.startsWith("AFTER")) {
+                check(scalar(raw, "SELECT original FROM temp.restore_hits") == 10L)
+                if (attempt.fault == RestoreFault.REMOVE_CHECKPOINT_DAY) check(scalar(raw, "SELECT count(*) FROM main.count_days") == 0L)
+                else check(scalar(raw, "SELECT targetValue FROM main.count_days") == 11L)
+            } else check(scalar(raw, "SELECT changes()") == 0L)
+            attempt.hits = hits
+        }
+        return result
+    }
+
+    override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
+        check(configuration.context.packageName == "com.dayforge.testbed")
+        val wrappers = java.util.IdentityHashMap<SupportSQLiteDatabase, SupportSQLiteDatabase>()
+        fun wrap(raw: SupportSQLiteDatabase): SupportSQLiteDatabase = synchronized(wrappers) {
+            wrappers.getOrPut(raw) {
+                object : SupportSQLiteDatabase by raw {
+                    override fun compileStatement(sql: String): SupportSQLiteStatement {
+                        val statement = raw.compileStatement(sql)
+                        val attempt = selected.get()?.takeIf { it.fault.matches(sql) } ?: return statement
+                        return object : SupportSQLiteStatement by statement {
+                            override fun execute() = execute(raw, attempt) { statement.execute() }
+                            override fun executeInsert() = execute(raw, attempt) { statement.executeInsert() }
+                            override fun executeUpdateDelete() = execute(raw, attempt) { statement.executeUpdateDelete() }
+                        }
+                    }
+                    override fun endTransaction() {
+                        val attempt = writer.get()
+                        raw.endTransaction()
+                        if (attempt != null && !raw.inTransaction()) {
+                            writer.remove()
+                            attempt.ended = true
+                        }
+                    }
+                }
+            }
+        }
+        val parent = configuration.callback
+        val callback = object : SupportSQLiteOpenHelper.Callback(parent.version) {
+            override fun onConfigure(db: SupportSQLiteDatabase) = parent.onConfigure(wrap(db))
+            override fun onCreate(db: SupportSQLiteDatabase) = parent.onCreate(wrap(db))
+            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = parent.onUpgrade(wrap(db), oldVersion, newVersion)
+            override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = parent.onDowngrade(wrap(db), oldVersion, newVersion)
+            override fun onOpen(db: SupportSQLiteDatabase) = parent.onOpen(wrap(db))
+            override fun onCorruption(db: SupportSQLiteDatabase) = parent.onCorruption(wrap(db))
+        }
+        val helper = FrameworkSQLiteOpenHelperFactory().create(SupportSQLiteOpenHelper.Configuration.builder(configuration.context)
+            .name(configuration.name).callback(callback).noBackupDirectory(configuration.useNoBackupDirectory).build())
+        return object : SupportSQLiteOpenHelper by helper {
+            override val writableDatabase get() = wrap(helper.writableDatabase)
+            override val readableDatabase get() = wrap(helper.readableDatabase)
+        }
     }
 }

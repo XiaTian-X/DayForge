@@ -22,8 +22,12 @@ internal object NextReplicaV19StorageView {
         "${definition.type}.${name.lowercase(java.util.Locale.ROOT)}"
     }.toSet()
 
-    fun project(proof: ReplicaStorageProof): ReplicaStorageProof? = projectContents(proof)?.let {
-        ReplicaStorageProof(it, syncPayloadHash(it.toString()))
+    fun project(proof: ReplicaStorageProof): ReplicaStorageProof? {
+        val v21 = if (proof.contents.getValue("user_version") == JsonPrimitive(22))
+            NextReplicaV21StorageView.project(proof) ?: return null else proof
+        val source = if (v21.contents.getValue("user_version") == JsonPrimitive(21))
+            NextReplicaV20StorageView.project(v21) ?: return null else v21
+        return projectContents(source)?.let { ReplicaStorageProof(it, replicaStorageFingerprint(it).hash) }
     }
 
     /** A completed authorized whole-store reset may still be compared to a retained target
@@ -110,13 +114,17 @@ internal object NextReplicaV19StorageView {
         return previousContents(proof, schema)
     }
 
+    internal fun requireSchemaColumns(row: JsonObject) {
+        require(row.keys == setOf("type", "name", "tbl_name", "rootpage", "sql")) { "SYNC_REPLICA_V19_VIEW_INVALID" }
+    }
+
     private fun validatedSchema(proof: ReplicaStorageProof): JsonArray {
         val schema = proof.contents.getValue("schema").jsonArray
         val tables = proof.contents.getValue("tables").jsonObject
         require(tables.keys.containsAll(CountCommandV20Schema.currentLocalTables)) { "SYNC_REPLICA_V19_VIEW_INVALID" }
         val untyped = schema.map { item ->
             val row = item.jsonObject
-            require(row.keys == setOf("type", "name", "tbl_name", "rootpage", "sql")) { "SYNC_REPLICA_V19_VIEW_INVALID" }
+            requireSchemaColumns(row)
             require(number(row, "rootpage") >= 0)
             listOf(text(row, "type"), text(row, "name"), text(row, "tbl_name"), nullableText(row, "sql"))
         }

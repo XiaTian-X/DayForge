@@ -5,6 +5,8 @@ from uuid import uuid4
 import pytest
 
 from src.auth.models import User
+from src.v2.replica_context import EPOCH_HEADER, INSTANCE_HEADER, PROTOCOL_HEADER
+from tests.test_next_structural_sync import goal, operation
 from tests.account_fixtures import (
     TEST_ACCOUNT_PASSWORD as PASSWORD,
     account_password_hash,
@@ -23,17 +25,31 @@ async def account(
     await async_session.commit()
     await async_session.refresh(user)
     login = await test_client.post(
-        "/api/v1/auth/login",
+        "/api/v2/auth/login",
         json={"username": username, "password": PASSWORD},
     )
     assert login.status_code == 200, login.text
     return {**login.json(), "db_user": user}
 
 
+async def replica_headers(test_client, token):
+    result = await test_client.get("/api/v2/system/identity")
+    assert result.status_code == 200
+    identity = result.json()
+    assert identity["protocol_version"] == 5
+    return {
+        "Authorization": f"Bearer {token}",
+        PROTOCOL_HEADER: "5",
+        INSTANCE_HEADER: identity["server_instance_id"],
+        EPOCH_HEADER: identity["sync_epoch"],
+    }
+
+
 async def register(test_client, token: str, installation: str, **extra) -> dict:
     payload = {
         "installation_id": installation,
-        "protocol_version": 4,
+        "protocol_version": 5,
+        "challenge_contract": 1,
         "platform": "android",
         "app_version": "2.0.0",
         "display_name": installation,
@@ -41,7 +57,7 @@ async def register(test_client, token: str, installation: str, **extra) -> dict:
     }
     response = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=await replica_headers(test_client, token),
         json=payload,
     )
     assert response.status_code == 200, response.text
@@ -49,29 +65,24 @@ async def register(test_client, token: str, installation: str, **extra) -> dict:
 
 
 def goal_operation(title: str = "Private goal") -> dict:
-    return {
-        "operation_id": str(uuid4()),
-        "entity_type": "plan_node",
-        "entity_uuid": str(uuid4()),
-        "action": "upsert",
-        "payload": {
-            "node_kind": "goal",
-            "title": title,
-            "goal": {"evaluation_policy": {"schema_version": 1, "type": "manual"}},
-        },
-    }
+    return operation(dict(goal(), title=title), identity=str(uuid4()))
 
 
 async def push(test_client, token: str, device_id: str, operation: dict):
     return await test_client.post(
-        "/api/v2/sync/push",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"device_id": device_id, "operations": [operation]},
+        "/api/v2/sync/rounds/push",
+        headers=await replica_headers(test_client, token),
+        json={
+            "device_id": device_id,
+            "operations": [operation],
+            "challenge_contract": 1,
+            "contexts": [{"source_uuid": operation["operation_id"], "head": None}],
+        },
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protocol_version", [None, 3])
+@pytest.mark.parametrize("protocol_version", [None, 3, 4])
 async def test_old_clients_receive_an_explicit_upgrade_response_instead_of_422(
     test_client,
     async_session,
@@ -117,7 +128,7 @@ async def test_first_interactive_device_is_primary_and_secondary_requires_explic
 
     enabled = await test_client.patch(
         f"/api/v2/devices/{second['device_id']}/editing",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=await replica_headers(test_client, token),
         json={"structural_edit_enabled": True},
     )
     assert enabled.status_code == 200, enabled.text
@@ -127,13 +138,13 @@ async def test_first_interactive_device_is_primary_and_secondary_requires_explic
 
     switched = await test_client.post(
         f"/api/v2/devices/{second['device_id']}/make-primary",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=await replica_headers(test_client, token),
     )
     assert switched.status_code == 200
     assert switched.json()["is_primary_editor"] is True
     devices = await test_client.get(
         "/api/v2/devices",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=await replica_headers(test_client, token),
     )
     by_id = {item["device_id"]: item for item in devices.json()}
     assert by_id[first["device_id"]]["is_primary_editor"] is False
@@ -152,7 +163,7 @@ async def test_revoked_primary_is_not_reassigned_until_explicit_takeover(
 
     revoked = await test_client.delete(
         f"/api/v2/devices/{first['device_id']}",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=await replica_headers(test_client, token),
     )
     assert revoked.status_code == 204
 
@@ -162,7 +173,7 @@ async def test_revoked_primary_is_not_reassigned_until_explicit_takeover(
 
     taken_over = await test_client.post(
         f"/api/v2/devices/{second['device_id']}/make-primary",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=await replica_headers(test_client, token),
     )
     assert taken_over.status_code == 200
     assert taken_over.json()["is_primary_editor"] is True
@@ -180,10 +191,11 @@ async def test_noninteractive_device_requires_admin_provisioning_and_cannot_edit
 
     rejected = await test_client.post(
         "/api/v2/devices/register",
-        headers={"Authorization": f"Bearer {member_token}"},
+        headers=await replica_headers(test_client, member_token),
         json={
             "installation_id": "unprovisioned-hardware",
-            "protocol_version": 4,
+            "protocol_version": 5,
+            "challenge_contract": 1,
             "platform": "hardware",
             "device_class": "hardware",
         },
@@ -192,7 +204,7 @@ async def test_noninteractive_device_requires_admin_provisioning_and_cannot_edit
     assert rejected.json()["detail"]["code"] == "DEVICE_PROVISIONING_REQUIRED"
 
     provisioned = await test_client.post(
-        f"/api/v1/admin/users/{member['user_id']}/devices",
+        f"/api/v2/admin/users/{member['user_id']}/devices",
         headers={"Authorization": f"Bearer {admin['access_token']}"},
         json={
             "installation_id": "provisioned-hardware",
@@ -230,7 +242,7 @@ async def test_household_membership_is_admin_managed_metadata_not_private_data_a
     admin_headers = {"Authorization": f"Bearer {admin['access_token']}"}
 
     created = await test_client.post(
-        "/api/v1/admin/households",
+        "/api/v2/admin/households",
         headers=admin_headers,
         json={"name": "Home"},
     )
@@ -239,9 +251,9 @@ async def test_household_membership_is_admin_managed_metadata_not_private_data_a
     assert created.json()["members"][0]["role"] == "owner"
 
     added = await test_client.put(
-        f"/api/v1/admin/households/{household_id}/members",
+        f"/api/v2/admin/households/{household_id}/members",
         headers=admin_headers,
-        json={"user_id": member["user_id"], "role": "member"},
+        json={"user_uuid": member["user_id"], "role": "member"},
     )
     assert added.status_code == 200, added.text
     body = added.json()
@@ -254,13 +266,13 @@ async def test_household_membership_is_admin_managed_metadata_not_private_data_a
     )
 
     forbidden = await test_client.get(
-        "/api/v1/admin/households",
+        "/api/v2/admin/households",
         headers={"Authorization": f"Bearer {member['access_token']}"},
     )
     assert forbidden.status_code == 403
 
     last_owner = await test_client.delete(
-        f"/api/v1/admin/households/{household_id}/members/{admin['user_id']}",
+        f"/api/v2/admin/households/{household_id}/members/{admin['user_id']}",
         headers=admin_headers,
     )
     assert last_owner.status_code == 409
@@ -279,9 +291,9 @@ async def test_household_membership_is_admin_managed_metadata_not_private_data_a
         test_client, admin["access_token"], "family-admin-phone"
     )
     admin_bootstrap = await test_client.get(
-        "/api/v2/sync/bootstrap",
-        headers=admin_headers,
-        params={"device_id": admin_device["device_id"]},
+        "/api/v2/sync/rounds/bootstrap",
+        headers=await replica_headers(test_client, admin["access_token"]),
+        params={"device_id": admin_device["device_id"], "challenge_contract": 1},
     )
     assert admin_bootstrap.status_code == 200
     assert all(

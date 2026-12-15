@@ -96,7 +96,7 @@ class G0HouseholdCountSafetyTest:G0HouseholdCountFixture() {
         assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,(candidateFailure as NextRequestException).reason)
         assertEquals(1,server.requests.count {it.path.endsWith("/push")})
         val beforeOriginal=pageNativeState();reopenReference()
-        val originalFailure=rejectedUnchanged {sender(http).sendOperation(access(),b2.requestId)}
+        val originalFailure=rejectedUnchanged {historicalReference(http).sendOperation(access(),b2.requestId)}
         assertTrue(originalFailure is NextRequestException)
         assertEquals(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING,(originalFailure as NextRequestException).reason)
         assertEquals(beforeOriginal,pageNativeState());assertEquals(1,server.requests.count {it.path.endsWith("/push")})
@@ -284,6 +284,9 @@ class G0HouseholdCountSafetyTest:G0HouseholdCountFixture() {
 
     @Test fun daySqlIsDeniedByOldCountScopeAndByReadFinalOrMissingHouseholdLease()=runBlocking<Unit> {
         val empty=storage.snapshotClosedDatabase()
+        // The snapshot helper reinstalls the ordinary provider. Seed the comparison
+        // with the isolated builder so the intended SQL denials run on both scopes.
+        storage.reopen()
         val day=java.time.LocalDate.now().plusDays(1).toString()
         fun statement(bind:Boolean)=if(bind)G0HouseholdCountSql.bindDay else G0HouseholdCountSql.insertDay
         fun args(row:com.dayforge.data.local.entity.HabitEntity,bind:Boolean):Array<Any?> =

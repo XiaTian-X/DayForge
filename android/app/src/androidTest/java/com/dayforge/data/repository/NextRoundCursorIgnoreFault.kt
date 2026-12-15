@@ -11,7 +11,7 @@ import org.junit.Assert.*
 /** Fixed TEMP RAISE(IGNORE) fault below the real controlled factory, for one round-page
  * test only. No main DDL, Root repair, synthetic exception, alternate writer or raw handle.
  * Other methods in the complete class do not install these TEMP objects. */
-internal class NextRoundCursorIgnoreFault : SupportSQLiteOpenHelper.Factory {
+internal class NextRoundCursorIgnoreFault(private val expectedAcceptances: Long = 2L) : SupportSQLiteOpenHelper.Factory {
     private val installNextOpen = AtomicBoolean()
     private val armed = AtomicBoolean()
     private val installations = AtomicInteger()
@@ -61,7 +61,7 @@ internal class NextRoundCursorIgnoreFault : SupportSQLiteOpenHelper.Factory {
         check(raw.inTransaction() && attempt.get() == null)
         // These are the actual same-writer committed upload receipts, before page commit.
         check(scalar(raw, "SELECT count(*) FROM main.sync_outbox") == 0L)
-        check(scalar(raw, "SELECT count(*) FROM main.next_acceptances") == 2L)
+        check(scalar(raw, "SELECT count(*) FROM main.next_acceptances") == expectedAcceptances)
         check(scalar(raw, "SELECT cursor FROM main.next_sync_state WHERE id=1") == 20L)
         check(scalar(raw, "SELECT count(*) FROM temp.round_cursor_hits") == 0L)
         raw.execSQL("UPDATE temp.round_cursor_gate SET enabled=1 WHERE id=1")

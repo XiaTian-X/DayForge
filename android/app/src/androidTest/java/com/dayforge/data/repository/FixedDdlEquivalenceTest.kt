@@ -13,8 +13,24 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 internal object FixedDdlTestInputs {
-    val countDeclarations get() = CountTrustSchema.ownedDefinitions().mapValues { it.value.second }
-    val v18Declarations get() = countDeclarations + NextReplicaFenceSql.localTrustDefinitions()
+    private val frozenCountDeclarations get() = CountTrustSchema.ownedDefinitions().mapValues { it.value.second }
+    val countDeclarations get() = frozenCountDeclarations + CountTrustSchema.terminalDirtyTriggers +
+        (CountCommandControlSchema.TABLE to CountCommandControlSchema.declaredTable)
+    val v18Declarations get() = frozenCountDeclarations + NextReplicaFenceSql.localTrustDefinitions()
+    // Both frozen comparators need a real v19-shaped input. A current proof returns
+    // null from both v18 readers before they inspect any of the mutated schema cells.
+    fun comparisonInput(current: ReplicaStorageProof): ReplicaStorageProof {
+        val v21 = requireNotNull(NextReplicaV21StorageView.project(current))
+        val v20 = requireNotNull(NextReplicaV20StorageView.project(v21))
+        val tables = v20.contents.getValue("tables").jsonObject
+        for (name in listOf("count_command_intents", "count_command_status", "count_command_nodes")) {
+            check(tables.getValue(name).jsonArray.isEmpty())
+        }
+        val image = requireNotNull(NextReplicaV19StorageView.accountingContents(v20))
+        check(image.getValue("user_version") == JsonPrimitive(19))
+        return ReplicaStorageProof(image, syncPayloadHash(image.toString()))
+    }
+
     fun stored(sql: String): String {
         val prefix = "CREATE TRIGGER IF NOT EXISTS "
         return if (sql.startsWith(prefix)) "CREATE TRIGGER " + sql.removePrefix(prefix) else sql
@@ -63,7 +79,7 @@ class FixedDdlEquivalenceTest : NextCoreRequestFixture() {
         val candidate = runCatching { NextReplicaV18StorageView.projectContents(proof) }
         assertEquals(accepts, old.isSuccess); assertEquals(accepts, candidate.isSuccess)
         if (accepts) {
-            assertEquals(old.getOrThrow(), candidate.getOrThrow())
+            assertEquals(requireNotNull(old.getOrThrow()), requireNotNull(candidate.getOrThrow()))
             assertEquals(FixedDdlV18Original.project(proof)?.hash, NextReplicaV18StorageView.project(proof)?.hash)
         } else assertEquals(old.exceptionOrNull()?.message, candidate.exceptionOrNull()?.message)
     }
@@ -72,9 +88,12 @@ class FixedDdlEquivalenceTest : NextCoreRequestFixture() {
         db.withTransaction {
             val sql = db.openHelper.writableDatabase
             FixedDdlCountOriginal.validate(sql); CountTrustSchema.validate(sql)
-            val rows = FixedDdlTestInputs.countRows(sql); assertEquals(116, rows.size)
+            val rows = FixedDdlTestInputs.countRows(sql); assertEquals(116, rows.count { it[1] !in CountTrustSchema.terminalDirtyTriggers })
+            assertEquals(CountTrustSchema.terminalDirtyTriggers.keys, rows.map { it[1] }.toSet()
+                .intersect(CountTrustSchema.terminalDirtyTriggers.keys))
+            assertEquals(119, rows.size)
             val countHits = rows.count { it[2] == FixedDdlTestInputs.countDeclarations.getValue(it[1] as String) }
-            val proof = NextReplicaStorageProof(db).readInTransaction(); viewAgreement(proof, true)
+            val proof = FixedDdlTestInputs.comparisonInput(NextReplicaStorageProof(db).readInTransaction()); viewAgreement(proof, true)
             val declarations = FixedDdlTestInputs.v18Declarations
             val actual = proof.contents.getValue("schema").jsonArray.map { it.jsonObject }.filter { FixedDdlTestInputs.name(it) in declarations }
             assertEquals(131, actual.size)
@@ -91,7 +110,7 @@ class FixedDdlEquivalenceTest : NextCoreRequestFixture() {
     @Test fun acceptedFormattingAndBothFixedTriggerSpellingsKeepOldResults() = runBlocking<Unit> {
         db.withTransaction {
             val sql = db.openHelper.writableDatabase; val rows = FixedDdlTestInputs.countRows(sql)
-            val proof = NextReplicaStorageProof(db).readInTransaction()
+            val proof = FixedDdlTestInputs.comparisonInput(NextReplicaStorageProof(db).readInTransaction())
             val selected = listOf("count_trust_control", "index_count_trust_routes_entityUuid", "count_trust_dirty_completions_insert")
             for (name in selected) {
                 val original = rows.single { it[1] == name }[2] as String
@@ -99,7 +118,8 @@ class FixedDdlEquivalenceTest : NextCoreRequestFixture() {
                 assertNotEquals(FixedDdlTestInputs.countDeclarations.getValue(name), formatted)
                 countAgreement(sql, rows.map { if (it[1] == name) listOf(it[0], it[1], formatted) else it }, true)
                 viewAgreement(FixedDdlTestInputs.schema(proof) { list -> list.map {
-                    if (FixedDdlTestInputs.name(it) == name) JsonObject(it + ("sql" to FixedDdlTestInputs.cell(Cursor.FIELD_TYPE_STRING, JsonPrimitive(formatted)))) else it
+                    if (FixedDdlTestInputs.name(it) == name) JsonObject(it + ("sql" to FixedDdlTestInputs.cell(Cursor.FIELD_TYPE_STRING, JsonPrimitive(
+                        FixedDdlTestInputs.actualSql(it).replaceFirst("CREATE ", "CREATE  "))))) else it
                 } }, true)
             }
             val name = "replica_fence_count_trust_nodes_insert"
@@ -114,7 +134,7 @@ class FixedDdlEquivalenceTest : NextCoreRequestFixture() {
     @Test fun changedTextAndMembershipKeepOldRefusalsAndCannotPoisonLaterExactMatch() = runBlocking<Unit> {
         db.withTransaction {
             val sql = db.openHelper.writableDatabase; val rows = FixedDdlTestInputs.countRows(sql)
-            val proof = NextReplicaStorageProof(db).readInTransaction()
+            val proof = FixedDdlTestInputs.comparisonInput(NextReplicaStorageProof(db).readInTransaction())
             val name = "count_trust_dirty_completions_insert"; val original = rows.single { it[1] == name }[2] as String
             for (value in listOf(original.replace("COUNT_TRUST_CONTROL_INVALID", "count_trust_control_invalid"),
                 original.replace("generation<", "generation<="), original + " SELECT 1")) {
@@ -148,7 +168,7 @@ class FixedDdlEquivalenceTest : NextCoreRequestFixture() {
     }
 
     @Test fun exactSqlDoesNotBypassOwnerNativeTypeRootpageOrRoomIdentity() = runBlocking<Unit> {
-        val proof = db.withTransaction { NextReplicaStorageProof(db).readInTransaction() }
+        val proof = db.withTransaction { FixedDdlTestInputs.comparisonInput(NextReplicaStorageProof(db).readInTransaction()) }
         val name = "count_trust_dirty_completions_insert"
         for ((column, value) in listOf(
             "tbl_name" to FixedDdlTestInputs.cell(Cursor.FIELD_TYPE_STRING, JsonPrimitive("metrics")),

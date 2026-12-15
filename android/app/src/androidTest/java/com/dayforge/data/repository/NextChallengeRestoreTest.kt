@@ -19,8 +19,16 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class NextChallengeRestoreTest : NextCoreRequestFixture() {
     private val sqlCalls = java.util.concurrent.atomic.AtomicLong()
+    private val operationSourceReads = java.util.concurrent.atomic.AtomicLong()
+    private val timerSourceReads = java.util.concurrent.atomic.AtomicLong()
     init { storage.queryCallback = object : androidx.room.RoomDatabase.QueryCallback {
-        override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) { sqlCalls.incrementAndGet() }
+        override fun onQuery(sqlQuery: String, bindArgs: List<Any?>) {
+            sqlCalls.incrementAndGet()
+            when (sqlQuery) {
+                "SELECT id FROM sync_outbox ORDER BY id LIMIT 10001" -> operationSourceReads.incrementAndGet()
+                "SELECT id FROM timer_command_outbox ORDER BY id LIMIT 10001" -> timerSourceReads.incrementAndGet()
+            }
+        }
     } }
     private val json = Json { encodeDefaults = true }
     private fun initial(activity: String) = ChallengeRoundRecord(initialChallengeRoundHead(activity), null, null, null)
@@ -112,27 +120,85 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
             else bytes(page(30))
         }
         val store = merger(http)
-        store.bootstrap(access(), null, NextSyncBootstrapResponse(snapshot().changes, 20, time, emptyList()))
+        val plainCursor = store.bootstrap(access(), null, NextSyncBootstrapResponse(snapshot().changes, 20, time, emptyList()))
+        val plainSession = local()
         assertNull(store.state(access(), challengeProfile = true))
-        assertEquals(30L, runtime(http).refreshChallengeCache().cursor)
+        val firstRelease = rejected { db.withTransaction { NextProtocolAdmission.requireRoundsOrEmpty(db, access()) } }
+        assertTrue(firstRelease.toString(), firstRelease is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", firstRelease.message)
+        assertTrue(requests.isEmpty())
+
+        // Exercise the retained low-level bootstrap comparison against its original historical cursor.
+        val active = runtime(http).refreshChallengeCache()
+        assertEquals(30L, active.cursor)
         assertTrue(requests.contains("/api/v2/sync/rounds/bootstrap"))
-        rejected { store.state(access()) }
-        rejected { runtime(http).sync() }
-        val before = count("sync_outbox")
-        rejected { editMetric("Cannot use plain producer") }
-        assertEquals(before, count("sync_outbox")); assertEquals(metric.name, db.metricDao().getMetricByUuid(metric.uuid)!!.name)
+
+        val originalMetric = requireNotNull(db.metricDao().getMetricByUuid(metric.uuid))
+        val before = db.syncOutboxDao().getAll()
+        val sourcesBefore = count("next_request_origins")
+        val plainRead = rejected { store.state(access()) }
+        assertTrue(plainRead.toString(), plainRead is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", plainRead.message)
+        val staleBootstrap = rejected { store.bootstrap(access(), plainCursor, snapshot(31, metadata(true))) }
+        assertTrue(staleBootstrap.toString(), staleBootstrap is IllegalArgumentException)
+        assertEquals("SYNC_CURSOR_CHANGED", staleBootstrap.message)
+
+        var entered = false
+        val plainWrite = rejected {
+            producer().write(plainSession) {
+                entered = true
+                metrics().updateMetric(originalMetric.copy(name = "Cannot use plain producer"))
+            }
+        }
+        assertTrue(plainWrite.toString(), plainWrite is IllegalArgumentException)
+        assertEquals("SYNC_CHALLENGE_PROFILE_REQUIRED", plainWrite.message)
+        assertFalse(entered)
+        assertEquals(originalMetric, db.metricDao().getMetricByUuid(metric.uuid))
+        assertEquals(before, db.syncOutboxDao().getAll())
+        assertEquals(sourcesBefore, count("next_request_origins"))
+        assertEquals(active, store.state(access(), challengeProfile = true))
+
+        val newName = "Edited in the active profile"
+        val queued = editMetric(newName)
+        assertEquals(newName, db.metricDao().getMetricByUuid(metric.uuid)?.name)
+        assertEquals(before + queued, db.syncOutboxDao().getAll())
+        assertEquals(sourcesBefore + 1, count("next_request_origins"))
+        val origin = originalIntent(queued)
+        assertEquals(queued.id, origin.queueId); assertEquals(active.accountId, origin.accountId)
+        assertEquals(active.serverInstanceId, origin.serverInstanceId); assertEquals(active.syncEpoch, origin.syncEpoch)
+        val source = requireNotNull(roundOperationIntent(origin.intentJson))
+        assertEquals(1, source.challengeContract); assertEquals(active.deviceId, source.capturedDeviceId)
+        assertEquals(queued.operationId, source.context.sourceUuid); assertEquals(queued.operationId, source.operation.operationId)
+        assertEquals("metric", source.operation.entityType); assertEquals(metric.uuid, source.operation.entityUuid)
+        assertEquals(JsonPrimitive(newName), source.operation.payload["name"])
+    }
+
+    /** Represents the exact original ordinary-v5 bytes already on disk before first release. */
+    private suspend fun seedHistoricalJournal(row: com.dayforge.data.local.entity.SyncOutboxEntity) = db.withTransaction {
+        val origin = originalIntent(row)
+        val access = access()
+        require(roundOperationIntent(origin.intentJson) == null)
+        val device = requireNotNull(access.deviceId)
+        val bytes = com.dayforge.data.api.encodeSyncRequest(NextSyncPushRequest.serializer(),
+            NextSyncPushRequest(device, listOf(decodeNextOperationIntent(origin.intentJson))))
+        val tx = com.dayforge.data.local.entity.NextTransmissionEntity(NEXT_OPERATION, row.operationId, row.id, 5,
+            origin.accountId, requireNotNull(access.session.serverInstanceId), requireNotNull(access.session.syncEpoch),
+            device, nextRequestHash(bytes), bytes)
+        db.nextRequestDao().insertTransmission(tx)
+        requireNotNull(NextRequestSql.rowHash(db.openHelper.writableDatabase, "next_transmissions",
+            "kind=? AND requestId=?", arrayOf(NEXT_OPERATION, row.operationId)))
     }
 
     @Test fun originalFrozenQueueBlocksReadOnlyRefreshAndIsNeverConsumedOrRewrapped() = runBlocking {
         register()
         val row = editMetric("Keep frozen")
         val (http, _) = channel()
-        val delivery = sender(http).sendOperation(access(), row.operationId)!!
+        val originalHash = seedHistoricalJournal(row)
         val original = transmission(NEXT_OPERATION, row.operationId)
         rejected { runtime(http).refreshChallengeCache() }
         assertEquals(row, db.syncOutboxDao().getById(row.id)); assertNull(db.nextRequestDao().acceptance(NEXT_OPERATION, row.operationId))
         assertArrayEquals(original.wireBytes, transmission(NEXT_OPERATION, row.operationId).wireBytes)
-        assertEquals(delivery.transmissionProof, db.withTransaction { NextRequestSql.rowHash(db.openHelper.writableDatabase,
+        assertEquals(originalHash, db.withTransaction { NextRequestSql.rowHash(db.openHelper.writableDatabase,
             "next_transmissions", "kind=? AND requestId=?", arrayOf(NEXT_OPERATION, row.operationId)) })
         assertNull(db.nextSyncStateDao().rows().singleOrNull()); assertFalse(db.nextChallengeDao().hasAny())
     }
@@ -142,7 +208,7 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
         val (http, _) = channel()
         val previous = plainInitialized(http)
         val row = editMetric("Local pending")
-        sender(http).sendOperation(access(), row.operationId)
+        seedHistoricalJournal(row)
         val original = transmission(NEXT_OPERATION, row.operationId)
         val store = merger(http)
         store.bootstrap(access(), previous, snapshot())
@@ -240,10 +306,12 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
         for (action in listOf("UPDATE next_request_origins SET intentJson='{}'",
             "UPDATE metrics SET name='trigger edit' WHERE uuid='${metric.uuid}'")) {
             db.openHelper.writableDatabase.execSQL("CREATE TRIGGER damage_round_insert AFTER INSERT ON next_challenge_rounds BEGIN $action; END")
-            rejected { store.page(access(), before, page(21, changes = listOf(roundChange()))) }
-            assertEquals(before, store.state(access(), true)); assertEquals(original, originalIntent(row))
-            assertEquals(row, db.syncOutboxDao().getById(row.id))
-            assertEquals("Keep exact work", db.metricDao().getMetricByUuid(metric.uuid)!!.name)
+            for (input in listOf(page(21, changes = listOf(roundChange())), page(before.cursor))) {
+                rejected { store.page(access(), before, input) }
+                assertEquals(before, store.state(access(), true)); assertEquals(original, originalIntent(row))
+                assertEquals(row, db.syncOutboxDao().getById(row.id))
+                assertEquals("Keep exact work", db.metricDao().getMetricByUuid(metric.uuid)!!.name)
+            }
             db.openHelper.writableDatabase.execSQL("DROP TRIGGER damage_round_insert")
         }
     }
@@ -383,10 +451,23 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
     @Test fun emptyPageCanAdvanceCheckpointWithoutDroppingExistingCacheOrFacts() = runBlocking {
         register()
         val (http, _) = channel(); val store = merger(http); val before = initialized(http)
+        val operationsBefore = operationSourceReads.get()
+        val timersBefore = timerSourceReads.get()
         val next = store.page(access(), before, page(20))
+        assertEquals(2L, operationSourceReads.get() - operationsBefore)
+        assertEquals(2L, timerSourceReads.get() - timersBefore)
         assertEquals(20L, next.cursor); assertEquals(before.generation + 1, next.generation)
         assertEquals(metadata(true), store.challengeMetadata(access()))
         assertEquals(2, db.habitDao().getAllHabitsOnce().size); assertEquals(1, db.metricDao().getAllMetricsOnce().size)
+
+        // A real round-log entry retains the source check between applying changes and merging metadata.
+        val operationsAfter = operationSourceReads.get()
+        val timersAfter = timerSourceReads.get()
+        val delivered = store.page(access(), next, page(21, changes = listOf(roundChange())))
+        assertEquals(3L, operationSourceReads.get() - operationsAfter)
+        assertEquals(3L, timerSourceReads.get() - timersAfter)
+        assertEquals(21L, delivered.cursor); assertEquals(next.generation + 1, delivered.generation)
+        assertEquals(metadata(true), store.challengeMetadata(access()))
     }
 
     @Test fun localWorkCreatedDuringHttpPreventsReadOnlyProfileCommit() = runBlocking {
@@ -413,7 +494,7 @@ class NextChallengeRestoreTest : NextCoreRequestFixture() {
         }
         assertEquals(1, before.challengeContract)
         rejected { store.state(access(), true) }; rejected { store.state(access()) }
-        rejected { runtime(http).sync() }; rejected { editMetric("Cannot guess a profile") }
+        rejected { runtime(http).syncRounds() }; rejected { editMetric("Cannot guess a profile") }
         assertEquals(before, db.nextSyncStateDao().rows().single()); assertEquals(0, count("sync_outbox"))
     }
 

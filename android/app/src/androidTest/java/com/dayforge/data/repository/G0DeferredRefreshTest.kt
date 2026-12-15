@@ -92,20 +92,31 @@ open class G0DeferredRefreshTest : G0InteractionFixture() {
         setupInteraction();openReady()
         val (summary,_)=summary(interaction.state)
         val entered=CompletableDeferred<Unit>();val release=CompletableDeferred<Unit>()
+        val writer = G0PhaseTrace(driverTiming = false)
         try {
             draft("Uncertain foreground")
             activeStore.afterPrepareForTest={ entered.complete(Unit);release.await() }
+            adapter.traceForTest = writer
             assertTrue(interaction.confirm());withTimeout(5_000) { entered.await() }
+            // The confirmed edit already owns this trace across its suspension.
+            adapter.traceForTest = null
+            endFaults.failAfterNextEndIn(writer)
             // Prepare a concurrent committed change while the UI owns the intent but no SQL resource.
             activeStore.afterPrepareForTest={}
             withTimeout(5_000) { withContext(Dispatchers.IO) { activeStore.edit("Background while saving","",id(5106)) } }
+            assertTrue("The concurrent edit consumed the foreground fault", endFaults.failAfterNextEnd.get())
             deferred(summary)
-            endFaults.failAfterNextEnd.set(true);release.complete(Unit)
+            release.complete(Unit)
             phase(G0InteractionSession.Phase.RECOVERY);interaction.awaitSettled()
             withTimeout(3_000) { summary.state.first { it.phase==G0InteractionSession.Phase.RECOVERY } };summary.awaitSettled()
+            assertFalse(endFaults.failAfterNextEnd.get())
+            val lost = writer.spans.single { it.phase == "tx_end_outer" && !it.ok }
+            val atEnd = writer.spans.filter { it.start >= lost.start && it.end <= lost.end }
+            assertTrue(atEnd.any { it.phase == "engine_end_call" && it.ok })
+            assertTrue(atEnd.any { it.phase == "engine_end_postcheck" && !it.ok })
             assertNull(summary.state.value.publication);assertFalse(interaction.confirm())
             assertTrue(interaction.events.none { it.kind=="committed" })
-        } finally { release.complete(Unit);close(summary) }
+        } finally { adapter.traceForTest = null;release.complete(Unit);close(summary) }
         closeForTerminalInspection();assertEquals(2,terminalCount("next_request_origins"));assertEquals(2,terminalCount("sync_outbox"))
     }
 }

@@ -1,4 +1,4 @@
-"""Forward wire/merge rules, not a claim that the v4 HTTP service supports them."""
+"""Protocol 5 one-time event validation, merge rules and historical payload rejection."""
 
 from copy import deepcopy
 import json
@@ -117,7 +117,7 @@ def test_request_binds_operation_identity_and_preserves_existing_time_rules():
     assert payload.local_date.isoformat() == "2026-09-23"
     assert payload.timezone == "Asia/Shanghai"
     assert payload.metadata == {}
-    # Existing v4 still rejects the new field; no accidental feature activation.
+    # The legacy event model rejects the one-time intent carried by this request.
     with pytest.raises(ValidationError):
         ActivityEventPayload.model_validate(operation.payload)
     for change in (

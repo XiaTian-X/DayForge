@@ -158,6 +158,42 @@ class DashboardBatchReadTest : NextObjectEditorFixture() {
         } finally { job.cancelAndJoin() }
     }
 
+    @Test fun failedExplicitReadCannotBeCertifiedByAnUnrelatedSuccessfulProjectionOfTheSameHabit() = runBlocking<Unit> {
+        register()
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Main)
+        val failed = AtomicBoolean(false)
+        val monitor = DataReadMonitor("ProgressProjection")
+        val builder = DashboardHabitListBuilder(calculator())
+        try {
+            val holder = DashboardListPresentation(scope, app, reader(), builder, preferences, MutableStateFlow(emptySet()), monitor,
+                project = { batch ->
+                    if (failed.compareAndSet(true, false)) error("SYNTHETIC_PROGRESS_READ_FAILURE")
+                    builder.project(batch)
+                })
+            holder.frames.launchIn(scope)
+            val original = withTimeout(15_000) { holder.frames.first { f -> f.rows.any { it.habit.id == habit.id } } }
+                .rows.single { it.habit.id == habit.id }
+            val owner = Any()
+            val publication = DatabaseEpochPublication(owner, { true }, { it(); true }, { it() })
+            val source = requireNotNull(com.dayforge.ui.ProgressReadSource.from(DatabaseObjectSelection.habit(original.habit, publication),
+                original.habit, original.countActionIdentity, original.checkActionIdentity))
+            failed.set(true)
+            val first = requireNotNull(monitor.retryProgress(owner, source))
+            withTimeout(15_000) { monitor.error.first { it }; holder.frames.first { it.rows.isEmpty() } }
+            preferences.updateLastSeenDate(42)
+            val ordinary = withTimeout(15_000) { holder.frames.first { f -> f.rows.any { it.habit.id == habit.id } } }
+            assertFalse(monitor.error.value)
+            assertNull(ordinary.refreshed)
+            assertTrue(ordinary.rows.all { it.progressReadGeneration == 0L })
+            val second = requireNotNull(monitor.retryProgress(owner, source))
+            assertNotEquals(first.generation, second.generation)
+            val recovered = withTimeout(15_000) { holder.frames.first { it.refreshed?.progressReadGeneration == second.generation } }
+            assertEquals(original.habit.uuid, requireNotNull(recovered.refreshed).habit.uuid)
+            assertEquals(original.actualTodayCount, requireNotNull(recovered.refreshed).actualTodayCount)
+        } finally { job.cancelAndJoin() }
+    }
+
     @Test fun batchMatchesIndependentReadersAndReducesAuthenticationWithoutWrites() = runBlocking<Unit> {
         register()
         val checks = List(4) { checkHabit("Check $it") }

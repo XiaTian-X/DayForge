@@ -39,9 +39,25 @@ class LinkedMetricInputsTest {
         assertEquals("-1.5E-30", edited.inputValue)
         val spaced = editMetricValue("  -12.75  ", 0)
         assertEquals("  -12  ", spaced)
-        val actual = LinkedMetricInputs.validate(listOf(field(1, complete), edited, field(3, spaced))).submission
-        assertEquals(listOf(MetricValueInput(1, 100.0), MetricValueInput(2, -1.5E-30, "retained note"),
+        val rejected = LinkedMetricInputs.validate(listOf(field(1, complete), edited, field(3, spaced)))
+        assertEquals(setOf(2L), rejected.invalidIds)
+        assertNull(rejected.submission)
+        val actual = LinkedMetricInputs.validate(listOf(field(1, complete), restored, field(3, spaced))).submission
+        assertEquals(listOf(MetricValueInput(1, 100.0), MetricValueInput(2, -1.5E-3, "retained note"),
             MetricValueInput(3, -12.0)), actual)
+    }
+
+    @Test fun onlyTheExactCommittedCountGroupCanReachHistoricalReceiptVerification() {
+        val values = mapOf(1L to ("1.2345678" to "old"), 2L to ("-0.0" to ""))
+        val original = listOf(field(1, "1.2345678", "old"), field(2, "-0.0"), field(3, ""))
+        assertNull(LinkedMetricInputs.validate(original).submission)
+        val replay = requireNotNull(LinkedMetricInputs.validate(original, values).submission)
+        assertEquals(listOf(MetricValueInput(1, 1.2345678, "old"), MetricValueInput(2, -0.0)), replay)
+        for (edited in listOf(original.dropLast(2), original + field(4, "2"),
+            listOf(field(1, "1.2345678", "edited")) + original.drop(1),
+            listOf(original.first(), field(2, "0.0")))) {
+            assertNull(LinkedMetricInputs.validate(edited, values).submission)
+        }
     }
 
     @Test fun ordinaryDecimalPrecisionUsesTheSignedNumberInsideItsOriginalWhitespace() {
@@ -102,14 +118,17 @@ class LinkedMetricInputsTest {
     @Test fun optionalBlanksDoNotInventAValueAndFiniteRestoredNumbersKeepTheirMeaning() {
         val blank = field(1, "  ", "a note alone is not a value")
         assertNull(LinkedMetricInputs.validate(listOf(blank)).submission)
+        val oversized = LinkedMetricInputs.validate(listOf(blank, field(4, Double.MAX_VALUE.toString())))
+        assertEquals(setOf(4L), oversized.invalidIds)
+        assertNull(oversized.submission)
         val result = LinkedMetricInputs.validate(listOf(blank, field(2, "-0.0", "original"), field(3, "1.25E-4"),
-            field(4, Double.MAX_VALUE.toString()), field(5, "-27")))
+            field(4, "99999999999999"), field(5, "-27")))
         val values = requireNotNull(result.submission)
         assertTrue(result.invalidIds.isEmpty())
         assertEquals(listOf(2L, 3L, 4L, 5L), values.map { it.metricId })
         assertEquals((-0.0).toRawBits(), values.first().value.toRawBits())
         assertEquals("original", values.first().note)
-        assertEquals(listOf(0.000125, Double.MAX_VALUE, -27.0), values.drop(1).map { it.value })
+        assertEquals(listOf(0.000125, 99999999999999.0, -27.0), values.drop(1).map { it.value })
         assertEquals("12", editMetricValue("12.9", 0))
         assertEquals("-0.12", editMetricValue("-0.129", 2))
     }

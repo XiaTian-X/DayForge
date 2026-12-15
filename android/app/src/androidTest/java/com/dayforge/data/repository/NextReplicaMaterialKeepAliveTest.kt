@@ -2,6 +2,7 @@ package com.dayforge.data.repository
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dayforge.data.api.MaterialHttpRoute
+import com.dayforge.data.api.pinTestServer
 import com.dayforge.data.appearance.AccountIconContext
 import com.dayforge.data.appearance.AccountIconHttp
 import com.dayforge.data.appearance.AccountIconRemoteCatalog
@@ -12,7 +13,7 @@ import java.io.Closeable
 import java.io.EOFException
 import java.io.IOException
 import java.net.InetAddress
-import java.net.ServerSocket
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -47,9 +48,16 @@ class NextReplicaMaterialKeepAliveTest : NextReplicaDestinationFixture() {
                 requireNotNull(context.recovery).authorize(tokens)
             }
 
+    private suspend fun bindDestination(server: KeepAliveServer): com.dayforge.data.local.ReplicaSwitchStage {
+        // Freeze both approved HTTPS origins before the recovery fence closes ordinary edits.
+        preferences.pinTestServer(peer.origin, id(2), remote = server.origin)
+        return workflow().bindDestination(committed())
+    }
+
     @Test fun recoveryCatalogUsesNewConnectionWhenIdentitySocketClosesAfterConnectionSelection() = runBlocking<Unit> {
-        initialize(); val destination = workflow().bindDestination(committed())
+        initialize()
         KeepAliveServer { input, _ -> response(input) }.use { server ->
+            val destination = bindDestination(server)
             ReplicaMaterialAccess.verified(db, tokens, sessions, ReplicaPrivateArchiveStore(directory), destination) { context ->
                 val catalog = AccountIconRemoteCatalog(iconDb, icons, transfers)
                 val attempt = catalog.next(context)
@@ -71,15 +79,16 @@ class NextReplicaMaterialKeepAliveTest : NextReplicaDestinationFixture() {
             assertEquals(2, server.accepted.get())
             assertNotEquals(server.requests[0].connection, server.requests[1].connection)
             assertTrue(server.requests.all { it.input.method == "GET" })
+            assertFrozen(destination)
         }
-        assertFrozen(destination)
     }
 
     @Test fun recoveryCatalogDisconnectIsNotRetriedAndDoesNotAdvanceCatalog() = runBlocking<Unit> {
-        initialize(); val destination = workflow().bindDestination(committed())
+        initialize()
         KeepAliveServer { input, _ ->
             if (input.path == "/api/v2/appearance/catalog") null else response(input)
         }.use { server ->
+            val destination = bindDestination(server)
             ReplicaMaterialAccess.verified(db, tokens, sessions, ReplicaPrivateArchiveStore(directory), destination) { context ->
                 val catalog = AccountIconRemoteCatalog(iconDb, icons, transfers)
                 val attempt = catalog.next(context)
@@ -91,13 +100,14 @@ class NextReplicaMaterialKeepAliveTest : NextReplicaDestinationFixture() {
             assertEquals(2, server.accepted.get())
             assertEquals(1, server.requests.count { it.input.path == "/api/v2/appearance/catalog" })
             assertEquals(1, server.requests.count { it.input.path == MaterialHttpRoute.IDENTITY_PATH })
+            assertFrozen(destination)
         }
-        assertFrozen(destination)
     }
 
     @Test fun freshRecoveryConnectionStillRejectsRevocationAtFinalNetworkBoundary() = runBlocking<Unit> {
-        initialize(); val destination = workflow().bindDestination(committed())
+        initialize()
         KeepAliveServer { input, _ -> response(input) }.use { server ->
+            val destination = bindDestination(server)
             val revocations = AtomicInteger()
             var captured: AccountIconContext? = null
             assertNotNull(rejected {
@@ -131,8 +141,10 @@ class NextReplicaMaterialKeepAliveTest : NextReplicaDestinationFixture() {
     /** Private fixture: shared material tests deliberately retain their Connection: close policy. */
     private class KeepAliveServer(private val respond: (MaterialSocketServer.Input, Socket) -> MaterialSocketServer.Reply?) : Closeable {
         data class Seen(val connection: Int, val input: MaterialSocketServer.Input)
-        private val listener = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
-        val origin = "http://127.0.0.1:${listener.localPort}/".toHttpUrl()
+        private val listener = MaterialSocketServer.newUnboundTlsListener().apply {
+            bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 4)
+        }
+        val origin = "https://127.0.0.1:${listener.localPort}/".toHttpUrl()
         val requests = CopyOnWriteArrayList<Seen>()
         val accepted = AtomicInteger()
         private val connected = CountDownLatch(2)

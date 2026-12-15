@@ -19,7 +19,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.navArgument
 import androidx.navigation.navigation
 import androidx.navigation.NavDestination.Companion.hierarchy
-import com.dayforge.data.local.TokenManager
 import com.dayforge.domain.service.ReplicaDisplayPermit
 import com.dayforge.data.local.DatabaseObjectSelection
 import com.dayforge.reminder.ReminderDetailRequest
@@ -46,7 +45,6 @@ import com.dayforge.ui.screens.settings.IconLibraryScreen
 import com.dayforge.ui.screens.admin.AdminScreen
 import com.dayforge.ui.screens.permission.PermissionScreen
 import com.dayforge.ui.screens.token.TokenScreen
-import kotlinx.coroutines.flow.first
 
 sealed class Screen(val route: String) {
     object Dashboard : Screen("dashboard")
@@ -96,6 +94,7 @@ sealed class Screen(val route: String) {
     }
     object Settings : Screen("settings")
     object IconLibrary : Screen("icon-library")
+    object CompanionSettings : Screen("companion-settings")
     object Token : Screen("token")
     object Permission : Screen("permission")
     object Admin : Screen("admin")
@@ -117,7 +116,6 @@ internal fun HabitNavGraph(
     loginStore: LoginNavigationStore,
     permit: ReplicaDisplayPermit,
     navController: NavHostController,
-    tokenManager: TokenManager,
     selectedTab: Int,
     onTabSelected: (Int) -> Unit,
     windowSizeClass: WindowSizeClass,
@@ -125,19 +123,6 @@ internal fun HabitNavGraph(
     reminderRequest: ReminderDetailRequest? = null,
     onReminderConsumed: (ReminderDetailRequest) -> Unit = {}
 ) {
-    // Determine start destination based on login state
-    var startDestination by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(Unit) {
-        val accessToken = tokenManager.accessToken.first()
-        startDestination = if (accessToken != null && !loginStore.resumesLogin()) BUSINESS_GRAPH else Screen.Login.route
-    }
-
-    // Show loading while determining start destination
-    if (startDestination == null) {
-        return
-    }
-
     val navigationEntry by navController.currentBackStackEntryAsState()
     val inBusiness = navigationEntry?.destination?.hierarchy?.any { it.route == BUSINESS_GRAPH } == true
     val reminderViewModel: ReminderNavigationViewModel? = if (inBusiness) {
@@ -156,7 +141,7 @@ internal fun HabitNavGraph(
 
     NavHost(
         navController = navController,
-        startDestination = startDestination!!,
+        startDestination = BUSINESS_GRAPH,
         modifier = modifier
     ) {
         // Login screen
@@ -439,10 +424,15 @@ internal fun HabitNavGraph(
                     onNavigateToToken = {
                         navigation.navigate(Screen.Token.route)
                     },
-                    onNavigateToIcons = {
-                        navigation.navigate(Screen.IconLibrary.route)
-                    }
+                    onNavigateToIcons = { navigation.navigate(Screen.IconLibrary.route) },
+                    onNavigateToCompanion = { navigation.navigate(Screen.CompanionSettings.route) }
                 )
+            }
+
+            composable(Screen.CompanionSettings.route) { entry ->
+                val navigation = remember(entry) { EntryNavigation(navController, entry) }
+                com.dayforge.ui.screens.settings.companion.CompanionSettingsScreen(
+                    navController, entry, permit, onBack = navigation::back)
             }
 
             composable(Screen.IconLibrary.route) { entry ->

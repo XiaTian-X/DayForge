@@ -19,6 +19,8 @@ from sqlmodel import col, select
 from src.v2.change_log import append_change
 from src.v2.encoding import canonical_json
 from src.v2.entity_snapshots import serialize_metric_snapshot, serialize_observation
+from src.v2.metric_history import require_current_metric_numbers
+from src.v2.write_validation import validate_new_payload
 from src.v2.errors import DomainError
 from src.v2.invariants import require_internal
 from src.v2.models import ClientDevice, MetricObservation, TrackedMetric, utc_now
@@ -42,6 +44,21 @@ async def get_metric(
         query = query.where(col(TrackedMetric.deleted_at).is_(None))
     result = await session.execute(query)
     return result.scalar_one_or_none()
+
+
+async def _require_available_name(
+    session: AsyncSession, owner: int, identity: str, name: str
+) -> None:
+    # Archived metrics are still present on Android. The check and write share
+    # the same SQLite transaction, including changes earlier in this batch.
+    query = select(col(TrackedMetric.id)).where(
+        col(TrackedMetric.owner_user_id) == owner,
+        col(TrackedMetric.public_id) != identity,
+        col(TrackedMetric.deleted_at).is_(None),
+        col(TrackedMetric.name) == name,
+    )
+    if (await session.execute(query.limit(1))).scalar_one_or_none() is not None:
+        raise DomainError("DUPLICATE_TITLE", "Metric name is already in use")
 
 
 async def mutate_metric(
@@ -117,13 +134,17 @@ async def mutate_metric(
             else MetricPayload.model_validate(operation.payload)
         )
     except ValidationError as exc:
-        raise DomainError("INVALID_PAYLOAD", str(exc)) from exc
+        raise DomainError("INVALID_PAYLOAD", "Invalid operation payload") from exc
+    validate_new_payload(payload)
 
     if existing is None:
         if operation.base_revision not in (None, 0):
             raise DomainError(
                 "ENTITY_NOT_FOUND", "Cannot update a metric that does not exist"
             )
+        await _require_available_name(
+            session, user_id, str(operation.entity_uuid), payload.name
+        )
         metric = TrackedMetric(
             public_id=str(operation.entity_uuid),
             owner_user_id=user_id,
@@ -155,6 +176,9 @@ async def mutate_metric(
                 ),
             )
         now = utc_now()
+        await _require_available_name(
+            session, user_id, str(operation.entity_uuid), payload.name
+        )
         values = payload.model_dump(exclude={"appearance"})
         values.update(revision=col(TrackedMetric.revision) + 1, updated_at=now)
         result = await session.execute(
@@ -178,6 +202,12 @@ async def mutate_metric(
             "updated TrackedMetric",
         )
 
+    await session.refresh(metric)
+    if (metric.target_value, metric.target_value_upper) != (
+        payload.target_value,
+        payload.target_value_upper,
+    ):
+        raise DomainError("INVALID_PAYLOAD", "Metric targets changed in storage")
     if isinstance(payload, NextMetricPayload):
         await set_metric_appearance(
             session,
@@ -215,6 +245,9 @@ async def mutate_observation(
         )
     )
     existing = result.scalar_one_or_none()
+    if existing is not None:
+        # Duplicate creates also publish the existing revision in a conflict.
+        await require_current_metric_numbers(session, user_id, operation)
     if operation.action == "delete":
         if existing is None:
             raise DomainError("ENTITY_NOT_FOUND", "Metric observation was not found")
@@ -270,7 +303,8 @@ async def mutate_observation(
     try:
         payload = MetricObservationPayload.model_validate(operation.payload)
     except ValidationError as exc:
-        raise DomainError("INVALID_PAYLOAD", str(exc)) from exc
+        raise DomainError("INVALID_PAYLOAD", "Invalid operation payload") from exc
+    validate_new_payload(payload)
     metric = await get_metric(
         session, user_id, str(payload.metric_uuid), include_deleted=False
     )
@@ -311,6 +345,9 @@ async def mutate_observation(
         raise DomainError(
             "CONSTRAINT_VIOLATION", "The observation violated a database constraint"
         ) from exc
+    await session.refresh(observation)
+    if observation.value != payload.value:
+        raise DomainError("INVALID_PAYLOAD", "Observation changed in storage")
     entity = serialize_observation(observation, metric.public_id)
     await append_change(
         session,

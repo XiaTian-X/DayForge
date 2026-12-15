@@ -1,4 +1,4 @@
-"""Generate the NOT-YET-ACTIVE v5 delta for guarded production handlers."""
+"""Generate the protocol 5 contract for first-release production handlers."""
 
 import argparse
 import json
@@ -20,20 +20,14 @@ from src.v2.asset_api_contract import (  # noqa: E402
     AppearanceCatalogPage,
 )
 from src.v2.next_sync_contract import (  # noqa: E402
-    NextSyncPushRequest,
-    NextDeviceRegisterRequest,
-    NextSyncPushResponse,
-    NextSyncPullResponse,
-    NextSyncBootstrapResponse,
     NextPlanNodePayload,
     NextMetricPayload,
     NextActivityEventPayload,
 )
 from src.v2.schemas import (  # noqa: E402
+    DeviceRegisterRequest,
     DeviceResponse,
-    ActiveTimerResponse,
-    TimerCommandBatchRequest,
-    TimerCommandBatchResponse,
+    DeviceEditingUpdate,
     TimerHeartbeatRequest,
     TimerHeartbeatResponse,
 )
@@ -59,17 +53,11 @@ MODELS = (
     PackDeclaration,
     AppearanceQuota,
     AppearanceCatalogPage,
-    NextSyncPushRequest,
-    NextDeviceRegisterRequest,
+    DeviceRegisterRequest,
     DeviceResponse,
-    ActiveTimerResponse,
-    TimerCommandBatchRequest,
-    TimerCommandBatchResponse,
+    DeviceEditingUpdate,
     TimerHeartbeatRequest,
     TimerHeartbeatResponse,
-    NextSyncPushResponse,
-    NextSyncPullResponse,
-    NextSyncBootstrapResponse,
     NextPlanNodePayload,
     NextMetricPayload,
     NextActivityEventPayload,
@@ -120,7 +108,7 @@ def operation(
     )
     result = {
         "summary": summary,
-        "security": [{"BearerAuth": []}, {"ApiTokenAuth": []}],
+        "security": [{"BearerAuth": []}],
         "parameters": [
             parameter(
                 "X-DayForge-Protocol", "header", schema={"type": "integer", "enum": [5]}
@@ -193,31 +181,7 @@ def rendered_contract():
             "post": operation(
                 "Explicit v5 registration bound to the captured replica; no existing device proof is required",
                 DeviceResponse,
-                request=NextDeviceRegisterRequest,
-                replica=True,
-            )
-        },
-        "/api/v2/timers/commands": {
-            "post": operation(
-                "Full timer commands; replay namespace includes protocol and captured replica",
-                TimerCommandBatchResponse,
-                request=TimerCommandBatchRequest,
-                replica=True,
-            )
-        },
-        "/api/v2/timers/active": {
-            "get": operation(
-                "Read the active timer from the captured replica",
-                ActiveTimerResponse,
-                parameters=[parameter("device_id")],
-                replica=True,
-            )
-        },
-        "/api/v2/timers/{session_id}": {
-            "get": operation(
-                "Read owned timer status from the captured replica",
-                ActiveTimerResponse,
-                parameters=[parameter("session_id", "path"), parameter("device_id")],
+                request=DeviceRegisterRequest,
                 replica=True,
             )
         },
@@ -227,38 +191,6 @@ def rendered_contract():
                 TimerHeartbeatResponse,
                 request=TimerHeartbeatRequest,
                 parameters=[parameter("session_id", "path")],
-                replica=True,
-            )
-        },
-        "/api/v2/sync/push": {
-            "post": operation(
-                "v5 sync push; payload type is selected by entity_type, not client metadata",
-                NextSyncPushResponse,
-                request=NextSyncPushRequest,
-                replica=True,
-            )
-        },
-        "/api/v2/sync/bootstrap": {
-            "get": operation(
-                "One snapshot of facts, task checkpoints and cursor",
-                NextSyncBootstrapResponse,
-                parameters=[parameter("device_id")],
-                replica=True,
-            )
-        },
-        "/api/v2/sync/changes": {
-            "get": operation(
-                "Immutable incremental facts; task state is not a structural revision",
-                NextSyncPullResponse,
-                parameters=[
-                    parameter("device_id"),
-                    parameter("cursor", schema=integer),
-                    parameter(
-                        "limit",
-                        required=False,
-                        schema={"type": "integer", "minimum": 1, "maximum": 1000},
-                    ),
-                ],
                 replica=True,
             )
         },
@@ -331,6 +263,51 @@ def rendered_contract():
             ),
         },
     }
+    for suffix, method, summary, management_request in (
+        (
+            "/make-primary",
+            "post",
+            "Select an owned interactive device as primary",
+            None,
+        ),
+        (
+            "/editing",
+            "patch",
+            "Change editing permission on an owned device",
+            DeviceEditingUpdate,
+        ),
+        ("", "delete", "Revoke an owned device", None),
+    ):
+        management = operation(
+            summary,
+            DeviceResponse,
+            request=management_request,
+            parameters=[parameter("device_id", "path")],
+            replica=True,
+        )
+        responses = management["responses"]
+        for code in ("403", "413"):
+            responses.pop(code, None)
+        responses["400"] = {
+            "description": "Invalid replica context or requested permission change"
+        }
+        responses["409"] = {"description": "Server instance or recovery epoch mismatch"}
+        responses["404"] = {"description": "No active owned device"}
+        responses["422"] = {
+            "description": "Invalid path, ambiguous JSON or invalid permission value"
+        }
+        responses["503"] = {
+            "description": "Database busy. Recheck current permissions before retrying"
+        }
+        if method == "delete":
+            del responses["200"]
+            responses["204"] = {"description": "Device revoked"}
+        else:
+            responses["200"]["description"] = (
+                "Current permissions after the committed change"
+            )
+        paths["/api/v2/devices/{device_id}" + suffix] = {method: management}
+
     upload = operation(
         "Bounded validated bytes; requires structure.write; no database transaction across streaming/decode; reauthorize before finalization",
         AssetTransferReceipt,
@@ -418,7 +395,7 @@ def rendered_contract():
         ),
     ):
         value = operation(
-            "Explicit challenge contract 1; shared original receipts and durable birth evidence; not default activation",
+            "Round contract 1 with original receipts and durable challenge evidence",
             response,
             request=request,
             parameters=parameters,
@@ -460,22 +437,16 @@ def rendered_contract():
     document = {
         "openapi": "3.1.0",
         "info": {
-            "title": "DayForge v5 appearance and one-time delta (NOT ACTIVE)",
-            "version": "5-planned",
-            "description": "Guarded production registration/sync/timer/appearance handlers are mounted, but the default and advertised server protocol remain v4. Activation requires coordinated backend/Android release and an explicitly confirmed empty baseline. Authentication remains in ../openapi.json. V5 registration and every sync/timer request require a single exact protocol header plus captured canonical server-instance/epoch headers. Fresh v5 timer starts require their original start_policy; existing receipts and v4 commands retain their original fingerprints. Appearance retains its existing body/query replica context. See D-014, D-016 and APPEARANCE_CONTRACT.md. Mounted handlers do not establish coordinated v5 activation or client readiness.",
+            "title": "DayForge protocol 5 operations",
+            "version": "5",
+            "description": "First-release protocol 5. Discovery validates the expected instance and epoch before registration. Sync and timer operations require a single protocol header and the captured replica context. Round commands bind immutable request, source and original challenge evidence. Appearance operations use the same authenticated account and their own scoped material context. See ../openapi.json for the full HTTP surface.",
         },
-        "x-activation-state": "planned",
+        "x-activation-state": "first-release",
         "paths": paths,
         "components": {
             "schemas": schemas["$defs"],
             "securitySchemes": {
                 "BearerAuth": {"type": "http", "scheme": "bearer"},
-                "ApiTokenAuth": {
-                    "type": "apiKey",
-                    "in": "header",
-                    "name": "Authorization",
-                    "description": "Token <account API token>",
-                },
             },
         },
     }

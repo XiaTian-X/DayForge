@@ -13,9 +13,12 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import java.io.IOException
+import com.dayforge.data.local.PreferencesManager
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.junit.Assert.*
 import org.junit.Test
@@ -25,10 +28,12 @@ import org.junit.Before
 class AuthenticationSessionTest {
     private val session = AuthenticationSession("account-a", "login-1")
     private val manager = mockk<TokenManager>()
-    private val authenticator = TokenAuthenticator(manager, mockk(), mockk())
+    private val preferences = mockk<PreferencesManager>()
+    private val authenticator = TokenAuthenticator(manager, preferences, SelectedNetworkTransport())
 
     @Before fun ordinaryReplicaFixture() {
         coEvery { manager.replicaSwitchPending() } returns false
+        coEvery { preferences.trustedActiveOrigin() } returns "https://example.invalid/".toHttpUrl()
     }
 
     @Test fun recovery_fence_never_refreshes_or_reuses_a_token_for_an_old_request() {
@@ -63,6 +68,13 @@ class AuthenticationSessionTest {
         val retry = authenticator.authenticate(null, unauthorized(request(session)))!!
         assertEquals("Bearer new", retry.header("Authorization"))
         assertEquals(session, retry.tag(AuthenticationSession::class.java))
+    }
+
+    @Test
+    fun late401AfterOriginChangeCannotReattachARotatedAccessToken() {
+        coEvery { manager.authenticationSnapshot() } returns AuthenticationSnapshot(session, "new", "refresh")
+        coEvery { preferences.trustedActiveOrigin() } returns "https://new.example.invalid/".toHttpUrl()
+        assertNull(authenticator.authenticate(null, unauthorized(request(session))))
     }
 
     @Test
@@ -111,6 +123,67 @@ class AuthenticationSessionTest {
             unauthorized(outgoing)
         }
         AuthInterceptor(manager).intercept(chain)
+    }
+
+    @Test fun onlyDocumentedCredentialPostsOmitTheBearerAndNeverRefreshOn401() {
+        for (name in listOf("login", "refresh")) {
+            val incoming = request(session).newBuilder()
+                .url("https://example.invalid/api/v2/auth/$name").post("{}".toRequestBody()).build()
+            val chain = mockk<Interceptor.Chain>()
+            every { chain.request() } returns incoming
+            every { chain.proceed(any()) } answers {
+                val sent = firstArg<Request>()
+                assertNull(sent.header("Authorization"))
+                assertEquals(incoming.url, sent.url)
+                assertSame(incoming.body, sent.body)
+                unauthorized(sent)
+            }
+            val response = AuthInterceptor(manager).intercept(chain)
+            assertNull(authenticator.authenticate(null, response))
+        }
+        coVerify(exactly = 0) { manager.authenticationSnapshot() }
+        coVerify(exactly = 0) { manager.replicaSwitchPending() }
+    }
+
+    @Test fun invalidMethodOrQueryOnCredentialPathIsRejectedBeforeTransmissionOrRefresh() {
+        for (name in listOf("login", "refresh")) {
+            val path = "https://example.invalid/api/v2/auth/$name"
+            val incoming = request(session).newBuilder()
+            for (call in listOf(incoming.url(path).get().build(),
+                    incoming.url("$path?unused=1").post("{}".toRequestBody()).build())) {
+                val chain = mockk<Interceptor.Chain>()
+                every { chain.request() } returns call
+                val error = assertThrows(IOException::class.java) { AuthInterceptor(manager).intercept(chain) }
+                assertEquals("AUTHENTICATION_ROUTE_INVALID", error.message)
+                verify(exactly = 0) { chain.proceed(any()) }
+                val failure = assertThrows(IOException::class.java) { authenticator.authenticate(null, unauthorized(call)) }
+                assertEquals("AUTHENTICATION_ROUTE_INVALID", failure.message)
+            }
+        }
+        coVerify(exactly = 0) { manager.authenticationSnapshot() }
+    }
+
+    @Test fun protectedQueriesContainingLoginOrRefreshStillUseCurrentSessionAndReplicaFence() {
+        coEvery { manager.authenticationSnapshot() } returns AuthenticationSnapshot(session, "new", "refresh")
+        for (text in listOf("auth/login", "auth/refresh")) {
+            val incoming = request(session).newBuilder()
+                .url("https://example.invalid/api/v2/sync/changes?cursor=$text").build()
+            val chain = mockk<Interceptor.Chain>()
+            every { chain.request() } returns incoming
+            every { chain.proceed(any()) } answers {
+                val sent = firstArg<Request>()
+                assertEquals("Bearer new", sent.header("Authorization"))
+                assertEquals(session, sent.tag(AuthenticationSession::class.java))
+                unauthorized(sent)
+            }
+            coEvery { manager.replicaSwitchPending() } returns false
+            AuthInterceptor(manager).intercept(chain)
+            assertEquals("Bearer new", authenticator.authenticate(null, unauthorized(incoming))?.header("Authorization"))
+            coEvery { manager.replicaSwitchPending() } returns true
+            val failure = assertThrows(IOException::class.java) { AuthInterceptor(manager).intercept(chain) }
+            assertEquals(com.dayforge.data.local.ReplicaSwitchGuard.PENDING, failure.message)
+            verify(exactly = 1) { chain.proceed(any()) }
+        }
     }
 
     private fun request(session: AuthenticationSession?) = Request.Builder()

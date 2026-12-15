@@ -27,13 +27,7 @@ internal class NextTimerOrderingStore(
         val restart = roundTimerIntent(origin.intentJson)?.restartFrontier
         val plan = intent.planPredecessorId?.let { NextStructuralCausalStore(database).acceptedPlan(it, access) }
             ?: restart?.let { NextRestartBindingStore(database).ready(access, it).first }
-        plan?.let {
-            require(plan["public_id"] == JsonPrimitive(intent.command.activityUuid))
-            val activity = plan.getValue("activity").jsonObject
-            val target = activity.getValue("target_value").jsonPrimitive.content.toBigDecimal().intValueExact()
-            if (target != policy.targetSeconds || activity.getValue("is_countdown") != JsonPrimitive(policy.isCountdown))
-                rejectNextRequest(NextRequestException.Reason.TIMER_START_CONFIG_CHANGED)
-        }
+        plan?.let { requirePlanPolicy(it, requireNotNull(intent.command.activityUuid), policy) }
     }
 
     suspend fun requireStructureReady(row: SyncOutboxEntity, access: LocalSyncAccess) {
@@ -47,6 +41,17 @@ internal class NextTimerOrderingStore(
                 (intent.capturedDeviceId == null || intent.capturedDeviceId == access.deviceId))
             if (!timers.hasAcceptedStartInTransaction(access, origin.requestId))
                 rejectNextRequest(NextRequestException.Reason.CAUSAL_PREDECESSOR_PENDING)
+        }
+    }
+
+    companion object {
+        internal fun requirePlanPolicy(plan: kotlinx.serialization.json.JsonObject, activityId: String,
+            policy: com.dayforge.data.api.dto.TimerStartPolicy) {
+            require(plan["public_id"] == JsonPrimitive(activityId))
+            val activity = plan.getValue("activity").jsonObject
+            val target = activity.getValue("target_value").jsonPrimitive.content.toBigDecimal().intValueExact()
+            if (target != policy.targetSeconds || activity.getValue("is_countdown") != JsonPrimitive(policy.isCountdown))
+                rejectNextRequest(NextRequestException.Reason.TIMER_START_CONFIG_CHANGED)
         }
     }
 }

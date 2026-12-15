@@ -147,9 +147,10 @@ internal class G0CountLoadingEntry(
  * extra lifetime check, never a cached credential or a promise made by READY. */
 @Composable
 internal fun G0CountLoadingScreen(entry:G0CountLoadingEntry,seen:G0ScreenObservation,pageSeen:G0ScreenObservation) {
+    G0VisibleTestWindow()
     val state=entry.state.collectAsState().value
     DisposableEffect(entry) {onDispose {entry.close()}}
-    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.padding(16.dp)) {
+    MaterialTheme {Surface(Modifier.fillMaxSize()) {Column(Modifier.safeDrawingPadding().padding(16.dp)) {
         Box(Modifier.fillMaxWidth().height(12.dp).onGloballyPositioned {seen.placed(it.boundsInWindow())}.drawWithContent {
             if(state.phase!=G0CountLoadingEntry.Phase.READY || entry.renderable()) {
                 seen.drawn(state.version);val width=size.width/26

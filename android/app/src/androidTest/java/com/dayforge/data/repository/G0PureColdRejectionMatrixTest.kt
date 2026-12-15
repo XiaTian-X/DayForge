@@ -47,10 +47,10 @@ class G0PureColdRejectionMatrixTest : G0SealedDomainFixture() {
     private fun matrix(cases:List<String>) = runBlocking<Unit> {
         register();val row=editMetric("Frozen target")
         val (http,_)=channel { successReply(it) }
-        val original=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val original=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         val image=storage.snapshotClosedDatabase()
         for(case in cases) {
-            storage.restoreClosedDatabase(image);storage.isolatedBuilder=null;storage.reopen()
+            storage.restoreClosedDatabase(image);reopenG0Reference()
             var delivery=original
             db.withTransaction {
                 val sql=db.openHelper.writableDatabase
@@ -106,7 +106,7 @@ class G0PureColdRejectionMatrixTest : G0SealedDomainFixture() {
             val candidate=G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid,prepareColdInputs=true)
             val actual=failure { candidate.initialize(access(),trustedDomainSchema());candidate.acknowledge(delivery) }
             assertNotNull("$case candidate must reject",actual)
-            storage.isolatedBuilder=null;storage.reopen()
+            reopenG0Reference()
             assertEquals("$case candidate leaves all tables unchanged",before,state())
             Log.i("G0ColdReject","case=$case original=${reference!!.javaClass.simpleName} candidate=${actual!!.javaClass.simpleName} unchanged=true")
         }
@@ -114,11 +114,11 @@ class G0PureColdRejectionMatrixTest : G0SealedDomainFixture() {
     @Test(timeout=240_000) fun acceptedHistoryRejectionMatrixMatchesOriginalProofWithoutWriting() = runBlocking<Unit> {
         register();val row=editMetric("Accepted target")
         val (http,_)=channel { successReply(it) }
-        val delivery=requireNotNull(sender(http).sendOperation(access(),row.operationId))
+        val delivery=requireNotNull(historicalReference(http).sendOperation(access(),row.operationId))
         assertEquals(NextOperationAcceptance.COMMITTED,sender(http).acceptOperation(delivery))
         val image=storage.snapshotClosedDatabase()
         for(case in listOf("owner","native-protocol","wire","device","receipt-origin","receipt-result","normalized-result","reinserted-source")) {
-            storage.restoreClosedDatabase(image);storage.isolatedBuilder=null;storage.reopen()
+            storage.restoreClosedDatabase(image);reopenG0Reference()
             db.withTransaction {
                 val sql=db.openHelper.writableDatabase
                 when(case) {
@@ -148,7 +148,7 @@ class G0PureColdRejectionMatrixTest : G0SealedDomainFixture() {
             storage.reopen()
             val store=G0ShortMetricStore(db,tokens,sessions,authority,domainGate,metric.uuid,prepareColdInputs=true)
             assertNotNull("$case candidate accepted baseline must reject",failure { store.initialize(current,trustedDomainSchema()) })
-            storage.isolatedBuilder=null;storage.reopen();assertEquals(before,state())
+            reopenG0Reference();assertEquals(before,state())
             Log.i("G0ColdReject","accepted_history=$case original_rejected=true candidate_rejected=true unchanged=true")
         }
     }

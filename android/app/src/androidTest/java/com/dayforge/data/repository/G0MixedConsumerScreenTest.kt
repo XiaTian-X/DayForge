@@ -34,7 +34,7 @@ open class G0MixedConsumerScreenTest : G0InteractionContentionScreenTest() {
             deferBackgroundReadsDuring=if(deferReads) interaction.state else null,resumeBackgroundReadsAfterCommit=resumeAfterCommit)
         activity.scenario.onActivity {
             it.setContent {
-                Column(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                     SummaryPane(summary,seen)
                     Box(Modifier.weight(1f)) { G0InteractionScreen(interaction,observation) }
                 }

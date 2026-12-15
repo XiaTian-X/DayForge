@@ -92,6 +92,37 @@ class ChartAppearanceTest {
         assertTrue("expected actual chart pixels $color", pixels(color, plotOnly) > 20)
     }
 
+    @Test fun firstReadingAndRangeChangesCanReopenAnEmptyChart() {
+        val theme = loaded(definition(), false)
+        val recent = logs()
+        val older = recent.map { it.copy(date = it.date - 14 * 86_400_000L) }
+        val records = mutableStateOf(emptyList<MetricLogEntity>())
+        val empty = compose.activity.getString(R.string.chart_no_data)
+        fun assertEmpty() {
+            compose.onNodeWithText(empty).assertIsDisplayed()
+            compose.onNodeWithTag("metric-trend-chart", useUnmergedTree = true).assertDoesNotExist()
+        }
+        compose.setContent { DayForgeTheme(theme) { TrendChart(metric, records.value) } }
+        assertEmpty()
+        compose.runOnIdle { records.value = recent.takeLast(1) }
+        compose.onNodeWithText(empty).assertDoesNotExist()
+        compose.onNodeWithTag("metric-trend-chart", useUnmergedTree = true).assertIsDisplayed()
+        painted(red)
+        compose.runOnIdle { records.value = recent }
+        painted(red, plotOnly = true)
+
+        compose.runOnIdle { records.value = older }
+        assertEmpty()
+        compose.onNodeWithText(compose.activity.getString(R.string.chart_30_days)).performClick()
+        painted(red, plotOnly = true)
+        compose.onNodeWithText(compose.activity.getString(R.string.chart_7_days)).performClick()
+        assertEmpty()
+        compose.runOnIdle { records.value = recent }
+        painted(red, plotOnly = true)
+        compose.runOnIdle { records.value = emptyList() }
+        assertEmpty()
+    }
+
     @Test fun savedLineTargetAndGridReachNativePixelsAndModeSwitchRepaints() {
         val definition = definition()
         val current = mutableStateOf(loaded(definition, false))

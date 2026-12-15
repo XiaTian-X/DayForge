@@ -8,8 +8,8 @@ internal object SyncSchemaCallback : RoomDatabase.Callback() {
 
     override fun onCreate(db: SupportSQLiteDatabase) {
         super.onCreate(db)
-        if (CountTrustRuntime.isControlledDatabase(db)) CountTrustSchema.install(db, CountCommandV20Schema.VERSION)
-        installSyncObjects(db, CountCommandV20Schema.VERSION)
+        if (CountTrustRuntime.isControlledDatabase(db)) CountTrustSchema.install(db, RemoteTimerTerminalMigration.VERSION)
+        installSyncObjects(db, RemoteTimerTerminalMigration.VERSION)
     }
 
     override fun onOpen(db: SupportSQLiteDatabase) {

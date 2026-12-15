@@ -61,13 +61,17 @@ class IndependentMetricConsumerPhysicalTest {
         val id = graph.metricRepository.createMetric(row)
         requireNotNull(graph.metricDao.getMetricById(id))
     }
-    private fun show(metric: MetricEntity) {
+    private fun show(metric: MetricEntity, visit: com.dayforge.ui.companion.CompanionVisit? = null) {
         val selection = runBlocking { epochs.metricSelection(metric.id) }
         compose.runOnIdle {
             model = MetricDetailViewModel(app, null, null, null, null, null,
                 SavedStateHandle(mapOf("metricId" to metric.id)), epochs.host, delivery)
             models.put("metric", model)
-            content.value = { MetricDetailScreen(metric.id, {}, viewModel = model, sourceSelection = selection) }
+            content.value = {
+                androidx.compose.runtime.CompositionLocalProvider(com.dayforge.ui.companion.LocalCompanionPresentation provides visit) {
+                    MetricDetailScreen(metric.id, {}, viewModel = model, sourceSelection = selection)
+                }
+            }
         }
         compose.waitUntil(45_000) { !model.uiState.value.isLoading && !model.uiState.value.sourceExpired && model.uiState.value.metric?.uuid == metric.uuid }
     }
@@ -89,6 +93,75 @@ class IndependentMetricConsumerPhysicalTest {
             assertEquals(1L, frame.totalLogCount)
         }
     }
+    @Test(timeout = 150_000) fun companionReportsOnlyThisExplicitSaveAndKeepsLaterHistoricalLatest() = runBlocking<Unit> {
+        val metric = seed()
+        val originalSave = CompletableDeferred<com.dayforge.data.repository.IndependentMetricSaved>()
+        val acknowledge = CompletableDeferred<Unit>()
+        val deliveryResult = CompletableDeferred<Result<Unit>>()
+        delivery = MetricValueDelivery { host, selection, saved, isCurrent ->
+            check(originalSave.complete(saved))
+            acknowledge.await()
+            val result = runCatching { RepositoryMetricValueDelivery.deliver(host, selection, saved, isCurrent) }
+            deliveryResult.complete(result)
+            result.getOrThrow()
+        }
+        epochs.current { graph ->
+            graph.metricRepository.recordValue(metric.id, 24.0, "later observation", System.currentTimeMillis() + 86_400_000L,
+                expectedMetricUuid = metric.uuid)
+        }
+        val visit = com.dayforge.ui.companion.CompanionVisit { true }
+        show(metric, visit)
+        compose.onNodeWithText(app.getString(R.string.metric_record_value)).performScrollTo().performClick()
+        compose.runOnIdle { assertNull(visit.current) }
+        compose.onNodeWithText(app.getString(R.string.metric_input_enter_value)).performTextInput("12.5")
+        compose.onNode(hasText(app.getString(R.string.metric_record_value)) and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        val deadline = android.os.SystemClock.uptimeMillis() + 45_000L
+        fun remaining() = (deadline - android.os.SystemClock.uptimeMillis()).coerceAtLeast(1L)
+        val pending = app.getString(R.string.independent_metric_pending_delivery)
+        val recorded = app.getString(R.string.companion_metric_recorded)
+        try {
+            compose.waitUntil(remaining()) { originalSave.isCompleted && compose.onAllNodesWithText(pending).fetchSemanticsNodes().size == 1 }
+            val frame = model.uiState.value
+            val saved = originalSave.await()
+            assertTrue(frame.metricSaved && frame.metricSavePendingDelivery)
+            assertEquals(requireNotNull(saved.reference), frame.metricSaveReference)
+            assertEquals(metric.uuid, saved.metricUuid)
+            assertEquals(12.5, saved.value, 0.0)
+            compose.waitUntil(remaining()) { visit.current?.phase == com.dayforge.ui.companion.CompanionPhase.SAVED }
+            // The pending notice still owns this label. Its time onscreen cannot consume
+            // the following confirmation's accessibility timeout.
+            compose.mainClock.advanceTimeBy(2_000L)
+            compose.onNodeWithText(pending).assertExists()
+            compose.onNodeWithText(recorded).assertDoesNotExist()
+            compose.runOnIdle { assertEquals(metric.uuid, visit.current?.selection?.uuid) }
+        } finally { acknowledge.complete(Unit) }
+        compose.waitUntil(remaining()) { deliveryResult.isCompleted }
+        deliveryResult.await().getOrThrow()
+        compose.waitUntil(remaining()) {
+            val frame = model.uiState.value
+            frame.metricSaved && !frame.metricSavePendingDelivery && frame.metricSaveReference == null
+        }
+        compose.waitUntil(remaining()) { compose.onAllNodesWithText(recorded).fetchSemanticsNodes().size == 1 }
+        compose.onNodeWithText(recorded).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(com.dayforge.ui.companion.CompanionPhase.SAVED, visit.current?.phase)
+            assertEquals(metric.uuid, visit.current?.selection?.uuid)
+            assertEquals(12.5, requireNotNull(model.uiState.value.metricSavedValue), 0.0)
+            assertEquals(24.0, requireNotNull(model.uiState.value.latestValue), 0.0)
+            visit.dismiss(requireNotNull(visit.current))
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { assertNull(visit.current) }
+        epochs.current { graph ->
+            assertEquals(2, graph.metricLogDao.countAll())
+            val logs = graph.metricLogDao.getAllLogsForMetric(metric.id)
+            assertEquals(listOf(24.0, 12.5), logs.map { it.value })
+            assertEquals(originalSave.await().factUuid, logs.last().uuid)
+            val queue = graph.database.syncOutboxDao().getAll().filter { it.recordType == "metric_log" }
+            assertEquals(logs.map { it.uuid }.sorted(), queue.map { it.entityUuid }.sorted())
+        }
+    }
+
     @Test(timeout = 150_000) fun changedDefinitionKeepsLatestRecordedUnitInOverviewDetailAndEntry() = runBlocking<Unit> {
         val metric = seed()
         val recordedAt = System.currentTimeMillis() - 40L * 24 * 60 * 60 * 1000
@@ -170,9 +243,23 @@ class IndependentMetricConsumerPhysicalTest {
     @Test(timeout = 150_000) fun firstHistoryPageCannotReplaceCompleteOriginalChartInputOrItsOrder() = runBlocking<Unit> {
         val metric = seed()
         val now = System.currentTimeMillis()
+        // Keep floating point cancellation order-sensitive within the sync range.
+        val extremes = listOf(8.0e13, -8.0e13, 0.001)
+        assertNotEquals(extremes.sum(), extremes.asReversed().sum(), 0.0)
+        val values = extremes + List(12) { it.toDouble() }
         epochs.current { graph ->
-            // Calibrate the ORIGINAL legal legacy repository; no fake typed ticket or source.
-            val values = listOf(1.0e16, -1.0e16, 1.0) + List(12) { it.toDouble() }
+            val queued = graph.database.syncOutboxDao().getAll()
+            for (invalid in listOf(1.0e16, -1.0e16)) {
+                try {
+                    graph.metricRepository.recordValue(metric.id, invalid, "out of range", now,
+                        expectedMetricUuid = metric.uuid)
+                    fail("An out-of-range chart fixture must not be committed")
+                } catch (error: IllegalArgumentException) {
+                    assertEquals("Metric value must round-trip through synchronized storage", error.message)
+                }
+                assertTrue(graph.metricLogDao.getAllLogsForMetric(metric.id).isEmpty())
+                assertEquals(queued, graph.database.syncOutboxDao().getAll())
+            }
             values.forEachIndexed { n, value -> graph.metricRepository.recordValue(metric.id, value, "original-$n", now + n * 1_000L,
                 expectedMetricUuid = metric.uuid) }
             graph.metricRepository.recordValue(metric.id, 99.0, "retained older", now - 60L * 86_400_000L,
@@ -181,6 +268,7 @@ class IndependentMetricConsumerPhysicalTest {
         show(metric)
         val original = epochs.current { it.metricLogDao.getAllLogsForMetric(metric.id) }
         val frame = model.uiState.value
+        assertEquals(values.asReversed() + 99.0, original.map { it.value })
         assertEquals(16L, frame.totalLogCount)
         assertEquals(original.take(10), frame.logs)
         assertEquals("Full DESC input, including future/old rows, remains the old chart's input", original, frame.trendLogs)
