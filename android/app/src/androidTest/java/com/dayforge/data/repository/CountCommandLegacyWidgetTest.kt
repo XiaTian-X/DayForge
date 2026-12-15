@@ -58,7 +58,7 @@ class CountCommandLegacyWidgetTest : NextObjectEditorFixture() {
         val located = CountCommandStore(db, tokens, sessions).resolve(receipt.committed.reference)
         CountCommandLegacyEvidence.verify(located.historical.intent, requireNotNull(located.historical.outcome))
         assertEquals(receipt.inputHash, located.historical.intent.inputHash)
-        assertEquals(receipt.factUuid, located.historical.outcome?.primaryFactUuid)
+        assertEquals(receipt.factUuid, located.historical.outcome.primaryFactUuid)
     }
 
     @Test(timeout = 150_000) fun actualWidgetAddAndDeleteRemainHistoricalAfterLaterCountAndReopen() = runBlocking<Unit> {

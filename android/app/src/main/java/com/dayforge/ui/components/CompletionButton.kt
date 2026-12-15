@@ -95,6 +95,7 @@ enum class TimerState {
  *
  * @param completed Whether the habit is completed today
  * @param undoAvailable Whether undo is available (same-session undo)
+ * @param modifier Modifier for custom styling
  * @param habitType The type of habit (CHECK_IN, COUNTING, or TIMER)
  * @param targetValue The target value for counting habits (count) or timer habits (minutes)
  * @param currentCount Current count for counting habits, or seconds for timer habits
@@ -116,12 +117,12 @@ enum class TimerState {
  * @param isGoalCompleted Whether the goal has been completed (reached targetCycles and deactivated)
  * @param onReactivation Callback when user taps on "已失败" or "目标已完成" to reactivate the habit
  * @param textColor Color for text and icons on the card background
- * @param modifier Modifier for custom styling
  */
 @Composable
 fun CompletionButton(
     completed: Boolean,
     undoAvailable: Boolean,
+    modifier: Modifier = Modifier,
     habitType: HabitType = HabitType.CHECK_IN,
     targetValue: Int = 1,
     currentCount: Int = 0,
@@ -144,7 +145,6 @@ fun CompletionButton(
     isGoalCompleted: Boolean = false,
     onReactivation: () -> Unit = {},
     textColor: Color = Color.Unspecified,
-    modifier: Modifier = Modifier,
     actionsEnabled: Boolean = true,
     countRuleKnown: Boolean = true,
     busy: Boolean = false,

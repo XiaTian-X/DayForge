@@ -383,7 +383,7 @@ class NextTimerRequestStoreTest : NextCoreRequestFixture() {
         db.openHelper.writableDatabase.execSQL("UPDATE next_acceptances SET resultJson=?,resultHash=? WHERE requestId=?",
             arrayOf<Any>(saved.resultJson, saved.resultHash, stop.commandId))
         assertEquals(NextOperationAcceptance.REPLAYED, timers(http).sendAndAccept(access(), stop.commandId))
-        val paused = result.session!!.copy(state = "paused", endedAt = null, completedEventId = null,
+        val paused = result.session.copy(state = "paused", endedAt = null, completedEventId = null,
             activeElapsedMs = 30_000, targetSeconds = 30, maxDurationSeconds = 90, revision = 2,
             nextCommandSequence = 3, stateChangedAt = "2026-10-06T00:00:30Z")
         val command = TimerCommandRequest(id(830), paused.sessionId, 3, "stop", "2026-10-06T00:00:40Z", 1,

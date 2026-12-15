@@ -254,7 +254,7 @@ class G0JointPromptCostTest:G0CompletionPromptScreenFixture() {
                     receipt?.let {put("receipt_latency_ns",it.end-input.start);put("receipt_version",it.version)}
                 }
                 if(acceptedHere) {
-                    val record=records.getValue(requireNotNull(admission?.requestId))
+                    val record=records.getValue(requireNotNull(admission.requestId))
                     val id=record.command.requestId
                     val resultFrames=frames.filter {it.kind=="page" && it.requestId==id &&
                         current.events.single {s->s.version==it.version}.phase==G0HouseholdCountPage.Phase.RESULT}

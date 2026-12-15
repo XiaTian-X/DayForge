@@ -237,12 +237,12 @@ class StatusAppearanceTest {
         compose.runOnIdle {
             assertEquals(red, observed!!.main)
             // White on red fails normal text 4.5:1; main red remains the saved value.
-            assertEquals(black, observed!!.onMain)
-            assertEquals(black, observed!!.icon)
+            assertEquals(black, observed.onMain)
+            assertEquals(black, observed.icon)
             backdrop.value = white
         }
-        compose.runOnIdle { assertEquals(red, observed!!.icon); assertEquals(black, observed!!.text); status.value = SemanticStatus.SUCCESS }
-        compose.runOnIdle { assertEquals(green, observed!!.icon); assertEquals(green, observed!!.text); assertEquals(white, observed!!.onMain) }
+        compose.runOnIdle { assertEquals(red, observed!!.icon); assertEquals(black, observed.text); status.value = SemanticStatus.SUCCESS }
+        compose.runOnIdle { assertEquals(green, observed!!.icon); assertEquals(green, observed.text); assertEquals(white, observed.onMain) }
     }
 
     @Test fun plainMaterialCallersRetainFallbackRolesWithoutPretendingToLoadSavedTheme() {

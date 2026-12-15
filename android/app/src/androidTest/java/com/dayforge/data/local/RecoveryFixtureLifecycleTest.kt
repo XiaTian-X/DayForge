@@ -75,7 +75,7 @@ class RecoveryFixtureLifecycleTest {
                     withTimeout(5_000) { requireNotNull(controller).state.first { it is ReplicaPresentationState.Open } }
                 }
                 requireNotNull(method).joinMethodAndOwner(); assertNull(requireNotNull(method).failure.get())
-                assertTrue(requireNotNull(method!!.owner.get()).isCompleted)
+                assertTrue(requireNotNull(method.owner.get()).isCompleted)
                 val actualController = requireNotNull(controller)
                 val permit = (actualController.state.value as ReplicaPresentationState.Open).permit
                 fixture.native.armControllerRead()
@@ -96,8 +96,8 @@ class RecoveryFixtureLifecycleTest {
                 assertTrue(originalIcon.isOpen); assertTrue(destination.directory.isDirectory)
                 assertEquals(0, fixture.native.nativeCloses.get()); assertEquals(1L, fixture.native.ended.count)
                 fixture.native.releaseControllerRead()
-                assertTrue(cleaned.await(5, TimeUnit.SECONDS)); cleaning!!.join(5_000)
-                assertFalse(cleaning!!.isAlive); assertNull(cleanupFailure.get())
+                assertTrue(cleaned.await(5, TimeUnit.SECONDS)); cleaning.join(5_000)
+                assertFalse(cleaning.isAlive); assertNull(cleanupFailure.get())
                 runBlocking { withTimeout(5_000) { actualController.awaitClosed() } }
                 assertTrue(fixture.native.ended.await(5, TimeUnit.SECONDS)); assertFalse(originalIcon.isOpen)
                 destination.cleanup()
@@ -111,9 +111,9 @@ class RecoveryFixtureLifecycleTest {
             assertTrue(fixture.native.events.indexOf("END") < fixture.native.events.indexOf("CLOSE"))
             val originalCalls = fixture.native.queries.get()
             controller!!.retry()
-            runBlocking { withTimeout(5_000) { controller!!.awaitClosed() } }
+            runBlocking { withTimeout(5_000) { controller.awaitClosed() } }
             assertEquals(originalCalls, fixture.native.queries.get())
-            assertTrue(controller!!.state.value is ReplicaPresentationState.Checking)
+            assertTrue(controller.state.value is ReplicaPresentationState.Checking)
             val replacement = HabitDatabaseProvider.getInstance(fixture.context)
             assertNotSame(fixture.rule.database, replacement)
             replacement.close(); HabitDatabaseProvider.clearInstanceForTesting()
@@ -178,8 +178,8 @@ class RecoveryFixtureLifecycleTest {
                 assertEquals(1L, fixture.native.ended.count)
                 assertTrue(fixture.native.originalIsOpen()); fixture.assertFilesRetained()
                 held.releaseAndJoin()
-                assertTrue(cleanupReturned.await(5, TimeUnit.SECONDS)); cleaning!!.join(5_000)
-                assertFalse(cleaning!!.isAlive); assertNull(cleanupFailure.get())
+                assertTrue(cleanupReturned.await(5, TimeUnit.SECONDS)); cleaning.join(5_000)
+                assertFalse(cleaning.isAlive); assertNull(cleanupFailure.get())
                 assertTrue(held.method.failure.get() is InterruptedException) // Cleanup never replaces the body failure.
             }
             assertFalse(fixture.native.originalIsOpen()); assertFalse(fixture.directory.exists())
@@ -219,7 +219,7 @@ class RecoveryFixtureLifecycleTest {
             assertEquals(2, afters.attempts.get()) // Real RunAfters continued after the first failure.
             assertEquals(0, afters.effects.get())
             assertTrue(errors.any { it.message == "PHYSICAL_DATABASE_CLEANUP_BLOCKED" && it.cause === timeout })
-            assertFalse(requireNotNull(read!!.owner.get()).isCompleted)
+            assertFalse(requireNotNull(read.owner.get()).isCompleted)
             assertEquals(0, fixture.native.nativeCloses.get()); assertEquals(1L, fixture.native.ended.count)
             fixture.assertFilesRetained(); fixture.assertProviderRetained(); assertBlockedSetup(fixture, timeout)
             val lateCleanup = runCatching { runBlocking { fixture.rule.recoveryCleanup {
@@ -268,7 +268,7 @@ class RecoveryFixtureLifecycleTest {
             assertEquals(2, blocked.size) // Core @After and Physical Rule.after both refuse.
             blocked.forEach { assertSame(timeout, it.cause) }
             assertEquals(0L, requireNotNull(read).entered.count)
-            assertFalse(requireNotNull(read!!.owner.get()).isCompleted)
+            assertFalse(requireNotNull(read.owner.get()).isCompleted)
             assertEquals(0, fixture.native.nativeCloses.get()); assertEquals(1L, fixture.native.ended.count)
             assertTrue(requireNotNull(icon).isOpen)
             assertTrue(editor.app.getDatabasePath(com.dayforge.data.appearance.AccountIconDatabase.NAME).isFile)
@@ -323,8 +323,8 @@ class RecoveryFixtureLifecycleTest {
                 fixture.evaluate(core) {
                     core.setup(); setup = true
                     method = MethodThread(fixture.rule, register = true) {}
-                    method!!.joinMethodAndOwner(); assertNull(method!!.failure.get())
-                    assertTrue(requireNotNull(method!!.owner.get()).isCompleted)
+                    method.joinMethodAndOwner(); assertNull(method.failure.get())
+                    assertTrue(requireNotNull(method.owner.get()).isCompleted)
                     before = File(core.directory, "auth.preferences_pb").readBytes()
                     writer = MethodThread(fixture.rule, register = false) {
                         core.dataStore.updateData { old ->
@@ -410,10 +410,10 @@ class RecoveryFixtureLifecycleTest {
                             fixture.native.failNextOwnedEnd()
                         }
                     }
-                    method!!.joinMethodAndOwner()
-                    original = requireNotNull(method!!.failure.get())
-                    assertEquals("RECOVERY_FIXTURE_NATIVE_END_UNKNOWN", original?.message)
-                    assertTrue(requireNotNull(method!!.owner.get()).isCompleted)
+                    method.joinMethodAndOwner()
+                    original = requireNotNull(method.failure.get())
+                    assertEquals("RECOVERY_FIXTURE_NATIVE_END_UNKNOWN", original.message)
+                    assertTrue(requireNotNull(method.owner.get()).isCompleted)
                     assertTrue(fixture.native.ended.await(5, TimeUnit.SECONDS))
                     assertFalse(fixture.native.watchingTransaction())
                     assertTrue(requireNotNull(CountTrustRuntime.forDatabase(fixture.rule.database)).hasUnknownGraphBoundary())

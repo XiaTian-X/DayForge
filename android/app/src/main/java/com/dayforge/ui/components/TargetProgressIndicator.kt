@@ -29,15 +29,15 @@ import com.dayforge.R
  *
  * @param progress Current distinct days completed
  * @param target Target cycle count (targetCycles)
- * @param textColor Optional text color override
  * @param modifier Modifier for custom styling
+ * @param textColor Optional text color override
  */
 @Composable
 fun TargetProgressIndicator(
     progress: Int,
     target: Int,
-    textColor: Color? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    textColor: Color? = null
 ) {
     val resolvedColor = textColor ?: MaterialTheme.colorScheme.onSurface
     val progressFraction = if (target > 0) {

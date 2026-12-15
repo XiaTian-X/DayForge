@@ -123,7 +123,7 @@ class NextObjectEditorTest : NextObjectEditorFixture() {
         val saved = requireNotNull(db.habitDao().getHabitById(habit.id))
         assertEquals(baseline.activityRate, saved.activityRate)
         assertEquals(baseline.activityRateUpdatedAt, saved.activityRateUpdatedAt)
-        assertEquals(baseline.planMetadata!!.copy(preferredLocalTime = "09:30"), saved.planMetadata)
+        assertEquals(baseline.planMetadata.copy(preferredLocalTime = "09:30"), saved.planMetadata)
         assertEquals("09:30", Json.parseToJsonElement(originalIntent(db.syncOutboxDao().getAll().single()).intentJson)
             .jsonObject.getValue("payload").jsonObject.getValue("activity").jsonObject
             .getValue("preferred_local_time").jsonPrimitive.content)

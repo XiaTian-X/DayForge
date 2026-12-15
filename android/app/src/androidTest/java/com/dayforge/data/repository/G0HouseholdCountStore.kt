@@ -1042,7 +1042,7 @@ internal class G0HouseholdCountStore(private val db:HabitDatabase,private val to
         val resultJson=resultBytes.toString(Charsets.UTF_8)
         val existing=before.receipt
         val replay=existing!=null
-        if(replay) require(decodeFrozenSyncRequest(existing!!.resultJson.toByteArray(),NextSyncOperationResult.serializer())==normalized && before.queue==null)
+        if(replay) require(decodeFrozenSyncRequest(existing.resultJson.toByteArray(),NextSyncOperationResult.serializer())==normalized && before.queue==null)
         else require(before.queue!=null && before.shadow==null)
         val old=before.history.completions.single { it.uuid==operation.entityUuid }
         val next=NextCommonFactMapper.completion(change,before.habit,old)

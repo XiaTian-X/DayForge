@@ -110,7 +110,7 @@ open class G0CountJourneySafetyTest:G0CountJourneyFixture() {
         trace.run { reader.readAndPublish(captured,true,id) { value ->
             assertFalse(db.inTransaction());view=value
         } }
-        assertEquals(expected.countHistory,view!!.countHistory);assertEquals(expected.followUp,view!!.followUp)
+        assertEquals(expected.countHistory,view!!.countHistory);assertEquals(expected.followUp,view.followUp)
         assertEquals(1,trace.count("tx_begin_outer"));assertEquals(1,trace.count("tx_end_outer"))
         assertEquals(2,trace.count("decrypt_access"));assertEquals(0,trace.count("decrypt_refresh"))
     }

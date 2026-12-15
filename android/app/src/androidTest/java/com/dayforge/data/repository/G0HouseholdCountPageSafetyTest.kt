@@ -227,7 +227,7 @@ class G0HouseholdCountPageSafetyTest:G0HouseholdCountPageFixture() {
                 refresh=h.control.async {page.refresh()};withTimeout(20_000) {entered.await()}
                 val b=save(page,seed.habits[1].uuid);val command=page.command;val result=page.state.value
                 assertEquals(a.factUuid,result.view!!.cards.getValue(a.habitUuid).followUp.claim.completionUuid)
-                assertEquals(b.factUuid,result.view!!.cards.getValue(b.habitUuid).followUp.claim.completionUuid)
+                assertEquals(b.factUuid,result.view.cards.getValue(b.habitUuid).followUp.claim.completionUuid)
                 release.complete(Unit);requireNotNull(refresh).await()
                 assertEquals(result,page.state.value);assertSame(command,page.command);assertEquals(b,page.saved)
                 page.beforeRefreshForTest={};syncRelease.complete(Unit);h.synced()

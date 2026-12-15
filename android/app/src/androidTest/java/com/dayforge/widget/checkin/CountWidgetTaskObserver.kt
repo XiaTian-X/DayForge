@@ -31,7 +31,7 @@ abstract class CountWidgetTaskObserver {
         override fun onActivityCreated(activity: Activity, state: Bundle?) {
             if (activity !is CountWidgetActionActivity && activity !is WidgetFactActionActivity &&
                 activity !is MetricPromptActivity && activity !is GoalCompletionActivity) return
-            val component = activity as ComponentActivity
+            val component: ComponentActivity = activity
             val task = activity.getSystemService(ActivityManager::class.java).appTasks.map { it.taskInfo }
                 .singleOrNull { taskId(it) == activity.taskId }
             seen += Seen(component, Intent(activity.intent), activity.taskId, task?.baseIntent?.let(::Intent),

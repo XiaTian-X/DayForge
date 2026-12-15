@@ -158,7 +158,7 @@ class TimerProjectionConsumerTest : NextObjectEditorFixture() {
         editingHabits().updateHabit(requireNotNull(edit.value).copy(targetValue = 2, isCountdown = true), editAuthority = edit.authority)
         val edited = current(); val activeFull = full(edited)
         assertEquals(60, requireNotNull(activeFull.policy).targetSeconds)
-        assertFalse(activeFull.policy!!.isCountdown)
+        assertFalse(activeFull.policy.isCountdown)
         val activeDisplay = requireNotNull(writer().statusDisplaySnapshot(edited))
         assertEquals(activeFull.authority, activeDisplay.authority)
         assertEquals(activeAuthority.sessionUuid, activeDisplay.authority.sessionUuid)

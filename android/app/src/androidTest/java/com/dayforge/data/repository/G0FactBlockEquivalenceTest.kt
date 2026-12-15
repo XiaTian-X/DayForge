@@ -149,7 +149,7 @@ class G0FactBlockEquivalenceTest:G0RecurringActionFixture() {
         memo.value("b",10) { 2 };memo.value("c",10) { 3 };assertEquals(2,memo.entries);assertEquals(20L,memo.retainedBytes)
         memo.clear();assertEquals(0,memo.entries)
         val backing=mutableMapOf<String,JsonElement>("nested" to JsonArray(listOf(JsonPrimitive(1))))
-        val frozen=G0FactPureMemo.freeze(JsonObject(backing));backing.clear()
+        val frozen: Map<String, JsonElement> = G0FactPureMemo.freeze(JsonObject(backing));backing.clear()
         assertEquals(JsonPrimitive(1),frozen.getValue("nested").jsonArray.single())
         val failure=try { (frozen as MutableMap<String,JsonElement>).clear();null } catch(e:Exception) { e }
         assertNotNull(failure);assertEquals(1,frozen.size)

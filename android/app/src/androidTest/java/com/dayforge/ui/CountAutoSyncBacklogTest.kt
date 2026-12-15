@@ -157,7 +157,7 @@ class CountAutoSyncBacklogTest {
     @After fun finish() = runBlocking<Unit> {
         var error: Throwable? = null
         suspend fun clean(block: suspend () -> Unit): Boolean = try { block(); true } catch (failure: Throwable) {
-            if (error == null) error = failure else error!!.addSuppressed(failure)
+            if (error == null) error = failure else error.addSuppressed(failure)
             false
         }
         peer?.releaseHeldResponse()
@@ -304,7 +304,7 @@ class CountAutoSyncBacklogTest {
         fun recordButton(snapshot: CountJourneyWindows.Snapshot): CountJourneyWindows.Node? {
             val currentFrame = vm.postCheckInFrame.value
             check(currentFrame?.publication === frame.publication && frame.publication.isCurrentInMemory() &&
-                currentFrame?.value?.factPrompt === prompt) { "Original required metric prompt expired" }
+                currentFrame.value?.factPrompt === prompt) { "Original required metric prompt expired" }
             if (snapshot.window != seen.snapshot.window || !snapshot.focused ||
                 snapshot.imeVisible != false || snapshot.imeBottom != 0 || !snapshot.text(title) ||
                 snapshot.nodes.mapNotNull { it.editable }.sorted() != listOf("41.125", "42.125")) return null

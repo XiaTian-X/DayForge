@@ -36,7 +36,7 @@ internal class RetainedJourneyStages private constructor(
     // Token/icon/file/Keystore cleanup shares that cap, with no free unmetered tail.
     // The one supervisor-owned Statement thread has the original 5s join cap: total 400s.
     private enum class Phase(val budgetMs: Long) { PREPARATION(150_000), BUSINESS(150_000), CLEANUP(95_000) }
-    private val monitor = Object()
+    private val monitor = RetainedJourneyMonitor()
     private var phase = Phase.PREPARATION
     private var started = 0L
     private var phaseStarted = 0L
@@ -107,7 +107,7 @@ internal class RetainedJourneyStages private constructor(
         Log.i(TAG, "phase=$phase event=end elapsed_ms=${(now - phaseStarted) / 1_000_000}")
         phase = next; phaseStarted = now
         Log.i(TAG, "phase=$phase event=start budget_ms=${phase.budgetMs}")
-        monitor.notifyAll()
+        monitor.signalAll()
     }
     private fun requireWithinDeadlineLocked(now: Long) {
         requireClearLocked()
@@ -132,7 +132,7 @@ internal class RetainedJourneyStages private constructor(
                 }
                 Log.i(TAG, "case=${description.methodName} pid=${Process.myPid()} clock=$clockEvidence phase=$phase event=start budget_ms=${phase.budgetMs} total_bound_ms=400000")
                 val task = object : FutureTask<Unit>(Callable { base.evaluate(); Unit }) {
-                    override fun done() = synchronized(monitor) { monitor.notifyAll() }
+                    override fun done() = synchronized(monitor) { monitor.signalAll() }
                 }
                 val thread = Thread(task, "retained-prepared-journey-owner").apply { isDaemon = true }
                 var failure: Throwable? = null
@@ -144,7 +144,7 @@ internal class RetainedJourneyStages private constructor(
                             requireWithinDeadlineLocked(now)
                             if (task.isDone) break
                             val left = TimeUnit.MILLISECONDS.toNanos(phase.budgetMs) - (now - phaseStarted)
-                            monitor.wait(left / 1_000_000, (left % 1_000_000).toInt())
+                            monitor.await(left / 1_000_000, (left % 1_000_000).toInt())
                         }
                     }
                     try { task.get() } catch (error: ExecutionException) { throw requireNotNull(error.cause) }

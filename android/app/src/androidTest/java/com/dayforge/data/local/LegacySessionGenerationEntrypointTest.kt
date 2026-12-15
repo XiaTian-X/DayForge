@@ -154,7 +154,7 @@ class LegacySessionGenerationEntrypointTest {
         var failure: Throwable? = null
         suspend fun finishOne(block: suspend () -> Unit) {
             try { block() } catch (error: Throwable) {
-                if (failure == null) failure = error else if (failure !== error) failure!!.addSuppressed(error)
+                if (failure == null) failure = error else if (failure !== error) failure.addSuppressed(error)
             }
         }
         finishOne { preferences.drainMethod() }

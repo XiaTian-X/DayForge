@@ -351,7 +351,7 @@ internal class NextCoreRequestStore(
                         "transmissionHash" to receipt.transmissionHash, "resultHash" to receipt.resultHash, "resultJson" to receipt.resultJson)
                     val expectedReceipt = CountTrustRows.Row(layout, layout.columns.map { name ->
                         com.dayforge.data.local.CountTrustJournal.Cell(android.database.Cursor.FIELD_TYPE_STRING, fields.getValue(name)) })
-                    trustedEffects!!.add(CountTrustAck.Effect("next_acceptances", null, expectedReceipt))
+                    trustedEffects.add(CountTrustAck.Effect("next_acceptances", null, expectedReceipt))
                 }
                 check(NextRequestSql.rowHash(sql, "next_acceptances", "kind=? AND requestId=?", arrayOf(NEXT_OPERATION, id)) != null)
                 check(dao.acceptance(NEXT_OPERATION, id) == receipt)

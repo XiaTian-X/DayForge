@@ -227,7 +227,7 @@ class NextTimerWriterTest : NextCoreRequestFixture() {
         val resumed = withTimeout(5_000) { state.filterNotNull().first() }
         assertEquals(1, resumed.targetMinutes)
         assertEquals(before.uuid, resumed.authority!!.sessionUuid)
-        assertNotEquals(initial.authority!!.authenticationGeneration, resumed.authority!!.authenticationGeneration)
+        assertNotEquals(initial.authority!!.authenticationGeneration, resumed.authority.authenticationGeneration)
     }
 
     /** This one test's fixed fault lives below the controlled factory. No MAIN DDL, caller SQL,

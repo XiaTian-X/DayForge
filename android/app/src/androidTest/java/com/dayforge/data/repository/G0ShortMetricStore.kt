@@ -648,7 +648,7 @@ internal class G0ShortMetricStore(
         val change = NextOrdinaryResultMapper.validate(operation, result, requireNotNull(access.deviceId))
         val replay = before.receipt != null
         if (replay) {
-            require(before.receipt!!.resultJson == resultJson || decodeFrozenSyncRequest(before.receipt.resultJson.toByteArray(), NextSyncOperationResult.serializer()) == normalized) { "G0_SHORT_RESULT_CHANGED" }
+            require(before.receipt.resultJson == resultJson || decodeFrozenSyncRequest(before.receipt.resultJson.toByteArray(), NextSyncOperationResult.serializer()) == normalized) { "G0_SHORT_RESULT_CHANGED" }
             require(before.queue == null)
         } else require(before.queue != null && before.isHead) { "G0_SHORT_PREDECESSOR_PENDING" }
         val plan = if (replay) null else coldStage("warm_ack_plan") { withContext(Dispatchers.Default) { G0MetricMergePlan.freeze(change, before.input, System.currentTimeMillis()) } }

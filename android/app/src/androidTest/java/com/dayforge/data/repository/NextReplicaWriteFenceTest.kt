@@ -94,7 +94,7 @@ class NextReplicaWriteFenceTest {
                             for ((column, value) in values.valueSet()) {
                                 val index = c.getColumnIndexOrThrow(column)
                                 when (value) {
-                                    is Long -> { assertEquals(Cursor.FIELD_TYPE_INTEGER, c.getType(index)); assertEquals(value.toLong(), c.getLong(index)) }
+                                    is Long -> { assertEquals(Cursor.FIELD_TYPE_INTEGER, c.getType(index)); assertEquals(value, c.getLong(index)) }
                                     is Double -> { assertEquals(Cursor.FIELD_TYPE_FLOAT, c.getType(index)); assertEquals(value.toRawBits(), c.getDouble(index).toRawBits()) }
                                     is String -> { assertEquals(Cursor.FIELD_TYPE_STRING, c.getType(index)); assertEquals(value, c.getString(index)) }
                                     is ByteArray -> { assertEquals(Cursor.FIELD_TYPE_BLOB, c.getType(index)); assertArrayEquals(value, c.getBlob(index)) }

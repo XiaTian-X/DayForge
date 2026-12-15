@@ -150,7 +150,7 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
         assertEquals(1, reads)
         val row = db.habitDao().getHabitByUuid(child.id)!!
         assertEquals("2026-10-08", row.planMetadata!!.startDate)
-        assertEquals("2026-10-07T16:00:01Z", row.planMetadata!!.creationTimestamp)
+        assertEquals("2026-10-07T16:00:01Z", row.planMetadata.creationTimestamp)
         assertEquals(now.toEpochMilli(), row.createdAt)
         now = now.plusSeconds(86_400)
         assertEquals(saved, creatingHabits().createGoal(goal, listOf(child), creationAuthority = ticket))
@@ -177,9 +177,9 @@ class NextObjectCreationTest : NextObjectEditorFixture() {
             assertEquals("recurring", saved.completionPolicy); assertEquals(pair.first, saved.habitType)
             assertEquals(pair.second, saved.isCountdown); assertEquals(485L, saved.bestTime)
             assertEquals("08:05", saved.planMetadata!!.preferredLocalTime)
-            assertEquals(ticket.timezone.id, saved.planMetadata!!.timezone)
-            assertEquals(ticket.instant.atZone(ticket.timezone).toLocalDate().toString(), saved.planMetadata!!.startDate)
-            assertEquals(if (pair.first == HabitType.TIMER) "second" else null, saved.planMetadata!!.targetUnit)
+            assertEquals(ticket.timezone.id, saved.planMetadata.timezone)
+            assertEquals(ticket.instant.atZone(ticket.timezone).toLocalDate().toString(), saved.planMetadata.startDate)
+            assertEquals(if (pair.first == HabitType.TIMER) "second" else null, saved.planMetadata.targetUnit)
             assertEquals(appearance("habit.exercise"), saved.appearance); assertNull(saved.oneTimeConfirmedVersion)
         }
         assertEquals(5, count("sync_outbox")); assertEquals(5, count("next_request_origins")); assertEquals(5, widgetRefresh.requestCount)

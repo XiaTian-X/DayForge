@@ -55,7 +55,7 @@ class CountCommandMetricDeliveryCompositeRejectionTest : CountCommandMetricDeliv
             intentBytes.fill(0); outcomeBytes.fill(0)
             // Input bytes, returned JSON and collection views must not mutate the private
             // encoded source after its row/member projection has already been computed.
-            val exposed = copiedIntent.body()
+            val exposed: Map<String, kotlinx.serialization.json.JsonElement> = copiedIntent.body()
             @Suppress("UNCHECKED_CAST")
             val bodyChange = runCatching { (exposed as MutableMap<String, kotlinx.serialization.json.JsonElement>)["input"] =
                 kotlinx.serialization.json.JsonNull }.exceptionOrNull()

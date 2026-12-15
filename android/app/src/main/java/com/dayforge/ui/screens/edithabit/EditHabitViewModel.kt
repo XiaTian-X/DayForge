@@ -318,10 +318,10 @@ class EditHabitViewModel internal constructor(
                         } else null
                         // Initialize input values from loaded habit schedule
                         val monthlyInput = if (entity.schedule is HabitSchedule.Monthly) {
-                            (entity.schedule as HabitSchedule.Monthly).dayOfMonth.toString()
+                            entity.schedule.dayOfMonth.toString()
                         } else ""
                         val customInput = if (entity.schedule is HabitSchedule.Custom) {
-                            (entity.schedule as HabitSchedule.Custom).frequencyDays.toString()
+                            entity.schedule.frequencyDays.toString()
                         } else ""
                         // Check if habit has records (blocks targetCycles editing)
                         // TIMER habits use timelogs table, others use completions table

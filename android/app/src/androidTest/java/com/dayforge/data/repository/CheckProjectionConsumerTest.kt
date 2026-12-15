@@ -207,9 +207,9 @@ class CheckProjectionConsumerTest : NextObjectEditorFixture() {
         assertTrue(last > first)
         val checkService = service()
         val before = repo.prepareCheckCompletionProjected(habit.id)
-        assertNull(before.evidence!!.checkHistory); assertNotNull(before.evidence!!.checkDisplay)
+        assertNull(before.evidence!!.checkHistory); assertNotNull(before.evidence.checkDisplay)
         val undoLast = checkService.toggleCheckIn(app, habit.id, habit.uuid,
-            identity = before.evidence!!.checkDisplay!!.actionIdentity) as CheckInResult.Success
+            identity = before.evidence.checkDisplay!!.actionIdentity) as CheckInResult.Success
         assertTrue(undoLast.completed); assertEquals(1, undoLast.progress); assertFalse(undoLast.goalReached)
         assertEquals(listOf(first), db.completionDao().getByHabitOnce(habit.id).map { it.id })
         assertNull(undoLast.command); assertNotNull(undoLast.followUp!!.checkDisplay)
@@ -227,7 +227,7 @@ class CheckProjectionConsumerTest : NextObjectEditorFixture() {
         assertTrue(current().isActive); assertEquals(saved.uuid, follow.claim.completionUuid)
         assertNotNull(follow.checkDisplay)
         assertEquals(identity.completionSuccessor(inactive), follow.checkDisplay!!.actionIdentity)
-        assertEquals(1L, follow.checkDisplay!!.todayQuantity)
+        assertEquals(1L, follow.checkDisplay.todayQuantity)
         val queued = db.syncOutboxDao().getEntityIntents("completion", saved.uuid).single()
         assertEquals(saved.uuid, queued.entityUuid)
         assertNotNull(db.nextRequestDao().origin(NEXT_OPERATION, queued.operationId))
@@ -256,7 +256,7 @@ class CheckProjectionConsumerTest : NextObjectEditorFixture() {
             assertFalse(db.inTransaction()); delivered = it
         }
         assertEquals(old.uuid, requireNotNull(delivered).source.claim.completionUuid)
-        assertEquals(listOf(metric.uuid), delivered!!.metrics.map { it.value!!.uuid })
+        assertEquals(listOf(metric.uuid), delivered.metrics.map { it.value!!.uuid })
         assertEquals(stable, image().capture())
         repo.undoCompletion(app, old.id)
         val afterUndo = image().capture(); var published = false

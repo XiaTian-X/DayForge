@@ -241,7 +241,7 @@ class CreateHabitViewModelTest {
         assertFalse("isSaving should be false after save", completedState.isSaving)
         assertNotNull("savedHabitId should be set after successful save", completedState.savedHabitId)
         assertTrue("savedHabitId should be greater than 0", completedState.savedHabitId!! > 0)
-        val saved = requireNotNull(habitDao.getHabitById(completedState.savedHabitId!!))
+        val saved = requireNotNull(habitDao.getHabitById(completedState.savedHabitId))
         assertEquals("Test Habit", saved.name)
         assertEquals("Test Description", saved.description)
         assertEquals(HabitType.COUNTING, saved.habitType)

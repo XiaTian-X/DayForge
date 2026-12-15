@@ -65,17 +65,17 @@ private fun formatMetricValue(value: Double, decimalPlaces: Int): String {
  *
  * @param linkedMetrics List of linked metrics to display
  * @param onMetricClick Callback when a metric is clicked (navigate to detail)
+ * @param modifier Optional modifier
  * @param textColor Optional text color override
  * @param textSize Optional text size override
- * @param modifier Optional modifier
  */
 @Composable
 fun LinkedMetricsSection(
     linkedMetrics: List<LinkedMetricInfo>,
     onMetricClick: (Long) -> Unit,
+    modifier: Modifier = Modifier,
     textColor: Color? = null,
-    textSize: androidx.compose.ui.unit.TextUnit? = null,
-    modifier: Modifier = Modifier
+    textSize: androidx.compose.ui.unit.TextUnit? = null
 ) {
     val resolvedColor = textColor ?: MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f)
     val resolvedStyle = if (textSize != null) {

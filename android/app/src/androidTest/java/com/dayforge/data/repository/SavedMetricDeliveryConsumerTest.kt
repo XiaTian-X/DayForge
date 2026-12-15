@@ -119,7 +119,7 @@ class SavedMetricDeliveryConsumerTest {
         var error: Throwable? = null
         suspend fun clean(block: suspend () -> Unit) {
             try { block() } catch (failure: Throwable) {
-                if (error == null) error = failure else error!!.addSuppressed(failure)
+                if (error == null) error = failure else error.addSuppressed(failure)
             }
         }
         var activityJob: Job? = null

@@ -137,7 +137,7 @@ class TimerProjectionWidgetConsumerTest {
             details.set(0)
             val full = requireNotNull(graph.nextTimerWriter.widgetSnapshot(habit))
             assertTrue("Calibrate the real full-history DAO first", details.get() > 0)
-            assertEquals(60, requireNotNull(full.policy).targetSeconds); assertFalse(full.policy!!.isCountdown)
+            assertEquals(60, requireNotNull(full.policy).targetSeconds); assertFalse(full.policy.isCountdown)
             assertEquals(sessionUuid, full.authority.sessionUuid)
             assertEquals(180L, full.history.todaySeconds)
             assertEquals(1, full.history.qualifiedDates.size)

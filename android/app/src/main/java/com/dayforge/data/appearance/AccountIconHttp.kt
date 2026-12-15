@@ -227,7 +227,7 @@ class AccountIconHttp private constructor(
 
         private fun variant(attempt: IconTransferAttempt): IconBlob {
             require(attempt.asset?.assetId == attempt.job.targetId && attempt.job.variant in setOf("light", "dark"))
-            return if (attempt.job.variant == "light") requireNotNull(attempt.asset).light else requireNotNull(attempt.asset?.dark)
+            return if (attempt.job.variant == "light") attempt.asset.light else requireNotNull(attempt.asset.dark)
         }
         private fun contentPath(attempt: IconTransferAttempt) =
             "/api/v2/appearance/assets/${attempt.job.targetId}/content/${attempt.job.variant}"

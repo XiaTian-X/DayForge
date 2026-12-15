@@ -99,7 +99,7 @@ class SettingsConfigV2Workflow private constructor(
             val before = snapshot()
             if (blocked || before.ui.source?.control?.isCurrentInMemory() != true) {
                 synchronized(monitor) { if (session.ui.source === before.ui.source) clear() }
-            } else if (before.ui.source?.business?.isCurrentInMemory() != true) {
+            } else if (before.ui.source.business?.isCurrentInMemory() != true) {
                 synchronized(monitor) { if (session.ui.source === before.ui.source) {
                     val current = session
                     // Recovery can start after the listener's outside snapshot. Recheck its

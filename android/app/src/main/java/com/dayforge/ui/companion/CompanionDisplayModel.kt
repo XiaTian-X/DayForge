@@ -105,8 +105,8 @@ internal class CompanionDisplayModel @Inject constructor(private val tokens: Tok
                             val pick = library.selection(access)
                             val full = pick?.mode == CompanionMode.FULL
                             var state = CompanionDisplay(pick == null, access::isLive, access, pick?.mode,
-                                modeRead = read, loadingAppearance = full && pick?.appearance != null,
-                                loadingPersonality = full && pick?.personality != null)
+                                modeRead = read, loadingAppearance = full && pick.appearance != null,
+                                loadingPersonality = full && pick.personality != null)
                             if (!publish(state)) return@collectLatest
                             suspend fun load(entry: CompanionEntry): CompanionCandidate? =
                                 try { library.read(access, entry) } catch (error: Exception) {

@@ -115,7 +115,7 @@ class CountCommandAcceptedDeleteConsumerTest {
         var failure: Throwable? = null
         suspend fun finishOwned(block: suspend () -> Unit) {
             try { block() } catch (error: Throwable) {
-                if (failure == null) failure = error else failure!!.addSuppressed(error)
+                if (failure == null) failure = error else failure.addSuppressed(error)
             }
         }
         finishOwned { activity?.close() }

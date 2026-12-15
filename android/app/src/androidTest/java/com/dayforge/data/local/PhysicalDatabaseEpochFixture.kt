@@ -191,7 +191,7 @@ class PhysicalDatabaseEpochFixture : ExternalResource() {
         var failure: Throwable? = null
         suspend fun finish(block: suspend () -> Unit) {
             try { block() } catch (error: Throwable) {
-                if (failure == null) failure = error else failure!!.addSuppressed(error)
+                if (failure == null) failure = error else failure.addSuppressed(error)
             }
         }
         finish { sessions.exclusive { tokens.clearTokens() } }

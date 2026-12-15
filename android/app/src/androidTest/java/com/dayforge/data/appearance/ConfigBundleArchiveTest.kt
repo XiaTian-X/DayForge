@@ -162,7 +162,7 @@ class ConfigBundleArchiveTest {
             config.iconPack!!.assets, (config.nodes[2].activity!!.schedule as ConfigSchedule.Weekly).weekdays)) {
             assertThrows(UnsupportedOperationException::class.java) { (items as MutableList).clear() }
         }
-        assertThrows(UnsupportedOperationException::class.java) { (config.iconPack!!.roles as MutableMap).clear() }
+        assertThrows(UnsupportedOperationException::class.java) { (config.iconPack.roles as MutableMap).clear() }
         for (palette in listOf(config.themes.single().light, config.themes.single().dark)) {
             for (colors in listOf(palette.material, palette.status, palette.chart)) {
                 assertThrows(UnsupportedOperationException::class.java) { (colors as MutableMap).clear() }

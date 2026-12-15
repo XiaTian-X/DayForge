@@ -159,7 +159,7 @@ class CountFormalVisibleJourneyTest {
     private suspend fun finishRealWidgets() {
         var failure: Throwable? = null
         suspend fun finish(block: suspend () -> Unit): Boolean = try { block(); true } catch (error: Throwable) {
-            if (failure == null) failure = error else failure!!.addSuppressed(error)
+            if (failure == null) failure = error else failure.addSuppressed(error)
             false
         }
         finish { observer?.close() }
@@ -342,7 +342,7 @@ class CountFormalVisibleJourneyTest {
             val failure = result.exceptionOrNull()
             if (failure != null && (failure !is NextSyncRetryRequired || attempt.diagnosticFailure != null)) throw failure
             attempt.diagnosticFailure?.let { throw it }
-            val retry = failure as? NextSyncRetryRequired
+            val retry: NextSyncRetryRequired? = failure
             attempt.terminal = SyncTerminal(end, if (retry == null) "success" else "retry_required", retry)
             return SyncInterval(start, end, retry) // Retry remains an unfinished pass, not success.
         } catch (failure: Throwable) {

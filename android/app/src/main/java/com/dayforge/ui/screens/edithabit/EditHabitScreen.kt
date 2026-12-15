@@ -241,7 +241,7 @@ fun EditHabitScreen(
 
                     // Weekly day display (disabled - cannot edit after creation)
                     if (uiState.schedule is HabitSchedule.Weekly) {
-                        val weeklySchedule = uiState.schedule as HabitSchedule.Weekly
+                        val weeklySchedule = uiState.schedule
                         if (weeklySchedule.daysOfWeek.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(

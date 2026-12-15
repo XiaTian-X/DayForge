@@ -181,7 +181,7 @@ class CompanionSettingsTest {
         withContext(Dispatchers.Main) { model.apply(ready) }
         val applied = form { it.catalog.selection != null }
         assertEquals("小猫记录员", applied.catalog.selection!!.appearance!!.name)
-        assertEquals("小小感叹号", applied.catalog.selection!!.personality!!.name)
+        assertEquals("小小感叹号", applied.catalog.selection.personality!!.name)
         assertNull(applied.personality.frozen)
         assertEquals(3, openedDocuments.size)
     }

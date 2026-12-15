@@ -177,7 +177,7 @@ internal fun IconLibraryContent(
                         TextButton(onClick = { onInspect(pack) }, enabled = enabled,
                             modifier = Modifier.testTag("icon-library-inspect:${pack.packId}:${pack.revision}")) { Text(stringResource(R.string.icon_library_preview)) }
                         TextButton(onClick = { onSelect(version) }, enabled = enabled && ready &&
-                            (!selected || catalog?.followingAccount == true),
+                            (!selected || catalog.followingAccount),
                             modifier = Modifier.testTag("icon-library-select:${pack.packId}:${pack.revision}")) { Text(stringResource(R.string.icon_library_select)) }
                     }
                 }

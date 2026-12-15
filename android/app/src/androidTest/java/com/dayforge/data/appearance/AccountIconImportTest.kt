@@ -180,7 +180,7 @@ class AccountIconImportTest {
         val receipt = imports.confirmConfiguration(context, plan)
         assertEquals(plan.iconPack, repo.pack(context, plan.iconPack!!.packId, 1))
         assertNull(repo.pack(context, source.manifest.iconPack!!.packId, 1))
-        for (asset in plan.iconPack!!.assets) {
+        for (asset in plan.iconPack.assets) {
             assertEquals(asset, repo.asset(context, asset.assetId))
             for (blob in listOfNotNull(asset.light, asset.dark))
                 assertArrayEquals(source.readBlob(blob.sha256), store.read(context, asset.assetId, blob.sha256))
@@ -212,7 +212,7 @@ class AccountIconImportTest {
         imports.confirmConfiguration(context, plan)
         assertEquals(jobs, transfers.jobs(context)); assertEquals(reservations, repo.reservations(context))
         assertEquals(oldChoice, repo.selection(context))
-        for (asset in plan.iconPack!!.assets) for (blob in listOfNotNull(asset.light, asset.dark))
+        for (asset in plan.iconPack.assets) for (blob in listOfNotNull(asset.light, asset.dark))
             assertArrayEquals(source.readBlob(blob.sha256), store.read(context, asset.assetId, blob.sha256))
     }
 

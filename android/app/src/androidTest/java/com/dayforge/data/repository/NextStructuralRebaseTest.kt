@@ -212,8 +212,8 @@ class NextStructuralRebaseTest {
             valid.copy(baseEntity = metric()), valid.copy(localEntity = metric()),
             valid.copy(conflictingFields = listOf("name")), valid.copy(conflictKind = "overlapping_fields"),
             valid.copy(entity = change(valid.entity!!, "deleted_at", JsonPrimitive(stamp))),
-            valid.copy(entity = change(valid.entity!!, "revision", JsonPrimitive("8"))),
-            valid.copy(entity = change(valid.entity!!, "extra", JsonPrimitive(true))))
+            valid.copy(entity = change(valid.entity, "revision", JsonPrimitive("8"))),
+            valid.copy(entity = change(valid.entity, "extra", JsonPrimitive(true))))
         for (confirmation in bad) assertTrue(confirmation.toString(),
             runCatching { NextStructuralRebase.merge(first, second, confirmation, replacement) }.isFailure)
         for (id in listOf(firstId, secondId, "bad-id")) assertThrows(IllegalArgumentException::class.java) {

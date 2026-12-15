@@ -239,7 +239,7 @@ class NextRequestWatermarkCompatibilityTest {
         finally {
             try {
                 check(opened != null) { "REFERENCE_OPEN_OUTCOME_UNKNOWN" }
-                helper.close(); check(opened?.isOpen == false)
+                helper.close(); check(opened.isOpen == false)
                 check(context.deleteDatabase(name) || !context.getDatabasePath(name).exists())
             } catch (error: Throwable) {
                 PhysicalDatabaseRule.preserveProcessCleanupFailure(error)

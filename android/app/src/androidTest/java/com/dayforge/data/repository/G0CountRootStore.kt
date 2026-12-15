@@ -315,7 +315,7 @@ internal class G0CountRootStore(private val db:HabitDatabase,private val tokens:
             val result=response.results.single();val change=NextOrdinaryResultMapper.validate(operation,result,requireNotNull(registered.deviceId))
             val normalized=result.copy(status="applied");val resultBytes=encodeSyncRequest(NextSyncOperationResult.serializer(),normalized)
             val resultJson=resultBytes.toString(Charsets.UTF_8);val existing=source.receipt;val replay=existing!=null
-            if(replay)require(decodeFrozenSyncRequest(existing!!.resultJson.toByteArray(),NextSyncOperationResult.serializer())==normalized && source.pending==null)
+            if(replay)require(decodeFrozenSyncRequest(existing.resultJson.toByteArray(),NextSyncOperationResult.serializer())==normalized && source.pending==null)
             else require(source.pending!=null && source.shadow==null)
             val old=request.fact;val next=NextCommonFactMapper.completion(change,before.capture.habit,old)
             require(old.copy(createdAt=next.createdAt)==next)

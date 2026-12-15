@@ -80,8 +80,8 @@ class G0ShortCountCostTest:G0ShortCountFixture() {
                     requireNotNull(resultReader).readAndPublish(requireNotNull(captured),true,saved.factId) {card=it}
                     val home=readHome()
                     assertEquals((historySize+2).toLong(),requireNotNull(card).countHistory!!.todayQuantity)
-                    assertEquals(card!!.countHistory!!.quantities,home.counts.getValue(habit.id).quantities)
-                    assertEquals(saved.factUuid,card!!.followUp.claim.completionUuid)
+                    assertEquals(card.countHistory!!.quantities,home.counts.getValue(habit.id).quantities)
+                    assertEquals(saved.factUuid,card.followUp.claim.completionUuid)
                 }
             }
             val reads=timed(label+"_read_models") {readBoth()}
