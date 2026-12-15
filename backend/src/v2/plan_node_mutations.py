@@ -7,7 +7,7 @@ savepoint as the parent; this module does not own sessions or commits.
 
 from __future__ import annotations
 
-from typing import Any, Optional, cast
+from typing import Any, Optional, TypedDict, cast
 
 from pydantic import ValidationError
 from sqlalchemy import update
@@ -26,6 +26,11 @@ from src.v2.schemas import GoalPayload, PlanNodePayload, SyncOperationRequest
 from src.v2.next_sync_contract import NextPlanNodePayload
 from src.v2.object_appearance import set_node_appearance
 from src.v2.activity_policy import prepare_completion_policy
+
+
+class _PlanAppearanceFields(TypedDict, total=False):
+    icon: str
+    color_hex: str
 
 
 async def get_plan_node(
@@ -234,6 +239,9 @@ async def mutate_plan_node(
                 "ENTITY_NOT_FOUND", "Cannot update a plan node that does not exist"
             )
         created_at = payload.created_at or utc_now()
+        appearance_fields: _PlanAppearanceFields = {}
+        if isinstance(payload, PlanNodePayload):
+            appearance_fields = {"icon": payload.icon, "color_hex": payload.color_hex}
         node = PlanNode(
             public_id=str(operation.entity_uuid),
             owner_user_id=user_id,
@@ -242,11 +250,7 @@ async def mutate_plan_node(
             node_kind=payload.node_kind,
             title=payload.title,
             description=payload.description,
-            **(
-                {"icon": payload.icon, "color_hex": payload.color_hex}
-                if isinstance(payload, PlanNodePayload)
-                else {}
-            ),
+            **appearance_fields,
             status=payload.status,
             visibility=payload.visibility,
             sort_order=payload.sort_order,
@@ -255,11 +259,12 @@ async def mutate_plan_node(
         )
         session.add(node)
         await session.flush()
+        node_id = require_internal(node.id, "PlanNode.id")
         if payload.node_kind == "goal":
             created_goal = require_internal(payload.goal, "validated goal payload")
             session.add(
                 GoalDetail(
-                    node_id=node.id,
+                    node_id=node_id,
                     start_date=created_goal.start_date,
                     due_date=created_goal.due_date,
                     target_cycles=created_goal.target_cycles,
@@ -278,7 +283,7 @@ async def mutate_plan_node(
             )
             session.add(
                 ActivityDetail(
-                    node_id=node.id,
+                    node_id=node_id,
                     tracking_mode=created_activity.tracking_mode,
                     is_countdown=created_activity.is_countdown,
                     recurrence_rule_json=canonical_json(
@@ -307,7 +312,7 @@ async def mutate_plan_node(
             await set_node_appearance(
                 session,
                 user_id,
-                require_internal(node.id, "PlanNode.id"),
+                node_id,
                 payload.appearance,
             )
         entity = await serialize_plan_node(session, node, next_protocol=next_protocol)

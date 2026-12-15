@@ -31,6 +31,7 @@ from src.v2.device_service import (
     set_structural_editing,
     to_device_response,
 )
+from src.v2.invariants import require_internal
 from src.v2.models import ClientDevice, Household, HouseholdMembership, utc_now
 from src.v2.schemas import DeviceResponse
 
@@ -144,13 +145,15 @@ async def _household_response(
         .order_by(User.username)
     )
     members = [
-        AdminHouseholdMemberResponse(
-            membership_id=membership.public_id,
-            user_id=user.public_id,
-            username=user.username,
-            role=membership.role,
-            status=membership.status,
-            joined_at=membership.joined_at,
+        AdminHouseholdMemberResponse.model_validate(
+            {
+                "membership_id": membership.public_id,
+                "user_id": user.public_id,
+                "username": user.username,
+                "role": membership.role,
+                "status": membership.status,
+                "joined_at": membership.joined_at,
+            }
         )
         for membership, user in rows.all()
     ]
@@ -180,12 +183,13 @@ async def create_household(
     admin: User = Depends(get_admin_user),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AdminHouseholdResponse:
-    household = Household(name=request.name, created_by_user_id=admin.id)
+    admin_id = require_internal(admin.id, "User.id")
+    household = Household(name=request.name, created_by_user_id=admin_id)
     session.add(household)
     await session.flush()
     membership = HouseholdMembership(
-        household_id=household.id,
-        user_id=admin.id,
+        household_id=require_internal(household.id, "Household.id"),
+        user_id=admin_id,
         role="owner",
         status="active",
         joined_at=utc_now(),
@@ -254,8 +258,8 @@ async def upsert_household_member(
     now = utc_now()
     if membership is None:
         membership = HouseholdMembership(
-            household_id=household.id,
-            user_id=user.id,
+            household_id=require_internal(household.id, "Household.id"),
+            user_id=require_internal(user.id, "User.id"),
             role=request.role,
             status="active",
             joined_at=now,
@@ -371,7 +375,7 @@ async def provision_user_device(
             status_code=409, detail="Installation is already registered"
         )
     device = ClientDevice(
-        user_id=user.id,
+        user_id=require_internal(user.id, "User.id"),
         installation_id=request.installation_id,
         platform=request.platform,
         device_class=request.device_class,

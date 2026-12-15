@@ -320,7 +320,7 @@ async def mutate_observation(
     observation = MetricObservation(
         public_id=str(operation.entity_uuid),
         owner_user_id=user_id,
-        metric_id=metric.id,
+        metric_id=require_internal(metric.id, "TrackedMetric.id"),
         value=payload.value,
         unit=payload.unit,
         occurred_at=payload.occurred_at,

@@ -327,13 +327,14 @@ async def read_challenge_metadata(
     checkpoints = []
     activities = {}
     for node, detail in nodes:
+        node_id = require_internal(node.id, "PlanNode.id")
         if detail.completion_policy == "recurring":
-            activities[node.id] = node
-        elif node.id not in histories:
+            activities[node_id] = node
+        elif node_id not in histories:
             continue
         baseline = initial_round_head(node.public_id)
         head, records = histories.get(
-            node.id,
+            node_id,
             (
                 baseline,
                 (
@@ -394,21 +395,22 @@ async def read_challenge_metadata(
         for source, binding, round_row in (await db.execute(timer_query)).all()
     )
     for kind, source, binding, round_row in sources:
-        node = activities.get(source.activity_node_id)
-        if node is None:
+        activity = activities.get(source.activity_node_id)
+        if activity is None:
             continue
         if (
             binding is None
             or round_row is None
-            or (binding.owner_user_id, binding.activity_node_id) != (owner, node.id)
-            or (round_row.owner_user_id, round_row.activity_node_id) != (owner, node.id)
+            or (binding.owner_user_id, binding.activity_node_id) != (owner, activity.id)
+            or (round_row.owner_user_id, round_row.activity_node_id)
+            != (owner, activity.id)
         ):
             raise DomainError(
                 "CHALLENGE_HISTORY_INVALID",
                 "Original source has foreign birth evidence",
             )
         head = ChallengeRoundHead(
-            activity_uuid=node.public_id,
+            activity_uuid=activity.public_id,
             round_uuid=round_row.public_id,
             generation=round_row.generation,
         )

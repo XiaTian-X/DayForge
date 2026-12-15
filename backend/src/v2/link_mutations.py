@@ -102,8 +102,8 @@ async def mutate_link(
         link = ActivityMetricLinkV2(
             public_id=str(operation.entity_uuid),
             owner_user_id=user_id,
-            activity_node_id=activity.id,
-            metric_id=metric.id,
+            activity_node_id=require_internal(activity.id, "PlanNode.id"),
+            metric_id=require_internal(metric.id, "TrackedMetric.id"),
             coefficient=payload.coefficient,
             show_in_activity_detail=payload.show_in_activity_detail,
             prompt_on_complete=payload.prompt_on_complete,

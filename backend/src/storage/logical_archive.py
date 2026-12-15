@@ -447,9 +447,12 @@ def _validate_appearance(
 
         def verify(values: tuple[ReadyBlob, ...]) -> None:
             users = metadata.tables["users"]
-            owners = dict(
-                connection.execute(select(users.c.id, users.c.public_id)).tuples().all()
-            )
+            owners = {
+                user_id: public_id
+                for user_id, public_id in connection.execute(
+                    select(users.c.id, users.c.public_id)
+                )
+            }
             try:
                 entries = tuple(
                     ArchiveBlob(owners[item.owner_user_id], item.blob, item.profile)

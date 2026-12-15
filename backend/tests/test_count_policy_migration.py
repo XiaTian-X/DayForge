@@ -3,6 +3,7 @@
 from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, date, datetime
+from decimal import Decimal
 import json
 import sqlite3
 
@@ -45,9 +46,12 @@ def seed_counts(path):
                 )
                 session.add(activity)
                 session.flush()
+                assert activity.id is not None
                 session.add(
                     ActivityDetail(
-                        node_id=activity.id, tracking_mode="count", target_value=99
+                        node_id=activity.id,
+                        tracking_mode="count",
+                        target_value=Decimal(99),
                     )
                 )
                 session.flush()
@@ -60,7 +64,7 @@ def seed_counts(path):
                     owner_user_id=owner,
                     activity_node_id=activity.id,
                     event_type="count_delta",
-                    value=6,
+                    value=Decimal(6),
                     occurred_at=datetime(2026, 10, 8, 1, tzinfo=UTC),
                     local_date=date(2026, 10, 8),
                     timezone="Asia/Shanghai",
@@ -69,6 +73,7 @@ def seed_counts(path):
                 )
                 session.add(fact)
                 session.flush()
+                assert fact.id is not None
                 session.add(
                     ActivityCountDay(
                         owner_user_id=owner,

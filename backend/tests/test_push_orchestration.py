@@ -161,6 +161,7 @@ async def test_incomplete_replay_aborts_entire_batch_and_allows_safe_retry(
                 select(ClientDevice).where(ClientDevice.public_id == writer)
             )
         ).scalar_one()
+        assert device.id is not None
         owner = device.user_id
         pending = SyncOperation(
             user_id=owner,

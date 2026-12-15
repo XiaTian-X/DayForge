@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    DateTime,
     ForeignKeyConstraint,
     Text,
     UniqueConstraint,
@@ -79,9 +80,9 @@ class AccountIconBlob(SQLModel, table=True):
     width: int
     height: int
     # Set only by the future verified file-install transaction, never declaration.
-    ready_at: datetime | None = None
+    ready_at: datetime | None = Field(default=None, sa_type=DateTime)
     validation_profile: str | None = Field(default=None, max_length=16)
-    created_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class AccountIconAsset(SQLModel, table=True):
@@ -112,7 +113,7 @@ class AccountIconAsset(SQLModel, table=True):
     dark_blob_id: int | None = None
     metadata_json: str = Field(sa_type=Text)
     metadata_bytes: int = Field(sa_type=BigInteger)
-    created_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class AccountIconPack(SQLModel, table=True):
@@ -137,7 +138,7 @@ class AccountIconPack(SQLModel, table=True):
     revision: int
     metadata_json: str = Field(sa_type=Text)
     metadata_bytes: int = Field(sa_type=BigInteger)
-    created_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now, sa_type=DateTime)
 
 
 class AccountDefaultPack(SQLModel, table=True):

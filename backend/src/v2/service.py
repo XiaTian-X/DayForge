@@ -324,6 +324,7 @@ async def process_push(
     user_id = require_internal(user.id, "User.id")
     replay_scope = await replay_replica(session, next_protocol, replica)
     device = await require_device(user_id, str(request.device_id), session)
+    device_id = require_internal(device.id, "ClientDevice.id")
     device_capabilities, _ = await capabilities_for_device(session, device)
     can_write_structure = STRUCTURE_CAPABILITY in device_capabilities
     results: list[SyncOperationResult] = []
@@ -342,7 +343,7 @@ async def process_push(
         )
         previous_result = await session.execute(
             select(SyncOperation).where(
-                col(SyncOperation.device_id) == device.id,
+                col(SyncOperation.device_id) == device_id,
                 col(SyncOperation.operation_id) == str(operation.operation_id),
             )
         )
@@ -368,7 +369,7 @@ async def process_push(
             async with session.begin_nested():
                 operation_record = SyncOperation(
                     user_id=user_id,
-                    device_id=device.id,
+                    device_id=device_id,
                     operation_id=str(operation.operation_id),
                     request_hash=request_hash,
                     status="processing",
@@ -383,7 +384,7 @@ async def process_push(
         except IntegrityError:
             raced_result = await session.execute(
                 select(SyncOperation).where(
-                    col(SyncOperation.device_id) == device.id,
+                    col(SyncOperation.device_id) == device_id,
                     col(SyncOperation.operation_id) == str(operation.operation_id),
                 )
             )
@@ -436,7 +437,7 @@ async def process_push(
                         await session.execute(
                             select(col(ActivityChallengeRound.id)).where(
                                 col(ActivityChallengeRound.source_device_id)
-                                == device.id,
+                                == device_id,
                                 col(ActivityChallengeRound.restart_operation_uuid)
                                 == str(operation.operation_id),
                             )
@@ -563,12 +564,12 @@ async def process_push(
     cursor_result = await session.execute(
         select(SyncCursor).where(
             SyncCursor.user_id == user_id,
-            SyncCursor.device_id == device.id,
+            SyncCursor.device_id == device_id,
         )
     )
     cursor = cursor_result.scalar_one_or_none()
     if cursor is None:
-        cursor = SyncCursor(user_id=user_id, device_id=device.id)
+        cursor = SyncCursor(user_id=user_id, device_id=device_id)
         session.add(cursor)
     cursor.last_push_at = utc_now()
     await session.flush()
