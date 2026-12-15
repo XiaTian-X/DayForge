@@ -75,7 +75,16 @@ async def test_token_response_requires_generated_id_before_outer_commit(
     user = User(id=17, username="boundary", password_hash="unused")
     session = AsyncMock()
     session.get.return_value = ServerInstance(protocol_version=5)
-    device = ClientDevice(capability_revision=1)
+    assert user.id is not None
+    device = ClientDevice(
+        user_id=user.id,
+        public_id=str(UUID(int=1)),
+        installation_id="token-boundary",
+        platform="service",
+        device_class="automation",
+        registered_protocol_version=5,
+        capability_revision=1,
+    )
     monkeypatch.setattr(
         "src.tokens.grants._target", AsyncMock(return_value=(device, object()))
     )
@@ -88,7 +97,7 @@ async def test_token_response_requires_generated_id_before_outer_commit(
     session.flush.side_effect = flush
     body = TokenCreate(
         name="boundary",
-        device_id=str(UUID(int=1)),
+        device_id=device.public_id,
         metric_uuid=str(UUID(int=2)),
         source_type="automation",
         expires_in_days=1,
@@ -122,6 +131,7 @@ async def test_jwt_refresh_require_active_account_and_legacy_api_token_always_de
     )
     async_session.add(user)
     await async_session.flush()
+    assert user.id is not None
     raw_token = "df_synthetic_auth_boundary_only"
     token = ApiToken(
         id=91,
@@ -160,6 +170,7 @@ async def test_expired_api_token_is_rejected_without_updating_last_used(
     user = User(username="expired-boundary", password_hash=account_password_hash())
     async_session.add(user)
     await async_session.flush()
+    assert user.id is not None
     raw_token = "df_synthetic_expired_boundary_only"
     token = ApiToken(
         user_id=user.id,

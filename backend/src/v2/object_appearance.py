@@ -29,19 +29,16 @@ async def read_object_appearance(
 ) -> ObjectAppearance:
     statement = METRIC_SQL if metric else NODE_SQL
     identity = "metric_id" if metric else "node_id"
-    row = (
-        (
-            await session.execute(
-                text(
-                    statement
-                    + f" WHERE a.owner_user_id=:owner AND a.{identity}=:identity"
-                ),
-                {"owner": owner, "identity": object_id},
-            )
+    # SQLAlchemy 2.1 also autoflushes textual SQL. Inspect only facts the
+    # caller has flushed, without advancing unrelated writes in its savepoint.
+    with session.no_autoflush:
+        result = await session.execute(
+            text(
+                statement + f" WHERE a.owner_user_id=:owner AND a.{identity}=:identity"
+            ),
+            {"owner": owner, "identity": object_id},
         )
-        .mappings()
-        .one_or_none()
-    )
+    row = result.mappings().one_or_none()
     if row is None:
         raise DomainError(
             "APPEARANCE_STATE_UNINITIALIZED",

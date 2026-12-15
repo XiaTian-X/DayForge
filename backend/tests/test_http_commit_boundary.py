@@ -29,6 +29,7 @@ async def runtime_http(runtime_engine):
         )
         session.add(user)
         await session.flush()
+        assert user.id is not None
         session.add(
             ApiToken(
                 user_id=user.id,

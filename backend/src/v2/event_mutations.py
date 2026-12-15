@@ -187,7 +187,7 @@ async def mutate_activity_event(
     event = ActivityEvent(
         public_id=str(operation.entity_uuid),
         owner_user_id=user_id,
-        activity_node_id=activity.id,
+        activity_node_id=require_internal(activity.id, "PlanNode.id"),
         event_type=payload.event_type,
         value=payload.value
         if payload.value is not None
