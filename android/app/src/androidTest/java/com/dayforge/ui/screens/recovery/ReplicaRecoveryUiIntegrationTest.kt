@@ -50,7 +50,7 @@ class ReplicaRecoveryUiIntegrationTest : NextReplicaDestinationFixture() {
         val state = settle(closing = tag == "replica-recovery-close")
         android.util.Log.i("RecoveryUiGate", "Settled $tag in ${android.os.SystemClock.elapsedRealtime() - started}ms notice=${state.notice}")
     }
-    @Test fun explicitUiArchiveConsentAndForwardCompletionUseTheCanonicalProductionChain() = runBlocking<Unit> {
+    @Test(timeout = 300_000) fun explicitUiArchiveConsentAndForwardCompletionUseTheCanonicalProductionChain() = runBlocking<Unit> {
         initialize(); materialReply = { materialResponse(it, emptyList()) }
         val context = object : ContextWrapper(app) { override fun getFilesDir() = directory }
         val network = mockk<NetworkMonitor>(); coEvery { network.localNetworks() } returns emptyList()

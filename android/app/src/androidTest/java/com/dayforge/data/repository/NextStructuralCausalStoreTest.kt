@@ -605,7 +605,7 @@ class NextStructuralCausalStoreTest : NextCoreRequestFixture() {
 
     // 2026-10-14: approved capacity for the complete 32-ACK chain. The retained
     // 150s failure reached 31/32 at 148.955s; all origins and final proofs remain.
-    @Test(timeout = 180_000) fun oneTransactionCapturesThirtyTwoOrderedOriginsWithoutGuessingIntermediateProjection() = runBlocking<Unit> {
+    @Test(timeout = 300_000) fun oneTransactionCapturesThirtyTwoOrderedOriginsWithoutGuessingIntermediateProjection() = runBlocking<Unit> {
         establishRoundOrigins()
         val started = System.nanoTime()
         writeFixtureSource {

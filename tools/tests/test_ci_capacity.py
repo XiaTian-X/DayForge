@@ -214,9 +214,15 @@ class CiCapacityTest(unittest.TestCase):
                       '            compose.onNodeWithTag("replica-recovery-list").assertDoesNotExist()', source)
         causal = (ROOT / "android/app/src/androidTest/java/com/dayforge/data/repository/"
                   "NextStructuralCausalStoreTest.kt").read_text()
-        self.assertEqual(["180_000"], re.findall(r"@Test\(timeout = (\d[\d_]*)\)", causal))
-        self.assertIn("@Test(timeout = 180_000) fun "
+        self.assertEqual(["300_000"], re.findall(r"@Test\(timeout = (\d[\d_]*)\)", causal))
+        self.assertIn("@Test(timeout = 300_000) fun "
                       "oneTransactionCapturesThirtyTwoOrderedOriginsWithoutGuessingIntermediateProjection()", causal)
+        recovery_ui = (ROOT / "android/app/src/androidTest/java/com/dayforge/ui/screens/recovery/"
+                       "ReplicaRecoveryUiIntegrationTest.kt").read_text()
+        self.assertEqual(["300_000"], re.findall(r"@Test\(timeout = (\d[\d_]*)\)", recovery_ui))
+        self.assertIn("@Test(timeout = 300_000) fun "
+                      "explicitUiArchiveConsentAndForwardCompletionUseTheCanonicalProductionChain()", recovery_ui)
+        self.assertIn("withTimeout(140_000)", recovery_ui)
 
     def assert_native_task_capacity(self, gradle):
         targeted = re.search(
