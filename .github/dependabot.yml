@@ -42,8 +42,9 @@ updates:
       backend-framework:
         patterns: ["fastapi", "starlette", "pydantic", "pydantic-settings"]
         update-types: ["minor", "patch"]
+      # uv reports extras as part of the dependency name, e.g. sqlalchemy[asyncio].
       backend-database:
-        patterns: ["sqlmodel", "sqlalchemy", "alembic"]
+        patterns: ["sqlmodel", "sqlalchemy*", "alembic"]
         update-types: ["minor", "patch"]
       backend-compatible-updates:
         patterns: ["*"]
@@ -53,7 +54,7 @@ updates:
           - "pydantic"
           - "pydantic-settings"
           - "sqlmodel"
-          - "sqlalchemy"
+          - "sqlalchemy*"
           - "alembic"
         update-types: ["minor", "patch"]
     ignore:
