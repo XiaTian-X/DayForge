@@ -108,7 +108,7 @@ def test_verify_backend_fails_fast_and_never_updates_the_lock(tmp_path, fail_sta
         timeout=30,
     )
     expected = [
-        ["sync", "--frozen"],
+        ["sync", "--locked"],
         ["run", "--frozen", "ruff", "check", "--config", "pyproject.toml", "."],
         [
             "run",
