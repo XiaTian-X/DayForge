@@ -68,7 +68,9 @@ Android 工具链升级须同时核对 KSP 实现、Hilt 插件/处理器/运行
 
 ## 本地工具发现
 
-后端固定使用 Python 3.12 和锁文件，安装 `uv` 后执行 `uv sync --frozen`。Android 固定使用 JDK 17；根验证脚本优先使用 `JAVA_HOME`，并能识别常见的 Homebrew JDK 安装。不要假定 AI Agent 进程会继承交互式终端的 PATH。
+后端固定使用 Python 3.12 和锁文件。依赖变更须同步提交 `backend/pyproject.toml` 和 `backend/uv.lock`。在 `backend/` 执行 `uv sync --locked`，锁文件过期时停止。验证脚本、镜像构建和联合测试服务均执行此检查。后续工具在已核对的环境中用 `uv run --frozen` 运行。
+
+Android 固定使用 JDK 17；根验证脚本优先使用 `JAVA_HOME`，并能识别常见的 Homebrew JDK 安装。不要假定 AI Agent 进程会继承交互式终端的 PATH。
 
 统一验证入口：
 

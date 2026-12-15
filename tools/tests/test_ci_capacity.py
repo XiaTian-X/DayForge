@@ -61,7 +61,9 @@ class CiCapacityTest(unittest.TestCase):
             with self.subTest(bypass=bypass):
                 self.assertNotIn(bypass, backend)
         verify = (ROOT / "tools/verify").read_text()
-        self.assertIn("uv sync --frozen", verify)
+        self.assertIn("    uv sync --locked\n", verify)
+        dockerfile = (ROOT / "backend/Dockerfile").read_text()
+        self.assertIn("RUN uv sync --locked --no-dev --no-install-project\n", dockerfile)
         self.assertIn("uv run --frozen python -m pytest -p tests.warning_budget", verify)
 
     def test_hosted_android_builds_have_independent_capacity_and_evidence(self):

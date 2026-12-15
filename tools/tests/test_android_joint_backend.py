@@ -41,7 +41,7 @@ class OwnedHostTestCase(unittest.TestCase):
 
     def sync_environment(self, argv, **kwargs):
         self.assertEqual(
-            ["uv", "sync", "--frozen", "--project", str(self.root / "backend")], argv
+            ["uv", "sync", "--locked", "--project", str(self.root / "backend")], argv
         )
         self.assertTrue(kwargs["check"])
         self.assertEqual(self.root, kwargs["cwd"])
