@@ -48,7 +48,7 @@
 
 这条命令会检查 Git 差异、运行仓库工具的单元测试，并核对文件跟踪与忽略规则。全部通过时退出码为 `0`。
 
-修改客户端或后端前，请阅读[开发规范](docs/DEVELOPMENT.md)，准备[本地工具](docs/DEVELOPMENT.md#本地工具发现)，再按[测试规范](docs/TESTING.md)选择验证范围。Android 测试需要已连接并授权的真机。
+修改客户端或后端前，请阅读[开发规范](docs/DEVELOPMENT.md)，准备[本地工具](docs/DEVELOPMENT.md#本地工具发现)，再按[测试规范](docs/TESTING.md#按风险选择验证范围)选择验证范围。Android 测试需要已连接并授权的真机。
 
 ## 仓库结构
 
@@ -62,6 +62,7 @@
 
 ## 设计与接口
 
+- [文档导航](docs/README.md) · [设计决策](docs/DECISIONS.md) · [验收与历史归档](docs/reviews/README.md)
 - [系统架构](docs/ARCHITECTURE.md) · [同步协议](docs/SYNC_PROTOCOL.md) · [HTTP 接口、令牌权限与升级](docs/API_SECURITY.md)
 - [Android 界面设计与功能基线](docs/DESIGN.md) · [一次性事项与外观契约](docs/APPEARANCE_CONTRACT.md)
 

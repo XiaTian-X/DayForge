@@ -8,7 +8,9 @@
 
 首发库的每份活动事件快照必须保留同一账户和设备的已接纳来源。普通事实与撤销逐笔核对原操作、事件类型、实体 UUID 和动作。计时时长只认该会话实际执行停止的设备及其 `stop` 回执。第零代轮次及结构级联保留各自的来源规则。检查覆盖正式同步读取和使用完整回执校验的恢复路径。
 
-Room v21 的数据库图接入计数、打卡、计时、一次性任务和独立指标。它在 v20 的计时终态事务中增加了每次停止的本机跟进凭据。Host 负责数据库实例、读取租约、账户切换、撤销发布和资源实际关闭。各领域验证本次事实、来源、业务状态及后继。命令存储记录原输入与可靠结果，消费者可从同一回执继续交付。SQLite 保留业务事实与 outbox 的原子性，按需复用已验证的计算结果，同时保留必要的完整验证与拒绝。历史段落按其原版本理解。[本地命令与读取合同](designs/2026-11-02-refactor-delivery-goal.md) · [计时停止后的本机待办](#android-计时结束后的本机待办) · [运行证据与缺项](reviews/refactor-verification.md)
+Android 首发候选的[业务库](../android/app/src/main/java/com/dayforge/data/local/HabitDatabase.kt)使用 Room v22，覆盖计数、打卡、计时、一次性任务和独立指标。v21 引入[本机停止计时后的跟进凭据](#android-计时结束后的本机待办)。[21→22 迁移](../android/app/src/main/java/com/dayforge/data/local/RemoteTimerTerminalMigration.kt)新增 `remote_timer_terminals`，按会话分块保存[他机接管并停止计时的证据](SYNC_PROTOCOL.md#跨设备计时恢复)，保留原计时、片段和回执。
+
+Host 负责数据库实例、读取租约、账户切换、撤销发布和资源实际关闭。各领域验证本次事实、来源、业务状态及后继。命令存储记录原输入与可靠结果，消费者可从同一回执继续交付。SQLite 保留业务事实与 outbox 的原子性，按需复用已验证的计算结果，同时保留必要的完整验证与拒绝。历史段落按其原版本理解。[本地命令与读取合同](designs/2026-11-02-refactor-delivery-goal.md) · [运行证据与缺项](reviews/refactor-verification.md)
 
 ## 产品边界
 
@@ -33,6 +35,8 @@ Android `HabitRepository.createHabit` / `updateHabit` 在同一个 Room 写事�
 ## Android 边界
 
 Android 使用本地优先模型：UI 读取 Room 中的可观察状态，本地操作立即提交到 Room，并在同一事务中写入同步 outbox。网络同步不能成为正常录入的前置条件。
+
+按 [D-023](DECISIONS.md#d-023-计数防短时重复点击)，同一会话、同一习惯的正倒计数加减共用[防连点检查](../android/app/src/main/java/com/dayforge/domain/service/CountActionGate.kt)。首次点击立即受理，操作结束且距受理至少 300 毫秒后才可再次录入。间隔用单调时钟 `elapsedRealtime` 计算。其间的重复点击不排队，也不延长间隔。此检查只在进程内限制交互，写入时仍须鉴权。[边界用例](../android/app/src/androidTest/java/com/dayforge/domain/service/CountActionGateTest.kt)
 
 外观 v5 的账户素材基础使用独立 `AccountIconDatabase`，不随业务库缓存替换或退出自动清空。
 元数据与待安装预留按已认证账户/服务器/epoch 隔离，读取和声明都核对当前会话、注册设备及
