@@ -9,13 +9,49 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+from tools.check_docs import prose
 from tools.run_android_tests import SHARDS, SHARD_TIMEOUT_SECONDS, TARGETED_TIMEOUT_SECONDS, TARGETED_MAX_TIMEOUT_SECONDS
 
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def hosted_script():
+    script = ROOT / ".github/scripts/hosted_android_build.py"
+    spec = importlib.util.spec_from_file_location("hosted_android_build", script)
+    hosted = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hosted)
+    return hosted
+
+
 class CiCapacityTest(unittest.TestCase):
+    def capacity_rows(self, document, title, columns):
+        text = "\n".join(line for _, line in prose((ROOT / document).read_text()))
+        sections = re.findall(
+            rf"^#{{2,3}} +{re.escape(title)} *\n(.*?)(?=^#{{1,6}} +|\Z)", text, re.M | re.S,
+        )
+        self.assertEqual(1, len(sections), f"{document} requires one {title} section")
+        tables = re.findall(r"(?:^\|[^\n]*\| *\n?)+", sections[0], re.M)
+        self.assertEqual(1, len(tables), f"{document} requires one {title} table")
+        rows = [
+            tuple(cell.strip().replace("`", "") for cell in line.strip()[1:-1].split("|"))
+            for line in tables[0].splitlines()
+        ]
+        self.assertEqual(columns, rows[0])
+        self.assertGreater(len(rows), 2)
+        self.assertEqual(len(columns), len(rows[1]))
+        for cell in rows[1]:
+            self.assertRegex(cell, r"^:?-+:?$")
+        seen = set()
+        for row in rows[2:]:
+            self.assertEqual(len(columns), len(row), row)
+            self.assertNotIn(row[0], seen, f"duplicate capacity in {document}")
+            seen.add(row[0])
+        return rows[2:]
+
+    def default_capacity(self):
+        return dict(self.capacity_rows("docs/TESTING.md", "默认容量", ("对象", "默认上限")))
+
     def job(self, name):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         match = re.search(
@@ -31,7 +67,7 @@ class CiCapacityTest(unittest.TestCase):
         self.assert_backend_capacity(backend)
         self.assertIn("    needs: changes\n", backend)
         self.assertIn("needs.changes.outputs.backend == 'true'", backend)
-        self.assertIn("后端作业上限 40 分钟", (ROOT / "docs/TESTING.md").read_text())
+        self.assertEqual("40 分钟", self.default_capacity()["后端 CI 作业"])
 
     def assert_backend_capacity(self, backend):
         self.assertEqual(
@@ -72,6 +108,14 @@ class CiCapacityTest(unittest.TestCase):
         self.assertIn("      fail-fast: false", build)
         lanes = re.findall(r'- lane: (\w+)\n +build_seconds: "(\d+)"\n +step_minutes: (\d+)\n +job_minutes: (\d+)', build)
         self.assertEqual([("app", "1800", "35", "40"), ("instrumentation", "3600", "65", "70")], lanes)
+        tasks = hosted_script().TASKS
+        self.assertEqual({name for name, *_ in lanes}, tasks.keys())
+        self.assertCountEqual(
+            self.capacity_rows("docs/testing/android.md", "本地与托管构建",
+                               ("CI 任务", "Gradle 任务", "构建／步骤／作业上限（分钟）")),
+            [(name, "、".join(tasks[name]), f"{int(seconds) // 60}／{step}／{job}")
+             for name, seconds, step, job in lanes],
+        )
         for setting in (
             "    timeout-minutes: ${{ matrix.job_minutes }}",
             "        timeout-minutes: ${{ matrix.step_minutes }}",
@@ -103,10 +147,7 @@ class CiCapacityTest(unittest.TestCase):
                 self.assertEqual(subprocess.run(["sh", "-c", check], env=env).returncode == 0, accepted)
 
     def test_independent_builds_require_each_artifact_and_enforce_the_warning_budget(self):
-        script = ROOT / ".github/scripts/hosted_android_build.py"
-        spec = importlib.util.spec_from_file_location("hosted_android_build", script)
-        hosted = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hosted)
+        hosted = hosted_script()
         for lane, fault in (
             ("app", None), ("instrumentation", None),
             ("app", "warning"), ("instrumentation", "warning"),
@@ -172,10 +213,7 @@ class CiCapacityTest(unittest.TestCase):
         self.assertEqual(["-Xmx4608m"], re.findall(r"^kotlin\.daemon\.jvmargs=(.*)$", props, re.M))
         gradle, = re.findall(r"^org\.gradle\.jvmargs=(.*)$", props, re.M)
         self.assertEqual(["-Xmx3072m"], [arg for arg in gradle.split() if arg.startswith("-Xmx")])
-        script = ROOT / ".github/scripts/hosted_android_build.py"
-        spec = importlib.util.spec_from_file_location("hosted_android_build", script)
-        hosted = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hosted)
+        hosted = hosted_script()
         main = "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
         self.assertEqual("-Xmx6144m", hosted.kotlin_startup_heap(
             ["java", "-Xmx3G", "-Dexample=-Xmx2G", "-Xmx6144m", main, "-Xmx1G"]))
@@ -192,9 +230,10 @@ class CiCapacityTest(unittest.TestCase):
         self.assertRegex(runner, r"\n\s+self\.targeted_timeout_seconds,\n")
         self.assertEqual(10800, TARGETED_MAX_TIMEOUT_SECONDS)
         self.assert_native_task_capacity((ROOT / "android/app/build.gradle.kts").read_text())
-        testing = (ROOT / "docs/TESTING.md").read_text()
-        self.assertIn("完整三片每片上限180分钟，定向批次仍45分钟", testing)
-        self.assertIn("真机测试单项上限 150 秒", testing)
+        defaults = self.default_capacity()
+        self.assertEqual(f"{SHARDS} 片，每片 {SHARD_TIMEOUT_SECONDS // 60} 分钟", defaults["Android 完整验证"])
+        self.assertEqual(f"{TARGETED_TIMEOUT_SECONDS // 60} 分钟", defaults["Android 定向批次"])
+        self.assertEqual("150 秒", defaults["真机普通单项"])
 
     def test_real_recovery_journey_has_only_its_approved_bounded_exception(self):
         source = (ROOT / "android/app/src/androidTest/java/com/dayforge/data/repository/"

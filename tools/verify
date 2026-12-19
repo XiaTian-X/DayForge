@@ -19,6 +19,7 @@ fi
 verify_root() {
   git -C "$repo_root" diff --check
   git -C "$repo_root" diff --cached --check
+  python3 "$repo_root/tools/check_docs.py"
   PYTHONPATH="$repo_root" python3 -m unittest discover \
     -s "$repo_root/tools/tests" -p 'test_*.py'
 
