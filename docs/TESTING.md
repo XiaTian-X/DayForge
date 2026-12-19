@@ -121,9 +121,10 @@ trace_processor query -f docs/testing/companion-drag-frames.sql "$RUN_DIR/compar
 `com.dayforge.testbed` 包，执行本批 instrumentation 测试并输出覆盖率，结束后测试工具卸载测试包。
 `./tools/verify all` 也要求真机。构建与测试均沿用锁定依赖，不下载系统镜像。
 
-无真机的托管 CI 仅执行 `./tools/verify android-build`（编译、lint、APK 和编译警告门禁），
-明确输出“真机测试未执行”；CI 绿色不代表 Android 行为验收。PR 必须记录当前变更的验证范围、
-结果和未执行项；涉及 Android 行为时附对应真机结果，纯文档/工具配置变更不强制全量真机测试。
+本地 `./tools/verify android-build` 只构建，不执行真机测试。托管 CI 按路径选择模块，
+通过 [构建脚本](../.github/scripts/hosted_android_build.py) 分别检查应用与完整测试 APK，
+由 `android` 汇总。构建成功或按路径跳过都不能证明设备行为。PR 记录提交、范围、结果及未执行项。
+涉及 Android 行为时附对应真机结果。纯文档改动按风险矩阵验证。
 历史 `src/test` 测试已全部审查并迁入 `src/androidTest`，旧 JVM/Robolectric 依赖、资源映射和变体已移除。
 构建配置拒绝 `src/test*` 中的 Kotlin/Java 源文件，防止新增测试落入无人执行的目录；所有 Android 用例仍由真机入口运行。
 
@@ -3016,7 +3017,7 @@ Gradle 日志/原始 XML/覆盖率文件和成功清单；成功清单记录 APK
 
 | 托管构建 | 固定 Gradle 任务 | 命令／步骤／作业容量 |
 | --- | --- | --- |
-| 应用与 lint | `lintDebug`、`assembleDebug` | 30／35／40 分钟 |
+| 应用与 lint | `lintDebug`、`assembleDebug`、`processReleaseMainManifest` | 30／35／40 分钟 |
 | 隔离应用与完整测试 APK | `assembleDeviceTest`、`assembleDeviceTestAndroidTest` | 60／65／70 分钟 |
 
 PR #402 第三次托管运行 `45001437577` 已在独立 runner 完成应用与 lint。完整测试 APK 构建在 3600 秒内停留于 `compileDeviceTestAndroidTestKotlin`。约第 15 至 57 分钟，Kotlin daemon 老年代占用 99.98%–100%，Full GC 累计耗时增加约 2523 秒，宿主可用内存最低仍约 6.2 GiB，cgroup 未记录 OOM kill。该次测试 APK 未产出。
@@ -3928,10 +3929,11 @@ SQLite 写锁竞争和文件阶段取消必须保留 pending 及重试证据；�
 
 ### 发布前容器 CI（#22）
 
-维护脚本的 argv/流程由 `test_maintenance_scripts.py` 使用隔离可执行替身记录，不调用 Docker daemon。
-验证绝对素材根与含空格参数、非法/重复参数零调用、停服务→恢复→独立验证→启动的次序，
-以及各阶段失败/TERM 后不自动启动或重试。该批在托管后端 CI 执行，本机按用户约定只做脚本静态检查；
-替身不证明 Compose、容器或 NAS 行为，真实容器恢复仍须同时通过下述双架构 CI。
+[维护脚本测试](../backend/tests/test_maintenance_scripts.py)用隔离的 Docker 命令替身记录参数和调用顺序。
+核对绝对素材根、含空格参数、非法或重复参数零调用、容器身份与停服、恢复、库和启动条件验证。
+[恢复脚本](../backend/scripts/restore-sqlite.sh)成功后仍保持停服，失败或中断不自动重试或启动。
+管理员完成身份与恢复回执复核、更新卷外 epoch 后才可手动启动。见[维护流程](DEPLOYMENT.md#compose-维护脚本)。
+替身不证明 Compose、真实容器或 NAS 行为。
 
 `Container verification` 对 backend/contracts/tools 相关 PR 和主分支变更，在 GitHub 托管的
 原生 amd64、arm64 runner 中分别执行真实 Docker 构建及 `tools/verify_container.py`。
@@ -3942,10 +3944,11 @@ SQLite 写锁竞争和文件阶段取消必须保留 pending 及重试证据；�
 及原生解码后的独立像素预期；安装 wheel 成功或服务健康不能代替解码依赖的运行验证。
 本机可以执行同一纯 Python probe 的反例测试，但不得因此运行 Docker 或宣称双架构已通过。
 
-HTTP 演练读取共享 wire fixtures，覆盖全部六类实体、计时命令和幂等重放。备份前确认事实、
+[容器演练](../tools/verify_container.py)使用[首发样本](../contracts/next/first-release-journey.json)，
+核对计划节点、指标、活动事件、指标记录及活动指标关联五类实体，另验计时命令和幂等重放。备份前确认事实、
 计时区间/日分摊、命令、变更日志及 revision snapshot 非空；恢复逐表核对内容而非仅比数量。
 损坏校验和与无效 Alembic revision 必须因预期原因失败，失败前后数据库保持不变。
-成功恢复后身份保留、epoch 轮换，再启动服务验证登录、bootstrap 与幂等记录。
+合成数据演练在确认身份保留、epoch 轮换后，由演练程序另行启动服务，核对登录、bootstrap 与幂等记录。
 这是合成数据的容器运行/恢复验证，不是设备计时、真实 NAS 更新或跨版本回滚证明。
 不发布镜像、备份或认证信息；公开发布、签名及 NAS 验收仍由 #22 后续阶段处理。
 

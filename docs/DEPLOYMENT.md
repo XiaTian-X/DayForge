@@ -117,7 +117,9 @@ docker compose run --rm --no-deps backend python -m src.storage.cli sqlite-prepa
   --asset-root /app/data/assets --expected-instance "$EXPECTED_UUID"
 ```
 
-`sqlite-v5-preflight` 保留为旧隔离环境的离线只读盘点工具。其候选输出不能给旧库签发首发身份。
+### 旧环境离线预检
+
+[`sqlite-v5-preflight`](../backend/src/storage/cli.py) 只用于旧隔离环境的离线只读盘点。退出码 0 仅表示 `empty_baseline_candidate` 为真，工具不会写入协议版本或给旧库签发首发身份。首次正式部署使用[独立新实例](#首次创建和日常启动)，保留原开发环境和测试数据。
 
 ### 应用升级步骤
 
