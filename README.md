@@ -6,9 +6,15 @@
   <img src="https://raw.githubusercontent.com/XiaTian-X/xia-logo/main/dayforge/latest/dayforge-card-latest.svg" alt="习以成常 DayForge 宣传图" width="100%">
 </picture>
 
-# DayForge
+<a name="dayforge"></a>
 
-「习以成常」是一款支持家庭自托管的习惯与目标管理应用。你可以在 Android 设备上记录日常进展，将数据同步到家中的服务器或 NAS。
+# 习以成常 DayForge
+
+你可以在 Android 上管理习惯与目标，记录日常进展，将数据同步到家中的服务器或 NAS。
+
+**项目处于首发准备阶段。** [查看验收进度](#发布与迁移)
+
+[主要功能](#主要功能) · [部署家庭服务](#家庭自托管) · [登记手机](#登记手机) · [开始开发](#开始开发) · [仓库结构](#仓库结构) · [设计与接口](#设计与接口)
 
 ## 主要功能
 
@@ -18,8 +24,31 @@
 
 ## 家庭自托管
 
-1. 按[部署、备份与恢复指南](docs/DEPLOYMENT.md)在家庭服务器或 NAS 上部署服务。首次正式安装使用独立的新数据库和新的 Android 应用空间，现有开发环境和测试数据保留在原处。
-2. 按[家庭手机设置](docs/DEPLOYMENT.md#家庭手机设置)登记手机并完成首次同步。只要当前登录会话和本地副本仍然有效，就可以离线重新打开应用，联网后再同步。
+### 部署家庭服务
+
+首次正式部署需要独立的新数据库。请保留原有开发环境和测试数据，另行准备数据目录与备份目录。
+
+家庭管理员可参照[部署、备份与恢复指南](docs/DEPLOYMENT.md)，在获准使用的服务器或 NAS 上[初始化服务](docs/DEPLOYMENT.md#首次创建和日常启动)。保存初始化返回的实例 UUID，供手机登记时核对。
+
+### 登记手机
+
+正式客户端使用[独立的 Android 应用空间](docs/DEPLOYMENT.md#android-安装空间)，可与开发版并存。安装后，向家庭管理员领取个人账户的用户名和密码、手机可访问的可信 HTTPS 地址和服务器实例 UUID。
+
+按[家庭手机设置](docs/DEPLOYMENT.md#家庭手机设置)填写连接信息，登录并确认「登记此手机」。首次同步成功后即可打开账户。只要登录会话和本地副本仍然有效，就可以离线重开应用，联网后再同步。
+
+## 开始开发
+
+先阅读[仓库规则](AGENTS.md)，再按改动范围查看 [Android 规则](android/AGENTS.md)或[后端规则](backend/AGENTS.md)。
+
+基础检查需要 Git、Bash 和 `python3`。建议使用与后端一致的 Python 3.12。克隆仓库后，在根目录运行以下命令。
+
+```bash
+./tools/verify root
+```
+
+这条命令会检查 Git 差异、运行仓库工具的单元测试，并核对文件跟踪与忽略规则。全部通过时退出码为 `0`。
+
+修改客户端或后端前，请阅读[开发规范](docs/DEVELOPMENT.md)，准备[本地工具](docs/DEVELOPMENT.md#本地工具发现)，再按[测试规范](docs/TESTING.md)选择验证范围。Android 测试需要已连接并授权的真机。
 
 ## 仓库结构
 
@@ -31,12 +60,6 @@
 | [`tools/`](tools/) | 构建、测试与仓库检查脚本 |
 | [`docs/`](docs/) | 架构、设计、开发与运维文档 |
 
-## 开始开发
-
-1. 先阅读[仓库规则](AGENTS.md)，再按改动范围查看 [Android 规则](android/AGENTS.md)或[后端规则](backend/AGENTS.md)。
-2. 按[开发规范](docs/DEVELOPMENT.md)配置本地环境，参照[测试规范](docs/TESTING.md)选择验证范围。
-3. 在仓库根目录运行 `./tools/verify root` 做基础检查，再运行受影响模块的测试。
-
 ## 设计与接口
 
 - [系统架构](docs/ARCHITECTURE.md) · [同步协议](docs/SYNC_PROTOCOL.md) · [HTTP 接口、令牌权限与升级](docs/API_SECURITY.md)
@@ -45,3 +68,7 @@
 ## 发布与迁移
 
 首发验收进度见[首发业务验收记录](docs/reviews/2026-12-06-first-release-business-gates.md)。2026 年 9 月迁入单仓库、建立开发基线的过程见[历史迁移记录](MIGRATION.md)。
+
+## 宣传图说明
+
+页首[宣传图](https://github.com/XiaTian-X/xia-logo#brand-dayforge)仅供展示，不可用作标志或标志组合。图样与宣传资料的使用范围见[素材库使用声明](https://github.com/XiaTian-X/xia-logo#yinxia-usage-notice)。
