@@ -1,26 +1,23 @@
-## Goal
+## 目标与范围
 
-<!-- Link the Issue and state the observable result. -->
+<!-- 关联 Issue，说明可观察的结果、改动边界、依赖和未交付部分。已有规格可直接引用。 -->
 
-## Scope
+## 影响与回退
 
-<!-- Summarize changed modules and explicit non-goals. -->
+<!-- 说明接口、同步、数据库、账户、时间或部署兼容影响，链接更新的契约，写明回退方式。高风险附分步授权、独立复审和恢复验证。 -->
 
-## Compatibility
+## 验收
 
-- [ ] No API, sync, database, time, authentication, deployment, or signing impact
-- [ ] Compatibility impact is documented below and relevant contracts are updated
+<!-- 按实际提交、环境和完整类或模块填写。定向、全量、构建、真机、容器、外网及 NAS 分开记录。 -->
 
-## Verification
+| 预期结果 | 级别 | 验证入口／方式 | 状态与证据 |
+| --- | --- | --- | --- |
+| | 必验 | | 待确认 |
 
-<!-- List exact commands and results. Distinguish automated, emulator, device, external-network, NAS, and Docker evidence. -->
+<!-- 保留原失败及复测。写明未执行或豁免的范围、风险和跟踪项。 -->
 
-## Review and rollback
+## 复核与交接
 
-- [ ] Final diff was reviewed for secrets, generated files, debug addresses, and unrelated changes
-- [ ] Data migration and rollback behavior is documented when applicable
-- [ ] Any skipped acceptance layer is explicitly recorded as a waiver
+- [ ] 已检查最终差异，无秘密、生成垃圾、调试配置和无关改动。
 
-## AI assistance
-
-<!-- Describe which work was generated or reviewed by an AI Agent. -->
+<!-- 说明 AI 参与范围、复审结论、剩余依赖与下一步。 -->
