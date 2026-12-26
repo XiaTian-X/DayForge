@@ -298,6 +298,232 @@ class CompanionLibraryTest {
         assertEquals(0L, library.catalog(back).generation)
     }
 
+    @Test fun unavailableCatalogReadDoesNotLabelAnIntactInstalledSlotDamaged() = runBlocking<Unit> {
+        val cat = library.install(access, candidate(appearance, 1))
+        val pick = library.apply(access, 0, cat, null, CompanionMode.FULL)
+        var unavailable = false
+        val files = CompanionFiles(parent, access.owner, {
+            access.checkLive()
+            if (unavailable) throw IOException("temporary")
+        })
+        unavailable = true
+        assertTrue(files.catalog().damaged.isEmpty())
+        assertThrows(IOException::class.java) { files.apply(1, cat, null, CompanionMode.FULL) }
+        unavailable = false
+        assertEquals(pick, files.selection())
+        assertEquals(cat.digest, library.read(access, cat).digest)
+        val data = File(parent, "companion-library-v1/${access.owner}/${cat.instance}.pack")
+        val bytes = data.readBytes()
+        bytes[0] = (bytes[0].toInt() xor 1).toByte()
+        data.writeBytes(bytes)
+        assertEquals(setOf(cat), files.catalog().damaged)
+    }
+
+    @Test fun allTwelveCastsRoundTripWithLegacyAndInstalledSlotsRemainingIndependent() = runBlocking<Unit> {
+        val styles = CompanionTemperament.entries.filterNot { it == CompanionTemperament.QUIET }
+        val image = library.install(access, candidate(appearance, 1))
+        val voice = library.install(access, candidate(personality, 2))
+        val seen = mutableSetOf<CompanionCast>()
+        var latest = library.apply(access, 0, null, null, CompanionMode.FULL, true)
+        assertEquals(CompanionCast(), latest.cast)
+        for (actor in CompanionActor.entries) for (style in styles) {
+            val cast = CompanionCast().withActor(actor).withTemperament(style)
+            assertTrue(seen.add(cast))
+            latest = library.apply(access, latest.generation, null, null, CompanionMode.FULL, cast = cast)
+            val restored = requireNotNull(reopen().selection(access))
+            assertEquals(latest, restored)
+            assertEquals(actor, restored.cast.actor)
+            assertEquals(style, restored.cast.temperament)
+            assertTrue(restored.autonomousMotion)
+        }
+        assertEquals(12, seen.size)
+        val last = latest.cast
+        val customArt = library.apply(access, latest.generation, image, null, CompanionMode.FULL, cast = last)
+        assertEquals(image, customArt.appearance)
+        assertEquals(last.temperament, customArt.cast.temperament)
+        val customVoice = library.apply(access, customArt.generation, null, voice, CompanionMode.FULL, cast = last)
+        assertEquals(voice, customVoice.personality)
+        assertEquals(last.actor, customVoice.cast.actor)
+        assertEquals(customVoice, reopen().selection(access))
+        val both = library.apply(access, customVoice.generation, image, voice, CompanionMode.FULL, cast = last)
+        assertEquals(CompanionCast(), both.cast)
+        assertEquals(both, reopen().selection(access))
+        val other = login(user = 5)
+        assertNull(library.selection(other))
+        assertEquals(both, reopen().selection(login()))
+    }
+
+    @Test fun oldCatalogStaysStrictAndFutureBuiltinsCanBeDisabledOrExplicitlyReplaced() = runBlocking<Unit> {
+        val root = File(parent, "companion-library-v1")
+        val original = library.apply(access, 0, null, null, CompanionMode.FULL)
+        val index = File(root, "${access.owner}/catalog.json")
+        val old = index.readText()
+        val cat = CompanionCast().withActor(CompanionActor.CAT).withTemperament(CompanionTemperament.CALM)
+        val next = library.apply(access, original.generation, null, null, CompanionMode.FULL, cast = cat)
+        assertEquals(old.replace("\"generation\":1", "\"generation\":2"), index.readText())
+        assertEquals(listOf("catalog.json"), requireNotNull(index.parentFile?.list()).toList())
+        val marker = File(root, "${access.owner}.cast")
+        marker.writeText("${next.generation}\nfuture_actor\nfuture_voice")
+        val future = requireNotNull(reopen().selection(access))
+        assertNull(future.cast.actor)
+        assertNull(future.cast.temperament)
+        val off = library.disable(access, next.generation)
+        assertEquals(CompanionMode.OFF, off.mode)
+        assertEquals(future.cast, off.cast)
+        assertEquals(off, reopen().selection(access))
+        rejected { library.apply(access, off.generation, null, null, CompanionMode.FULL, cast = off.cast) }
+        assertEquals(off, reopen().selection(access))
+        val explicit = library.apply(access, off.generation, null, null, CompanionMode.FULL, cast = cat)
+        assertEquals(cat, explicit.cast)
+        // Simulate an older release publishing a new choice with no cast extension.
+        index.writeText(old)
+        assertEquals(original, reopen().selection(access))
+        assertFalse(marker.exists())
+    }
+
+    @Test fun bothSlotsAndMotionUseTheSameConfirmationEvenWhenTheWriterIsInterrupted() = runBlocking<Unit> {
+        val choice = CompanionCast().withActor(CompanionActor.CAT).withTemperament(CompanionTemperament.HURRIED)
+        val root = File(parent, "companion-library-v1")
+        val pending = File(root, "${access.owner}.cast-next")
+        val before = CompanionFiles(parent, access.owner, {
+            if (pending.exists()) throw IOException("before confirmation")
+            access.checkLive()
+        })
+        assertThrows(IOException::class.java) { before.apply(0, null, null, CompanionMode.FULL, true, choice) }
+        assertTrue(pending.exists())
+        assertNull(reopen().selection(access))
+        assertFalse(pending.exists())
+        val after = CompanionFiles(parent, access.owner, access::checkLive) { throw IOException("after confirmation") }
+        assertThrows(IOException::class.java) { after.apply(0, null, null, CompanionMode.FULL, true, choice) }
+        val restored = requireNotNull(reopen().selection(access))
+        assertEquals(choice, restored.cast)
+        assertTrue(restored.autonomousMotion)
+        assertEquals(1L, restored.generation)
+        assertFalse(pending.exists())
+        rejected { library.apply(access, 0, null, null, CompanionMode.FULL, false, CompanionCast()) }
+        assertEquals(restored, reopen().selection(access))
+        val disabled = library.disable(access, restored.generation)
+        assertEquals(choice, disabled.cast)
+        assertEquals(disabled, reopen().selection(access))
+    }
+
+    @Test fun motionIsScopedToTheOriginalSelectionAndNeverChangesTheV1CatalogShape() = runBlocking<Unit> {
+        val root = File(parent, "companion-library-v1")
+        val dir = File(root, access.owner)
+        val old = library.apply(access, 0, null, null, CompanionMode.FULL)
+        assertFalse(old.autonomousMotion)
+        val before = File(dir, "catalog.json").readText()
+        val optedIn = library.apply(access, old.generation, null, null, CompanionMode.FULL, true)
+        assertTrue(optedIn.autonomousMotion)
+        assertEquals(before.replace("\"generation\":1", "\"generation\":2"), File(dir, "catalog.json").readText())
+        assertEquals(listOf("catalog.json"), requireNotNull(dir.list()).toList())
+        rejected { library.apply(access, old.generation, null, null, CompanionMode.FULL, false) }
+        assertEquals(optedIn, reopen().selection(access))
+        val off = library.disable(access, optedIn.generation)
+        assertTrue(off.autonomousMotion)
+        val other = login(user = 4)
+        assertFalse(library.apply(other, 0, null, null, CompanionMode.FULL).autonomousMotion)
+        val back = login()
+        assertEquals(off, reopen().selection(back))
+        val enabled = library.apply(back, off.generation, null, null, CompanionMode.FULL)
+        assertTrue(enabled.autonomousMotion)
+        val optedOut = library.apply(back, enabled.generation, null, null, CompanionMode.FULL, false)
+        assertFalse(optedOut.autonomousMotion)
+        assertEquals(optedOut, reopen().selection(back))
+    }
+
+    @Test fun leavingSettingsAfterConfirmationNotifiesTheAlreadyVisibleDisplayExactlyOnce() = runBlocking<Unit> {
+        val first = library.apply(access, 0, null, null, CompanionMode.FULL, true)
+        val store = ViewModelStore()
+        val model = withContext(Dispatchers.Main.immediate) {
+            CompanionDisplayModel(tokens, library).also { store.put("visible", it) }
+        }
+        try {
+            val old = withTimeout(5_000) { model.display.first { it?.autonomousMotion == true }!! }
+            val before = library.selectionChanges.value
+            val intent = File(parent, "companion-library-v1/${access.owner}/catalog.intent")
+            var left = false
+            val settings = library.capture(access.session) {
+                if (intent.exists()) left = true
+                !left
+            }
+            rejected { library.apply(settings, first.generation, null, null, CompanionMode.FULL, false) }
+            assertTrue(left)
+            assertEquals(before + 1, library.selectionChanges.value)
+            val active = withTimeout(5_000) {
+                model.display.first { it?.mode == CompanionMode.FULL && !it.autonomousMotion }!!
+            }
+            assertFalse(old.live())
+            assertTrue(active.live())
+            val saved = requireNotNull(library.selection(access))
+            assertFalse(saved.autonomousMotion)
+            assertEquals(first.generation + 1, saved.generation)
+            rejected { library.apply(access, first.generation, null, null, CompanionMode.FULL, true) }
+            assertEquals(before + 1, library.selectionChanges.value)
+        } finally {
+            withContext(Dispatchers.Main.immediate) { store.clear() }
+        }
+    }
+
+    @Test fun motionRecoversWithExactlyTheConfirmedPickAndNeverARecreatedCatalog() = runBlocking<Unit> {
+        val root = File(parent, "companion-library-v1")
+        val dir = File(root, access.owner)
+        fun interrupted() = CompanionFiles(parent, access.owner, access::checkLive) { throw IOException("interrupted") }
+        assertThrows(IOException::class.java) { interrupted().apply(0, null, null, CompanionMode.FULL, true) }
+        val confirmed = requireNotNull(reopen().selection(access))
+        assertEquals(1L, confirmed.generation)
+        assertTrue(confirmed.autonomousMotion)
+        assertThrows(IOException::class.java) { interrupted().apply(1, null, null, CompanionMode.FULL, false) }
+        assertFalse(requireNotNull(reopen().selection(access)).autonomousMotion)
+        // Interrupt between staging the optional marker and writing catalog.intent.
+        val pending = File(root, "${access.owner}.motion-next")
+        val files = CompanionFiles(parent, access.owner, {
+            access.checkLive()
+            if (pending.exists()) throw IOException("before intent")
+        })
+        assertThrows(IOException::class.java) { files.apply(2, null, null, CompanionMode.FULL, true) }
+        assertTrue(pending.exists())
+        val recovered = requireNotNull(reopen().selection(access))
+        assertEquals(2L, recovered.generation)
+        assertFalse(recovered.autonomousMotion)
+        assertFalse(pending.exists())
+        assertFalse(library.apply(access, 2, null, null, CompanionMode.FULL).autonomousMotion)
+        assertTrue(library.apply(access, 3, null, null, CompanionMode.FULL, true).autonomousMotion)
+        assertTrue(dir.deleteRecursively())
+        repeat(4) { assertFalse(library.apply(access, it.toLong(), null, null, CompanionMode.FULL).autonomousMotion) }
+    }
+
+    @Test fun importedAndDamagedImagesCannotAcquireBuiltinMotionAfterLoading() = runBlocking<Unit> {
+        val cat = library.install(access, candidate(appearance, 1))
+        val pick = library.apply(access, 0, cat, null, CompanionMode.FULL, true)
+        assertTrue(pick.autonomousMotion)
+        val dir = File(parent, "companion-library-v1/${access.owner}")
+        File(dir, "${cat.instance}.pack").writeText("broken")
+        val store = ViewModelStore()
+        val model = withContext(Dispatchers.Main.immediate) {
+            CompanionDisplayModel(tokens, library).also { store.put("motion", it) }
+        }
+        try {
+            val damaged = withTimeout(5_000) {
+                model.display.first { it?.mode == CompanionMode.FULL && !it.loadingAppearance }!!
+            }
+            assertNull(damaged.appearance)
+            assertFalse(damaged.builtinAppearance)
+            assertTrue(damaged.autonomousMotion)
+            val off = library.disable(access, pick.generation)
+            assertEquals(CompanionMode.OFF, off.mode)
+            assertTrue(off.autonomousMotion)
+            val builtin = library.apply(access, off.generation, null, null, CompanionMode.FULL)
+            val active = withTimeout(5_000) {
+                model.display.first { it?.mode == CompanionMode.FULL && it.builtinAppearance }!!
+            }
+            assertTrue(active.autonomousMotion)
+            assertEquals(builtin, reopen().selection(access))
+        } finally {
+            withContext(Dispatchers.Main.immediate) { store.clear() }
+        }
+    }
+
     @Test fun confirmedJournalRecoversOnlyTargetInstanceAndUnconfirmedDraftStaysOut() = runBlocking<Unit> {
         val original = library.install(access, candidate(personality, 1))
         val incoming = candidate(personality, 2)

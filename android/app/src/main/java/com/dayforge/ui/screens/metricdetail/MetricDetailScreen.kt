@@ -68,6 +68,7 @@ import androidx.core.graphics.toColorInt
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.dayforge.R
 import com.dayforge.ui.companion.CompanionAttempt
+import com.dayforge.ui.companion.MetricPresentation
 import com.dayforge.ui.companion.CompanionVisit
 import com.dayforge.ui.components.MetricValueInput
 import com.dayforge.ui.components.TrendChart
@@ -117,7 +118,7 @@ fun MetricDetailScreen(
     val uiState = observedUiState // Every callback retains this exact rendered frame.
 
     val visit = com.dayforge.ui.companion.currentCompanionVisit()
-    var confirmedMetric by remember(visit, metricId) { mutableStateOf<Pair<com.dayforge.data.local.DatabaseObjectSelection, String>?>(null) }
+    var confirmedMetric by remember(visit, metricId) { mutableStateOf<MetricPresentation?>(null) }
     var confirmedAttempt by remember(visit, metricId) { mutableStateOf<CompanionAttempt?>(null) }
     val foreground = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -135,20 +136,24 @@ fun MetricDetailScreen(
     val sourceResume = resumedVisit
     val selection = uiState.sourceSelection
     val sourceMetric = uiState.metric
-    val confirmForVisit: ((String) -> Unit)? = if (visit != null && sourceResume != null && selection != null && sourceMetric?.uuid == selection.uuid)
-        { fact ->
+    fun confirmForVisit(): ((String) -> Unit)? {
+        if (visit == null || sourceResume == null || selection == null || sourceMetric?.uuid != selection.uuid) return null
+        val delivery = MetricPresentation(selection)
+        return { fact ->
             if (resumedVisit === sourceResume && owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED &&
-                selection.publication.isCurrentInMemory()) confirmedMetric = selection to fact
-        } else null
+                delivery.confirm(fact)) confirmedMetric = delivery
+        }
+    }
     val otherDialog = uiState.showDeleteConfirm || uiState.showUnlinkConfirm != null || uiState.showLinkHabit
     LaunchedEffect(visit, confirmedMetric, foreground, ownerState, uiState.showValueInput, otherDialog) {
-        val (source, fact) = confirmedMetric ?: return@LaunchedEffect
+        val delivery = confirmedMetric ?: return@LaunchedEffect
+        val source = delivery.source
         if (otherDialog) { confirmedMetric = null; return@LaunchedEffect }
         if (foreground && ownerState == androidx.lifecycle.Lifecycle.State.RESUMED && !uiState.showValueInput) {
             confirmedMetric = null
             if (visit != null && sourceMetric != null && source.uuid == sourceMetric.uuid && !uiState.sourceExpired) {
                 visit.request(source, sourceMetric.name, com.dayforge.ui.companion.CompanionActivity.METRIC) { }?.let { attempt ->
-                    attempt.metricSaved(fact)
+                    attempt.metricSaved(delivery)
                     if (visit.current === attempt) confirmedAttempt = attempt
                 }
             }
@@ -359,7 +364,7 @@ fun MetricDetailScreen(
                         }
                     }
                     if ((uiState.metricSaveUnknown && uiState.metricSaveReference != null) || uiState.metricSavePendingDelivery) {
-                        TextButton(enabled = !uiState.isRecording, onClick = { viewModel.continueIndependentValue(uiState, confirmForVisit) }) {
+                        TextButton(enabled = !uiState.isRecording, onClick = { viewModel.continueIndependentValue(uiState, confirmForVisit()) }) {
                             Text(stringResource(R.string.action_continue))
                         }
                     }
@@ -568,7 +573,7 @@ fun MetricDetailScreen(
                     targetDirection = metric.targetDirection,
                     targetValueUpper = metric.targetValueUpper,
                     onConfirm = { value, note ->
-                        viewModel.recordValue(value, note, uiState, confirmForVisit)
+                        viewModel.recordValue(value, note, uiState, confirmForVisit())
                     },
                     onDismiss = { viewModel.toggleValueInput(uiState) }
                 )

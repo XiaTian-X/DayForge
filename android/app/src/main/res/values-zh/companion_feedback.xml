@@ -1,4 +1,11 @@
 <resources>
+    <string name="companion_ask_named">问问伙伴 · %1$s</string>
+    <string name="companion_close_answer">收起%1$s的答复</string>
+    <string name="companion_in_progress">查看进行中</string>
+    <string name="companion_hide_progress">收起进行中列表</string>
+    <string name="companion_current_timer">当前计时</string>
+    <string name="companion_timer_ended_elsewhere">计时已在另一台设备结束</string>
+    <string name="companion_timer_verifying">计时状态待核实</string>
     <string name="companion_check_already_recorded">已有记录，本次无变化</string>
     <string name="companion_check_waiting_for_card">已保存，等待列表更新</string>
     <string name="companion_unchanged">本次无变化</string>

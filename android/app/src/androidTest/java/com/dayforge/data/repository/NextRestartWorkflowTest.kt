@@ -248,14 +248,131 @@ class NextRestartWorkflowTest : NextObjectEditorFixture() {
         nextObjectEditor = editor, nextObjectCreator = creator, checkHistoryReader = checks(), widgetFactReader = checkWidgets(),
         recurringHabitReader = RecurringHabitReader(db, tokens, sessions, editor))
     private fun checkService() = com.dayforge.domain.service.CheckInService(checkRepository(), db.completionDao(), db.timeLogDao())
-    private suspend fun checkFact(n: Int, date: java.time.LocalDate): CompletionEntity {
-        val row = current(); val zone = java.time.ZoneId.systemDefault()
-        val original = CompletionEntity(habitId = row.id, habitUuid = row.uuid, uuid = id(n), value = 1,
+    private fun checkEntry(row: HabitEntity, n: Int, date: java.time.LocalDate): CompletionEntity {
+        val zone = java.time.ZoneId.systemDefault()
+        return CompletionEntity(habitId = row.id, habitUuid = row.uuid, uuid = id(n), value = 1,
             date = date.atStartOfDay(zone).toInstant().toEpochMilli(),
             actualCompletedAt = date.atTime(12, 0).atZone(zone).toInstant().toEpochMilli(),
             recordedTimezone = zone.id, recordedLocalDate = date.toString())
+    }
+
+    private suspend fun checkFact(n: Int, date: java.time.LocalDate): CompletionEntity {
+        val original = checkEntry(current(), n, date)
         val saved = producer().writeRounds(producer().captureRounds()) { db.completionDao().insert(original) }
         return original.copy(id = saved)
+    }
+
+    // Prepare one round's history together. Each insert still creates its own event,
+    // outbox row and audited origin. Never share a captured scope across a restart.
+    private suspend fun prepareThreeDays(firstId: Int, day: java.time.LocalDate) {
+        val row = current()
+        val writer = producer()
+        writer.writeRounds(writer.captureRounds()) {
+            repeat(3) { index ->
+                val fact = checkEntry(row, firstId + index, day.minusDays(index.toLong()))
+                assertTrue(db.completionDao().insert(fact) > 0L)
+            }
+        }
+    }
+
+    private suspend fun album(): List<CompanionMemory> {
+        val value = CompanionAlbumRepository(db, tokens, sessions).read(access().session)
+        assertFalse("Missing original confirmation or history", value.incomplete)
+        return value.entries
+    }
+
+    @Test fun realConfirmationsRemainDistinctAfterColdOpenTwoRestartsAndReplacementAck() = runBlocking<Unit> {
+        val http = initialize(check = true)
+        val day = com.dayforge.util.DateTimeUtils.today()
+        val initial = initialChallengeRoundHead(habit.uuid)
+        prepareThreeDays(1200, day)
+        assertTrue(album().isEmpty())
+        checkRepository().applyCompletionGoal(app, checkWidgets().read(current()), complete = true)
+        // The first reader runs only after the original database has closed. No companion UI
+        // or receipt-handling callback has collected this outcome.
+        storage.reopen()
+        editor = NextObjectEditor(db, tokens, sessions, icons)
+        val first = CompanionMemory(initial, habit.name, 3, 3, 3, true)
+        assertEquals(listOf(first), album())
+        val second = propose(http)
+        assertEquals(0, checkCalculator().calculate(current()).targetProgress)
+        prepareThreeDays(1210, day)
+        checkRepository().applyCompletionGoal(app, checkWidgets().read(current()), complete = true)
+        val expected = listOf(first.copy(head = second.head), first)
+        assertEquals(expected, album())
+        val third = propose(http)
+        checkFact(1220, day)
+        assertEquals(expected, album())
+        storage.reopen()
+        runtime(http).syncRounds()
+        assertEquals(0, count("sync_outbox"))
+        assertTrue(wires.none { it.toString(Charsets.UTF_8).contains("companion_confirmation") })
+        val expectedBirths = (1200..1202).map { ChallengeBirth("activity_event", id(it), initial) } +
+            (1210..1212).map { ChallengeBirth("activity_event", id(it), second.head) } +
+            ChallengeBirth("activity_event", id(1220), third.head)
+        assertEquals(7, births.size)
+        assertEquals(expectedBirths.toSet(), births.toSet())
+        assertEquals(third.head, checks().read(current()).roundHead)
+        assertEquals(1, checkCalculator().calculate(current()).targetProgress)
+        storage.reopen()
+        assertEquals(expected, album())
+        val before = durable()
+        assertEquals(expected, album())
+        assertEquals(before, durable())
+    }
+
+    @Test fun undoOnlyChangesItsOriginalRoundAndStrictGapIsCheckedBeforeArchiving() = runBlocking<Unit> {
+        val http = initialize(check = true, strict = true)
+        val day = com.dayforge.util.DateTimeUtils.today()
+        val old = (0..3).map { checkFact(1230 + it, day.minusDays(it.toLong())) }
+        checkRepository().applyCompletionGoal(app, checkWidgets().read(current()), complete = true)
+        val first = album().single()
+        assertEquals(4, first.confirmedDays)
+        assertTrue(first.qualified)
+        val next = propose(http)
+        val latest = checkFact(1240, day)
+        checkRepository().undoCompletion(app, old[1].id, authority = editor.habit(habit.id).authority)
+        // The missing scheduled day invalidates a strict round despite the three remaining
+        // qualifying dates. The archived/inactive flag does not override that rule.
+        val changed = first.copy(days = 3, qualified = false)
+        assertEquals(changed, album().single())
+        assertEquals(next.head, checks().read(current()).roundHead)
+        assertEquals(latest.uuid, checks().read(current()).completions.single().uuid)
+        storage.reopen()
+        runtime(http).syncRounds()
+        assertEquals(changed, album().single())
+        assertEquals(latest.uuid, checks().read(current()).completions.single().uuid)
+    }
+
+    @Test fun missingFactWithoutUndoCannotRevokeTheOnlyLeafAndForeignSessionsCannotReadIt() = runBlocking<Unit> {
+        initialize(check = true)
+        val day = com.dayforge.util.DateTimeUtils.today()
+        val original = (0..2).map { checkFact(1250 + it, day.minusDays(it.toLong())) }
+        checkRepository().applyCompletionGoal(app, checkWidgets().read(current()), complete = true)
+        val expected = album().single()
+        assertTrue(expected.qualified)
+        val repository = CompanionAlbumRepository(db, tokens, sessions)
+        val session = access().session
+        rejected { repository.read(session.copy(authentication = session.authentication.copy(userId = id(1260)))) }
+        rejected { repository.read(session.copy(syncEpoch = id(1261))) }
+        val facts = db.syncOutboxDao().getAll()
+        // Isolated corruption: no matching business undo or revert exists.
+        db.withTransaction {
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
+            db.completionDao().delete(original.last())
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
+        }
+        val incomplete = repository.read(session)
+        assertTrue(incomplete.incomplete)
+        assertTrue(incomplete.entries.isEmpty())
+        assertEquals(facts, db.syncOutboxDao().getAll())
+        db.withTransaction {
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=1 WHERE id=1")
+            db.completionDao().insert(original.last())
+            db.openHelper.writableDatabase.execSQL("UPDATE sync_control SET suppressOutbox=0 WHERE id=1")
+        }
+        assertEquals(expected, album().single())
+        assertEquals(facts, db.syncOutboxDao().getAll())
     }
 
     @Test fun checkToggleUsesOnlyCurrentRoundAndUndoRetainsOldFactsAcrossColdSync() = runBlocking<Unit> {
@@ -287,10 +404,15 @@ class NextRestartWorkflowTest : NextObjectEditorFixture() {
         val oldClaim = checkWidgets().read(old).claim
         assertTrue(checkCalculator().calculate(old).completedToday)
         assertTrue(checkCalculator().calculate(old).hasFailed)
+        val previous = requireNotNull(checkCalculator().calculate(old).challengeGrowth)
+        assertTrue(previous.failed); assertEquals(2, previous.days)
         val ref = propose(http); val newRow = current()
         val status = checkCalculator().calculate(newRow, completions = raw)
         assertFalse(status.completedToday); assertFalse(status.hasFailed); assertEquals(0, status.targetProgress)
         assertEquals(0, status.bestStreak); assertNull(status.lastCompletionId)
+        val fresh = requireNotNull(status.challengeGrowth)
+        assertFalse(fresh.failed); assertEquals(0, fresh.days)
+        assertEquals(ref.head, fresh.roundHead); assertNotEquals(previous.roundHead, fresh.roundHead)
         val empty = checkWidgets().read(newRow)
         assertEquals(ref.head, empty.claim.roundHead); assertFalse(empty.completed); assertEquals(0, empty.targetProgress)
         val before = durable(); assertEquals("FACT_WIDGET_ROUND_CHANGED", rejected {
@@ -321,6 +443,8 @@ class NextRestartWorkflowTest : NextObjectEditorFixture() {
         checkRepository().undoCompletion(app, previous.id, authority = editor.habit(habit.id).authority)
         val history = checks().read(current())
         assertEquals(second.head, history.roundHead); assertEquals(id(994), history.todayCompletions.single().uuid)
+        val surviving = requireNotNull(checkCalculator().calculate(current()).challengeGrowth)
+        assertEquals(second.head, surviving.roundHead); assertEquals(1, surviving.days)
         val revert = db.nextRequestDao().origin(NEXT_OPERATION, db.syncOutboxDao().getAll().single {
             it.recordType == "completion" && it.action == "delete" && it.entityUuid == previous.uuid }.operationId)!!
         assertEquals(first.head, roundOperationIntent(revert.intentJson)!!.context.head)
@@ -500,6 +624,8 @@ class NextRestartWorkflowTest : NextObjectEditorFixture() {
         val ref = propose(http)
         val empty = timerCalculator().calculate(current(), timeLogs = raw)
         assertFalse(empty.completedToday); assertEquals(0, empty.targetProgress); assertEquals(0, empty.bestStreak)
+        assertEquals(ref.head, requireNotNull(empty.challengeGrowth).roundHead)
+        assertEquals(0, requireNotNull(empty.challengeGrowth).days)
         assertEquals(raw, db.timeLogDao().getAllTimeLogsForHabit(habit.id))
         timerStart(1110, todayStart - 60_000); timerFinish(1110, 120_000)
         val view = timers().read(current(), today)
@@ -512,6 +638,8 @@ class NextRestartWorkflowTest : NextObjectEditorFixture() {
         assertEquals(120_000L, view.completedMillis.values.sum()); assertEquals(1, view.logs.size)
         val status = timerCalculator().calculate(current(), timeLogs = raw)
         assertTrue(status.completedToday); assertEquals(2, status.targetProgress); assertEquals(2, status.bestStreak)
+        assertEquals(ref.head, requireNotNull(status.challengeGrowth).roundHead)
+        assertEquals(2, requireNotNull(status.challengeGrowth).days)
         val widget = NextTimerWriter(db, tokens, sessions).widgetSnapshot(current())!!
         assertEquals(ref.head, widget.history.roundHead); assertEquals(view, widget.history)
         val display = NextTimerWriter(db, tokens, sessions).statusSnapshot(current())!!
@@ -897,6 +1025,22 @@ class NextRestartWorkflowTest : NextObjectEditorFixture() {
         storage.reopen(); runtime(http).syncRounds()
         assertArrayEquals(wires[0], wires[1]); assertEquals(2L, acceptedPlan(ref).first.getValue("revision").jsonPrimitive.long)
     }
+    @Test fun rejectedRestartHidesDependentConfirmationWithoutTouchingTheQueue() = runBlocking<Unit> {
+        val http = initialize(check = true)
+        val ref = propose(http)
+        val day = com.dayforge.util.DateTimeUtils.today()
+        repeat(3) { checkFact(1430 + it, day.minusDays(it.toLong())) }
+        checkRepository().applyCompletionGoal(app, checkWidgets().read(current()), complete = true)
+        assertTrue(album().single().qualified)
+        rejectRestart = true
+        assertEquals(NextRestartOutcome.REJECTED, restart(http).sendAndAccept(access(), ref.operationId))
+        val before = durable()
+        val read = CompanionAlbumRepository(db, tokens, sessions).read(access().session)
+        assertTrue(read.incomplete)
+        assertTrue(read.entries.isEmpty())
+        assertEquals(before, durable())
+    }
+
     @Test fun permanentConflictKeepsOriginalAndLocalProjectionWithoutConsumingQueue() = runBlocking<Unit> {
         val http = initialize(); val ref = propose(http); rejectRestart = true
         assertEquals(NextRestartOutcome.REJECTED, restart(http).sendAndAccept(access(), ref.operationId))

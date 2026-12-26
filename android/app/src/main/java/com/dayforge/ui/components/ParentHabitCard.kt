@@ -112,7 +112,8 @@ fun ParentHabitCard(
     onRecordMetrics: (Long) -> Unit = {},
     cardColorStyle: CardColorStyle = CardColorStyle.DEFAULT,
     modifier: Modifier = Modifier,
-    sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
+    sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null,
+    todayGrowth: com.dayforge.domain.model.TodayGrowth? = null
 ) {
     Column(
         modifier = modifier
@@ -271,6 +272,9 @@ fun ParentHabitCard(
                 // Spacer
                 Spacer(modifier = Modifier.height(12.dp))
 
+                val worksheet = parentHabit.habitType == HabitType.GOAL && parentHabit.appearance != null &&
+                    com.dayforge.ui.companion.LocalGrowthDisplay.current != null &&
+                    com.dayforge.ui.companion.currentCompanionVisit() != null
                 // Progress row: For GOAL type show "第 X 天 / 共 Y 天", otherwise show "X/Y completed"
                 if (parentHabit.habitType == HabitType.GOAL && parentHabit.targetCycles != null) {
                     // GOAL type: show day progress
@@ -295,7 +299,7 @@ fun ParentHabitCard(
                             trackColor = resolvedColors.textColor.copy(alpha = 0.3f),
                         )
                     }
-                } else if (totalChildren > 0) {
+                } else if (!worksheet && totalChildren > 0) {
                     // Non-GOAL type: show child completion progress (only check-in-day habits)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -318,7 +322,7 @@ fun ParentHabitCard(
                             trackColor = resolvedColors.textColor.copy(alpha = 0.3f),
                         )
                     }
-                } else if (totalChildrenIncludingNonCheckInDays > 0) {
+                } else if (!worksheet && totalChildrenIncludingNonCheckInDays > 0) {
                     // Has children but none are check-in-day habits today
                     AssistChip(
                         onClick = { },
@@ -329,7 +333,7 @@ fun ParentHabitCard(
                             labelColor = resolvedColors.textColor
                         )
                     )
-                } else {
+                } else if (!worksheet) {
                     // No children chip
                     AssistChip(
                         onClick = { },
@@ -340,6 +344,10 @@ fun ParentHabitCard(
                             labelColor = resolvedColors.textColor
                         )
                     )
+                }
+                if (worksheet) {
+                    com.dayforge.ui.companion.TodayWorksheet(parentHabit, sourceEpoch, todayGrowth,
+                        completedChildren, totalChildren, resolvedColors.textColor)
                 }
                 if (!isExpanded) CollapsedChildProblems(parentHabit.uuid, children)
             }

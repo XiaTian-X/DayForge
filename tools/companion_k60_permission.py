@@ -22,14 +22,21 @@ def prepare_new_shard(gate, index, plan):
     hashes = plan["ordinary_apk_sha256"]
     _admitted(gate, hashes)
     name = f"shard-{index}-permission-{uuid.uuid4().hex}"
+    prepare_popup(gate, name, gate.run / "ordinary-apks" / (TARGET + ".apk"), hashes,
+                  plan["started_unix"] + plan["session_seconds"] - time.time(),
+                  {"session_id": plan["session_id"], "index": index})
+
+
+def prepare_popup(gate, name, path, hashes, seconds, scope):
+    """After discovery, verify the original image and wait only for an owner-made choice."""
+    require(is_k60_serial(gate.serial), "The permission applies only to the registered K60")
     directory = gate.run / name
     directory.mkdir()
-    host = Host(gate.adb, gate.serial, directory, plan["started_unix"] + plan["session_seconds"] - time.time())
+    host = Host(gate.adb, gate.serial, directory, seconds)
     installed = gate.adb_command(name + "/packages", "shell", "pm", "list", "packages", "--user", "0", TARGET)
     listing = set(installed.read_text().strip().splitlines())
     require(all(line.startswith("package:") for line in listing), "Unexpected target package query result")
     if "package:" + TARGET not in listing:
-        path = gate.run / "ordinary-apks" / (TARGET + ".apk")
         result = gate.adb_command(name + "/preinstall", "install", "--user", "0", str(path))
         require("Success" in result.read_text().splitlines(), "Preinstall did not confirm the testbed APK")
     def verify_image(when):
@@ -40,7 +47,7 @@ def prepare_new_shard(gate, index, plan):
             raise RecoveryUnsafe(f"Cannot establish ownership of the installed testbed: {err}") from err
     before = verify_image("before")
     # Evidence files are unique per attempt. A resumed preparation reads live state again.
-    context = {"run": gate.run.name, "session_id": plan["session_id"], "index": index,
+    context = {**scope, "run": gate.run.name,
                "package": TARGET, "user": 0, "operation": 10021, "installed": before}
     raw = host.text(*K60_POPUP_QUERY)
     (directory / "initial-appop.log").write_text(raw + "\n")

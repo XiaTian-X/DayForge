@@ -137,6 +137,30 @@ class CompanionArtTest {
         compose.waitUntil(10_000) { snapshot().contentEquals(idle) }
     }
 
+    @Test fun fourPandaGesturesMoveOnlyDuringTheExcursionAndReturnToTheOriginalPixels() {
+        val pose = mutableStateOf("timer_focus")
+        val amount = mutableStateOf(0f)
+        compose.setContent {
+            Box(Modifier.size(64.dp).background(Color.Magenta).testTag("frame")) {
+                CompanionArt(pose.value, null, 64.dp, motion = amount.value)
+            }
+        }
+        for (key in listOf("timer_focus", "timer_pause", "writing", "counting", "waiting", "celebrate")) {
+            compose.runOnIdle { pose.value = key }
+            val rest = snapshot()
+            assertTrue(rest.any { it != background })
+            compose.runOnIdle { amount.value = 1f }
+            val peak = snapshot()
+            if (key == "waiting" || key == "celebrate") assertArrayEquals(key, rest, peak)
+            else {
+                assertFalse(key, rest.contentEquals(peak))
+                assertTrue(key, rest.indices.any { rest[it] != background && rest[it] == peak[it] })
+            }
+            compose.runOnIdle { amount.value = 0f }
+            assertArrayEquals(key, rest, snapshot())
+        }
+    }
+
     @Test fun missingImportedPoseUsesTheSameBuiltinPixelsAsTheDefaultAppearance() {
         val imported = cat { true }
         val appearance = mutableStateOf<CompanionCandidate?>(null)

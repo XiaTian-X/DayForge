@@ -68,6 +68,9 @@ internal class CompletionFailureFeedback(
     fun admit() { admitted = true; attempt?.admitted() }
 
     fun publish(action: () -> Unit) {
+        // A busy refusal can precede the operation and its finally block.
+        // Release only the layout hint, even if the old page can no longer speak.
+        if (!admitted) attempt?.endSourceCheck()
         // Original UI callbacks, including a platform Toast, run outside the database
         // publication monitor. Check both lifetimes in the same non-suspending UI turn.
         if (page.current() && source?.isCurrentInMemory() != false && checkSource?.invoke() != false) action()

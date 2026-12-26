@@ -82,9 +82,9 @@ class NextTimerWriter @Inject constructor(
     internal suspend fun requireStopInTransaction(stop: TimerMetricStop, append: Boolean = false) =
         stopStore.requireCurrent(stop.row, append)
     internal suspend fun resolveStopGoalInTransaction(sessionUuid: String, habitUuid: String,
-        goalDecision: TimerCompletionFollowUpClaim? = null) {
+        goalDecision: TimerCompletionFollowUpClaim? = null, goal: CompanionGoalCapture? = null) {
         val row = requireNotNull(database.timerMetricStopDao().get(sessionUuid))
-        val current = stopStore.requireCurrent(row, false, goalDecision)
+        val current = stopStore.requireCurrent(row, false, goalDecision, goal)
         check(row.habitUuid == habitUuid && current.goalPending)
         val hasLinks = database.habitMetricLinkDao().getLinkedMetricSnapshots(current.habitId).any { it.promptOnComplete }
         check(database.timerMetricStopDao().resolveGoal(sessionUuid, hasLinks) == 1)
@@ -342,7 +342,8 @@ class NextTimerWriter @Inject constructor(
         return WidgetTimerReadSnapshot(habit, log, policy, authority, startGuard, history, logHash)
     }
 
-    private suspend fun readDisplaySnapshotInTransaction(expectedHabit: HabitEntity, includeStartGuard: Boolean,
+    /** Also shared by GoalDayReader under the same account, replica and display read guards. */
+    internal suspend fun readDisplaySnapshotInTransaction(expectedHabit: HabitEntity, includeStartGuard: Boolean,
         displayScope: RecurringDisplayReadScope): WidgetTimerDisplaySnapshot? {
         check(database.inTransaction()) { "TIMER_WIDGET_TRANSACTION_REQUIRED" }
         val habit = database.habitDao().getVisibleHabitById(expectedHabit.id) ?: return null
@@ -463,6 +464,13 @@ class NextTimerWriter @Inject constructor(
 
     suspend fun <T> write(habitId: Long, ticket: TimerActionAuthority?, legacyWidget: LegacyWidgetTimerClaim? = null,
         legacySwitchTarget: LegacyWidgetTimerClaim? = null, stopOrigin: TimerStopOrigin = TimerStopOrigin.EXTERNAL,
+        block: suspend () -> T): T =
+        writeObserved(habitId, ticket, legacyWidget, legacySwitchTarget, stopOrigin, null, block)
+
+    private class Observation { var growth: TimerGrowthEvidence? = null }
+
+    private suspend fun <T> writeObserved(habitId: Long, ticket: TimerActionAuthority?, legacyWidget: LegacyWidgetTimerClaim?,
+        legacySwitchTarget: LegacyWidgetTimerClaim?, stopOrigin: TimerStopOrigin, observation: Observation?,
         block: suspend () -> T): T {
         require(legacySwitchTarget == null || legacyWidget != null)
         if (legacyWidget != null) return sessions.exclusive { database.withTransaction {
@@ -532,7 +540,10 @@ class NextTimerWriter @Inject constructor(
             result
         }
         return producer.writeTimer(bound.session(), rounds, {
-            completed?.let { stopStore.capture(habitId, it, bound, null, stopOrigin) }
+            completed?.let {
+                val proof = stopStore.capture(habitId, it, bound, null, stopOrigin, observation != null)
+                observation?.growth = proof
+            }
         }, commit)
     }
 
@@ -548,8 +559,9 @@ class NextTimerWriter @Inject constructor(
         val observed = !database.inTransaction() && _terminalResults.subscriptionCount.value > 0 && (source != null || legacy != null)
         val cmd = transition.command
         var outcome: TimerTerminalFeedback.Outcome = TimerTerminalFeedback.Unknown
+        val observation = if (observed && source != null) Observation() else null
         val id = try {
-            write(habitId, source, legacy, switchTarget, stopOrigin) {
+            writeObserved(habitId, source, legacy, switchTarget, stopOrigin, observation) {
                 val result = applyTransition(transition)
                 if (observed) {
                     try { outcome = readTerminalOutcome(habitId, transition, result) }
@@ -564,7 +576,8 @@ class NextTimerWriter @Inject constructor(
                 TimerTerminalFeedback.Unknown))
             throw error
         }
-        if (observed) _terminalResults.tryEmit(TimerTerminalFeedback(source, legacy, cmd.sessionUuid, cmd.sequence, outcome))
+        if (observed) _terminalResults.tryEmit(TimerTerminalFeedback(source, legacy, cmd.sessionUuid, cmd.sequence, outcome,
+            observation?.growth?.takeIf { outcome is TimerTerminalFeedback.Saved }))
         return id
     }
 
@@ -645,7 +658,7 @@ class NextTimerWriter @Inject constructor(
 
     /** Pure read participant: caller owns the account mutex AND the actual Room transaction. */
     internal suspend fun completionInTransaction(habitId: Long, ticket: TimerActionAuthority,
-        expectedPlan: kotlinx.serialization.json.JsonObject? = null): TimerCompletionSnapshot {
+        expectedPlan: kotlinx.serialization.json.JsonObject? = null, goal: CompanionGoalCapture? = null): TimerCompletionSnapshot {
         val access = requireCompletionAccessInTransaction(ticket)
         ticket.validate(); require(ticket.sessionUuid != null)
         val habit = requireNotNull(database.habitDao().getVisibleHabitById(habitId)) { "TIMER_COMPLETION_NOT_FOUND" }
@@ -655,6 +668,7 @@ class NextTimerWriter @Inject constructor(
         }
         check(expectedPlan == null || NextStructureMapper.writePlan(habit) == expectedPlan) { "TIMER_GOAL_PLAN_CHANGED" }
         val history = timerHistoryReader.completedInTransaction(habit, ticket)
+        goal?.reviewTimer(habit, history)
         check(requireCompletionAccessInTransaction(ticket) == access) { "TIMER_FOLLOW_UP_STALE_ACCOUNT" }
         return TimerCompletionSnapshot(habit, history.qualifiedDates.size, TimerCompletionFollowUpClaim.displayed(habit, ticket))
     }

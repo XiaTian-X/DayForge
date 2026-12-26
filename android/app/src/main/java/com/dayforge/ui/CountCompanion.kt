@@ -17,7 +17,7 @@ import com.dayforge.data.local.DatabaseObjectSelection
 /** A click belongs to the current visible visit. Only an admitted operation may replace its feedback. */
 internal class CountCompanionPage {
     private var visit: Any? = null
-    private val savedCommands = mutableSetOf<String>()
+    private val savedCommands = com.dayforge.ui.companion.CompanionReplayGuard()
     var current by mutableStateOf<CountCompanionAttempt?>(null)
         private set
 
@@ -41,12 +41,14 @@ internal class CountCompanionPage {
     }
 
     @Synchronized fun firstSaved(attempt: CountCompanionAttempt, commandId: String): Boolean =
-        attempt === current && attempt.visit === visit && savedCommands.add(commandId)
+        attempt === current && attempt.visit === visit && attempt.origin?.matches(commandId) != false &&
+            savedCommands.remember(commandId, attempt.origin != null)
 }
 
 /** One dashboard click. The existing button result supplies the only evidence of a saved addition. */
-internal class CountCompanionAttempt(private val selection: DatabaseObjectSelection,
+internal class CountCompanionAttempt(internal val selection: DatabaseObjectSelection,
     private val page: CountCompanionPage, val visit: Any) {
+    internal var origin: com.dayforge.domain.service.CompletionReceiptOrigin? = null
     private var recording by mutableStateOf(false)
     private var savedCommandId by mutableStateOf<String?>(null)
 
@@ -55,6 +57,7 @@ internal class CountCompanionAttempt(private val selection: DatabaseObjectSelect
         page.admit(this)
     }
     fun committed(model: CountButtonModel) {
+        if (!recording || origin?.matches(model.commandId) == false) return
         recording = false
         if (model.kind == CountButtonModel.Kind.SAVED_ADD && page.firstSaved(this, model.commandId)) {
             savedCommandId = model.commandId

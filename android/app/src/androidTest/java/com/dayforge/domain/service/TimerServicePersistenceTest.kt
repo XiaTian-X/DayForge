@@ -254,6 +254,7 @@ class TimerServicePersistenceTest {
         assertFalse(database.nextRequestDao().hasAny())
     }
 
+    @UsePlatformWidgetFrames
     @Test fun legacySwitchAndOrdinaryAppDiscardRetainExactSessionsAndRejectIdOnlyColdDialog() = runBlocking {
         send(TimerService.ACTION_START, legacy = legacyClaim())
         awaitCommands(1)
@@ -262,16 +263,12 @@ class TimerServicePersistenceTest {
             .copy(id = 0, uuid = UUID.randomUUID().toString(), name = "Second legacy timer", isCountdown = true))
         fun switchIntent(claim: LegacyWidgetTimerClaim) = Intent(context, com.dayforge.widget.timer.TimerConfirmationActivity::class.java)
             .apply { claim.attach(this) }
-        fun ready(text: Int) = compose.waitUntil(5000) {
-            compose.onAllNodes(androidx.compose.ui.test.hasText(context.getString(text)) and androidx.compose.ui.test.isEnabled())
-                .fetchSemanticsNodes().isNotEmpty()
-        }
         val old = legacyClaim(second)
         ActivityScenario.launch<com.dayforge.widget.timer.TimerConfirmationActivity>(switchIntent(old)).use { scenario ->
-            ready(R.string.action_confirm)
-            send(TimerService.ACTION_PAUSE, legacy = legacyClaim())
-            awaitCommands(2)
-            compose.onNodeWithText(context.getString(R.string.action_confirm)).performClick()
+            switchFromLegacyWindow(instrumentation, old) {
+                send(TimerService.ACTION_PAUSE, legacy = legacyClaim())
+                awaitCommands(2)
+            }
             awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
         }
         assertEquals(first.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
@@ -279,9 +276,13 @@ class TimerServicePersistenceTest {
         val switched = async(start = CoroutineStart.UNDISPATCHED) {
             withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == first.uuid } }
         }
-        ActivityScenario.launch<com.dayforge.widget.timer.TimerConfirmationActivity>(switchIntent(legacyClaim(second))).use { scenario ->
-            ready(R.string.action_confirm)
-            compose.onNodeWithText(context.getString(R.string.action_confirm)).performClick()
+        val fresh = legacyClaim(second)
+        ActivityScenario.launch<com.dayforge.widget.timer.TimerConfirmationActivity>(switchIntent(fresh)).use { scenario ->
+            switchFromLegacyWindow(instrumentation, fresh) {
+                assertEquals(first.uuid, database.timeLogDao().getActiveTimeLog()!!.uuid)
+                assertTrue(database.timeLogDao().getActiveTimeLog()!!.isPaused)
+                assertEquals(2, database.timeLogDao().getPendingTimerCommands().size)
+            }
             awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
         }
         awaitCommands(4)
@@ -296,12 +297,18 @@ class TimerServicePersistenceTest {
             awaitState { scenario.state == androidx.lifecycle.Lifecycle.State.DESTROYED }
         }
         assertEquals(current, database.timeLogDao().getActiveTimeLog())
-        assertNull(epochs.host.withGraph { timerManager.stopTimer(second, 1, legacyClaim = legacyClaim(second)) }) // The legitimate App path captures a new dialog identity once.
-        ready(R.string.action_discard)
-        val discarded = async(start = CoroutineStart.UNDISPATCHED) {
-            withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == current.uuid } }
+        val discardClaim = legacyClaim(second)
+        assertEquals(current.uuid, discardClaim.sessionUuid)
+        assertEquals(2, discardClaim.nextSequence)
+        assertNull(epochs.host.withGraph { timerManager.stopTimer(second, 1, legacyClaim = discardClaim) })
+        lateinit var discarded: kotlinx.coroutines.Deferred<TimerTerminalFeedback>
+        discardFromLegacyWindow(instrumentation, discardClaim) {
+            assertEquals(current, database.timeLogDao().getActiveTimeLog())
+            assertEquals(4, database.timeLogDao().getPendingTimerCommands().size)
+            discarded = async(start = CoroutineStart.UNDISPATCHED) {
+                withTimeout(15_000) { timerWriter.terminalResults.first { it.sessionUuid == current.uuid } }
+            }
         }
-        compose.onNodeWithText(context.getString(R.string.action_discard)).performClick()
         awaitCommands(5); awaitServiceStopped()
         val discardReceipt = discarded.await()
         assertEquals(2, discardReceipt.sequence)

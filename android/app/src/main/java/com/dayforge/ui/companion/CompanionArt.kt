@@ -43,11 +43,12 @@ private val companionPoses = CompanionPoseCache(4 * 1024 * 1024)
 
 @Composable
 internal fun CompanionArt(pose: String, appearance: CompanionCandidate?, size: Dp,
-    modifier: Modifier = Modifier, dark: Boolean = MaterialTheme.colorScheme.surface.luminance() < 0.4f) {
+    modifier: Modifier = Modifier, dark: Boolean = MaterialTheme.colorScheme.surface.luminance() < 0.4f,
+    motion: Float = 0f) {
     val pixels = with(LocalDensity.current) { size.roundToPx().coerceIn(1, 512) }
     val frame = modifier.size(size)
     if (appearance == null) {
-        BuiltinPose(pose, frame)
+        BuiltinPose(pose, frame, motion)
         return
     }
     key(appearance, dark, pixels) {
@@ -80,20 +81,31 @@ internal fun CompanionArt(pose: String, appearance: CompanionCandidate?, size: D
         val image = requested ?: companionPoses.read(owner, "idle")
         when {
             !appearance.access.isLive() -> Spacer(frame)
-            damaged -> BuiltinPose(pose, guarded)
+            damaged -> BuiltinPose(pose, guarded, motion = 0f, fallback = true)
             image != null -> Image(image.asImageBitmap(), null, guarded)
             else -> Spacer(frame)
         }
     }
 }
 
+private val animatedPandaPoses = setOf("timer_focus", "timer_pause", "writing", "counting")
+
 @Composable
-private fun BuiltinPose(pose: String, modifier: Modifier) {
+private fun BuiltinPose(pose: String, modifier: Modifier, motion: Float, fallback: Boolean = false) {
     val builtin = when (pose) {
-        "writing" -> R.drawable.count_companion_recording
+        "writing" -> if (fallback) R.drawable.count_companion_recording else R.drawable.companion_writing
         "count_mark", "celebrate" -> R.drawable.count_companion_saved
         "concerned" -> R.drawable.companion_concerned
+        "timer_focus" -> R.drawable.companion_reading
+        "timer_pause" -> R.drawable.companion_resting
+        "waiting" -> R.drawable.companion_waiting
+        "counting" -> R.drawable.companion_counting
+        "relief" -> R.drawable.companion_relief
+        "listening" -> R.drawable.companion_listening
         else -> R.drawable.companion_idle
     }
-    Image(painterResource(builtin), null, modifier)
+    val painter = if (motion > 0f && pose in animatedPandaPoses)
+        pandaMotionPainter(builtin, motion.coerceAtMost(1f))
+    else painterResource(builtin)
+    Image(painter, null, modifier)
 }

@@ -329,6 +329,10 @@ class IndependentMetricConsumerPhysicalTest {
                         .resolve(a.native()).historical.status.delivery)
             }
             compose.waitUntil(45_000) { model.uiState.value.metricSaved && !model.uiState.value.isRecording }
+            // Retain A's actual source and command, and exercise an old unknown
+            // control after A was resolved and B has taken over the same page.
+            val oldUnknown = model.uiState.value.copy(metricSaveReference = a, metricSaveUnknown = true,
+                metricSaved = false, metricSavePendingDelivery = false)
             confirm("2.5")
             compose.waitUntil(45_000) { held.bOutside.isCompleted }
             held.bOutside.await()
@@ -336,6 +340,15 @@ class IndependentMetricConsumerPhysicalTest {
             val visibleB = model.uiState.value
             assertNotEquals(a, b); assertEquals(b, visibleB.metricSaveReference)
             assertEquals(2.5, visibleB.metricSavedValue); assertTrue(visibleB.metricSavePendingDelivery)
+            compose.runOnIdle {
+                assertFalse(model.uiState.value.isRecording)
+                model.continueIndependentValue(oldUnknown) { fail("Retired command replayed its gesture") }
+                val retained = model.uiState.value
+                assertFalse(retained.isRecording)
+                assertEquals(b, retained.metricSaveReference)
+                assertEquals(2.5, retained.metricSavedValue)
+                assertTrue(retained.metricSavePendingDelivery)
+            }
             compose.onNodeWithText(app.getString(R.string.independent_metric_saved_value, "2.5", "kg")).assertExists()
             held.releaseA.complete(Unit)
             withTimeout(5_000) { held.aJob.join() }
@@ -385,6 +398,17 @@ class IndependentMetricConsumerPhysicalTest {
         assertEquals(1, nativeFault.hits); assertTrue(nativeFault.executeEntries > 0)
         val reference = requireNotNull(model.uiState.value.metricSaveReference)
         assertTrue(model.uiState.value.showValueInput)
+        compose.runOnIdle {
+            val current = model.uiState.value
+            val retired = reference.copy(commandId = java.util.UUID.randomUUID().toString())
+            model.continueIndependentValue(current.copy(metricSaveReference = retired)) {
+                fail("A different command cannot answer this pending input")
+            }
+            val retained = model.uiState.value
+            assertFalse(retained.isRecording)
+            assertTrue(retained.metricSaveUnknown)
+            assertEquals(reference, retained.metricSaveReference)
+        }
         val before = epochs.current { graph ->
             assertTrue(graph.metricLogDao.getAllLogsForMetric(metric.id).isEmpty())
             com.dayforge.data.repository.CountCommandStore(graph.database, epochs.tokens, epochs.sessions)

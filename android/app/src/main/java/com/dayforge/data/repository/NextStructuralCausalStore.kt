@@ -668,7 +668,8 @@ internal class NextStructuralCausalStore(private val database: HabitDatabase,
         val operation = NextStructuralRebase.mergeRestartPlan(baseline, source.operation, plan,
             plan.getValue("revision").jsonPrimitive.long, replacementId)
         val bytes = encodeSyncRequest(NextRoundOperationIntent.serializer(), source.copy(operation = operation,
-            context = source.context.copy(sourceUuid = replacementId), restartPlanProofHash = proofHash))
+            context = source.context.copy(sourceUuid = replacementId), restartPlanProofHash = proofHash,
+            confirmation = null))
         return RestartReplacement(operation, bytes, reference.operationId, receiptHash)
     }
 

@@ -1,0 +1,15 @@
+<resources>
+    <string name="growth_days">Qualifying days this round · %1$d/%2$d</string>
+    <string name="growth_target_reached">Qualifying days this round · %1$d (target %2$d)</string>
+    <string name="growth_remaining">Qualifying days left in this round: %1$d</string>
+    <string name="growth_stopped">This round didn’t pass. These are its qualifying days.</string>
+    <string name="growth_over">This round has reached its target. Ending the challenge is a separate decision.</string>
+    <string name="growth_no_children">No eligible items today</string>
+    <string name="growth_children">Today’s items · %1$d/%2$d</string>
+    <string name="growth_scope_empty">This page only counts items eligible today.</string>
+    <string name="growth_scope_full">Today’s items are all done. The goal has its own result.</string>
+    <string name="growth_scope">This page counts today’s items. The goal has its own result.</string>
+    <string name="growth_view">Ask about progress on %1$s</string>
+    <string name="growth_read">Ask</string>
+    <string name="growth_fold">Close</string>
+</resources>

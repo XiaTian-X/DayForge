@@ -144,40 +144,73 @@ abstract class CompanionWindowJourneyFixture {
             bounds, requireNotNull(view.display).rotation)
     }
 
-    /** Read the original controls without installing a Compose test clock in this physical Activity. */
+    /** boundsInWindow may already have been clipped by a scrolling parent. */
+    internal fun whole(node: SemanticsNode, bounds: Rect): Boolean = !bounds.isEmpty &&
+        kotlin.math.abs(bounds.width - node.size.width) <= 1f &&
+        kotlin.math.abs(bounds.height - node.size.height) <= 1f
+
+    private fun within(rect: Rect, safe: Rect): Boolean = rect.left >= safe.left && rect.top >= safe.top &&
+        rect.right <= safe.right && rect.bottom <= safe.bottom
+
+    private data class Control(val names: Set<String>, val tab: Boolean, val touch: Rect)
+
+    /** Preserve the original platform clock. Material's painted icon box may be 40dp,
+     * so check the actual minimum touch target separately, on the same semantics node. */
     @OptIn(ExperimentalComposeUiApi::class)
-    internal fun protectedChrome(owner: MainActivity, state: WindowState): List<Rect>? {
-        val filterName = owner.getString(R.string.dashboard_filter_content_desc)
-        val add = mutableListOf<Rect>()
-        val filter = mutableListOf<Rect>()
-        val tabs = mutableListOf<Rect>()
+    private fun controls(owner: MainActivity, state: WindowState, tabGuards: MutableList<Rect>? = null): List<Control> {
+        val minimum = 48f * owner.resources.displayMetrics.density - 1f
+        val targets = mutableListOf<Control>()
         fun visit(view: View) {
             if (view is ViewRootForTest) {
                 val screen = IntArray(2).also(view.view::getLocationOnScreen)
                 val local = IntArray(2).also(view.view::getLocationInWindow)
                 val offset = Offset((screen[0] - local[0]).toFloat(), (screen[1] - local[1]).toFloat())
-                fun collect(node: SemanticsNode): Set<String> {
+                val root = Offset(screen[0].toFloat(), screen[1].toFloat())
+                fun collect(node: SemanticsNode, unavailable: Boolean): Set<String> {
+                    val blocked = unavailable || node.config.contains(SemanticsProperties.InvisibleToUser) ||
+                        node.config.contains(SemanticsProperties.Disabled)
                     val names = node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().toMutableSet()
-                    node.children.forEach { names += collect(it) }
-                    val rect = node.boundsInWindow.translate(offset)
-                    if (!rect.isEmpty && !node.config.contains(SemanticsProperties.InvisibleToUser)) {
-                        if (node.config.getOrNull(SemanticsProperties.Role) == Role.Tab) tabs += rect
-                        if (node.config.contains(SemanticsActions.OnClick)) {
-                            if ("Add" in names) add += rect
-                            if (filterName in names) filter += rect
+                    // A labelled Material tab may omit the icon's accessibility description.
+                    node.config.getOrNull(SemanticsProperties.Text)?.forEach { names += it.text }
+                    node.children.forEach { names += collect(it, blocked) }
+                    val isTab = node.config.getOrNull(SemanticsProperties.Role) == Role.Tab
+                    if (isTab && tabGuards != null && !node.config.contains(SemanticsProperties.InvisibleToUser)) {
+                        val visible = node.boundsInWindow.translate(offset)
+                        if (!visible.isEmpty) tabGuards += visible
+                    }
+                    if (!blocked && node.config.getOrNull(SemanticsActions.OnClick)?.action != null) {
+                        val area = node.boundsInWindow.translate(offset)
+                        val touch = node.touchBoundsInRoot.translate(root)
+                        if (whole(node, area) && within(area, state.safe) && within(touch, state.safe) &&
+                            touch.width >= minimum && touch.height >= minimum && touch.contains(area.center)) {
+                            targets += Control(names, isTab, touch)
                         }
                     }
                     return names
                 }
-                collect(view.semanticsOwner.unmergedRootSemanticsNode)
+                collect(view.semanticsOwner.unmergedRootSemanticsNode, false)
             }
             if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
         }
         visit(owner.window.decorView)
-        val addControl = add.minByOrNull { it.width * it.height } ?: return null
-        val filterControl = filter.minByOrNull { it.width * it.height } ?: return null
+        return targets
+    }
+
+    internal fun actionRect(owner: MainActivity, state: WindowState, label: Int, tab: Boolean = false): Rect? {
+        val name = owner.getString(label)
+        return controls(owner, state).singleOrNull { it.tab == tab && name in it.names }?.touch
+    }
+
+    internal fun protectedChrome(owner: MainActivity, state: WindowState): List<Rect>? {
+        val filterName = owner.getString(R.string.dashboard_filter_content_desc)
+        val compactAddName = owner.getString(R.string.fab_menu_content_desc)
+        val tabs = mutableListOf<Rect>()
+        val all = controls(owner, state, tabs)
+        val add = all.singleOrNull { "Add" in it.names || compactAddName in it.names }?.touch ?: return null
+        val filter = all.singleOrNull { filterName in it.names }?.touch ?: return null
+        if (add.overlaps(filter)) return null
         val tabTop = tabs.minOfOrNull { it.top } ?: return null
-        return listOf(addControl, filterControl) + tabs + Rect(state.safe.left, tabTop, state.safe.right, state.safe.bottom)
+        return listOf(add, filter) + tabs + Rect(state.safe.left, tabTop, state.safe.right, state.safe.bottom)
     }
 
     private val cardByWindow = mutableMapOf<Int, Int>()
@@ -384,7 +417,7 @@ abstract class CompanionWindowJourneyFixture {
     }
 
     private fun bounds(rect: Rect) = JsonArray(listOf(rect.left, rect.top, rect.right, rect.bottom).map(::JsonPrimitive))
-    private fun screenshot(label: String) {
+    internal fun screenshot(label: String) {
         val image = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
         try { File(evidence, "$label.png").outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
         finally { image.recycle() }
@@ -484,7 +517,38 @@ abstract class CompanionWindowJourneyFixture {
         return factId
     }
 
+    /** Check the visible text itself, never the entire partially scrolled card. */
+    @OptIn(ExperimentalComposeUiApi::class)
+    internal fun rateProof(owner: MainActivity, tree: CountJourneyWindows.Snapshot, card: CountJourneyWindows.Node,
+        chrome: List<Rect>): JsonObject {
+        val rate = tree.nodes.single { it.id in card.descendants && it.text.any { text ->
+            text.matches(Regex("(100|[1-9]?[0-9])%"))
+        } }
+        val add = chrome.first()
+        // Compare the same unmerged node, not the visible sliver returned by the viewport snapshot.
+        fun find(node: SemanticsNode): SemanticsNode? =
+            if (node.id == rate.id) node else node.children.firstNotNullOfOrNull(::find)
+        fun locate(view: View): SemanticsNode? = when (view) {
+            is ViewRootForTest -> find(view.semanticsOwner.unmergedRootSemanticsNode)
+            is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { locate(view.getChildAt(it)) }
+            else -> null
+        }
+        val source = requireNotNull(locate(owner.window.decorView))
+        val overlays = tree.nodes.filter { it.tag == "companion-character" || it.tag == "companion-bubble" }
+        assertTrue("Activity percentage clipped or covered by controls", rate.fullyVisible &&
+            whole(source, source.boundsInWindow) && whole(source, rate.bounds) &&
+            chrome.none { it.overlaps(rate.bounds) } && overlays.none { it.bounds.overlaps(rate.bounds) })
+        assertTrue("Add and filter must be separately reachable", !add.isEmpty && !add.overlaps(chrome[1]))
+        return buildJsonObject {
+            put("value", rate.text.single()); put("text_screen_px", bounds(rate.bounds))
+            put("node", source.id); put("measured_width", source.size.width); put("measured_height", source.size.height)
+            put("companion_px", JsonArray(overlays.map { bounds(it.bounds) }))
+            put("add_screen_px", bounds(add)); put("filter_screen_px", bounds(chrome[1]))
+        }
+    }
+
     internal suspend fun visibleSavedCheck(label: String) {
+        var activity: JsonObject? = null
         val locked = withTimeout(15_000) {
             var window: Int? = null
             while (window == null) {
@@ -494,7 +558,12 @@ abstract class CompanionWindowJourneyFixture {
                     val tree = windows.focusedSnapshot()?.takeIf { it.window == s.windowId } ?: return@withContext null
                     val card = tree.nodes.singleOrNull { it.tag == "dashboard-habit-$checkUuid" } ?: return@withContext null
                     val complete = owner.getString(R.string.habit_card_status_completed)
-                    if (tree.nodes.any { it.id in card.descendants && complete in it.text && it.fullyVisible }) s.windowId else null
+                    if (tree.nodes.none { it.id in card.descendants && complete in it.text && it.fullyVisible }) return@withContext null
+                    if (s.multiWindow) {
+                        val chrome = protectedChrome(owner, s) ?: return@withContext null
+                        activity = rateProof(owner, tree, card, chrome)
+                    }
+                    s.windowId
                 }
                 if (window == null) delay(24)
             }
@@ -502,7 +571,10 @@ abstract class CompanionWindowJourneyFixture {
         }
         screenshot(label)
         assertEquals(locked, withContext(Dispatchers.Main.immediate) { currentActivity()?.let(::state)?.windowId })
-        records += buildJsonObject { put("stage", label); put("window", locked); put("image", "$label.png") }
+        records += buildJsonObject {
+            put("stage", label); put("window", locked); put("image", "$label.png")
+            activity?.let { put("activity_rate", it) }
+        }
     }
 
     @After fun finishWindowJourney() = runBlocking<Unit> {

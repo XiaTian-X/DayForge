@@ -14,13 +14,14 @@ import java.time.ZoneId
  * Extracted from FailureChecker and WidgetFailureChecker to reduce duplication.
  */
 object FailureCheckerUtils {
-    fun timerFailure(habit: HabitEntity, history: com.dayforge.domain.model.TimerHistory): StrictFailureState {
+    fun timerFailure(habit: HabitEntity, history: com.dayforge.domain.model.TimerHistory,
+        zone: ZoneId = ZoneId.systemDefault()): StrictFailureState {
         if (!shouldCheckFailure(habit) || !isStrictMode(habit)) return StrictFailureState.NOT_FAILED
         var date = history.firstDate ?: return StrictFailureState.NOT_FAILED
         var pending = false
         val qualified = history.qualifiedDates
         while (date < history.today) {
-            if (ScheduleValidator.isCheckInAllowedOnDate(habit.schedule, habit.createdAt, date) &&
+            if (ScheduleValidator.isCheckInAllowedOnDate(habit.schedule, habit.createdAt, date, zone) &&
                 date !in qualified) {
                 if (UnsettledTimerFailure.maySettle(history.failureDay(date), date, history.targetSeconds)) pending = true
                 else return StrictFailureState.FAILED

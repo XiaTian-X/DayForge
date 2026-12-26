@@ -3,15 +3,19 @@ package com.dayforge.ui
 import android.Manifest
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.Role
@@ -87,6 +91,10 @@ class CompanionNavigationJourneyTest {
     @get:Rule(order = 2) val hilt = HiltAndroidRule(this)
     @get:Rule(order = 3) val compose = createEmptyComposeRule()
     @BindValue @JvmField val offlineScheduler: AutoSyncCoordinator = mockk(relaxed = true)
+    @Volatile private var pairSchedule: CompanionPairSchedule? = null
+    @BindValue @JvmField internal val deliveryTiming: CompletionDeliveryTiming = CompletionDeliveryTiming { order, stage, read ->
+        pairSchedule?.await(order, stage, read)
+    }
     @Inject lateinit var preferences: PreferencesManager
     @Inject lateinit var themes: DeviceThemeController
     @Inject internal lateinit var library: CompanionLibrary
@@ -108,6 +116,7 @@ class CompanionNavigationJourneyTest {
     private var originalPreferences: Pair<Boolean, String>? = null
     private var originalBattery: Boolean? = null
     private var activity: MainActivity? = null
+    private var addedKeepScreenOn = false
     private lateinit var uiResources: Resources
     private var windows: CountJourneyWindows? = null
     private var countdownAlertAt: Long? = null
@@ -117,6 +126,8 @@ class CompanionNavigationJourneyTest {
     private lateinit var originalCountPlan: JsonObject
     private var checkId = 0L
     private var metricId = 0L
+    private val plainName = "Stretch"
+    private var plainId = 0L
     private val timerName = "Journey study"
     private val countName = "Journey water"
     private val goalName = "Journey learning"
@@ -133,7 +144,7 @@ class CompanionNavigationJourneyTest {
         return File(root, "companion-navigation/$account").also { check(it.mkdirs()) }
     }
 
-    private suspend fun prepare(countdown: Boolean = false) {
+    private suspend fun prepare(countdown: Boolean = false, pair: Boolean = false) {
         check(app.packageName == "com.dayforge.testbed")
         output = outputDirectory()
         hilt.inject()
@@ -161,6 +172,7 @@ class CompanionNavigationJourneyTest {
             assertNull(timerHabit.targetCycles)
             timerHabitUuid = timerHabit.uuid
             countId = habit(countName, HabitType.COUNTING, 3, true)
+            if (pair) plainId = habit(plainName, HabitType.CHECK_IN, 1, false)
             val counter = requireNotNull(graph.habitDao.getHabitById(countId))
             assertTrue(counter.isCountdown)
             assertNull(counter.targetCycles)
@@ -184,9 +196,15 @@ class CompanionNavigationJourneyTest {
             val bytes = instrumentation.context.assets.open("check-in-companion-v2/$file").use { it.readBytes() }
             return library.install(access, CompanionCandidate.parse(access, kind, bytes, access::checkLive))
         }
-        image = install(CompanionKind.APPEARANCE, "cat-clerk-r2.zip")
-        speech = install(CompanionKind.PERSONALITY, "playful-r2.json")
-        assertNull(library.catalog(access).selection)
+        if (pair) {
+            val cast = CompanionCast().withActor(CompanionActor.CAT).withTemperament(CompanionTemperament.CALM)
+            library.apply(access, library.catalog(access).generation, null, null, CompanionMode.FULL,
+                autonomousMotion = false, cast = cast)
+        } else {
+            image = install(CompanionKind.APPEARANCE, "cat-clerk-r2.zip")
+            speech = install(CompanionKind.PERSONALITY, "playful-r2.json")
+            assertNull(library.catalog(access).selection)
+        }
         windows = CountJourneyWindows(output, inspectTags = true)
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(app.packageName, Manifest.permission.POST_NOTIFICATIONS)
         val launcher = Intent.makeMainActivity(ComponentName(app, MainActivity::class.java))
@@ -194,6 +212,9 @@ class CompanionNavigationJourneyTest {
         val owner = instrumentation.startActivitySync(launcher) as MainActivity
         activity = owner
         withContext(Dispatchers.Main.immediate) {
+            requireInteractiveDevice()
+            addedKeepScreenOn = owner.window.attributes.flags and FLAG_KEEP_SCREEN_ON == 0
+            if (addedKeepScreenOn) owner.window.addFlags(FLAG_KEEP_SCREEN_ON)
             uiResources = owner.resources
             requireNotNull(windows).observeInput(owner.window) { false }
         }
@@ -290,17 +311,39 @@ class CompanionNavigationJourneyTest {
     private fun choose(matcher: SemanticsMatcher) {
         waitFor(matcher and hasClickAction() and isEnabled()).performScrollTo().assertIsDisplayed().performClick()
     }
-    private suspend fun hitBusinessButton(stage: String, habit: String, icon: Int? = null, renderedId: Int? = null) {
+    private fun requireInteractiveDevice() {
+        check(requireNotNull(app.getSystemService(PowerManager::class.java)).isInteractive &&
+            !requireNotNull(app.getSystemService(KeyguardManager::class.java)).isKeyguardLocked) {
+            "The original companion journey requires an awake and unlocked device"
+        }
+    }
+
+    private suspend fun hitBusinessButton(stage: String, habit: String, icon: Int? = null, renderedId: Int? = null,
+        stable: CountJourneyWindows.Node? = null) {
         lastStep = stage
         val observer = requireNotNull(windows)
         val controlId = renderedId ?: icon?.let { waitFor(hasContentDescription(label(it)) and hasClickAction()).fetchSemanticsNode().id }
-        val button = awaitResult {
-            withContext(Dispatchers.Main.immediate) {
-                val snapshot = observer.focusedSnapshot() ?: return@withContext null
-                (if (controlId == null) snapshot.button(label(R.string.action_check_in), habit)
-                 else snapshot.nodes.singleOrNull { it.id == controlId && it.click })?.takeIf { it.enabled && it.fullyVisible }
+        suspend fun current(): CountJourneyWindows.Node? = withContext(Dispatchers.Main.immediate) {
+            val owner = requireNotNull(activity)
+            val root = owner.window.decorView
+            if (owner.lifecycle.currentState != Lifecycle.State.RESUMED || !root.isAttachedToWindow ||
+                !root.isShown || !root.hasWindowFocus() || owner.window.attributes.flags and FLAG_KEEP_SCREEN_ON == 0)
+                return@withContext null
+            requireInteractiveDevice()
+            val snapshot = observer.focusedSnapshot() ?: return@withContext null
+            (if (controlId == null) snapshot.button(label(R.string.action_check_in), habit)
+             else snapshot.nodes.singleOrNull { it.id == controlId && it.click })?.takeIf {
+                it.window == System.identityHashCode(root) && it.enabled && it.fullyVisible
+            }?.also {
+                if (stable != null) {
+                    inspectPairStop(snapshot, it, "before_tap")
+                    assertEquals(stable.window, it.window)
+                    assertEquals(stable.id, it.id)
+                    assertEquals(stable.bounds, it.bounds)
+                }
             }
         }
+        val button = if (stable == null) awaitResult { current() } else requireNotNull(current())
         val press = observer.tap(button)
         val dispatch = observer.dispatches(press)
         assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), dispatch.map { it.action })
@@ -805,6 +848,33 @@ class CompanionNavigationJourneyTest {
         return row
     }
 
+    private suspend fun askAboutPausedTimer(paused: TimeLogEntity) {
+        val card = hasAnyAncestor(hasTestTag("dashboard-habit-$timerHabitUuid"))
+        suspend fun tap(action: String) {
+            val button = waitFor(hasTestTag("companion-$action-$timerHabitUuid") and card and hasClickAction())
+                .performScrollTo().assertIsDisplayed().assertIsEnabled()
+            val add = waitFor(hasContentDescription("Add") and hasClickAction()).fetchSemanticsNode().boundsInRoot
+            assertFalse("Timer $action overlaps Add", button.fetchSemanticsNode().boundsInRoot.overlaps(add))
+            hitBusinessButton("timer_$action", timerName, renderedId = button.fetchSemanticsNode().id)
+        }
+
+        tap("ask")
+        val answer = hasTestTag("companion-answer-$timerHabitUuid") and card
+        val pausedAnswer = answer and hasContentDescription("$timerName · ${label(R.string.companion_resting)}")
+        waitForScreen("Named paused reply on the timer card", 12_000) {
+            compose.onAllNodes(pausedAnswer, useUnmergedTree = true).fetchSemanticsNodes().size == 1
+        }
+        compose.onNode(pausedAnswer, useUnmergedTree = true).assertIsDisplayed()
+        observed("timer_ask", "paused_answer")
+        countdownControl(R.string.action_resume)
+        tap("close")
+        waitForScreen("Timer reply closed", 12_000) {
+            compose.onAllNodes(answer, useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
+        }
+        observed("timer_close", "answer_closed")
+        assertEquals(paused, timer())
+    }
+
     @Test(timeout = 150_000) fun originalCountdownControlsPauseResumeAndExpireOnceInTheSameSession() = runBlocking<Unit> {
         prepare(countdown = true)
         timings["scenario"] = JsonPrimitive("original_countdown_controls_and_automatic_expiry")
@@ -819,6 +889,7 @@ class CompanionNavigationJourneyTest {
         val previousAlert = countdownAlert()?.postTime
         val started = observeCountdownAction("start", 1)
         val paused = observeCountdownAction("pause", 2, started)
+        askAboutPausedTimer(paused)
         val resumed = observeCountdownAction("resume", 3, paused)
         assertEquals(previousAlert, countdownAlert()?.postTime)
 
@@ -1105,6 +1176,378 @@ class CompanionNavigationJourneyTest {
         }
     }
 
+    /** One real testbed window and two original controls. The existing test-only delivery
+     * gates hold A before its transaction while B is allowed to commit and publish first.
+     * The long reading driver and its exact touch/command protocol stay independent. */
+    @Test(timeout = 150_000) fun aRunningTimerKeepsBothOriginalWritesAndReturnsToItsHourglass() = runBlocking<Unit> {
+        prepare(pair = true)
+        timings["scenario"] = JsonPrimitive("running_timer_check_and_count")
+        val countUuid = epochs.current { requireNotNull(it.habitDao.getHabitById(countId)).uuid }
+        val check = epochs.current { requireNotNull(it.habitDao.getHabitById(plainId)) }
+        assertNull(check.parentHabitId)
+        assertTrue(epochs.current { it.habitMetricLinkDao.getLinksByHabitSync(plainId).isEmpty() })
+        tab(R.string.dashboard_tab_habits)
+        row(timerName)
+        waitFor(hasTestTag("companion-character")).assertIsDisplayed()
+        pairFrame("idle")
+        hitBusinessButton("timer_start", timerName, renderedId =
+            countdownControl(R.string.action_start_timer).fetchSemanticsNode().id)
+        val started = awaitResult { timer() }
+        countdownControl(R.string.action_pause)
+        verifyPairTimerDeadline("timer_start", "running_control")
+        assertEquals(timerId, started.habitId)
+        assertFalse(started.isPaused)
+        assertEquals(2, started.timerNextCommandSequence)
+        val focus = pairFrame("focus")
+        val schedule = CompanionPairSchedule()
+        pairSchedule = schedule
+        try {
+            val a = admitPairInput(schedule, "plain_check", check.uuid, plainName)
+            val b = admitPairInput(schedule, "count", countUuid, countName)
+            assertTrue(a.order < b.order)
+            assertPairAdmission(a, check.uuid)
+            assertPairAdmission(b, countUuid)
+            assertTrue(epochs.current { it.completionDao.getAllCompletionsOnce().isEmpty() })
+            assertEquals(started, timer())
+            pairFrame("both")
+            releasePairInput(schedule, b, "count", countUuid, countName, counting = true)
+            assertPairAdmission(a, check.uuid)
+            assertEquals(started, timer())
+            val counted = epochs.current { it.completionDao.getAllCompletionsOnce().single() }
+            assertEquals(countUuid, counted.habitUuid)
+            assertEquals(countId, counted.habitId)
+            // Bring A's original card back if it left the lazy window. Never repeat the tap.
+            val list = compose.onNode(hasScrollToIndexAction())
+            list.performScrollToKey(check.uuid)
+            val waiting = hasContentDescription("$plainName · ${label(R.string.companion_recording)}") and
+                hasAnyAncestor(hasTestTag("dashboard-habit-${check.uuid}"))
+            compose.onNode(waiting, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+            pairFrame("check_only")
+            val lastPublished = releasePairInput(schedule, a, "plain_check", check.uuid, plainName, counting = false)
+            schedule.verifyDrained()
+            val checked = epochs.current { it.completionDao.getByHabitOnce(plainId).single() }
+            assertEquals(check.uuid, checked.habitUuid)
+            assertNotEquals(checked.uuid, counted.uuid)
+            assertEquals(1, checked.value)
+            assertEquals(1, counted.value)
+            assertEquals(started, timer())
+            // Verify the original running state before the next touch or navigation can
+            // interrupt the result. Never infer a return from the absence of the bubble.
+            val returnDeadline = lastPublished + 12_000L
+            // A quiet gap can precede the group's release. Wait past its possible onset
+            // and require continuous silence before sampling the original hourglass.
+            var quietSince = 0L
+            waitForScreen("Pair feedback retires while timer keeps running",
+                (returnDeadline - SystemClock.elapsedRealtime()).also { check(it > 0) }) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastPublished < 1_000L ||
+                    compose.onAllNodesWithTag("companion-bubble", true).fetchSemanticsNodes().isNotEmpty()) {
+                    quietSince = 0L
+                } else if (quietSince == 0L) quietSince = now
+                quietSince > 0L && now - quietSince >= 1_600L
+            }
+            pairFrame("returned", focus)
+            assertTrue("Return to the running session", SystemClock.elapsedRealtime() <= returnDeadline)
+            compose.onNodeWithTag("companion-bubble", true).assertDoesNotExist()
+            assertEquals(started, timer())
+            observed("timer_start", "same_running_session_after_pair")
+            val stop = stablePairStop(started)
+            hitBusinessButton("timer_stop", timerName, renderedId = stop.id, stable = stop)
+            val done = awaitResult {
+                epochs.current { it.timeLogDao.getTimeLogByUuid(started.uuid)?.takeIf { row -> row.endTime != null } }
+            }
+            assertCompletedTimerCard()
+            verifyPairTimerDeadline("timer_stop", "completed_card")
+            provePair(started, done, counted, checked)
+            proveCountClosure(counted)
+            assertTrue(native.observationFailures.toString(), native.observationFailures.isEmpty())
+            complete = true
+        } finally {
+            pairSchedule = null
+            schedule.cancel()
+        }
+    }
+
+    private fun inspectPairStop(window: CountJourneyWindows.Snapshot, button: CountJourneyWindows.Node, stage: String) {
+        val original = window.nodes.singleOrNull { it.tag == "dashboard-habit-$timerHabitUuid" }
+        val cover = window.nodes.firstOrNull { other ->
+            (other.click || other.tag == "companion-character" ||
+                other.tag == "companion-header-receipt" || other.tag == "companion-bubble") &&
+                other.id !in button.descendants && button.id !in other.descendants &&
+                other.bounds.contains(button.bounds.center)
+        }
+        timings["pair_stop_$stage"] = buildJsonObject {
+            put("observed_ns", SystemClock.elapsedRealtimeNanos())
+            put("window", button.window); put("node", button.id)
+            put("left", button.bounds.left); put("top", button.bounds.top)
+            put("right", button.bounds.right); put("bottom", button.bounds.bottom)
+            put("under_original_card", original?.descendants?.contains(button.id) == true)
+            cover?.let { put("cover", it.id) }
+        }
+        check(button.id in requireNotNull(original).descendants && cover == null)
+    }
+
+    /** Elapsed time alone does not locate Stop. The next running tick adds a badge,
+     * moving the target, and scrolling a short row to the leading edge can put it under
+     * the app bar. Observe two actual window commits before the only physical tap. */
+    private suspend fun stablePairStop(started: TimeLogEntity): CountJourneyWindows.Node {
+        waitFor(hasScrollToIndexAction()).performScrollToKey(timerHabitUuid)
+        val card = hasTestTag("dashboard-habit-$timerHabitUuid")
+        val badge = hasContentDescription(label(R.string.habit_card_status_completed)) and hasAnyAncestor(card)
+        val pause = countdownMatcher(R.string.action_pause)
+        val stop = countdownMatcher(R.string.action_stop)
+        waitFor(pause).assertIsDisplayed()
+        val remaining = 60_000L - TimerElapsedCalculator.elapsedMillis(started, app)
+        if (remaining > 0L) delay(remaining + 100L)
+        waitForScreen("Original running card shows its target badge", 12_000) {
+            compose.onAllNodes(badge, true).fetchSemanticsNodes().size == 1
+        }
+        assertEquals(started, timer())
+        val root = requireNotNull(activity).window.decorView
+        val frames = mutableListOf<Long>()
+        suspend fun sample(): CountJourneyWindows.Node {
+            val committed = CompletableDeferred<Long>()
+            compose.runOnIdle {
+                check(root.hasWindowFocus() && root.isHardwareAccelerated)
+                root.viewTreeObserver.registerFrameCommitCallback { committed.complete(SystemClock.elapsedRealtimeNanos()) }
+                root.postInvalidateOnAnimation()
+            }
+            waitForScreen("Running timer frame commit", 5_000) { committed.isCompleted }
+            frames += committed.await()
+            compose.onNode(badge, true).assertIsDisplayed()
+            compose.onNode(pause).assertIsDisplayed()
+            val target = compose.onNode(stop).assertIsDisplayed().fetchSemanticsNode()
+            val filter = hasContentDescription(label(R.string.dashboard_filter_content_desc)) and hasClickAction()
+            val bar = compose.onNode(filter).assertIsDisplayed().fetchSemanticsNode()
+            val title = compose.onNode(hasText(timerName) and hasAnyAncestor(card), true)
+                .assertIsDisplayed().fetchSemanticsNode()
+            return compose.runOnIdle {
+                val window = requireNotNull(windows?.focusedSnapshot())
+                check(window.window == System.identityHashCode(root))
+                val button = window.nodes.single { it.id == target.id && it.click && it.enabled && it.fullyVisible }
+                inspectPairStop(window, button, "sample_${frames.size}")
+                val bounds = target.boundsInWindow
+                check(bounds.width >= target.size.width - 1f && bounds.height >= target.size.height - 1f)
+                check(title.boundsInWindow.top > bar.boundsInWindow.bottom && bounds.top > bar.boundsInWindow.bottom)
+                button
+            }
+        }
+        val first = sample()
+        val second = sample()
+        assertTrue(frames.last() > frames.first())
+        assertEquals(first.id, second.id)
+        assertEquals(first.window, second.window)
+        assertEquals(first.bounds, second.bounds)
+        timings["pair_stop_target"] = buildJsonObject {
+            put("session_uuid", started.uuid); put("habit_uuid", timerHabitUuid)
+            put("next_sequence", started.timerNextCommandSequence)
+            put("elapsed_ms", TimerElapsedCalculator.elapsedMillis(started, app))
+            put("target_badge", true); put("pause_visible", true)
+            put("first_commit_ns", frames.first()); put("second_commit_ns", frames.last())
+        }
+        return second
+    }
+
+    private fun verifyPairTimerDeadline(stage: String, state: String) {
+        val down = businessInputs.getValue(stage)
+        val commit = requireNotNull(timerEndAfter(down)).endAt
+        val at = SystemClock.elapsedRealtimeNanos()
+        assertTrue("$stage SQLite deadline", commit - down in 0L..15_000_000_000L)
+        assertTrue("$stage projection deadline", at - commit in 0L..12_000_000_000L)
+        observed(stage, state)
+    }
+
+    private fun assertPairAdmission(stop: CompanionPairSchedule.Stop, uuid: String) {
+        val actual = compose.runOnIdle { requireNotNull(stop.read)(uuid) }
+        assertEquals(CompletionDeliveryTiming.Admission(true, true, true, true), actual)
+    }
+
+    private suspend fun admitPairInput(schedule: CompanionPairSchedule, stage: String, uuid: String, name: String):
+        CompanionPairSchedule.Stop {
+        val list = waitFor(hasScrollToIndexAction())
+        list.performScrollToKey(uuid)
+        val card = hasTestTag("dashboard-habit-$uuid")
+        val control = waitFor(text(R.string.action_check_in) and hasClickAction() and isEnabled() and hasAnyAncestor(card))
+            .performScrollTo().assertIsDisplayed()
+        hitBusinessButton(stage, name, renderedId = control.fetchSemanticsNode().id)
+        val source = schedule.next(CompletionDeliveryTiming.Stage.BEFORE_SOURCE)
+        val admitted = schedule.next(CompletionDeliveryTiming.Stage.ADMITTED, source)
+        assertPairAdmission(admitted, uuid)
+        observed(stage, "admitted")
+        timings["${stage}_order"] = JsonPrimitive(admitted.order)
+        return admitted
+    }
+
+    private suspend fun releasePairInput(schedule: CompanionPairSchedule, admitted: CompanionPairSchedule.Stop,
+        stage: String, uuid: String, name: String, counting: Boolean): Long {
+        val card = hasTestTag("dashboard-habit-$uuid")
+        val under = hasAnyAncestor(card)
+        val kind = if (counting) CheckHouseholdNativeTrace.Kind.COUNT else CheckHouseholdNativeTrace.Kind.CHECK
+        val released = SystemClock.elapsedRealtimeNanos()
+        timings["${stage}_admission_release_ns"] = JsonPrimitive(released)
+        val publication = schedule.next(CompletionDeliveryTiming.Stage.BEFORE_PUBLICATION, admitted)
+        val end = native.ends.single { it.kind == kind }
+        val returned = SystemClock.elapsedRealtimeNanos()
+        assertTrue(end.beginAt >= released && end.endAt <= returned)
+        assertTrue("$stage commit after release", end.endAt - released in 0L..15_000_000_000L)
+        // Neither the test gate nor a later read restarts the UI observation window.
+        fun remaining() = ((end.endAt + 12_000_000_000L - SystemClock.elapsedRealtimeNanos()) / 1_000_000L)
+            .also { assertTrue("$stage projection deadline elapsed", it > 0) }
+        val early = hasContentDescription("$name · ${label(R.string.companion_count_saved_reading)}") and under
+        waitForScreen("$stage early local receipt", remaining()) {
+            // The ALL filter sorts a completed check below unfinished habits
+            // even while the screen's final receipt is held for inspection.
+            if (compose.onAllNodes(card, true).fetchSemanticsNodes().isEmpty())
+                compose.onNode(hasScrollToIndexAction()).performScrollToKey(uuid)
+            compose.onAllNodes(early, useUnmergedTree = true).fetchSemanticsNodes().size == 1
+        }
+        compose.onNode(early, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        observed(stage, "local_receipt")
+        timings["${stage}_publication_release_ns"] = JsonPrimitive(SystemClock.elapsedRealtimeNanos())
+        publication.release()
+        if (counting) {
+            val saved = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label(R.string.count_action_saved_add)) and under
+            val quantity = hasText(label(R.string.timer_countdown_remaining, 2L)) and under
+            waitForScreen("Original count receipt and remaining two", remaining()) {
+                compose.onAllNodes(saved, true).fetchSemanticsNodes().size == 1 &&
+                    compose.onAllNodes(quantity, true).fetchSemanticsNodes().size == 1
+            }
+            compose.onNode(saved, true).assertIsDisplayed()
+            compose.onNode(quantity, true).assertIsDisplayed()
+        } else {
+            val saved = hasContentDescription("$name · ${label(R.string.companion_confirmed)}") and
+                (under or hasTestTag("companion-header-receipt"))
+            waitForScreen("Original check card or named header", remaining()) {
+                compose.onAllNodes(saved, true).fetchSemanticsNodes().size == 1 &&
+                    compose.onNode(saved, true).isDisplayed()
+            }
+            compose.onNode(saved, true).assertIsDisplayed()
+        }
+        observed(stage, "published")
+        remaining()
+        return SystemClock.elapsedRealtime()
+    }
+
+    /** One crop of the original actor surface for each stable stage. The 75 s autonomous
+     * interval is disabled in this scenario. Neither a timer digit nor a new card position
+     * can satisfy the fixed prop masks. These samples do not time the transition frame. */
+    private suspend fun pairFrame(stage: String, focus: BooleanArray? = null): BooleanArray {
+        if (stage != "returned") delay(1_000L)
+        val owner = requireNotNull(activity)
+        fun foreground() = compose.runOnUiThread {
+            val root = owner.window.decorView
+            check(root.hasWindowFocus() && root.isAttachedToWindow && owner.lifecycle.currentState == Lifecycle.State.RESUMED)
+            System.identityHashCode(root)
+        }
+        val window = foreground()
+        val start = SystemClock.elapsedRealtimeNanos()
+        val actor = compose.onNodeWithTag("companion-character", useUnmergedTree = true).assertIsDisplayed()
+        val frame = actor.captureToImage().asAndroidBitmap()
+        val end = SystemClock.elapsedRealtimeNanos()
+        try {
+            assertEquals(window, foreground())
+            val file = File(output, "pair_$stage.png")
+            file.outputStream().use { check(frame.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            val w = frame.width
+            val h = frame.height
+            assertTrue(w > 0 && kotlin.math.abs(w - h) <= 1)
+            val pixels = IntArray(w * h)
+            frame.getPixels(pixels, 0, w, 0, 0, w, h)
+            val ink = BooleanArray(pixels.size)
+            var sand = 0
+            var nib = 0
+            var bead = 0
+            var fur = 0
+            for (i in pixels.indices) {
+                val x = (i % w) * 100 / w
+                val y = (i / w) * 100 / h
+                when (pixels[i]) {
+                    0xfff2ad60.toInt() -> fur++
+                    0xff4a3029.toInt() -> ink[i] = true
+                    0xffffc44e.toInt() -> {
+                        // Large hourglass, pencil, left (not yet moved) abacus bead.
+                        // The small background hourglass sits further right and lower.
+                        if (x in 66..85 && y in 53..63) sand++
+                        if (x in 3..38 && y in 32..59) nib++
+                        if (x in 29..38 && y in 65..75) bead++
+                    }
+                }
+            }
+            val changes = focus?.let { original ->
+                assertEquals(original.size, ink.size)
+                ink.indices.count { ink[it] != original[it] }
+            }
+            timings["pair_$stage"] = buildJsonObject {
+                put("window", window); put("capture_from_ns", start); put("capture_to_ns", end)
+                put("file", file.name); put("width", w); put("height", h)
+                put("fur_pixels", fur); put("sand_pixels", sand); put("pencil_pixels", nib); put("bead_pixels", bead)
+                changes?.let { put("outline_difference_from_focus", it) }
+            }
+            assertTrue("Missing original cat at $stage", fur > pixels.size / 50)
+            assertEquals("Hourglass at $stage", stage == "focus" || stage == "returned", sand > pixels.size / 600)
+            assertEquals("Pencil at $stage", stage == "check_only", nib > pixels.size / 600)
+            assertEquals("Bead at $stage", stage == "both", bead > pixels.size / 600)
+            if (changes != null) assertTrue("Did not resume the original focus pose", changes < pixels.size / 100)
+            return ink
+        } finally { frame.recycle() }
+    }
+
+    private suspend fun provePair(started: TimeLogEntity, done: TimeLogEntity, counted: CompletionEntity,
+        checked: CompletionEntity) = epochs.current { graph ->
+        graph.database.withTransaction {
+            val ordered = listOf(counted, checked)
+            assertEquals(ordered, graph.completionDao.getAllCompletionsOnce().sortedBy { it.id })
+            assertEquals(0, graph.metricLogDao.countAll())
+            val queue = graph.syncOutboxDao.getAll().filter { it.recordType == "completion" }.sortedBy { it.id }
+            assertEquals(ordered.map { it.uuid }, queue.map { it.entityUuid })
+            assertEquals(2, queue.map { it.operationId }.distinct().size)
+            for ((row, item) in ordered.zip(queue)) {
+                val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_OPERATION, item.operationId))
+                assertEquals(account, origin.accountId)
+                assertEquals(item.operationId, origin.requestId)
+                assertEquals(item.id, origin.queueId)
+                assertEquals(NextRequestSql.sourceHash(item), origin.sourceHash)
+                assertEquals(row.habitUuid, item.referenceUuid)
+                assertEquals("upsert", item.action)
+                if (row.uuid == counted.uuid)
+                    proveEnd("count", CheckHouseholdNativeTrace.Kind.COUNT, row.uuid, item.operationId)
+                else proveEnd("plain_check", CheckHouseholdNativeTrace.Kind.CHECK, row.uuid, item.operationId)
+            }
+
+            assertEquals(started.uuid, done.uuid)
+            assertEquals(timerId, done.habitId)
+            assertTrue(done.durationSeconds >= 60)
+            assertNull(graph.timeLogDao.getActiveTimeLog())
+            assertEquals(listOf(done), graph.timeLogDao.getAllTimeLogsForHabit(timerId))
+            val commands = graph.timeLogDao.getPendingTimerCommands()
+            assertEquals(listOf("start", "stop"), commands.map { it.commandType })
+            assertEquals(listOf(1, 2), commands.map { it.sequence })
+            val ends = native.ends.filter { it.kind == CheckHouseholdNativeTrace.Kind.TIMER }
+            assertEquals(commands.map { it.commandId }, ends.map { it.timerCommands.single() })
+            for (command in commands) {
+                val origin = requireNotNull(graph.database.nextRequestDao().origin(NEXT_TIMER, command.commandId))
+                assertEquals(account, origin.accountId)
+                assertEquals(command.id, origin.queueId)
+                assertEquals(started.uuid, command.sessionUuid)
+                proveEnd("timer_${command.commandType}", CheckHouseholdNativeTrace.Kind.TIMER, command.commandId, command.commandId)
+            }
+            val receipt = requireNotNull(graph.database.timerMetricStopDao().get(started.uuid))
+            assertEquals("SCREEN", receipt.origin)
+            assertEquals(account, receipt.accountId)
+            assertEquals(timerHabitUuid, receipt.habitUuid)
+            assertEquals(started.uuid, receipt.sessionUuid)
+            assertEquals(commands.last().commandId, receipt.stopCommandId)
+            assertEquals(done.endTime, receipt.stoppedAt)
+            val allocated = graph.timeLogDao.getDayAllocations(started.uuid).sumOf { it.durationMillis }
+            assertEquals(done.timerActiveElapsedMillis, allocated)
+            timings["pair_session"] = buildJsonObject {
+                put("session_uuid", started.uuid); put("habit_uuid", timerHabitUuid)
+                put("active_ms", done.timerActiveElapsedMillis); put("allocated_ms", allocated)
+                put("checked_habit", checked.habitUuid); put("counted_habit", counted.habitUuid)
+            }
+        }
+    }
+
     private fun writeEvidence() {
         if (::output.isInitialized) File(output, "journey.json").writeText(buildJsonObject {
             put("format", "companion-original-controls/v1"); put("completed", complete); put("last_input", lastStep)
@@ -1125,6 +1568,7 @@ class CompanionNavigationJourneyTest {
         activity?.let { owner ->
             val lifecycle = withContext(Dispatchers.Main.immediate) {
                 val job = requireNotNull(owner.lifecycleScope.coroutineContext[Job])
+                if (addedKeepScreenOn && !owner.isDestroyed) owner.window.clearFlags(FLAG_KEEP_SCREEN_ON)
                 if (!owner.isDestroyed && !owner.isFinishing) owner.finish()
                 job
             }

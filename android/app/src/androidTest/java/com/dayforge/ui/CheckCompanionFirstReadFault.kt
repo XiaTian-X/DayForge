@@ -25,6 +25,7 @@ internal class CheckCompanionFirstReadFault(private val habit: String) : Support
         private set
     @Volatile var armed = false
     @Volatile var watchUndo = false
+    @Volatile var pressureTrace: com.dayforge.data.repository.CheckHouseholdNativeTrace? = null
     private val afterWrite = ThreadLocal<Boolean>()
 
     // NextObjectEditor checks Room's current transaction synchronously on entry, before
@@ -63,6 +64,8 @@ internal class CheckCompanionFirstReadFault(private val habit: String) : Support
 
     override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
         check(configuration.context.packageName == "com.dayforge.testbed")
+        // The repeated-count journey uses the original passive native observer instead of a read fault.
+        pressureTrace?.let { return it.create(configuration) }
         var source: SupportSQLiteDatabase? = null
         var wrapped: SupportSQLiteDatabase? = null
         fun wrap(raw: SupportSQLiteDatabase): SupportSQLiteDatabase = synchronized(this) {

@@ -101,7 +101,9 @@ data class WidgetFactSnapshot internal constructor(
     val targetProgress: Int,
     val hasFailed: Boolean = false,
     val countDisplay: com.dayforge.domain.model.CountDisplayProjection? = null,
-    val checkDisplay: com.dayforge.domain.model.CheckDisplayProjection? = null
+    val checkDisplay: com.dayforge.domain.model.CheckDisplayProjection? = null,
+    // The source claim may be from a different day/zone than the strict evaluation.
+    internal val failureZone: ZoneId = ZoneId.systemDefault()
 )
 
 /** Current-day result and this operation's historical source are distinct read products.
@@ -128,10 +130,12 @@ internal fun recurringFactSnapshot(habit: HabitEntity, access: LocalCoreWriteAcc
         access.session.serverInstanceId, access.session.syncEpoch, access.capturedDeviceId, habit.id, habit.uuid,
         NextStructureMapper.writePlan(habit), date.toString(), zone.id, source?.uuid ?: facts.maxByOrNull { it.id }?.uuid,
         null, history?.todayPolicy?.toJson(), if (rounds == null) 0 else 1, history?.roundHead ?: checks?.roundHead, storageId)
+    val failureZone = ZoneId.systemDefault()
     return WidgetFactSnapshot(habit, claim, summary, summary?.completedToday ?: requireNotNull(checks).completedToday,
         summary?.qualifiedDates?.size ?: requireNotNull(checks).qualifiedDates.size,
-        summary?.let { com.dayforge.domain.service.FailureCheckerUtils.countHasFailed(habit, it) }
-            ?: com.dayforge.domain.service.FailureCheckerUtils.checkHasFailed(habit, requireNotNull(checks)))
+        summary?.let { com.dayforge.domain.service.FailureCheckerUtils.countHasFailed(habit, it, failureZone) }
+            ?: com.dayforge.domain.service.FailureCheckerUtils.checkHasFailed(habit, requireNotNull(checks), failureZone),
+        failureZone = failureZone)
 }
 
 /** Summary and exact selected/latest fact from ONE verified snapshot; no fabricated history list. */
@@ -151,8 +155,9 @@ internal fun recurringCountFactSnapshot(habit: HabitEntity, access: LocalCoreWri
         access.session.serverInstanceId, access.session.syncEpoch, access.capturedDeviceId, habit.id, habit.uuid,
         NextStructureMapper.writePlan(habit), date.toString(), zone.id, fact?.uuid, null,
         summary.todayPolicy.toJson(), if (rounds == null) 0 else 1, summary.roundHead, storageId)
+    val failureZone = ZoneId.systemDefault()
     return WidgetFactSnapshot(habit, claim, summary, summary.completedToday, summary.qualifiedDates.size,
-        com.dayforge.domain.service.FailureCheckerUtils.countHasFailed(habit, summary))
+        com.dayforge.domain.service.FailureCheckerUtils.countHasFailed(habit, summary, failureZone), failureZone = failureZone)
 }
 
 /** Finite COUNT follow-up under the same exact-source contract. Standalone full widgets
@@ -175,9 +180,10 @@ internal fun recurringProjectedCountFactSnapshot(habit: HabitEntity, access: Loc
         projection.todayPolicy.toJson(), if (rounds == null) 0 else 1, projection.roundHead, storageId)
     // Exactly where the original helper samples its default failure-calculation zone.
     // A legitimate concurrent clock change selects the full original reader, never a stale flag.
-    if (projection.zoneId != ZoneId.systemDefault().id) return null
+    val failureZone = ZoneId.systemDefault()
+    if (projection.zoneId != failureZone.id) return null
     return WidgetFactSnapshot(habit, claim, null, projection.completedToday, projection.qualifiedDayCount,
-        projection.hasFailed, projection)
+        projection.hasFailed, projection, failureZone = failureZone)
 }
 
 /** Finite CHECK source/current result with the original presence and strict-failure semantics. */
@@ -198,9 +204,10 @@ internal fun recurringProjectedCheckFactSnapshot(habit: HabitEntity, access: Loc
         NextStructureMapper.writePlan(habit), date.toString(), zone.id, fact?.uuid, null, null,
         if (rounds == null) 0 else 1, projection.roundHead, storageId)
     // Preserve the original helper's last default-zone sample. A moved clock selects the full reader.
-    if (projection.zoneId != ZoneId.systemDefault().id) return null
+    val failureZone = ZoneId.systemDefault()
+    if (projection.zoneId != failureZone.id) return null
     return WidgetFactSnapshot(habit, claim, null, projection.completedToday, projection.qualifiedDayCount,
-        projection.hasFailed, checkDisplay = projection)
+        projection.hasFailed, checkDisplay = projection, failureZone = failureZone)
 }
 
 /** Capture and validate under the existing account/Room boundary; never invent an owner on click. */
@@ -552,8 +559,10 @@ class WidgetFactReader @Inject constructor(
         else check(tokens.localCoreWriteAccess() == access) { "FACT_WIDGET_STALE_ACCOUNT" }
         val progress = if (oneTime != null) 0 else checkHistory?.qualifiedDates?.size
             ?: database.completionDao().getDistinctDayCount(habit.id)
+        val failureZone = ZoneId.systemDefault()
         return WidgetFactSnapshot(habit, claim, null, oneTime?.let { it.completionEventUuid != null }
             ?: checkHistory?.completedToday ?: facts.isNotEmpty(), progress,
-            checkHistory?.let { com.dayforge.domain.service.FailureCheckerUtils.checkHasFailed(habit, it) } ?: false)
+            checkHistory?.let { com.dayforge.domain.service.FailureCheckerUtils.checkHasFailed(habit, it, failureZone) } ?: false,
+            failureZone = failureZone)
     }
 }

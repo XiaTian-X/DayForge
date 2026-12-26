@@ -430,6 +430,10 @@ class MetricDetailViewModel internal constructor(
             return
         }
         val reference = captured.metricSaveReference ?: return
+        // The page can outlive more than one command for this metric. Only
+        // the still-pending row may start a lookup or consume its answer.
+        val current = _uiState.value
+        if (!current.metricSaveUnknown || current.metricSaveReference != reference) return
         if (!publish(captured) { it.copy(isRecording = true) }) return
         viewModelScope.launch {
             try {

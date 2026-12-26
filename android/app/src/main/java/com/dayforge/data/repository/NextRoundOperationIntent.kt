@@ -29,7 +29,9 @@ internal data class NextRoundOperationIntent(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     @SerialName("restart_plan_proof_hash") val restartPlanProofHash: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    @SerialName("count_plan_frontier") val countPlanFrontier: NextCountPlanFrontier? = null
+    @SerialName("count_plan_frontier") val countPlanFrontier: NextCountPlanFrontier? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    @SerialName("companion_confirmation") val confirmation: CompanionConfirmation? = null
 ) {
     init {
         require(challengeContract == 1 && isContractUuid(capturedDeviceId))
@@ -37,6 +39,7 @@ internal data class NextRoundOperationIntent(
         RoundSyncPushRequest(1, capturedDeviceId, listOf(operation), listOf(context))
         validateNextSyncOperation(operation)
         countPlanFrontier?.requireOperation(operation)
+        if (confirmation != null) NextStructureMapper.confirmedPlan(this)
         restartFrontier?.let { ref ->
             require(!initialCreation && goalChildFrontier == null && context.head?.activityUuid == ref.head.activityUuid)
             require(operation.entityType in setOf("plan_node", "activity_event"))
@@ -71,6 +74,7 @@ internal suspend fun roundOperationIntent(body: String): NextRoundOperationInten
     // Discriminator selects a STRICT decoder. Unknown/wrong tags never fall back to an old intent.
     val fields = Json.parseToJsonElement(body).jsonObject
     return if (fields.containsKey("challenge_contract")) {
+        if (fields.containsKey("companion_confirmation")) require(fields["companion_confirmation"] is JsonObject)
         if (fields.containsKey("count_plan_frontier")) require(fields["count_plan_frontier"] is JsonObject)
         decodeIntent(body.toByteArray(Charsets.UTF_8), NextRoundOperationIntent.serializer())
     } else null
@@ -115,6 +119,7 @@ internal suspend fun encodeNextOperationIntent(operation: SyncV2Operation, previ
     return if (round == null) plainCountIntent(previous)?.let {
         encodeSyncRequest(NextCountOperationIntent.serializer(), it.copy(operation = operation))
     } ?: encodeSyncRequest(SyncV2Operation.serializer(), operation)
-    else encodeSyncRequest(NextRoundOperationIntent.serializer(), round.copy(operation = operation,
+    // The original logical request remains the sole proof, even after rebasing.
+    else encodeSyncRequest(NextRoundOperationIntent.serializer(), round.copy(operation = operation, confirmation = null,
         context = round.context.copy(sourceUuid = operation.operationId)))
 }

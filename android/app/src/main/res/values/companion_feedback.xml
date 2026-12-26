@@ -1,4 +1,11 @@
 <resources>
+    <string name="companion_ask_named">Ask companion · %1$s</string>
+    <string name="companion_close_answer">Dismiss answer for %1$s</string>
+    <string name="companion_in_progress">View actions in progress</string>
+    <string name="companion_hide_progress">Hide actions in progress</string>
+    <string name="companion_current_timer">Current timer</string>
+    <string name="companion_timer_ended_elsewhere">Timer ended on another device</string>
+    <string name="companion_timer_verifying">Timer status needs checking</string>
     <string name="companion_check_already_recorded">Already recorded. No change.</string>
     <string name="companion_check_waiting_for_card">Saved. Waiting for the list to update.</string>
     <string name="companion_unchanged">No change</string>

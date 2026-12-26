@@ -40,6 +40,21 @@ internal object NextStructureMapper {
         decodePlan(body, uuid, instant(body, "created_at").toEpochMilli(), null)
     }
 
+    /** Only the original archived activity carries the confirmation. Evaluate strict
+     * schedules with the active plan that was in force immediately before that edit. */
+    fun confirmedPlan(source: NextRoundOperationIntent): HabitEntity {
+        val proof = requireNotNull(source.confirmation)
+        val operation = source.operation
+        require(!source.initialCreation && source.restartPlanProofHash == null && source.goalChildFrontier == null &&
+            operation.entityType == "plan_node" && operation.action == "upsert" &&
+            source.context.head?.activityUuid == operation.entityUuid && source.context.affectedHeads.isEmpty())
+        val body = operation.payload
+        val archived = decodePlan(body, operation.entityUuid, instant(body, "created_at").toEpochMilli(), null)
+        require(!archived.isActive && archived.completionPolicy == "recurring" &&
+            proof.days >= requireNotNull(archived.targetCycles))
+        return archived.copy(isActive = true)
+    }
+
     fun validateMetricWrite(body: JsonObject) = validateMetric(body)
 
     /** A delete ACK carries a complete server snapshot, not merely an ID or timestamp. */

@@ -149,11 +149,9 @@ class CompanionInteractionPhysicalTest {
         var foreground by androidx.compose.runtime.mutableStateOf(true)
         val actualVisit = CompanionVisit { foreground }
         val session = UUID.randomUUID().toString()
-        val ticket = mockk<com.dayforge.domain.model.TimerActionAuthority> {
-            every { habitUuid } returns first.uuid
-            every { sessionUuid } returns session
-            every { nextSequence } returns 2
-        }
+        val ticket = com.dayforge.domain.model.TimerActionAuthority(
+            UUID.randomUUID().toString(), UUID.randomUUID().toString(), null, null, null,
+            first.uuid, session, 2, null)
         val active = com.dayforge.domain.model.ActiveTimerState(first.id, 0, false, 1, authority = ticket)
         val frames = kotlinx.coroutines.flow.MutableSharedFlow<com.dayforge.data.local.DatabaseEpochValue<com.dayforge.data.repository.TimerTerminalFeedback>>(extraBufferCapacity = 1)
         compose.setContent { ObserveTimerCompanion(actualVisit, active, first, "Focus", frames) {} }
@@ -242,7 +240,7 @@ class CompanionInteractionPhysicalTest {
         compose.onNodeWithTag("companion-character", useUnmergedTree = true).assertDoesNotExist()
         val selected = CompanionDisplay(false, { true }, access, com.dayforge.data.companion.CompanionMode.FULL,
             modeRead = read, loadingAppearance = true)
-        compose.runOnIdle { displayed.value = selected; read.resolve(null, selected.mode) }
+        compose.runOnIdle { displayed.value = selected; read.resolve(selected.mode) }
         val named = compose.onNodeWithContentDescription(saved, useUnmergedTree = true)
         named.assertIsDisplayed()
         val originalNode = named.fetchSemanticsNode().id

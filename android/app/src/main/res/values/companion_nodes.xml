@@ -1,0 +1,37 @@
+<resources>
+    <string name="node_first">the first tab</string>
+    <string name="node_half">the halfway tab</string>
+    <string name="node_reached">the target page</string>
+    <string name="node_part">the corner clip</string>
+    <string name="node_all">today’s stack</string>
+    <string name="node_cat_check_calm">Pencil down, %1$s in place.</string>
+    <string name="node_cat_check_hurried">Pencil safe! Got %1$s!</string>
+    <string name="node_cat_check_playful">A pencil tap for %1$s.</string>
+    <string name="node_cat_check_gentle">I’ll rest my pencil by %1$s.</string>
+    <string name="node_cat_check_shy">Pencil away… here’s %1$s.</string>
+    <string name="node_panda_check_calm">I’ve marked %1$s in my book.</string>
+    <string name="node_panda_check_hurried">Book steady! Here’s %1$s!</string>
+    <string name="node_panda_check_playful">My notebook found %1$s!</string>
+    <string name="node_panda_check_gentle">I’ll hold %1$s for you.</string>
+    <string name="node_panda_check_shy">Peeking out… here’s %1$s.</string>
+    <string name="node_cat_count_calm">One bead, then %1$s.</string>
+    <string name="node_cat_count_hurried">Steady, bead! Here’s %1$s!</string>
+    <string name="node_cat_count_playful">Click! A bead meets %1$s.</string>
+    <string name="node_cat_count_gentle">A soft click by %1$s.</string>
+    <string name="node_cat_count_shy">A little click… %1$s.</string>
+    <string name="node_panda_count_calm">One tap beside %1$s.</string>
+    <string name="node_panda_count_hurried">Tap! Hold on, %1$s!</string>
+    <string name="node_panda_count_playful">A paw dot for %1$s!</string>
+    <string name="node_panda_count_gentle">A tiny dot beside %1$s.</string>
+    <string name="node_panda_count_shy">One little dot… %1$s.</string>
+    <string name="node_cat_timer_calm">Glass down, %1$s in place.</string>
+    <string name="node_cat_timer_hurried">Glass steady! Got %1$s!</string>
+    <string name="node_cat_timer_playful">Sand settles by %1$s.</string>
+    <string name="node_cat_timer_gentle">I’ll set the glass by %1$s.</string>
+    <string name="node_cat_timer_shy">Beside the glass… %1$s.</string>
+    <string name="node_panda_timer_calm">Book closed over %1$s.</string>
+    <string name="node_panda_timer_hurried">Book shut! Got %1$s!</string>
+    <string name="node_panda_timer_playful">My book hugs %1$s!</string>
+    <string name="node_panda_timer_gentle">I’ll tuck %1$s in gently.</string>
+    <string name="node_panda_timer_shy">Tucked away… %1$s.</string>
+</resources>

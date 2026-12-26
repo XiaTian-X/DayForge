@@ -1,0 +1,249 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" stroke-linejoin="round" stroke-linecap="round">
+  <!-- Adapted from the DayForge appearance (cat-clerk-r2.zip, idle + count_mark). Each named view is one still for the rehearsal. -->
+  <defs>
+    <g id="body">
+      <g>
+        <path d="M61 74 Q78 81 79 63 Q80 55 75 55" fill="none" stroke="#4A352D" stroke-width="9"/>
+        <path d="M61 74 Q78 81 79 63 Q80 55 75 55" fill="none" stroke="#EEAA60" stroke-width="5.5"/>
+      </g>
+      <g>
+        <path d="M29 76 Q28 62 38 53 Q43 49 52 51 Q66 54 68 75 Q63 85 47 85 Q35 84 29 76 Z" fill="#EEAA60" stroke="#4A352D" stroke-width="2.1"/>
+        <path d="M35 73 L36 62 Q45 67 54 61 L58 79 Q44 86 35 78 Z" fill="#368678" stroke="#4A352D" stroke-width="2.1"/>
+        <path d="M38 55 Q48 58 58 54 L56 60 L50 61 L46 69 L44 62 Q38 61 38 55 Z" fill="#28665E" stroke="#4A352D" stroke-width="1.6"/>
+      </g>
+      <g>
+        <ellipse cx="37" cy="82" rx="7" ry="3.8" fill="#FFE5B3" stroke="#4A352D" stroke-width="1.9"/>
+        <ellipse cx="57" cy="82" rx="7" ry="3.8" fill="#FFE5B3" stroke="#4A352D" stroke-width="1.9"/>
+      </g>
+    </g>
+    <g id="head">
+      <path d="M25 43 Q22 39 25 34 L23 18 Q23 16 26 17 L38 23 Q46 20 54 22 L65 14 Q67 13 67 17 L68 33 Q74 42 66 49 Q62 56 49 58 Q34 60 26 51 Q22 48 25 43 Z" fill="#EEAA60" stroke="#4A352D" stroke-width="2.1"/>
+      <path d="M27 21 L35 25 L28 30 Z M63 20 L59 25 L64 29 Z" fill="#E98978"/>
+      <path d="M39 24 Q41 22 43 23 L43 30 Q41 30 39 24 Z M46 23 L50 23 L48 29 Q46 29 46 23 Z" fill="#B97440"/>
+      <path d="M26 37 L33 38 L26 40 Z M66 34 L60 37 L67 36 Z" fill="#B97440"/>
+      <path d="M35 48 Q35 42 42 41 Q46 39 49 42 Q55 40 59 45 Q62 50 54 53 Q45 58 38 52 Z" fill="#FFE5B3"/>
+      <ellipse cx="32" cy="43" rx="3.1" ry="1.65" fill="#E98978" stroke="none" stroke-width="1"/>
+      <ellipse cx="61" cy="41" rx="3.1" ry="1.65" fill="#E98978" stroke="none" stroke-width="1"/>
+      <ellipse cx="37" cy="38" rx="1.85" ry="2.8" fill="#4A352D" stroke="none" stroke-width="1"/>
+      <ellipse cx="55" cy="36.5" rx="1.85" ry="2.8" fill="#4A352D" stroke="none" stroke-width="1"/>
+      <path d="M46 45 Q46 50 42 48 M46 46 Q48 49 51 46" fill="none" stroke="#4A352D" stroke-width="1.4"/>
+      <path d="M43 42 Q46 40 49 42 L46 45 Z" fill="#4A352D"/>
+      <path d="M29 43 L21 42 M29 47 L21 49 M64 40 L72 38 M64 44 L72 45" fill="none" stroke="#4A352D" stroke-width="1.35"/>
+    </g>
+    <g id="left">
+      <path d="M32 63 Q25 68 31 74 Q36 78 42 75 Q45 72 42 69 L37 66" fill="#EEAA60" stroke="#4A352D" stroke-width="1.8"/>
+    </g>
+    <g id="right">
+      <path d="M62 62 Q69 61 68 66 Q67 72 58 74 Q54 75 53 71 Q52 69 56 67 Z" fill="#FFE5B3" stroke="#4A352D" stroke-width="1.8"/>
+    </g>
+    <g id="bead-wait">
+      <path d="M62 63 Q65 61 69 64 L78 68 Q82 71 79 73 Q76 75 72 72 L66 70 Q61 69 62 63 Z" fill="#FFE5B3" stroke="#4A352D" stroke-width="1.8"/>
+    </g>
+    <g id="reach">
+      <path d="M32 69 Q25 68 25 60 L26 43 Q26 38 30 39 Q34 40 33 45 L33 52 L37 59 Q41 66 36 69 Z" fill="#EEAA60" stroke="#4A352D" stroke-width="1.8"/>
+    </g>
+    <g id="wipe-arm">
+      <path d="M64 68 Q70 66 70 59 L66 43 Q65 39 61 38 L41 34 Q35 34 36 30 Q37 26 44 27 L64 30 Q70 31 72 37 L78 56 Q80 65 74 70 Q69 73 64 68 Z" fill="#FFE5B3" stroke="#4A352D" stroke-width="1.8"/>
+    </g>
+    <g id="sweat">
+      <path d="M75 18 Q76 14 77 12 Q81 18 81 22 Q81 25 78 26 Q74 26 74 22 Z" fill="#9CDDDC" stroke="#367C83" stroke-width="1.2"/>
+      <path d="M83 28 L85 24 Q89 30 87 32 Q84 35 82 32 Q81 30 83 28 Z" fill="#BCEBE6" stroke="#367C83" stroke-width="1"/>
+    </g>
+    <g id="book">
+      <g transform="translate(45 61) rotate(-7) scale(.8)">
+        <g>
+          <path d="M0 2 Q0 0 2 0 L18 0 Q20 0 20 2 L20 23 Q20 25 18 25 L2 25 Q0 25 0 23 Z" fill="#D76353" stroke="#4A352D" stroke-width="1.8"/>
+          <path d="M4 1 L4 23" fill="none" stroke="#FFE6BC" stroke-width="1.3"/>
+          <path d="M8 8 L16 8" fill="none" stroke="#FFF3D5" stroke-width="1.4"/>
+          <path d="M2 23 L18 23" fill="none" stroke="#FFF3D5" stroke-width="1.3"/>
+        </g>
+      </g>
+    </g>
+    <g id="pencil">
+      <path d="M0 1 L19 1 Q21 1 21 3 Q21 5 19 5 L0 5 L-5 3 Z" fill="#F9C659" stroke="#4A352D" stroke-width="1.3"/>
+      <path d="M-5 3 L0 1 L0 5 Z" fill="#4A352D" stroke="none" stroke-width="1.8"/>
+    </g>
+    <g id="ribbon">
+      <path d="M51 64 L51 52 L57 52 L57 64 L54 61 Z" fill="#38948D" stroke="#4A352D" stroke-width="1.1"/>
+    </g>
+    <g id="rack">
+      <g transform="rotate(-4 60 71)">
+        <rect x="39" y="58" width="40" height="26" rx="2.4" fill="#EEAA60" stroke="#4A352D" stroke-width="1.8"/>
+        <rect x="42" y="61" width="34" height="20" rx="1" fill="#FFF3D5" stroke="#4A352D" stroke-width="1.1"/>
+        <path d="M42 64 L76 64" fill="none" stroke="#B97440" stroke-width="1.25"/>
+        <ellipse cx="46" cy="64" rx="2.2" ry="3.7" fill="#D76353" stroke="#4A352D" stroke-width="1"/>
+        <ellipse cx="51.6" cy="64" rx="2.2" ry="3.7" fill="#D76353" stroke="#4A352D" stroke-width="1"/>
+        <ellipse cx="69.5" cy="64" rx="2.2" ry="3.7" fill="#D76353" stroke="#4A352D" stroke-width="1"/>
+        <path d="M42 71 L76 71" fill="none" stroke="#B97440" stroke-width="1.25"/>
+        <ellipse cx="46" cy="71" rx="2.2" ry="3.7" fill="#F9C659" stroke="#4A352D" stroke-width="1"/>
+        <ellipse cx="66" cy="71" rx="2.2" ry="3.7" fill="#F9C659" stroke="#4A352D" stroke-width="1"/>
+        <ellipse cx="71.7" cy="71" rx="2.2" ry="3.7" fill="#F9C659" stroke="#4A352D" stroke-width="1"/>
+        <path d="M42 78 L76 78" fill="none" stroke="#B97440" stroke-width="1.25"/>
+        <ellipse cx="46" cy="78" rx="2.2" ry="3.7" fill="#368678" stroke="#4A352D" stroke-width="1"/>
+        <ellipse cx="51.6" cy="78" rx="2.2" ry="3.7" fill="#368678" stroke="#4A352D" stroke-width="1"/>
+        <ellipse cx="71.7" cy="78" rx="2.2" ry="3.7" fill="#368678" stroke="#4A352D" stroke-width="1"/>
+      </g>
+    </g>
+  </defs>
+  <view id="idle" viewBox="0 0 96 96"/>
+  <g transform="translate(0 0)">
+    <use href="#body"/>
+    <use href="#head"/>
+    <use href="#book"/>
+    <use href="#left"/>
+    <use href="#right"/>
+  </g>
+  <view id="ready" viewBox="0 96 96 96"/>
+  <g transform="translate(0 96)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(5 47 51)"/>
+    <use href="#book"/>
+    <use href="#left"/>
+    <use href="#right"/>
+    <use href="#pencil" transform="translate(52 67) rotate(-43)"/>
+  </g>
+  <view id="wait-water" viewBox="0 192 96 96"/>
+  <g transform="translate(0 192)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(8 47 51)"/>
+    <use href="#rack" transform="translate(4 8) scale(.94)"/>
+    <use href="#left"/>
+  </g>
+  <view id="notice" viewBox="0 288 96 96"/>
+  <g transform="translate(0 288)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(-8 45 46)"/>
+    <use href="#left"/>
+    <use href="#right"/>
+  </g>
+  <view id="align" viewBox="0 384 96 96"/>
+  <g transform="translate(0 384)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(4 47 49)"/>
+    <use href="#book"/>
+    <use href="#left"/>
+    <use href="#right"/>
+    <use href="#pencil" transform="translate(34 73) rotate(-12)"/>
+  </g>
+  <view id="fumble" viewBox="0 480 96 96"/>
+  <g transform="translate(0 480)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(-12 46 48)"/>
+    <use href="#book" transform="rotate(25 49 65)"/>
+    <use href="#reach"/>
+    <use href="#right"/>
+    <use href="#pencil" transform="translate(56 30) rotate(-53)"/>
+    <use href="#sweat"/>
+  </g>
+  <view id="tilt" viewBox="0 576 96 96"/>
+  <g transform="translate(0 576)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(16 45 52)"/>
+    <use href="#ribbon"/>
+    <use href="#book"/>
+    <use href="#left"/>
+    <use href="#right"/>
+  </g>
+  <view id="cradle" viewBox="0 672 96 96"/>
+  <g transform="translate(0 672)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(-9 48 51)"/>
+    <use href="#book"/>
+    <use href="#right"/>
+    <use href="#left" transform="rotate(-20 34 66)"/>
+  </g>
+  <view id="nod" viewBox="0 768 96 96"/>
+  <g transform="translate(0 768)">
+    <g transform="translate(1 3) scale(.97 .96)">
+      <use href="#body"/>
+      <use href="#head" transform="translate(0 4) rotate(4 47 48)"/>
+      <use href="#book"/>
+      <use href="#left"/>
+      <use href="#right"/>
+    </g>
+  </g>
+  <view id="peek" viewBox="0 864 96 96"/>
+  <g transform="translate(0 864)">
+    <g transform="translate(4 6) scale(.93 .93)">
+      <use href="#body"/>
+      <use href="#head" transform="translate(-4 -2) rotate(-19 47 56)"/>
+      <use href="#reach"/>
+    </g>
+  </g>
+  <view id="reappear" viewBox="0 960 96 96"/>
+  <g transform="translate(0 960)">
+    <g transform="translate(1 2) scale(.98)">
+      <use href="#body"/>
+      <use href="#head" transform="rotate(-11 47 49)"/>
+      <use href="#left"/>
+      <use href="#right"/>
+    </g>
+  </g>
+  <view id="partial-water" viewBox="0 1056 96 96"/>
+  <g transform="translate(0 1056)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(10 46 48)"/>
+    <use href="#rack"/>
+    <use href="#left"/>
+    <use href="#bead-wait"/>
+    <use href="#sweat"/>
+  </g>
+  <view id="partial-stretch" viewBox="0 1152 96 96"/>
+  <g transform="translate(0 1152)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(12 42 48)"/>
+    <use href="#book"/>
+    <use href="#left"/>
+    <use href="#right"/>
+    <use href="#pencil" transform="translate(51 70) rotate(-45)"/>
+    <use href="#sweat"/>
+  </g>
+  <view id="wipe" viewBox="0 1248 96 96"/>
+  <g transform="translate(0 1248)">
+    <use href="#body"/>
+    <use href="#head" transform="translate(1 1) rotate(8 47 51)"/>
+    <use href="#left"/>
+    <use href="#wipe-arm"/>
+    <use href="#sweat" transform="translate(-6 -7) scale(1.08)"/>
+  </g>
+  <view id="cap" viewBox="0 1344 96 96"/>
+  <g transform="translate(0 1344)">
+    <g transform="translate(-1 4) scale(1.02 .96)">
+      <use href="#body"/>
+      <use href="#head" transform="translate(0 2) rotate(3 45 50)"/>
+      <use href="#book"/>
+      <use href="#left"/>
+      <use href="#right"/>
+    </g>
+    <use href="#pencil" transform="translate(34 73) rotate(-12)"/>
+  </g>
+  <view id="tap" viewBox="0 1440 96 96"/>
+  <g transform="translate(0 1440)">
+    <use href="#body"/>
+    <use href="#head" transform="rotate(13 45 51)"/>
+    <use href="#ribbon"/>
+    <use href="#book"/>
+    <use href="#left"/>
+    <use href="#right" transform="translate(0 -6) rotate(8 60 60)"/>
+  </g>
+  <view id="smooth" viewBox="0 1536 96 96"/>
+  <g transform="translate(0 1536)">
+    <g transform="translate(0 4) scale(1 .96)">
+      <use href="#body"/>
+      <use href="#head" transform="rotate(-7 46 50)"/>
+      <use href="#book"/>
+      <use href="#right"/>
+    </g>
+    <use href="#left" transform="translate(3 2) rotate(-11 34 66)"/>
+  </g>
+  <view id="closed" viewBox="0 1632 96 96"/>
+  <g transform="translate(0 1632)">
+    <g transform="translate(0 4) scale(1 .96)">
+      <use href="#body"/>
+      <use href="#head" transform="translate(0 2)"/>
+      <use href="#book"/>
+      <use href="#right"/>
+    </g>
+    <use href="#left" transform="translate(3 1)"/>
+  </g>
+</svg>

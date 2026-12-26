@@ -1,0 +1,4 @@
+<resources>
+    <string name="companion_results_view">查看本次结果（%1$d）</string>
+    <string name="companion_results_hide">收起本次结果（%1$d）</string>
+</resources>

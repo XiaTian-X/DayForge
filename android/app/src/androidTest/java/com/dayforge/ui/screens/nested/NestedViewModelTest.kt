@@ -97,6 +97,7 @@ class NestedViewModelTest {
     private lateinit var dataStoreScope: CoroutineScope
 
     private val testDispatcher = UnconfinedTestDispatcher()
+    private val sourceProbe = com.dayforge.ui.CompanionSourceProbe()
 
     @Before
     fun setUp() {
@@ -126,6 +127,10 @@ class NestedViewModelTest {
         habitPreferences = com.dayforge.data.repository.HabitPreferenceRepository(database, tokens, sessions,
             preferencesManager, com.dayforge.data.repository.ReplicaPresentationRepository(database, tokens, sessions))
 
+        viewModel = newModel()
+    }
+
+    private fun newModel(countActions: com.dayforge.domain.service.CountActionGate? = null): NestedViewModel {
         val metricRepository = MetricRepository(
             database,
             metricDao,
@@ -141,7 +146,7 @@ class NestedViewModelTest {
             habitPreferences = habitPreferences
         )
         checkInService = io.mockk.spyk(CheckInService(habitRepository, completionDao, timeLogDao))
-        viewModel = NestedViewModel(
+        return NestedViewModel(
             context = context,
             habitDao = habitDao,
             timeLogDao = timeLogDao,
@@ -165,8 +170,46 @@ class NestedViewModelTest {
             timerCoordinator = HabitTimerCoordinator(
                 TimerManager(context, habitDao, timeLogDao),
                 ActiveTimerStateProvider(timeLogDao, habitRepository, context)
-            )
+            ),
+            countActions = countActions,
+            deliveryTiming = sourceProbe
         )
+    }
+
+    @Test fun duplicateCheckAndStaleUndoReleaseOnlyTheirOwnSourceHint() = runTest {
+        sourceProbe.verify(
+            submit = { viewModel.logCompletion(it.selection.id, selection = it.selection, feedback = it) },
+            staleUndo = { viewModel.undoCompletion(42L, it.selection, it, displayed = null) }
+        )
+    }
+
+    @Test fun busyCounterWithoutFailureCallbackReleasesOnlyTheRefusedHint() = runTest {
+        viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+        var now = 1L
+        val gate = com.dayforge.domain.service.CountActionGate(tokens, { now }, { _, _ -> error("Unexpected retry") })
+        viewModel = newModel(gate)
+        val item = habit(HabitType.COUNTING, "Water", java.util.UUID.randomUUID().toString()).copy(id = 17L)
+        val identity = com.dayforge.domain.model.CountActionIdentity(requireNotNull(tokens.localFactAccess()).session,
+            item.id, item.uuid, null, null, null)
+        val publication = com.dayforge.data.local.DatabaseEpochPublication(Any(), { true }, { it(); true }, { it() })
+        val selection = com.dayforge.data.local.DatabaseObjectSelection.habit(item.id, item.uuid, publication)
+        val row = ChildHabitWithStats(item, false, 0, null, 0, 0, countActionIdentity = identity, sourceEpoch = publication)
+        val visit = com.dayforge.ui.companion.CompanionVisit { true }
+        val original = requireNotNull(gate.tryAcquire(identity))
+        try {
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val input = requireNotNull(visit.request(selection, item.name, com.dayforge.ui.companion.CompanionActivity.COUNT) {})
+                viewModel.logCompletion(item.id, selection = selection, feedback = input, displayed = row)
+                assertFalse(visit.awaitingSource)
+                assertTrue(visit.pendingTurns().isEmpty())
+                assertEquals(setOf(item.id), gate.busyHabitIds.value)
+                assertTrue(gate.isCurrent(identity))
+            }
+        } finally {
+            now += 301
+            gate.release(original)
+        }
+        assertTrue(gate.busyHabitIds.value.isEmpty())
     }
 
     @After

@@ -86,6 +86,7 @@ class DashboardViewModelTest {
     private lateinit var filterModeFlow: MutableStateFlow<String>
     private lateinit var pendingMetricHabitsFlow: MutableStateFlow<Set<Long>>
     private val testDispatcher = UnconfinedTestDispatcher()
+    private val sourceProbe = com.dayforge.ui.CompanionSourceProbe()
 
     @Before
     fun setup() {
@@ -172,7 +173,15 @@ class DashboardViewModelTest {
             completionDao,
             metricRepository,
             linkedMetricCoordinator,
-            MetricOverviewProvider(metricRepository)
+            MetricOverviewProvider(metricRepository),
+            deliveryTiming = sourceProbe
+        )
+    }
+
+    @Test fun duplicateCheckAndStaleUndoReleaseOnlyTheirOwnSourceHint() = runTest {
+        sourceProbe.verify(
+            submit = { viewModel.checkIn(it.selection.id, selection = it.selection, feedback = it) },
+            staleUndo = { viewModel.undoCompletion(42L, it.selection, it, displayed = null) }
         )
     }
 

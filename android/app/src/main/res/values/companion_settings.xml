@@ -9,8 +9,10 @@
     <string name="companion_selection">%1$s × %2$s · %3$s</string>
     <string name="companion_panda">Red panda</string>
     <string name="companion_quiet">Quiet voice</string>
-    <string name="companion_damaged">%1$s is unreadable. The built-in option is shown.</string>
+    <string name="companion_damaged">Cannot read %1$s. Change this choice or turn off the companion.</string>
     <string name="companion_display">Display mode</string>
+    <string name="companion_autonomous_motion">Occasional movements</string>
+    <string name="companion_autonomous_motion_summary">Once applied, your companion occasionally makes a small, silent movement. You can ask or act at any time.</string>
     <string name="companion_install_before_apply">Install each previewed pack to apply this combination.</string>
     <string name="companion_apply">Apply to this account</string>
     <string name="companion_disable">Turn off for this account</string>
@@ -42,6 +44,7 @@
     <string name="trial_count_two">Water · 2 glasses saved</string>
     <string name="trial_count_down">Countdown · 2 left</string>
     <string name="trial_no_change">No change</string>
+    <string name="trial_timer_name">Focus</string>
     <string name="trial_timer_run">Focus · Timer running</string>
     <string name="trial_timer_pause">Focus · Paused</string>
     <string name="trial_timer_resume">Focus · Resumed</string>
@@ -57,10 +60,8 @@
     <string name="trial_reading">Reading</string>
     <string name="trial_water">Water</string>
     <string name="trial_focus">Focus</string>
-    <string name="trial_milestone_line">You reached it!</string>
-    <string name="trial_saved_line">All written down.</string>
     <string name="trial_brisk">Got it!</string>
-    <string name="trial_focused">I have my pen ready.</string>
+    <string name="trial_focused">I’m watching this one.</string>
     <string name="trial_gentle">Take your time.</string>
     <string name="trial_light">Light preview</string>
     <string name="trial_dark">Dark preview</string>

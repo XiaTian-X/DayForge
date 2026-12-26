@@ -1,0 +1,4 @@
+<resources>
+    <string name="companion_results_view">View results (%1$d)</string>
+    <string name="companion_results_hide">Dismiss results (%1$d)</string>
+</resources>

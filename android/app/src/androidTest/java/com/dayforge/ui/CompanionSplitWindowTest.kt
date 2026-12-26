@@ -15,17 +15,52 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
+import android.view.KeyEvent
+import android.view.inspector.WindowInspector
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect as ComposeRect
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.annotation.RequiresApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dayforge.MainActivity
+import com.dayforge.R
+import com.dayforge.data.local.DatabaseEpochPublication
+import com.dayforge.data.local.DatabaseObjectSelection
+import com.dayforge.data.model.CheckFactChange
+import com.dayforge.domain.service.HabitCompletionOutcome
+import com.dayforge.ui.companion.CompanionActivity
+import com.dayforge.ui.companion.CompanionInProgressButton
+import com.dayforge.ui.companion.CompanionPlaces
+import com.dayforge.ui.companion.CompanionReceiptPlace
+import com.dayforge.ui.companion.CompanionReceiptTopBar
+import com.dayforge.ui.companion.CompanionTimer
+import com.dayforge.ui.companion.CompanionVisit
+import com.dayforge.ui.companion.LocalCompanionInquiry
+import com.dayforge.ui.companion.LocalCompanionPlaces
+import com.dayforge.ui.companion.LocalCompanionPresentation
+import com.dayforge.ui.companion.watchCompanionTouches
 import com.dayforge.sync.AutoSyncCoordinator
 import dagger.hilt.android.testing.BindValue
 import dagger.hilt.android.testing.HiltAndroidTest
@@ -37,6 +72,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -150,6 +186,368 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
         }
     }
 
+    /** The peer is the other real split task. Its timer and receipts are controlled
+     * presentation inputs only. The original authenticated card below writes separately. */
+    private suspend fun exerciseSplitInquiry(peer: ComponentActivity, observations: MutableList<JsonObject>,
+        ownsFocus: () -> Boolean) = withTimeout(35_000L) {
+        val source = DatabaseEpochPublication(Any(), { true }, { it(); true }, { it() })
+        val timer = CompanionTimer(UUID.randomUUID().toString(), UUID.randomUUID().toString(), "Read", false, source)
+        val visit = CompanionVisit { true }
+        val places = CompanionPlaces()
+        val inputs = withContext(Dispatchers.Main.immediate) {
+            check(ownsFocus())
+            windows.observeInput(peer.window) { false }
+            peer.setContent {
+                MaterialTheme {
+                    Surface(Modifier.fillMaxSize()) {
+                        CompositionLocalProvider(LocalCompanionPresentation provides visit,
+                            LocalCompanionInquiry provides visit, LocalCompanionPlaces provides places) {
+                            Column(Modifier.fillMaxSize().safeDrawingPadding().watchCompanionTouches(visit)) {
+                                CompanionReceiptTopBar { CompanionInProgressButton(reserveHeight = true) }
+                            }
+                        }
+                    }
+                }
+            }
+            visit.updateTimer(timer)
+            listOf("Walk", "Water", "Stretch").mapIndexed { index, name ->
+                val row = DatabaseObjectSelection.habit(index + 1L, UUID.randomUUID().toString(), source)
+                requireNotNull(visit.request(row, name, CompanionActivity.CHECK) {
+                    fail("Inquiring must not submit or navigate")
+                }).also { it.admitted() }
+            }
+        }
+        suspend fun node(tag: String): CountJourneyWindows.Node = withTimeout(5_000L) {
+            var visible: CountJourneyWindows.Node? = null
+            while (visible == null) {
+                visible = withContext(Dispatchers.Main.immediate) {
+                    check(ownsFocus())
+                    val snapshot = windows.snapshotOf(peer.window)
+                    val found = snapshot?.nodes?.singleOrNull { it.tag == tag && it.fullyVisible }
+                    if (found == null && tag == "companion-results") {
+                        semantics(peer.window.decorView)?.let(::scrollResults)
+                    }
+                    found
+                }
+                if (visible == null) delay(32)
+            }
+            visible
+        }
+        suspend fun tap(tag: String) {
+            val control = node(tag)
+            val events = windows.dispatches(windows.tap(control))
+            assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), events.map { it.action })
+            assertTrue(events.all { it.handled && it.window == control.window &&
+                control.bounds.contains(Offset(it.rawX, it.rawY)) })
+        }
+        val answerTag = "companion-list-answer-${timer.uuid}"
+        val panel = "companion-in-progress"
+        suspend fun answerIdentity(fact: Int): Int = withTimeout(5_000L) {
+            val label = "Read · " + peer.getString(fact)
+            var id: Int? = null
+            while (id == null) {
+                id = withContext(Dispatchers.Main.immediate) {
+                    check(ownsFocus() && visit.activeAnswer()?.key == timer.session)
+                    val key = SemanticsProperties.ContentDescription
+                    semantics(peer.window.decorView)?.let { tagged(it, answerTag) }
+                        ?.takeIf { it.config.getOrNull(key) == listOf(label) }?.id
+                }
+                if (id == null) delay(32)
+            }
+            id
+        }
+        try {
+            tap(panel)
+            tap("companion-list-ask-${timer.uuid}")
+            val answer = node(answerTag)
+            assertEquals(answer.id, answerIdentity(R.string.companion_focusing))
+            withContext(Dispatchers.Main.immediate) {
+                check(ownsFocus() && visit.activeAnswer()?.key == timer.session)
+                inputs.forEachIndexed { i, attempt ->
+                    attempt.check(HabitCompletionOutcome(checkChange = CheckFactChange(CheckFactChange.Kind.ADDED, 200L + i)))
+                    attempt.finish()
+                }
+            }
+            val toggle = node("companion-results")
+            withContext(Dispatchers.Main.immediate) {
+                assertEquals(3, visit.receipts().size)
+                assertTrue(inputs.all { it.receiptPlace == null })
+                visit.updateTimer(timer.copy(paused = true))
+            }
+            val paused = answerIdentity(R.string.companion_resting)
+            assertEquals(answer.id, paused)
+            withContext(Dispatchers.Main.immediate) {
+                check(ownsFocus() && visit.activeAnswer()?.let { it.key == timer.session && it.paused } == true)
+            }
+            tap("companion-results")
+            // Read through the actual viewport. Tall labels can need a second scroll.
+            withTimeout(8_000L) {
+                while (true) {
+                    delay(100)
+                    val read = withContext(Dispatchers.Main.immediate) {
+                        check(ownsFocus() && visit.activeAnswer()?.key == timer.session)
+                        if (inputs.all { it.receiptPlace == CompanionReceiptPlace.HEADER }) true
+                        else {
+                            semantics(peer.window.decorView)?.let(::scrollResults)
+                            false
+                        }
+                    }
+                    if (read) break
+                }
+            }
+            screenshot("split_peer_results")
+            withContext(Dispatchers.Main.immediate) {
+                check(ownsFocus())
+                observations += buildJsonObject {
+                    put("stage", "split_peer_results"); put("controlled_inputs", true)
+                    put("image", "split_peer_results.png"); put("peer", pane(peer).json())
+                    put("window", answer.window); put("timer", timer.session)
+                    put("original_answer", answer.id); put("paused_answer", paused)
+                    put("toggle_px", toggle.bounds.toString())
+                    put("header_receipts", JsonArray(inputs.map { JsonPrimitive(it.name) }))
+                }
+                visit.updateTimer(timer)
+                check(visit.activeAnswer()?.let { it.key == timer.session && !it.paused } == true)
+            }
+            assertEquals(answer.id, answerIdentity(R.string.companion_focusing))
+            tap(panel)
+            withTimeout(5_000L) {
+                while (!withContext(Dispatchers.Main.immediate) {
+                    check(ownsFocus())
+                    visit.activeAnswer() == null && visit.inProgress().singleOrNull()?.key == timer.session
+                }) delay(32)
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) { visit.leave() }
+        }
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    private fun semantics(view: View): SemanticsNode? = when (view) {
+        is ViewRootForTest -> view.semanticsOwner.unmergedRootSemanticsNode
+        is android.view.ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { semantics(view.getChildAt(it)) }
+        else -> null
+    }
+
+    private fun tagged(node: SemanticsNode, tag: String): SemanticsNode? =
+        if (node.config.getOrNull(SemanticsProperties.TestTag) == tag) node
+        else node.children.firstNotNullOfOrNull { tagged(it, tag) }
+
+    private fun scrollResults(node: SemanticsNode): Boolean {
+        if (node.children.any(::scrollResults)) return true
+        val axis = node.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) ?: return false
+        val move = node.config.getOrNull(SemanticsActions.ScrollBy)?.action ?: return false
+        if (axis.value() >= axis.maxValue() || node.boundsInWindow.isEmpty) return false
+        if (tagged(node, "companion-results") == null && tagged(node, "companion-header-receipt") == null) return false
+        return move(0f, node.boundsInWindow.height / 3f)
+    }
+
+    /** Exercise the actual toolbar and goal routes without creating an object. Back
+     * dispatch for the menu stays on the focused in-process popup, never the system. */
+    private suspend fun exerciseCreationControls(main: MainActivity, observations: MutableList<JsonObject>,
+        ownsSplit: () -> Boolean) = withTimeout(25_000L) {
+        val compact = withContext(Dispatchers.Main.immediate) {
+            val state = requireNotNull(state(main))
+            state.metrics.height() / main.resources.displayMetrics.density < 480f
+        }
+        val window = System.identityHashCode(main.window.decorView)
+        suspend fun action(label: Int, tab: Boolean = false): ComposeRect = withTimeout(5_000L) {
+            var previous: ComposeRect? = null
+            var contents: List<Pair<Int, ComposeRect>>? = null
+            var since = 0L
+            var current: ComposeRect?
+            do {
+                delay(40)
+                current = withContext(Dispatchers.Main.immediate) {
+                    check(ownsSplit())
+                    val state = state(main) ?: return@withContext null
+                    check(state.windowId == window)
+                    val area = actionRect(main, state, label, tab) ?: return@withContext null
+                    val screen = windows.snapshotOf(main.window) ?: return@withContext null
+                    val layers = screen.nodes.filter { it.tag == "companion-character" || it.tag == "companion-bubble" }
+                    if (label == R.string.fab_create_goal_content_description) {
+                        // The toolbar may appear before the list has loaded, or survive
+                        // the route animation. Include both Text nodes in the stability wait.
+                        val labels = listOf(R.string.nested_no_goal_title, R.string.nested_goal_hint).map { res ->
+                            screen.nodes.singleOrNull { it.text == listOf(main.getString(res)) } ?: return@withContext null
+                        }
+                        val now = (labels + layers).map { it.id to it.bounds }
+                        if (now != contents) {
+                            contents = now
+                            return@withContext null
+                        }
+                    }
+                    area.takeUnless { layers.any { it.bounds.overlaps(area) } }
+                }
+                if (current != previous) {
+                    since = SystemClock.elapsedRealtime()
+                    previous = current
+                }
+            } while (current == null || SystemClock.elapsedRealtime() - since < 350)
+            requireNotNull(current)
+        }
+        suspend fun touch(rect: ComposeRect) {
+            val events = windows.dispatches(windows.touch(rect, window))
+            assertEquals(listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP), events.map { it.action })
+            assertTrue(events.all { it.window == window && it.handled && rect.contains(Offset(it.rawX, it.rawY)) })
+        }
+        if (compact) {
+            val add = action(R.string.fab_menu_content_desc)
+            touch(add)
+            val popup = withTimeout(5_000L) {
+                var found: View?
+                do {
+                    delay(40)
+                    found = withContext(Dispatchers.Main.immediate) {
+                        check(ownsSplit())
+                        val view = WindowInspector.getGlobalWindowViews().singleOrNull {
+                            it !== main.window.decorView && it.isAttachedToWindow && it.isShown &&
+                                it.hasWindowFocus() && it.context.applicationInfo.uid == Process.myUid()
+                        } ?: return@withContext null
+                        val tree = windows.focusedSnapshot() ?: return@withContext null
+                        if (tree.window != System.identityHashCode(view)) return@withContext null
+                        val root = semantics(view) ?: return@withContext null
+                        val options = listOf(R.string.fab_menu_habit, R.string.fab_menu_temp_task).map { label ->
+                            val choice = tree.button(main.getString(label)) ?: return@withContext null
+                            val node = byId(root, choice.id) ?: return@withContext null
+                            if (!choice.enabled || !choice.fullyVisible || !whole(node, choice.bounds)) return@withContext null
+                            choice
+                        }
+                        view.takeIf { options[0].id != options[1].id && !options[0].bounds.overlaps(options[1].bounds) }
+                    }
+                } while (found == null)
+                requireNotNull(found)
+            }
+            screenshot("split_add_options")
+            withContext(Dispatchers.Main.immediate) {
+                check(ownsSplit() && popup.hasWindowFocus() && popup.isAttachedToWindow)
+                val down = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK)
+                check(popup.dispatchKeyEvent(down))
+                check(popup.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP)))
+            }
+            assertEquals(add, action(R.string.fab_menu_content_desc))
+            withContext(Dispatchers.Main.immediate) {
+                check(!popup.isAttachedToWindow)
+                observations += buildJsonObject {
+                    put("stage", "split_add_options"); put("image", "split_add_options.png")
+                    put("touch_screen_px", add.toString()); put("options", 2); put("dismissed", true)
+                }
+            }
+        }
+        touch(action(R.string.tab_nested, tab = true))
+        val goal = action(R.string.fab_create_goal_content_description)
+        observations += captureEmptyGoal(main, window, goal, ownsSplit)
+        touch(goal)
+        val back = action(R.string.action_back)
+        withContext(Dispatchers.Main.immediate) {
+            check(ownsSplit() && windows.snapshotOf(main.window)?.text(main.getString(R.string.create_goal_title)) == true)
+        }
+        screenshot("split_goal_editor")
+        touch(back)
+        assertEquals(goal, action(R.string.fab_create_goal_content_description))
+        touch(action(R.string.dashboard_tab_habits, tab = true))
+        action(R.string.dashboard_filter_content_desc)
+        observations += buildJsonObject {
+            put("stage", "split_goal_editor"); put("image", "split_goal_editor.png")
+            put("compact_height", compact); put("touch_screen_px", goal.toString())
+            put("back_screen_px", back.toString()); put("returned", true)
+        }
+    }
+
+    /** Pair the exact unclipped layouts with one physical screenshot, including the
+     * no-room case where the companion correctly vacates the pane. */
+    private suspend fun captureEmptyGoal(main: MainActivity, window: Int, goal: ComposeRect,
+        ownsSplit: () -> Boolean): JsonObject {
+        suspend fun sample() = withContext(Dispatchers.Main.immediate) {
+            check(ownsSplit())
+            val frame = requireNotNull(state(main))
+            check(frame.multiWindow && frame.windowId == window)
+            assertEquals(goal, actionRect(main, frame, R.string.fab_create_goal_content_description))
+            val tree = requireNotNull(windows.snapshotOf(main.window))
+            check(tree.window == window && tree.focused)
+            val root = requireNotNull(semantics(main.window.decorView))
+            val layers = tree.nodes.filter { it.tag == "companion-character" || it.tag == "companion-bubble" }
+            val tabs = tree.nodes.filter { byId(root, it.id)?.config?.getOrNull(SemanticsProperties.Role) == Role.Tab }
+            check(tabs.isNotEmpty())
+            val navTop = tabs.minOf { it.bounds.top }
+            check(goal.bottom <= navTop && layers.none { it.bounds.overlaps(goal) || it.bounds.bottom > navTop })
+            check(layers.all { it.fullyVisible && frame.safe.intersect(it.bounds) == it.bounds })
+            val letters = mutableListOf<ComposeRect>()
+            val areas = mutableListOf<ComposeRect>()
+            fun label(res: Int): JsonObject {
+                val text = main.getString(res)
+                val item = tree.nodes.single { it.text == listOf(text) }
+                val source = requireNotNull(byId(root, item.id))
+                val bounds = item.bounds
+                val layouts = mutableListOf<TextLayoutResult>()
+                check(source.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts) == true)
+                val result = layouts.single()
+                check(result.layoutInput.text.text == text && result.lineCount > 0 && !result.hasVisualOverflow &&
+                    (0 until result.lineCount).none { result.isLineEllipsized(it) }) {
+                    "Truncated empty goal text: $text, size=${result.size}, " +
+                        "paragraph=${result.multiParagraph.width}×${result.multiParagraph.height}, " +
+                        "constraints=${result.layoutInput.constraints}"
+                }
+                check(item.fullyVisible && whole(source, bounds) && whole(source, source.boundsInWindow) &&
+                    bounds.width >= result.size.width - 1 && bounds.height >= result.size.height - 1 &&
+                    frame.safe.intersect(bounds) == bounds && !goal.overlaps(bounds) &&
+                    bounds.bottom <= navTop && layers.none { it.bounds.overlaps(bounds) } &&
+                    areas.none { it.overlaps(bounds) }) {
+                    "Clipped or covered empty goal text: $text at $bounds"
+                }
+                areas += bounds
+                // Check letters only. Spaces and punctuation can have no visible ink.
+                for (index in text.indices) if (text[index].isLetterOrDigit()) {
+                    letters += result.getBoundingBox(index).translate(bounds.topLeft).intersect(bounds)
+                }
+                return buildJsonObject {
+                    put("text", text); put("node", item.id); put("screen_px", bounds.toString())
+                    put("lines", result.lineCount); put("width", result.size.width); put("height", result.size.height)
+                    put("font_scale", result.layoutInput.density.fontScale)
+                }
+            }
+            val proof = buildJsonObject {
+                put("stage", "split_goal_add"); put("image", "split_goal_add.png")
+                put("window", window); put("task", frame.taskId); put("activity", frame.activityId)
+                put("safe_px", frame.safe.toString()); put("touch_screen_px", goal.toString())
+                put("navigation_px", JsonArray(tabs.map { JsonPrimitive(it.bounds.toString()) }))
+                put("title", label(R.string.nested_no_goal_title)); put("hint", label(R.string.nested_goal_hint))
+                put("companion", JsonArray(layers.map { layer -> buildJsonObject {
+                    put("tag", requireNotNull(layer.tag)); put("node", layer.id); put("screen_px", layer.bounds.toString())
+                } }))
+                put("letter_boxes", letters.size)
+            }
+            Triple(frame, proof, letters)
+        }
+        val before = sample()
+        screenshot("split_goal_add")
+        assertEquals("Split goal layout changed during capture", before, sample())
+        // Semantics alone can outlive the painted text. Check the same PNG for
+        // contrast in every measured letter box in both light and dark themes.
+        val image = requireNotNull(BitmapFactory.decodeFile(File(evidence, "split_goal_add.png").path))
+        try {
+            check(before.third.isNotEmpty())
+            for (box in before.third) {
+                val x = box.left.toInt()
+                val y = box.top.toInt()
+                val width = box.right.toInt() - x
+                val height = box.bottom.toInt() - y
+                check(width > 0 && height > 0)
+                val pixels = IntArray(width * height)
+                image.getPixels(pixels, 0, width, x, y, width, height)
+                val brightness = pixels.map { pixel ->
+                    (android.graphics.Color.red(pixel) + android.graphics.Color.green(pixel) +
+                        android.graphics.Color.blue(pixel)) / 3
+                }
+                check(brightness.max() - brightness.min() >= 24) { "Missing empty goal letter in $box" }
+            }
+        } finally { image.recycle() }
+        return before.second
+    }
+
+    private fun byId(node: SemanticsNode, id: Int): SemanticsNode? =
+        if (node.id == id) node else node.children.firstNotNullOfOrNull { byId(it, id) }
+
     @Test(timeout = 150_000) fun realAdjacentTaskSilencesTheUnfocusedDashboardAndKeepsItsOriginalCheck() = runBlocking<Unit> {
         startWindowJourney("split")
         scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
@@ -230,6 +628,22 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
                             snap.nodes.none { it.tag == "companion-character" || it.tag == "companion-bubble" }
                     } == true
             }
+            stage = "peer_controlled_inquiry"
+            val inquiryPeer = withContext(Dispatchers.Main.immediate) { requireNotNull(peer) }
+            exerciseSplitInquiry(inquiryPeer, observations) {
+                inquiryPeer === peer && inquiryPeer.hasWindowFocus() && !main.hasWindowFocus() &&
+                    partitions(pane(main), pane(inquiryPeer), full)
+            }
+            waitFor("peer_inquiry_closed_source_quiet") { a, b ->
+                b != null && b.focus && !a.focus && partitions(a, b, full) &&
+                    windows.snapshotOf(main.window)?.nodes?.none {
+                        it.tag == "companion-character" || it.tag == "companion-bubble"
+                    } == true
+            }
+            epochs.current { graph ->
+                assertTrue(graph.completionDao.getAllCompletionsOnce().isEmpty())
+                assertTrue(graph.syncOutboxDao.getAll().none { it.recordType == "completion" })
+            }
             withContext(Dispatchers.Main.immediate) {
                 val tasks = requireNotNull(requireNotNull(peer).getSystemService(ActivityManager::class.java))
                 val own = tasks.appTasks.single { it.taskInfo.taskId == sourceTask }
@@ -237,6 +651,15 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
                 own.moveToFront()
             }
             waitFor("source_focused_split") { a, b -> b != null && a.focus && partitions(a, b, full) }
+            stage = "split_creation_controls"
+            exerciseCreationControls(main, observations) {
+                val source = pane(main)
+                source.task == sourceTask && partitions(source, pane(requireNotNull(peer)), full)
+            }
+            waitFor("split_home_after_editor") { a, b ->
+                b != null && a.focus && partitions(a, b, full) &&
+                    windows.snapshotOf(main.window)?.nodes?.any { it.tag == cardTag } == true
+            }
             stage = "reveal_original_card_in_split"
             val control = revealOriginalCheck("split_check") { it.taskId == sourceTask && it.multiWindow }
             withContext(Dispatchers.Main.immediate) {
@@ -259,6 +682,7 @@ class CompanionSplitWindowTest : CompanionWindowJourneyFixture() {
                 }
                 observations += buildJsonObject {
                     put("stage", "split_action"); put("habit", checkUuid); put("window", control.window)
+                    put("activity_rate", rateProof(main, snap, card, chrome))
                     put("button_screen_px", control.bounds.toString()); put("card_screen_px", card.bounds.toString())
                     put("character_screen_px", actor?.bounds?.toString()?.let(::JsonPrimitive) ?: JsonNull)
                     put("guarded_px", JsonArray(guards.map { JsonPrimitive(it.toString()) }))

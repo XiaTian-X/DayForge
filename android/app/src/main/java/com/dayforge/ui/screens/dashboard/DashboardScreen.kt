@@ -9,10 +9,17 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import com.dayforge.ui.companion.companionBounds
+import com.dayforge.ui.companion.companionReceiptCover
+import com.dayforge.ui.companion.timerSelection
+import com.dayforge.ui.companion.growthCard
+import com.dayforge.ui.companion.GrowthCapture
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
+import androidx.compose.material3.windowsizeclass.WindowHeightSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -29,7 +36,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
 import com.dayforge.R
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -38,6 +44,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.CardColorStyle
 import com.dayforge.domain.model.FilterMode
+import com.dayforge.ui.components.EmptyListMessage
 import com.dayforge.ui.components.GoalCompletionDialog
 import com.dayforge.ui.components.HabitCard
 import com.dayforge.ui.components.LinkedMetricInfo
@@ -47,6 +54,7 @@ import com.dayforge.ui.components.SpeedDialItem
 import com.dayforge.ui.screens.dashboard.KanbanLayout
 import com.dayforge.domain.service.isLegacyTemporaryTask
 import com.dayforge.ui.companion.CompanionActivity
+import com.dayforge.ui.companion.CompanionIntent
 import com.dayforge.ui.TimerLaunchInput
 import com.dayforge.ui.progressReadSource
 import com.dayforge.ui.renderedSelection
@@ -139,34 +147,60 @@ fun DashboardScreen(
     val renderedHabits = habitsWithStats
     fun habitSelection(id: Long): DatabaseObjectSelection? = renderedHabits.find { it.habit.id == id }?.renderedSelection()
     val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    val timerRounds = remember(visit, renderedHabits) {
+        buildMap {
+            if (visit != null) for (row in renderedHabits) {
+                val head = row.timerAuthority?.challengeHead ?: continue
+                if (head.activityUuid == row.habit.uuid && row.sourceEpoch?.isCurrentInMemory() == true)
+                    put(row.habit.id, head)
+            }
+        }
+    }
     val checkSources by viewModel.checkSources.collectAsStateWithLifecycle()
-    LaunchedEffect(visit, checkSources) { visit?.discardExpiredChecks() }
+    LaunchedEffect(visit, checkSources, timerRounds) { visit?.discardExpiredChecks() }
     if (visit != null && visit.problems.isNotEmpty()) {
         val refreshed by viewModel.refreshedProgress.collectAsStateWithLifecycle()
         com.dayforge.ui.companion.ObserveCompanionProgressRead(visit, refreshed) { row, observed ->
             if (row != null) observed(row.progressReadGeneration, row.renderedSelection())
         }
     }
-    val timerSelection = activeTimer?.habitId?.let(::habitSelection)
-    com.dayforge.ui.companion.ObserveTimerCompanion(visit, activeTimer, timerSelection,
-        activeTimer?.habitId?.let { id -> renderedHabits.firstOrNull { it.habit.id == id }?.habit?.name }, viewModel.timerTerminals) {
+    val growthDisplay = com.dayforge.ui.companion.LocalInquiryCast.current
+    val showGrowth = visit != null && growthDisplay?.actor != null && growthDisplay.knownCast &&
+        !growthDisplay.loadingAppearance && !growthDisplay.appearanceUnavailable && growthDisplay.live()
+    fun growthFor(source: DatabaseObjectSelection): GrowthCapture? {
+        if (!showGrowth) return null
+        val original = renderedHabits.firstOrNull { it.habit.id == source.id && it.habit.uuid == source.uuid }
+            ?.growthCard()?.takeIf { it.valid() } ?: return null
+        return GrowthCapture(original) {
+            viewModel.habitsWithStats.value.firstOrNull { it.habit.id == source.id && it.habit.uuid == source.uuid }?.growthCard()
+        }
+    }
+    val timerSelection = renderedActiveTimerFrame?.timerSelection()
+    val timerCard = timerSelection?.let { source ->
+        renderedHabits.firstOrNull { it.habit.id == source.id && it.habit.uuid == source.uuid }
+    }
+    com.dayforge.ui.companion.ObserveTimerCompanion(visit, activeTimer, timerSelection, timerCard?.habit?.name,
+        viewModel.timerTerminals, renderedActiveTimerFrame?.publication, timerSelection?.let(::growthFor),
+        card = timerCard?.renderedSelection(), rounds = timerRounds, remoteEnd = viewModel::observeRemoteTimerEnd) {
         if (timerSelection != null) com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
             timerSelection.id, timerSelection, onHabitClick, onHabitSelection)
     }
-    val timerSource = activeTimer?.authority?.sessionUuid ?: activeTimer?.legacyClaim?.sessionUuid
-    val timerPose = if (timerSource == null || renderedActiveTimerFrame?.publication?.isCurrentInMemory() != true) null
-        else if (activeTimer?.isPaused == true) "timer_pause" else "timer_focus"
-    androidx.compose.runtime.LaunchedEffect(visit, timerSource, timerPose) { visit?.timerPose = timerPose }
     val inputVisit = com.dayforge.ui.companion.currentCompanionInput()
-    fun feedback(id: Long, kind: com.dayforge.ui.companion.CompanionActivity): com.dayforge.ui.companion.CompanionAttempt? {
+    fun feedback(id: Long, kind: CompanionActivity, intent: CompanionIntent): com.dayforge.ui.companion.CompanionAttempt? {
         val selection = habitSelection(id) ?: return null
         val rendered = renderedHabits.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
         val row = rendered.habit
         if (row.completionPolicy == "one_and_done" || row.isLegacyTemporaryTask() || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
         return inputVisit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid,
-            refresh = { viewModel.retryProgress(rendered.progressReadSource()) }) {
+            refresh = { viewModel.retryProgress(rendered.progressReadSource()) }, intent = intent) {
             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
                 selection, onHabitClick, onHabitSelection)
+        }?.also { input ->
+            input.watchGrowth(growthFor(selection))
+            input.latestCompletion = {
+                viewModel.habitsWithStats.value
+                    .firstOrNull { it.habit.id == id && it.habit.uuid == selection.uuid }?.lastCompletionId
+            }
         }
     }
     val companionEnabled by viewModel.countCompanionEnabled.collectAsStateWithLifecycle(initialValue = false)
@@ -178,7 +212,7 @@ fun DashboardScreen(
     }
     fun incrementVisibleCount(id: Long) {
         val selection = habitSelection(id)
-        viewModel.incrementCount(id, selection, selection?.let { companionPage?.request(it) }, feedback(id, CompanionActivity.COUNT))
+        viewModel.incrementCount(id, selection, selection?.let { companionPage?.request(it) }, feedback(id, CompanionActivity.COUNT, CompanionIntent.ADD))
     }
     fun navigateHabit(id: Long, edit: Boolean = false) = com.dayforge.ui.navigateRenderedDatabaseInput(
         context, viewModel.fixedGraphConstruction, id, habitSelection(id),
@@ -187,8 +221,28 @@ fun DashboardScreen(
 
     // Filter menu state
     var showFilterMenu by remember { mutableStateOf(false) }
-    // FAB menu state
-    var isFabExpanded by remember { mutableStateOf(false) }
+    // In a short window a 56dp floating action can cover almost the entire
+    // visible card. Keep both creation actions in the existing scrollable toolbar.
+    val compactHeight = windowSizeClass.heightSizeClass == WindowHeightSizeClass.Compact
+    var isFabExpanded by remember(compactHeight) { mutableStateOf(false) }
+    val createItems = listOf(
+        SpeedDialItem(
+            label = stringResource(R.string.fab_menu_habit),
+            icon = Icons.Default.Add,
+            onClick = {
+                isFabExpanded = false
+                onCreateHabitClick()
+            }
+        ),
+        SpeedDialItem(
+            label = stringResource(R.string.fab_menu_temp_task),
+            icon = Icons.Rounded.TaskAlt,
+            onClick = {
+                isFabExpanded = false
+                onCreateTempTaskClick()
+            }
+        )
+    )
 
     fun metricSelection(id: Long): DatabaseObjectSelection? {
         val frame = renderedLinkedMetricFrame ?: return null
@@ -265,12 +319,33 @@ fun DashboardScreen(
             TopAppBar(
                 title = { Text(stringResource(R.string.dashboard_tab_habits), Modifier.companionBounds()) },
                 actions = {
-                    com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps,
-                        viewModel::openTimerFollowUp) { selection ->
-                        com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
-                            selection.id, selection, onHabitClick, onHabitSelection)
+                    val menuWidth = (androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp - 176.dp)
+                        .coerceAtLeast(48.dp)
+                    Row(Modifier.widthIn(max = menuWidth).horizontalScroll(rememberScrollState())) {
+                        com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps,
+                            viewModel::openTimerFollowUp) { selection ->
+                            com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
+                                selection.id, selection, onHabitClick, onHabitSelection)
+                        }
+                        com.dayforge.ui.companion.CompanionProblems()
+                        if (compactHeight) {
+                            Box(Modifier.companionBounds()) {
+                                IconButton(onClick = { isFabExpanded = true }) {
+                                    Icon(Icons.Default.Add, stringResource(R.string.fab_menu_content_desc))
+                                }
+                                DropdownMenu(expanded = isFabExpanded, onDismissRequest = { isFabExpanded = false }) {
+                                    createItems.forEach { item ->
+                                        DropdownMenuItem(
+                                            text = { Text(item.label) },
+                                            leadingIcon = { Icon(item.icon, contentDescription = null) },
+                                            onClick = item.onClick
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
-                    com.dayforge.ui.companion.CompanionProblems()
+                    com.dayforge.ui.companion.CompanionInProgressButton()
                     // Filter menu
                     Box(Modifier.companionBounds()) {
                         IconButton(
@@ -318,27 +393,11 @@ fun DashboardScreen(
             )
         } },
         floatingActionButton = {
-            SpeedDialFAB(
+            if (!compactHeight) SpeedDialFAB(
+                modifier = Modifier.companionReceiptCover(),
                 isExpanded = isFabExpanded,
                 onToggle = { isFabExpanded = !isFabExpanded },
-                items = listOf(
-                    SpeedDialItem(
-                        label = stringResource(R.string.fab_menu_habit),
-                        icon = Icons.Default.Add,
-                        onClick = {
-                            isFabExpanded = false
-                            onCreateHabitClick()
-                        }
-                    ),
-                    SpeedDialItem(
-                        label = stringResource(R.string.fab_menu_temp_task),
-                        icon = Icons.Rounded.TaskAlt,
-                        onClick = {
-                            isFabExpanded = false
-                            onCreateTempTaskClick()
-                        }
-                    )
-                )
+                items = createItems
             )
         }
     ) { padding ->
@@ -368,7 +427,8 @@ fun DashboardScreen(
         } else if (renderedHabits.isEmpty()) {
             EmptyHabitList(
                 modifier = Modifier.padding(padding),
-                filterMode = FilterMode.fromValue(currentFilterMode)
+                filterMode = FilterMode.fromValue(currentFilterMode),
+                compactHeight = compactHeight
             )
         } else {
             // KANBAN-01: Check if window is larger than phone (>=600dp) for adaptive layout
@@ -386,16 +446,18 @@ fun DashboardScreen(
                     onDelete = { habit -> viewModel.deleteHabit(habit, selection = habitSelection(habit.id)) },
                     onEdit = { habitId -> navigateHabit(habitId, edit = true) },
                     onCheckIn = { habitId ->
+                        val attempt = feedback(habitId, CompanionActivity.CHECK, CompanionIntent.ADD)
                         scope.launch {
                             val row = renderedHabits.firstOrNull { it.habit.id == habitId } ?: return@launch
-                            viewModel.checkIn(habitId, row.renderedSelection(), feedback(habitId, CompanionActivity.CHECK), row)
+                            viewModel.checkIn(habitId, row.renderedSelection(), attempt, row)
                         }
                     },
                     onUndo = { habitId, completionId ->
                         completionId?.let { id ->
+                            val attempt = feedback(habitId, CompanionActivity.CHECK, CompanionIntent.REMOVE)
                             scope.launch {
                                 val row = renderedHabits.firstOrNull { it.habit.id == habitId } ?: return@launch
-                                viewModel.undoCompletion(id, row.renderedSelection(), feedback(habitId, CompanionActivity.CHECK), row)
+                                viewModel.undoCompletion(id, row.renderedSelection(), attempt, row)
                             }
                         }
                     },
@@ -404,9 +466,9 @@ fun DashboardScreen(
                         // Find habit for countdown vs countup logic
                         val stats = renderedHabits.find { it.habit.id == habitId }
                         if (stats?.displayIsCountdown == true) {
-                            incrementVisibleCount(habitId)  // Countdown: - button = increment (reduce remaining)
+                            incrementVisibleCount(habitId)  // A countdown check-in records one more and reduces the remaining count.
                         } else {
-                            viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))  // Countup: - button = decrement
+                            viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT, CompanionIntent.REMOVE))  // A genuine decrement removes an entry.
                         }
                     },
                     onTimerStart = { habitId, targetMinutes ->
@@ -454,6 +516,7 @@ fun DashboardScreen(
 
                         HabitCard(
                             sourceEpoch = habitWithStats.sourceEpoch,
+                            challengeGrowth = habitWithStats.challengeGrowth,
                             habit = habit,
                             modifier = Modifier.testTag("dashboard-habit-${habit.uuid}"),
                             cardColorStyle = cardColorStyle,
@@ -471,28 +534,30 @@ fun DashboardScreen(
                             countSummary = habitWithStats.countSummary,
                             countDisplay = habitWithStats.countDisplay,
                             onCheckIn = { value ->
+                                val attempt = feedback(habit.id, CompanionActivity.CHECK, CompanionIntent.ADD)
                                 scope.launch {
                                     // Per TARGET-15: Use checkIn method for goal detection
                                     viewModel.checkIn(habit.id, habitWithStats.renderedSelection(),
-                                        feedback(habit.id, CompanionActivity.CHECK), habitWithStats)
+                                        attempt, habitWithStats)
                                 }
                             },
                             onUndo = {
                                 habitWithStats.lastCompletionId?.let { completionId ->
+                                    val attempt = feedback(habit.id, CompanionActivity.CHECK, CompanionIntent.REMOVE)
                                     scope.launch {
                                         viewModel.undoCompletion(completionId, habitWithStats.renderedSelection(),
-                                            feedback(habit.id, CompanionActivity.CHECK), habitWithStats)
+                                            attempt, habitWithStats)
                                     }
                                 }
                             },
                             onIncrement = { incrementVisibleCount(habit.id) },
                             onDecrement = {
-                                // Countdown mode: - button = increment count (reduce remaining)
-                                // Countup mode: - button = decrement count
+                                // A countdown check-in adds one record and reduces the remaining amount.
+                                // A genuine decrement removes an entry.
                                 if (habitWithStats.displayIsCountdown) {
                                     incrementVisibleCount(habit.id)
                                 } else {
-                                    viewModel.decrementCount(habit.id, selection = habitSelection(habit.id), feedback = feedback(habit.id, CompanionActivity.COUNT))
+                                    viewModel.decrementCount(habit.id, selection = habitSelection(habit.id), feedback = feedback(habit.id, CompanionActivity.COUNT, CompanionIntent.REMOVE))
                                 }
                             },
                             // Timer state and callbacks
@@ -795,7 +860,8 @@ fun DashboardScreen(
 @Composable
 fun EmptyHabitList(
     modifier: Modifier = Modifier,
-    filterMode: FilterMode = FilterMode.ALL
+    filterMode: FilterMode = FilterMode.ALL,
+    compactHeight: Boolean = false
 ) {
     // Get title and hint based on filter mode
     val (titleResId, hintResId) = when (filterMode) {
@@ -805,26 +871,7 @@ fun EmptyHabitList(
         FilterMode.TERMINATED -> R.string.dashboard_empty_terminated to R.string.dashboard_empty_terminated_hint
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            text = stringResource(titleResId),
-            style = MaterialTheme.typography.headlineSmall,
-            textAlign = TextAlign.Center
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = stringResource(hintResId),
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
+    EmptyListMessage(titleResId, hintResId, compactHeight, modifier)
 }
 
 /**

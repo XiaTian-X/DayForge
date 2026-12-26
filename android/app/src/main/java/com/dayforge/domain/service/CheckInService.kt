@@ -258,6 +258,7 @@ class CheckInService @Inject constructor(
             }
             // Undo may legitimately become a no-op if an independent entry already removed it.
             if (lastId == null) CompletionActionTiming.mark(CompletionActionTiming.Stage.COMMIT_OBSERVED)
+            CompletionReceiptOrigin.check(habit.id, habit.uuid, change)
             observeCheck(change, onLocalCheck)
             return afterCommittedAction(change) { readCurrentHabitSnapshot {
                 val view = CompletionActionTiming.measure(CompletionActionTiming.Stage.AFTER_READ) {
@@ -298,6 +299,7 @@ class CheckInService @Inject constructor(
             else if (todayCount <= 0) habitRepository.logCompletion(context, habitId, 1, captured.edit.authority, habit.uuid)
             null
         }
+        CompletionReceiptOrigin.check(habit.id, habit.uuid, change)
         observeCheck(change, onLocalCheck)
         return afterCommittedAction(change) {
             val completed = removeId == null || readCurrentHabitSnapshot { habitRepository.getTodayCompletionCount(habitId) > 0 }
@@ -328,12 +330,13 @@ class CheckInService @Inject constructor(
         val mutation = CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
             habitRepository.logCompletionWithReceipt(context, habitId, 1, captured.edit.authority, habit.uuid, countIdentity = identity)
         }
+        CompletionReceiptOrigin.count(habit.id, habit.uuid, mutation.command)
         val id = mutation.value
         if (id == 0L) return countResult(captured, allowGoal = false, identity).copy(recorded = false, command = mutation.command)
         CompletionActionTiming.mark(CompletionActionTiming.Stage.COMMIT_OBSERVED)
         if (id > 0) CountLocalFact.observe(onLocal, mutation.command, habit.uuid, CountCommandRecords.Action.COUNT_ADD)
         return afterCommittedAction { countResult(captured, allowGoal = true, identity, allowActivation = true,
-            recordedCompletionId = id).copy(command = mutation.command) }
+            recordedCompletionId = id).copy(command = mutation.command, recordedCountId = id) }
     }
 
     /**
@@ -371,6 +374,7 @@ class CheckInService @Inject constructor(
                 CompletionActionTiming.measure(CompletionActionTiming.Stage.WRITE_CALL) {
                     command = habitRepository.undoCompletionWithReceipt(context, completionId, authority = captured.edit.authority, countIdentity = identity).command
                 }
+                CompletionReceiptOrigin.count(habit.id, habit.uuid, command)
                 CountLocalFact.observe(onLocal, command, habit.uuid, CountCommandRecords.Action.COUNT_UNDO)
                 committed = true
             }
@@ -380,6 +384,7 @@ class CheckInService @Inject constructor(
             else if (habitRepository.hasCountCommandRecovery) habitRepository.recordLegacyNoCurrentCount(habit, requireNotNull(legacyIdentity),
                 com.dayforge.data.repository.LegacyCountNoTarget.from(requireNotNull(legacyQuantity), legacyLatest))
             else null
+        if (!committed) CompletionReceiptOrigin.count(habit.id, habit.uuid, command)
         return if (committed) afterCommittedAction { countResult(captured, allowGoal = false, identity).copy(command = command) }
             else countResult(captured, allowGoal = false, identity).copy(recorded = false, command = command)
     }

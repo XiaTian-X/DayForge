@@ -35,6 +35,7 @@ internal class CompletionRoundIndex(metadataJson: String) {
     fun head(activity: String): ChallengeRoundHead? = heads[activity]
     fun contains(activity: String, head: ChallengeRoundHead): Boolean = head in known[activity].orEmpty()
     fun birth(event: String): ChallengeRoundHead? = births[event]
+    fun eventIds(head: ChallengeRoundHead): Set<String> = births.filterValues { it == head }.keys
     fun timerBirth(session: String): ChallengeRoundHead? = timerBirths[session]
     fun knownHeads(activity: String): Set<ChallengeRoundHead> = known[activity].orEmpty().toSet()
 }

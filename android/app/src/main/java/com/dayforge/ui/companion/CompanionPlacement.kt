@@ -10,12 +10,23 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import com.dayforge.data.local.DatabaseEpochPublication
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal sealed interface CompanionDockTarget
 
 /** Each rendered card owns an instance, even when another column shows the same habit UUID. */
 internal class CompanionCardInstance(val habitUuid: String, private val publication: DatabaseEpochPublication? = null) : CompanionDockTarget {
+    val receiptToken = Any()
+    var receiptInstance by mutableStateOf<CompanionReceiptInstance?>(null)
     fun isCurrent() = publication?.isCurrentInMemory() != false
+    fun matches(attempt: CompanionAttempt): Boolean {
+        val selected = attempt.selection
+        // Timer frames and dashboard lists intentionally use different publications.
+        if (attempt.activity == CompanionActivity.TIMER && !attempt.timerCardEligible) return false
+        val source = if (attempt.activity == CompanionActivity.TIMER) attempt.timerCardPublication else null
+        return habitUuid == selected.uuid && publication === (source ?: selected.publication) &&
+            isCurrent() && selected.publication.isCurrentInMemory()
+    }
 }
 internal class CompanionHeaderEdge : CompanionDockTarget
 internal data class CompanionDockChoice(val target: CompanionDockTarget, val name: String?, val column: String?)
@@ -25,8 +36,42 @@ private data class Dock(val target: CompanionDockTarget, val fraction: Float)
 /** Measured edges and card attachments belong to one page visit. */
 internal class CompanionPlaces {
     val occupied = mutableStateMapOf<Any, Rect>()
-    private val visibleCards = mutableStateMapOf<CompanionCardInstance, Unit>()
+    // The card's own occupied controls are safe. Only foreground surfaces
+    // above Scaffold content can occlude an otherwise completely laid-out receipt.
+    private val receiptCovers = mutableStateMapOf<Any, Rect>()
+
+    fun cardReceiptClear(boundsInRoot: Rect, inHeader: Boolean = false): Boolean =
+        !boundsInRoot.isEmpty && receiptCovers.none { (owner, area) ->
+            !(inHeader && owner is CompanionHeaderEdge) && area.overlaps(boundsInRoot)
+        }
+
+    fun setReceiptCover(token: Any, bounds: Rect) {
+        if (bounds.isEmpty) receiptCovers.remove(token) else receiptCovers[token] = bounds
+    }
+
+    /** Reserve the complete interaction target, including Compose's minimum touch expansion. */
+    fun bubbleObstacles(minimum: Float): List<Rect> = buildList {
+        for (bounds in occupied.values) {
+            val dx = (minimum - bounds.width).coerceAtLeast(0f) / 2
+            val dy = (minimum - bounds.height).coerceAtLeast(0f) / 2
+            add(Rect(bounds.left - dx, bounds.top - dy, bounds.right + dx, bounds.bottom + dy))
+        }
+        addAll(receiptCovers.values)
+    }
+
+    private val visibleCards = mutableStateMapOf<CompanionCardInstance, Boolean>()
     fun hasVisibleCard(uuid: String): Boolean = visibleCards.keys.any { it.habitUuid == uuid && it.isCurrent() }
+    fun receiptOwner(attempt: CompanionAttempt, summary: Boolean): CompanionReceiptInstance? {
+        var fallback: CompanionReceiptInstance? = null
+        for ((card, whole) in visibleCards) {
+            val candidate = card.receiptInstance ?: continue
+            if (!candidate.matches(attempt) || candidate.slot(summary).clippedFor == attempt.order) continue
+            if (card.receiptToken === attempt.originCard) return candidate
+            if (fallback == null || whole) fallback = candidate
+        }
+        return fallback
+    }
+
     private val edges = mutableStateMapOf<CompanionDockTarget, Edge>()
     private var viewport: Rect? = null
     private var dock by mutableStateOf<Dock?>(null)
@@ -48,7 +93,8 @@ internal class CompanionPlaces {
     }
 
     fun register(card: CompanionCardInstance, bounds: Rect, visible: Rect, name: String? = null, column: String? = null) {
-        if (visible.isEmpty) visibleCards.remove(card) else visibleCards[card] = Unit
+        if (visible.isEmpty) visibleCards.remove(card) else visibleCards[card] =
+            visible.width >= bounds.width - 1f && visible.height >= bounds.height - 1f
         // A scrolled-off top cannot become a new edge at the clip boundary.
         if (!hasVisibleEdge(bounds, visible)) {
             removeEdge(card)
@@ -66,6 +112,7 @@ internal class CompanionPlaces {
         if (bounds.width > 0f && (bounds.height == 0f || !visible.isEmpty && visible.bottom >= bounds.bottom - .5f))
             edges[header] = Edge(bounds, if (bounds.height == 0f) bounds else visible)
         else removeEdge(header)
+        setReceiptCover(header, visible)
     }
 
     fun remove(card: CompanionCardInstance) {
@@ -74,6 +121,7 @@ internal class CompanionPlaces {
     }
 
     fun removeEdge(card: CompanionDockTarget) {
+        if (card is CompanionHeaderEdge) receiptCovers.remove(card)
         edges.remove(card)
         if (dock?.target === card) {
             dock = null
@@ -163,7 +211,10 @@ internal class CompanionPlaces {
     fun chosenHeaderPoint(viewport: Rect, size: Size): Offset? =
         dock?.takeIf { it.target is CompanionHeaderEdge }?.let { dockPoint(it, viewport, size) }
 
-    fun resting(viewport: Rect, size: Size, free: Offset, snap: Float, preferHeader: Boolean, automatic: Boolean): Offset? {
+    fun resting(viewport: Rect, size: Size, free: Offset, snap: Float, preferHeader: Boolean, automatic: Boolean,
+        allowCorner: Boolean = false): Offset? {
+        fun fallback(point: Offset): Offset? = fit(viewport, size, point) ?:
+            if (allowCorner && automatic && dock == null && !useHeader) automaticCorner(viewport, size, point) else null
         dragging?.let { point ->
             return near(point, viewport, size, snap)?.let { dockPoint(it, viewport, size) } ?: fit(viewport, size, point)
         }
@@ -176,11 +227,53 @@ internal class CompanionPlaces {
                 val onHeader = shortcut(header, viewport, size, x)?.let { dockPoint(it, viewport, size) }
                 // A first visit may use nearby empty space. An explicit edge choice stays attached.
                 if (onHeader != null || !automatic || target != null || useHeader) return onHeader
-                return fit(viewport, size, free)
+                return fallback(free)
             }
-            return fit(viewport, size, Offset(viewport.center.x - size.width / 2, viewport.top))
+            return fallback(Offset(viewport.center.x - size.width / 2, viewport.top))
         }
-        return fit(viewport, size, free)
+        return fallback(free)
+    }
+
+    /** Last resort for an unplaced actor only. After the one-axis choices fail,
+     * sweep the free horizontal intervals at each obstacle edge. Use the same
+     * integer pixel offsets as the actor, even for a fractional viewport origin. */
+    private fun automaticCorner(viewport: Rect, size: Size, desired: Offset): Offset? {
+        val width = size.width.roundToInt().toFloat()
+        val height = size.height.roundToInt().toFloat()
+        val maxX = kotlin.math.floor(viewport.width - width)
+        val maxY = kotlin.math.floor(viewport.height - height)
+        if (maxX < 0f || maxY < 0f) return null
+        val start = desired - viewport.topLeft
+        val blocks = (occupied.values + receiptCovers.values).filter { it.overlaps(viewport) }
+            .map { it.translate(-viewport.left, -viewport.top) }.sortedBy { it.left }
+        val rows = sortedSetOf(0f, maxY, kotlin.math.round(start.y).coerceIn(0f, maxY))
+        for (block in blocks) {
+            rows += kotlin.math.floor(block.top - height)
+            rows += kotlin.math.ceil(block.bottom)
+        }
+        var best: Offset? = null
+        var distance = Float.POSITIVE_INFINITY
+        for (y in rows) {
+            if (y !in 0f..maxY) continue
+            var left = 0f
+            fun consider(right: Float) {
+                if (left > right) return
+                val point = Offset(kotlin.math.round(start.x).coerceIn(left, right), y)
+                val delta = (point - start).getDistanceSquared()
+                if (delta < distance) {
+                    distance = delta
+                    best = viewport.topLeft + point
+                }
+            }
+            for (block in blocks) {
+                if (block.top >= y + height || block.bottom <= y) continue
+                consider(kotlin.math.floor(block.left - width))
+                left = maxOf(left, kotlin.math.ceil(block.right))
+                if (left > maxX) break
+            }
+            consider(maxX)
+        }
+        return best
     }
 
     /** Only explicit free and header drops change the saved page preference. */
@@ -229,6 +322,15 @@ internal class CompanionPlaces {
 
 internal val LocalCompanionPlaces = compositionLocalOf<CompanionPlaces?> { null }
 
+/** Registers a Scaffold floating action area without changing placement or input. */
+internal fun Modifier.companionReceiptCover(): Modifier = composed {
+    if (!isCompanionEntry()) return@composed this
+    val places = LocalCompanionPlaces.current ?: return@composed this
+    val token = remember(places) { Any() }
+    DisposableEffect(places, token) { onDispose { places.setReceiptCover(token, Rect.Zero) } }
+    onGloballyPositioned { places.setReceiptCover(token, it.boundsInRoot()) }
+}
+
 internal fun Modifier.companionHeaderEdge(): Modifier = composed {
     if (!isCompanionEntry()) return@composed this
     val places = LocalCompanionPlaces.current ?: return@composed this
@@ -252,7 +354,8 @@ internal fun Modifier.companionBounds(cardUuid: String? = null, name: String? = 
             if (visible.isEmpty) places.occupied.remove(token) else places.occupied[token] = visible
         }
     } else {
-        val card = remember(places, cardUuid, publication) { CompanionCardInstance(cardUuid, publication) }
+        val card = LocalKanbanReceipt.current?.card?.takeIf { it.habitUuid == cardUuid }
+            ?: remember(places, cardUuid, publication) { CompanionCardInstance(cardUuid, publication) }
         SideEffect { places.rename(card, name, column) }
         DisposableEffect(places, card) { onDispose { places.remove(card) } }
         onGloballyPositioned { coordinates ->

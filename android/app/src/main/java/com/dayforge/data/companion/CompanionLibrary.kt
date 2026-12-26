@@ -52,12 +52,15 @@ internal class CompanionLibraryAccess(
 @Singleton
 internal class CompanionLibrary(
     private val storeRoot: File, private val tokens: TokenManager, private val sessions: AccountSessionCoordinator,
+    host: com.dayforge.data.local.DatabaseRuntimeHost? = null,
     private val openRead: (Uri, CancellationSignal) -> AssetFileDescriptor?
 ) {
-    @Inject constructor(@ApplicationContext context: Context, tokens: TokenManager, sessions: AccountSessionCoordinator) :
-        this(context.noBackupFilesDir, tokens, sessions, { uri, signal ->
+    @Inject constructor(@ApplicationContext context: Context, tokens: TokenManager, sessions: AccountSessionCoordinator,
+        host: com.dayforge.data.local.DatabaseRuntimeHost) :
+        this(context.noBackupFilesDir, tokens, sessions, host, { uri, signal ->
             context.contentResolver.openAssetFileDescriptor(uri, "r", signal)
         })
+    internal val memories = host?.let { CompanionMemories(this, it) }
     private val revision = MutableStateFlow(0L)
     /** Installing or deleting an unselected pack cannot end an active check-in visit. */
     val selectionChanges = revision.asStateFlow()
@@ -109,16 +112,21 @@ internal class CompanionLibrary(
     }
 
     private suspend fun <T> files(access: CompanionLibraryAccess, notify: Boolean = false,
-        action: (CompanionFiles) -> T): T = withContext(Dispatchers.IO) {
+        action: suspend (CompanionFiles) -> T): T = withContext(Dispatchers.IO) {
         val coroutine = currentCoroutineContext()
         writer.withLock {
             sessions.exclusive {
                 authorize(access)
-                val repository = CompanionFiles(storeRoot, access.owner, { coroutine.ensureActive(); access.checkLive() })
-                val result = action(repository)
-                if (notify) revision.update { it + 1 }
-                access.checkLive()
-                result
+                var confirmed = false
+                val repository = CompanionFiles(storeRoot, access.owner,
+                    { coroutine.ensureActive(); access.checkLive() }, afterIntent = { confirmed = true })
+                try {
+                    action(repository).also { access.checkLive() }
+                } finally {
+                    // Leaving settings can revoke its lease just after the durable
+                    // intent. The active display must still re-read that selection.
+                    if (notify && confirmed) revision.update { it + 1 }
+                }
             }
         }
     }
@@ -145,14 +153,41 @@ internal class CompanionLibrary(
     }
     suspend fun delete(access: CompanionLibraryAccess, entry: CompanionEntry) = files(access) { it.delete(entry) }
     suspend fun apply(access: CompanionLibraryAccess, expectedGeneration: Long, appearance: CompanionEntry?,
-        personality: CompanionEntry?, mode: CompanionMode): CompanionSelection =
-        files(access, notify = true) { it.apply(expectedGeneration, appearance, personality, mode) }
+        personality: CompanionEntry?, mode: CompanionMode, autonomousMotion: Boolean? = null,
+        cast: CompanionCast = CompanionCast()): CompanionSelection =
+        files(access, notify = true) { it.apply(expectedGeneration, appearance, personality, mode, autonomousMotion, cast) }
     suspend fun disable(access: CompanionLibraryAccess, expectedGeneration: Long): CompanionSelection =
         files(access, notify = true) { it.disable(expectedGeneration) }
 
     suspend fun claimFirstWeek(access: CompanionLibraryAccess, claim: com.dayforge.data.repository.WidgetFactClaim): Boolean {
         if (access.session != claim.session() || claim.completionUuid == null) return false
         return files(access) { it.claimFirstWeek(claim.habitUuid, claim.roundHead?.roundUuid, java.time.LocalDate.parse(claim.date)) }
+    }
+
+    internal suspend fun leafChoice(access: CompanionLibraryAccess) = inspect(access) { it.leafChoice() }
+
+    /** Read once and, only for proven loss, withdraw in that same account critical section.
+     * Never use a buffered UI frame to remove a choice. A history read does not write Room. */
+    internal suspend fun reviewAlbum(access: CompanionLibraryAccess,
+        reader: com.dayforge.data.repository.CompanionAlbumRepository, changed: () -> Unit) =
+        files(access) { repository ->
+            val album = reader.readWhileAccountLocked(access.session)
+            if (!album.incomplete && album.entries.isNotEmpty() && album.entries.none { it.qualified }) {
+                val choice = repository.leafChoice()
+                if (choice != null && repository.chooseLeaf(choice, false)) changed()
+            }
+            album
+        }
+
+    internal suspend fun changeLeaf(access: CompanionLibraryAccess, expected: String?, on: Boolean,
+        reader: com.dayforge.data.repository.CompanionAlbumRepository,
+        stillCurrent: () -> Boolean, committed: () -> Unit) = files(access) { repository ->
+        check(stillCurrent()) { "COMPANION_ACCESS_CHANGED" }
+        if (on) check(reader.readWhileAccountLocked(access.session).entries.any { it.qualified }) {
+            "COMPANION_LEAF_CHANGED"
+        }
+        check(stillCurrent()) { "COMPANION_ACCESS_CHANGED" }
+        repository.chooseLeaf(expected, on).also { if (it) committed() }
     }
 
     suspend fun position(access: CompanionLibraryAccess, page: String): CompanionPosition? =
