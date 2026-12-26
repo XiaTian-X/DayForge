@@ -92,7 +92,9 @@ class HabitCompletionCoordinator private constructor(
 
     suspend fun recordCompletion(habitId: Long, value: Int,
         identity: com.dayforge.domain.model.CountActionIdentity? = null): com.dayforge.data.repository.CountCommandReceipt? =
-        habitRepository.logCompletionWithReceipt(context, habitId, value, countIdentity = identity).command
+        habitRepository.logCompletionWithReceipt(context, habitId, value, countIdentity = identity).command.also {
+            if (identity != null) CompletionReceiptOrigin.count(habitId, identity.habitUuid, it)
+        }
 
     /** The completed control selected this exact row. A disappearing target is a no-op,
      * even if another completion has since become today's latest one. */
@@ -107,7 +109,9 @@ class HabitCompletionCoordinator private constructor(
                 "CHECK_ACTION_EXPIRED"
             }
         }
-        return habitRepository.applyCheckChange(context, habit, null, identity, completionId)
+        return habitRepository.applyCheckChange(context, habit, null, identity, completionId).also {
+            CompletionReceiptOrigin.check(habit.id, habit.uuid, it)
+        }
     }
 
     suspend fun undoCompletion(completionId: Long, oneTimeAuthority: com.dayforge.domain.model.OneTimeActionAuthority? = null,
@@ -142,7 +146,7 @@ class HabitCompletionCoordinator private constructor(
         return HabitCompletionOutcome(
             goalProgress = goalProgress,
             metricPromptHabit = currentHabit,
-            followUp = success.followUp, command = success.command
+            followUp = success.followUp, command = success.command, recordedCountId = success.recordedCountId
         )
     }
 
@@ -174,7 +178,8 @@ data class HabitCompletionOutcome(
     val followUp: com.dayforge.data.repository.WidgetFactSnapshot? = null,
     val command: com.dayforge.data.repository.CountCommandReceipt? = null,
     val checkChange: CheckFactChange? = null,
-    val rejectedBeforeWrite: Boolean = false
+    val rejectedBeforeWrite: Boolean = false,
+    val recordedCountId: Long? = null
 ) {
     companion object {
         val NONE = HabitCompletionOutcome()

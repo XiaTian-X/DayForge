@@ -1,0 +1,15 @@
+<resources>
+    <string name="journal_title">My keepsakes</string>
+    <string name="journal_close">Close my keepsakes</string>
+    <string name="journal_empty">Confirm a completed challenge on this device to keep a leaf bookmark here. Starting a new round keeps earlier eligible entries.</string>
+    <string name="journal_recheck">Some rounds are still unverified. Their entries are hidden for now.</string>
+    <string name="journal_origin">A keepsake for confirming a completed challenge. One design, even after several rounds.</string>
+    <string name="journal_worn">Worn by your companion. You can take it off and keep the entries.</string>
+    <string name="journal_kept">Choice saved. The bookmark appears with either built-in companion in full mode.</string>
+    <string name="journal_equip">Wear leaf bookmark</string>
+    <string name="journal_remove">Take off bookmark</string>
+    <string name="journal_round">%1$s · Round %2$d</string>
+    <string name="journal_original">Confirmed complete · Qualifying days %1$d (target %2$d)</string>
+    <string name="journal_verified">Leaf earned · Verified days %1$d</string>
+    <string name="journal_corrected">Corrected · Verified days %1$d. This round no longer qualifies.</string>
+</resources>

@@ -28,6 +28,7 @@ class CompletionActionSnapshotTest : NextObjectEditorFixture() {
         val touched = java.util.concurrent.atomic.AtomicBoolean()
         val transactionObserved = java.util.concurrent.atomic.AtomicBoolean()
         val newOriginObserved = java.util.concurrent.atomic.AtomicBoolean()
+        val markedOriginObserved = java.util.concurrent.atomic.AtomicBoolean()
         val oldSourceObserved = java.util.concurrent.atomic.AtomicBoolean()
         val changedRows = java.util.concurrent.atomic.AtomicInteger()
         val changedSourceObserved = java.util.concurrent.atomic.AtomicBoolean()
@@ -74,6 +75,7 @@ class CompletionActionSnapshotTest : NextObjectEditorFixture() {
                                             it.getLong(1) == values[3] && !it.moveToNext())
                                     }
                                     fault.newOriginObserved.set(true)
+                                    fault.markedOriginObserved.set("companion_confirmation" in (values[9] as String))
                                     raw.query("SELECT operationId,entityUuid FROM main.sync_outbox WHERE id=? LIMIT 2",
                                         arrayOf(fault.queueId)).use {
                                         check(it.moveToFirst() && it.getType(0) == android.database.Cursor.FIELD_TYPE_STRING &&
@@ -265,6 +267,16 @@ class CompletionActionSnapshotTest : NextObjectEditorFixture() {
 
     @Test fun lateGoalSourceFaultRollsBackPlanAndOriginalQueueWhileConsumerClearsOnAccountChange() = runBlocking {
         register(); configure(check = true, finite = true)
+        verifyGoalRollback(marked = false)
+    }
+
+    @Test fun lateChallengeFaultRollsBackConfirmedOriginWithPlanAndQueue() = runBlocking {
+        configure(check = true, finite = true)
+        startFixtureRounds()
+        verifyGoalRollback(marked = true)
+    }
+
+    private suspend fun verifyGoalRollback(marked: Boolean) {
         val repo = repository()
         val captured = repo.prepareCompletion(habit.id)
         repo.logCompletion(app, habit.id, authority = captured.edit.authority, expectedHabitUuid = habit.uuid)
@@ -279,6 +291,7 @@ class CompletionActionSnapshotTest : NextObjectEditorFixture() {
         finally { goalSourceFault.set(null) }
         assertTrue("The real new origin INSERT must complete before the fault", fault.touched.get())
         assertTrue(fault.transactionObserved.get()); assertTrue(fault.newOriginObserved.get())
+        assertEquals(marked, fault.markedOriginObserved.get())
         assertTrue(fault.oldSourceObserved.get()); assertEquals(1, fault.changedRows.get())
         assertTrue(fault.changedSourceObserved.get()); assertNull(fault.setupFailure.get())
         nativeAssertions.assertUnchanged(beforeNative)

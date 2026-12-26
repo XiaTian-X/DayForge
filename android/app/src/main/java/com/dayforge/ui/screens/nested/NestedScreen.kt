@@ -9,7 +9,13 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import com.dayforge.ui.companion.companionBounds
+import com.dayforge.ui.companion.companionReceiptCover
+import com.dayforge.ui.companion.timerSelection
+import com.dayforge.ui.companion.growthCard
+import com.dayforge.ui.companion.GrowthCapture
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
@@ -19,6 +25,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
+import androidx.compose.material3.windowsizeclass.WindowHeightSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -29,18 +36,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.dayforge.R
 import com.dayforge.domain.model.CardColorStyle
+import com.dayforge.ui.components.EmptyListMessage
 import com.dayforge.ui.components.GoalCompletionDialog
 import com.dayforge.ui.components.ParentHabitCard
 import com.dayforge.ui.components.PostCheckInDialog
 import com.dayforge.domain.service.isLegacyTemporaryTask
 import com.dayforge.ui.companion.CompanionActivity
+import com.dayforge.ui.companion.CompanionIntent
 import com.dayforge.ui.TimerLaunchInput
 import com.dayforge.ui.progressReadSource
 import com.dayforge.ui.renderedSelection
@@ -148,31 +156,59 @@ fun NestedScreen(
         renderedTree.firstOrNull { it.habit.id == id }?.renderedSelection()
             ?: renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.id == id }?.renderedSelection()
     val visit = com.dayforge.ui.companion.currentCompanionVisit()
+    val timerRounds = remember(visit, renderedTree) {
+        buildMap {
+            if (visit != null) for (parent in renderedTree) for (row in parent.children) {
+                val head = row.timerAuthority?.challengeHead ?: continue
+                if (head.activityUuid == row.habit.uuid && row.sourceEpoch?.isCurrentInMemory() == true)
+                    put(row.habit.id, head)
+            }
+        }
+    }
+    LaunchedEffect(visit, renderedTree) { visit?.discardExpiredChecks() }
     com.dayforge.ui.companion.ObserveCompanionProgressRead(visit, renderedTree) { rows, observed ->
         rows.asSequence().flatMap { it.children.asSequence() }.filter { it.progressReadGeneration != 0L }.forEach {
             observed(it.progressReadGeneration, it.renderedSelection())
         }
     }
-    val timerSelection = activeTimer?.habitId?.let(::habitSelection)
+    val growthDisplay = com.dayforge.ui.companion.LocalInquiryCast.current
+    val showGrowth = visit != null && growthDisplay?.actor != null && growthDisplay.knownCast &&
+        !growthDisplay.loadingAppearance && !growthDisplay.appearanceUnavailable && growthDisplay.live()
+    fun growthFor(source: DatabaseObjectSelection): GrowthCapture? {
+        if (!showGrowth) return null
+        fun find(tree: List<ParentHabitWithChildren>) = tree.firstNotNullOfOrNull { parent ->
+            parent.children.firstOrNull { it.habit.id == source.id && it.habit.uuid == source.uuid }?.growthCard(parent)
+        }
+        val original = find(renderedTree)?.takeIf { it.valid() } ?: return null
+        return GrowthCapture(original) { find(viewModel.topLevelHabitsWithChildren.value) }
+    }
+    val timerSelection = renderedActiveTimerFrame?.timerSelection()
     com.dayforge.ui.companion.ObserveTimerCompanion(visit, activeTimer, timerSelection,
-        activeTimer?.habitId?.let { id -> renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.id == id }?.habit?.name }, viewModel.timerTerminals) {
+        timerSelection?.let { source ->
+            renderedTree.asSequence().flatMap { it.children.asSequence() }
+                .firstOrNull { it.habit.id == source.id && it.habit.uuid == source.uuid }?.habit?.name
+        },
+        viewModel.timerTerminals, renderedActiveTimerFrame?.publication, timerSelection?.let(::growthFor),
+        rounds = timerRounds, remoteEnd = viewModel::observeRemoteTimerEnd) {
         if (timerSelection != null) com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
             timerSelection.id, timerSelection, onHabitClick, onHabitSelection)
     }
-    val timerSource = activeTimer?.authority?.sessionUuid ?: activeTimer?.legacyClaim?.sessionUuid
-    val timerPose = if (timerSource == null || renderedActiveTimerFrame?.publication?.isCurrentInMemory() != true) null
-        else if (activeTimer?.isPaused == true) "timer_pause" else "timer_focus"
-    androidx.compose.runtime.LaunchedEffect(visit, timerSource, timerPose) { visit?.timerPose = timerPose }
     val inputVisit = com.dayforge.ui.companion.currentCompanionInput()
-    fun feedback(id: Long, kind: com.dayforge.ui.companion.CompanionActivity): com.dayforge.ui.companion.CompanionAttempt? {
+    fun feedback(id: Long, kind: CompanionActivity, intent: CompanionIntent): com.dayforge.ui.companion.CompanionAttempt? {
         val selection = habitSelection(id) ?: return null
         val rendered = renderedTree.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.habit.uuid == selection.uuid } ?: return null
         val row = rendered.habit
         if (row.completionPolicy == "one_and_done" || row.isLegacyTemporaryTask() || row.habitType == com.dayforge.data.model.HabitType.GOAL) return null
         return inputVisit?.request(selection, row.name, kind, (rendered.countActionIdentity?.roundHead ?: rendered.checkActionIdentity?.roundHead)?.roundUuid,
-            refresh = { viewModel.retryProgress(rendered.progressReadSource()) }) {
+            refresh = { viewModel.retryProgress(rendered.progressReadSource()) }, intent = intent) {
             com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction, id,
                 selection, onHabitClick, onHabitSelection)
+        }?.also { input ->
+            input.watchGrowth(growthFor(selection))
+            input.latestCompletion = {
+                viewModel.topLevelHabitsWithChildren.value.asSequence().flatMap { it.children.asSequence() }
+                    .firstOrNull { it.habit.id == id && it.habit.uuid == selection.uuid }?.lastCompletionId
+            }
         }
     }
     fun navigateHabit(id: Long, edit: Boolean = false, goal: Boolean = false) = com.dayforge.ui.navigateRenderedDatabaseInput(
@@ -269,23 +305,33 @@ fun NestedScreen(
         }
     }
 
+    // Preserve access to the right edge of a child card even in a short split pane.
+    val compactHeight = windowSizeClass.heightSizeClass == WindowHeightSizeClass.Compact
     CompositionLocalProvider(com.dayforge.ui.LocalInFlightHabitIds provides busyHabitIds,
         com.dayforge.ui.LocalCountButtonModels provides countButtons) {
     Scaffold(
         topBar = { com.dayforge.ui.companion.CompanionReceiptTopBar {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                com.dayforge.ui.companion.CompanionProblems()
-                if (metricInvitations.isNotEmpty() || timerFollowUps.isNotEmpty()) com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps,
-                        viewModel::openTimerFollowUp) { selection ->
-                        com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
-                            selection.id, selection, onHabitClick, onHabitSelection)
+                com.dayforge.ui.companion.CompanionInProgressButton(reserveHeight = true)
+                Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState())) {
+                    com.dayforge.ui.companion.CompanionProblems()
+                    if (metricInvitations.isNotEmpty() || timerFollowUps.isNotEmpty()) com.dayforge.ui.components.MetricInvitationMenu(metricInvitations, viewModel::openInvitation, timerFollowUps,
+                            viewModel::openTimerFollowUp) { selection ->
+                            com.dayforge.ui.navigateRenderedDatabaseInput(context, viewModel.fixedGraphConstruction,
+                                selection.id, selection, onHabitClick, onHabitSelection)
+                        }
+                    if (compactHeight) {
+                        IconButton(onClick = onCreateGoalClick, modifier = Modifier.companionBounds()) {
+                            Icon(Icons.Default.Add, contentDescription = stringResource(R.string.fab_create_goal_content_description))
+                        }
                     }
+                }
             }
         } },
         floatingActionButton = {
-            FloatingActionButton(
+            if (!compactHeight) FloatingActionButton(
                 onClick = onCreateGoalClick,
-                modifier = Modifier.companionBounds(),
+                modifier = Modifier.companionBounds().companionReceiptCover(),
                 containerColor = MaterialTheme.colorScheme.primary
             ) {
                 Icon(Icons.Default.Add, contentDescription = stringResource(R.string.fab_create_goal_content_description))
@@ -316,28 +362,10 @@ fun NestedScreen(
             com.dayforge.ui.components.DataReadFailure(viewModel::retryRead,
                 Modifier.fillMaxSize().padding(padding))
         } else if (renderedTree.isEmpty()) {
-            // Empty state
-            Column(
-                modifier = modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Text(
-                    text = stringResource(R.string.nested_no_goal_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = stringResource(R.string.nested_goal_hint),
-                    style = MaterialTheme.typography.bodyMedium,
-                    textAlign = TextAlign.Center,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            EmptyListMessage(
+                R.string.nested_no_goal_title, R.string.nested_goal_hint,
+                compactHeight, modifier.padding(padding)
+            )
         } else {
             // Check if window is larger than phone (>=600dp) for adaptive layout
             val isExpandedWindow = windowSizeClass.widthSizeClass > WindowWidthSizeClass.Compact
@@ -364,6 +392,7 @@ fun NestedScreen(
                         // Use ParentHabitCard directly (staggered grid supports dynamic height)
                         ParentHabitCard(
                             sourceEpoch = parentWithChildren.sourceEpoch,
+                            todayGrowth = parentWithChildren.todayGrowth,
                             parentHabit = parentWithChildren.habit,
                             cardColorStyle = cardColorStyle,
                             children = parentWithChildren.children,
@@ -381,25 +410,25 @@ fun NestedScreen(
                             onChildCheckIn = { habitId, value ->
                                 parentWithChildren.children.firstOrNull { it.habit.id == habitId }?.let { child ->
                                     viewModel.logCompletion(habitId, value, child.renderedSelection(),
-                                        feedback(habitId, CompanionActivity.CHECK), child)
+                                        feedback(habitId, CompanionActivity.CHECK, CompanionIntent.ADD), child)
                                 }
                             },
                             onChildUndo = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.lastCompletionId != null) {
                                     viewModel.undoCompletion(child.lastCompletionId, selection = child.renderedSelection(),
-                                        feedback = feedback(habitId, CompanionActivity.CHECK), displayed = child)
+                                        feedback = feedback(habitId, CompanionActivity.CHECK, CompanionIntent.REMOVE), displayed = child)
                                 }
                             },
                             onChildIncrement = { habitId ->
-                                viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
+                                viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT, CompanionIntent.ADD))
                             },
                             onChildDecrement = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.displayIsCountdown) {
-                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
+                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT, CompanionIntent.ADD))
                                 } else {
-                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
+                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT, CompanionIntent.REMOVE))
                                 }
                             },
                             onChildTimerStart = { habitId, targetMinutes ->
@@ -449,6 +478,7 @@ fun NestedScreen(
 
                         ParentHabitCard(
                             sourceEpoch = parentWithChildren.sourceEpoch,
+                            todayGrowth = parentWithChildren.todayGrowth,
                             parentHabit = parentWithChildren.habit,
                             cardColorStyle = cardColorStyle,
                             children = parentWithChildren.children,
@@ -466,25 +496,25 @@ fun NestedScreen(
                             onChildCheckIn = { habitId, value ->
                                 parentWithChildren.children.firstOrNull { it.habit.id == habitId }?.let { child ->
                                     viewModel.logCompletion(habitId, value, child.renderedSelection(),
-                                        feedback(habitId, CompanionActivity.CHECK), child)
+                                        feedback(habitId, CompanionActivity.CHECK, CompanionIntent.ADD), child)
                                 }
                             },
                             onChildUndo = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.lastCompletionId != null) {
                                     viewModel.undoCompletion(child.lastCompletionId, selection = child.renderedSelection(),
-                                        feedback = feedback(habitId, CompanionActivity.CHECK), displayed = child)
+                                        feedback = feedback(habitId, CompanionActivity.CHECK, CompanionIntent.REMOVE), displayed = child)
                                 }
                             },
                             onChildIncrement = { habitId ->
-                                viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
+                                viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT, CompanionIntent.ADD))
                             },
                             onChildDecrement = { habitId ->
                                 val child = parentWithChildren.children.find { it.habit.id == habitId }
                                 if (child != null && child.displayIsCountdown) {
-                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
+                                    viewModel.incrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT, CompanionIntent.ADD))
                                 } else {
-                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT))
+                                    viewModel.decrementCount(habitId, selection = habitSelection(habitId), feedback = feedback(habitId, CompanionActivity.COUNT, CompanionIntent.REMOVE))
                                 }
                             },
                             onChildTimerStart = { habitId, targetMinutes ->

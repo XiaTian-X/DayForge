@@ -135,7 +135,7 @@ class CompanionProgressReadTest {
         cold.failed(context, bad, fallback::add)
         assertEquals(listOf(context.getString(com.dayforge.R.string.companion_verify)), fallback)
         assertTrue(screen.problems.isEmpty())
-        mode.resolve(null, com.dayforge.data.companion.CompanionMode.COMPACT)
+        mode.resolve(com.dayforge.data.companion.CompanionMode.COMPACT)
         pending.finish()
         assertTrue(screen.problems.isEmpty())
 
@@ -161,7 +161,7 @@ class CompanionProgressReadTest {
             val item = requireNotNull(visit.request(selection, habit.name, CompanionActivity.CHECK) {})
             val original = CompletionFailureFeedback(page, source, item)
             original.admit()
-            read.resolve(null, choice)
+            read.resolve(choice)
             val count = fallback.size
             original.failed(context, bad, fallback::add)
             assertEquals(count + 1, fallback.size)

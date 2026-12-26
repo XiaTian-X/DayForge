@@ -27,6 +27,10 @@ import kotlinx.coroutines.withTimeout
 import com.dayforge.domain.service.ActiveTimerStateProvider
 import com.dayforge.domain.service.HabitStatusCalculator
 import com.dayforge.domain.service.FailureChecker
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -190,6 +194,73 @@ class NextTimerWriterTest : NextCoreRequestFixture() {
             assertEquals(queued, db.timeLogDao().getPendingTimerCommands())
             assertEquals(segments, db.timeLogDao().getTimerSegments(original.uuid))
             assertEquals(1, count("next_request_origins"))
+        }
+    }
+
+    @Test fun missingProofWaitsForRealPublicationThenRecoversTheSameRunningSession() = retryProof()
+
+    @Test fun newerControlCannotBeBorrowedByADifferentSequenceOfTheSameSession() =
+        retryProof(staleSequence = true)
+
+    @Test fun legacyProofFailureCanRecoverWithoutReopeningThePage() = retryProof(legacy = true)
+
+    private fun retryProof(staleSequence: Boolean = false, legacy: Boolean = false) = runBlocking<Unit> {
+        val actual = writer()
+        startWith(actual.capture(timerHabit.id))
+        val original = requireNotNull(db.timeLogDao().getActiveTimeLog())
+        val commands = db.timeLogDao().getPendingTimerCommands()
+        assertEquals(1, commands.size)
+        // Only the publication boundary and the failed read are controlled.
+        // Keep the original Room log and the entire command queue intact.
+        val logs = MutableSharedFlow<TimeLogEntity?>(replay = 1)
+        logs.emit(if (staleSequence) original.copy(timerNextCommandSequence = 3) else original)
+        val dao = mockk<com.dayforge.data.local.dao.TimeLogDao> {
+            every { getActiveTimeLogFlow() } returns logs
+        }
+        val reads = AtomicInteger()
+        val access = actual.accessChanges
+        val legacyHabit = timerHabit.copy(appearance = null, planMetadata = null, completionPolicy = null)
+        val claim = if (legacy) {
+            val identity = LegacyWidgetRestartClaim.displayed(legacyHabit, requireNotNull(tokens.localCoreWriteAccess()))
+            LegacyWidgetTimerClaim(identity, original.uuid, original.timerNextCommandSequence)
+        } else null
+        val repository = if (legacy) mockk<HabitRepository> {
+            every { allHabits } returns kotlinx.coroutines.flow.flowOf(listOf(legacyHabit))
+        } else habits()
+        val display = mockk<NextTimerWriter> {
+            every { accessChanges } returns access
+            coEvery { capture(timerHabit.id, null) } coAnswers {
+                if (reads.incrementAndGet() == 1 && !staleSequence) null else actual.capture(timerHabit.id)
+            }
+            coEvery { captureLegacyForDisplay(legacyHabit, original) } coAnswers {
+                check(reads.incrementAndGet() > 1) { "transient display failure" }
+                requireNotNull(claim)
+            }
+            coEvery { policy(timerHabit.id, original.uuid) } coAnswers { actual.policy(timerHabit.id, original.uuid) }
+        }
+        val state = ActiveTimerStateProvider(dao, repository, app, display).observe(scope)
+        val recovered = async(start = CoroutineStart.UNDISPATCHED) {
+            withTimeout(15_000) { state.filterNotNull().first { !legacy || it.legacyClaim != null } }
+        }
+        try {
+            withTimeout(5_000) { while (reads.get() == 0) delay(20) }
+            delay(2_200)
+            assertEquals(1, reads.get())
+            if (legacy) {
+                val waiting = requireNotNull(state.value)
+                assertNull(waiting.legacyClaim)
+                assertNull(waiting.authority)
+            } else assertNull(state.value)
+            logs.emit(requireNotNull(db.timeLogDao().getActiveTimeLog()))
+            val resumed = recovered.await()
+            if (legacy) assertEquals(claim, resumed.legacyClaim)
+            else assertEquals(original.uuid, resumed.authority?.sessionUuid)
+            assertEquals(1, resumed.targetMinutes)
+            assertEquals(2, reads.get())
+            assertEquals(original, db.timeLogDao().getActiveTimeLog())
+            assertEquals(commands, db.timeLogDao().getPendingTimerCommands())
+        } finally {
+            recovered.cancel()
         }
     }
 

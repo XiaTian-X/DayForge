@@ -77,7 +77,8 @@ fun HabitCard(
     countSummary: com.dayforge.domain.model.CountSummary? = countHistory?.summary,
     countDisplay: com.dayforge.domain.model.CountDisplayProjection? = null,
     columnTitle: String? = null,
-    sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
+    sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null,
+    challengeGrowth: com.dayforge.domain.model.ChallengeGrowth? = null
 ) {
     require(countHistory == null || countSummary == countHistory.summary) { "COUNT_DISPLAY_INPUT_CHANGED" }
     require(countDisplay == null || countSummary == null) { "COUNT_DISPLAY_INPUT_CHANGED" }
@@ -377,18 +378,22 @@ fun HabitCard(
                     }
                 }
 
-                com.dayforge.ui.companion.CompanionCardStatus(habit.uuid, titleClipped)
+                com.dayforge.ui.companion.CompanionCardFeedback(habit.uuid, titleClipped, resolvedColors.textColor)
 
                 // Keep exact long-term counts accessible; the bottom edge is only a visual summary.
                 habit.targetCycles?.takeIf { it > 0 }?.let { target ->
                     val progressFraction = (targetProgress.toFloat() / target).coerceIn(0f, 1f)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(R.string.habit_target_progress_format, targetProgress, target),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = resolvedColors.textColor,
-                        modifier = Modifier.fillMaxWidth().companionBounds().progressSemantics(progressFraction)
-                    )
+                    com.dayforge.ui.companion.ChallengeBookmark(
+                        habit, sourceEpoch, challengeGrowth, targetProgress, hasFailed, resolvedColors.textColor
+                    ) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.habit_target_progress_format, targetProgress, target),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = resolvedColors.textColor,
+                            modifier = Modifier.fillMaxWidth().companionBounds().progressSemantics(progressFraction)
+                        )
+                    }
                 }
 
                 // Linked metrics section (D-12 to D-14)

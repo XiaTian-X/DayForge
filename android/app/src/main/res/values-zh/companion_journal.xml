@@ -1,0 +1,15 @@
+<resources>
+    <string name="journal_title">我的纪念册</string>
+    <string name="journal_close">收起我的纪念册</string>
+    <string name="journal_empty">在本机确认完成一轮挑战，叶形书签就会收在这里。重新挑战时，之前有效的经历仍会保留。</string>
+    <string name="journal_recheck">部分经历尚未核实，暂时收起。</string>
+    <string name="journal_origin">来自已确认完成的挑战。多轮经历共用一款书签。</string>
+    <string name="journal_worn">伙伴已佩戴。取下书签仍能回看经历。</string>
+    <string name="journal_kept">已保留佩戴选择。在完整档内置角色身上可见。</string>
+    <string name="journal_equip">佩戴叶形书签</string>
+    <string name="journal_remove">取下书签</string>
+    <string name="journal_round">%1$s · 第 %2$d 轮</string>
+    <string name="journal_original">确认完成时达标 %1$d 天，目标 %2$d 天</string>
+    <string name="journal_verified">已获得叶形书签 · 复核达标 %1$d 天</string>
+    <string name="journal_corrected">已更正 · 复核达标 %1$d 天，这轮不再提供佩戴资格。</string>
+</resources>

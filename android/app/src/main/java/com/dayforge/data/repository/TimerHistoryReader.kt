@@ -23,6 +23,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
@@ -32,6 +34,8 @@ internal class TimerRecoveryEvidence(history: TimerHistory) {
     val completedMillis: Map<LocalDate, Long> = Collections.unmodifiableMap(history.completedMillis.toMap())
     val hasUnfinishedTimer: Boolean = history.activeLog != null
 }
+
+internal enum class CompanionTimerProof { PENDING, ENDED_ELSEWHERE, RETIRED }
 
 /** One account/Room snapshot; audit ALL retained timers before projecting the displayed round. */
 @Singleton
@@ -156,6 +160,65 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
         return TimerTrustEvidence(requireNotNull(audited.habit), history.roundHead, audited.sessions, audited.hasRemoteTerminal)
     }
 
+    /** A confirmed timer round can outlive an edit of the current tracking mode.
+     * Require ordinary display authorization and audit all retained sessions as before.
+     */
+    internal suspend fun retainedInTransaction(expected: HabitEntity, today: LocalDate,
+        scope: RecurringDisplayReadScope): TimerTrustEvidence {
+        val audited = TrustCapture()
+        val history = readEvidenceInTransaction(expected, today, false, displayScope = scope,
+            auditedSessions = audited, retained = true)
+        return TimerTrustEvidence(requireNotNull(audited.habit), checkNotNull(history.roundHead),
+            audited.sessions, audited.hasRemoteTerminal)
+    }
+
+    /** Answer only for the exact observed local prefix. A lost control, an absent active
+     * row or a retained archive whose effective completion was reverted is not enough.
+     * Invalidation comes from the ordinary history inputs, never from the display ticker.
+     */
+    internal fun observeCompanionRemoteEnd(habitId: Long, source: TimerActionAuthority) = changes.map {
+        try {
+            val session = source.sessionUuid ?: return@map CompanionTimerProof.PENDING
+            val head = source.challengeHead ?: return@map CompanionTimerProof.PENDING
+            if (source.challengeContract != 1 || source.habitUuid != head.activityUuid) return@map CompanionTimerProof.PENDING
+            RecurringDisplayReadScope.withSnapshot(database, tokens, sessions,
+                work = AccountSessionCoordinator.Work.TIMER_DISPLAY_READ, prepareCountProof = false) { scope ->
+                val (access, rounds) = scope.borrow(database, tokens)
+                if (rounds == null || source.session() != access.session || source.deviceId != access.capturedDeviceId ||
+                    source.storageId != com.dayforge.data.local.LocalReplicaIdentity.readInTransaction(database))
+                    return@withSnapshot CompanionTimerProof.PENDING
+                // Visibility here comes from the verified replica, independent of UI filters.
+                // A removed or repurposed habit can no longer own the displayed name.
+                val habit = database.habitDao().getVisibleHabitById(habitId) ?: return@withSnapshot CompanionTimerProof.RETIRED
+                if (habit.uuid != source.habitUuid || habit.habitType != HabitType.TIMER)
+                    return@withSnapshot CompanionTimerProof.RETIRED
+                val audit = trustSessionInTransaction(habit, session)
+                val retained = audit.sessions.singleOrNull()
+                val archive = RemoteTimerTerminalStorage(database).read(session)
+                val original = archive?.let { RemoteTimerPrefixCodec.decode(it.prefixJson).first } ?: retained?.log
+                val birth = retained?.head ?: rounds.completionRounds.timerBirth(session)
+                if (birth != head || original == null || original.habitId != habitId || original.uuid != session)
+                    return@withSnapshot CompanionTimerProof.PENDING
+                val current = audit.displayedHead
+                when {
+                    current == null || current.activityUuid != habit.uuid -> CompanionTimerProof.PENDING
+                    // A later round retires the question even if a Stop advanced the
+                    // sequence while its local acknowledgement was still uncertain.
+                    current.generation > head.generation -> CompanionTimerProof.RETIRED
+                    current != head || original.timerNextCommandSequence != source.nextSequence -> CompanionTimerProof.PENDING
+                    archive != null && audit.hasRemoteTerminal && retained?.log?.endTime != null &&
+                        retained.log.uuid == session -> CompanionTimerProof.ENDED_ELSEWHERE
+                    else -> CompanionTimerProof.PENDING
+                }
+            }
+        } catch (failure: Exception) {
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            // Missing proof stays unconfirmed. A later ordinary publication can repair it.
+            android.util.Log.w("CompanionTimer", "Remote completion unavailable: " + failure.javaClass.simpleName)
+            CompanionTimerProof.PENDING
+        }
+    }.distinctUntilChanged()
+
     /** Mutation validation selects exactly the affected session. Full read/trust/recovery
      * retain the original unfiltered scan and remain the independent retained-history oracle.
      */
@@ -170,7 +233,7 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
     private suspend fun readEvidenceInTransaction(expected: HabitEntity, today: LocalDate, recovery: Boolean,
         recoveryScope: ReplicaFactRecoveryReadScope? = null,
         displayScope: RecurringDisplayReadScope? = null,
-        auditedSessions: TrustCapture? = null, selectedSession: String? = null): TimerHistory {
+        auditedSessions: TrustCapture? = null, selectedSession: String? = null, retained: Boolean = false): TimerHistory {
         check(database.inTransaction()) { "TIMER_READ_TRANSACTION_REQUIRED" }
         check(recoveryScope == null || recovery)
         check(displayScope == null || !recovery && recoveryScope == null)
@@ -181,9 +244,9 @@ class TimerHistoryReader @Inject constructor(private val database: HabitDatabase
         if (!recovery && habit.uuid == expected.uuid && habit != expected)
             throw HabitReadSnapshotChanged("TIMER_ACTIVITY_CHANGED")
         check(habit == expected && habit.appearance != null &&
-            (if (recovery) habit.habitType != HabitType.GOAL else habit.habitType == HabitType.TIMER) &&
+            (if (recovery || retained) habit.habitType != HabitType.GOAL else habit.habitType == HabitType.TIMER) &&
             habit.completionPolicy == "recurring") { "TIMER_ACTIVITY_CHANGED" }
-        require((recovery || habit.targetValue > 0) && isContractUuid(habit.uuid)) { "TIMER_ACTIVITY_INVALID" }
+        require((recovery || retained || habit.targetValue > 0) && isContractUuid(habit.uuid)) { "TIMER_ACTIVITY_INVALID" }
         auditedSessions?.habit = habit
         val scope = if (borrowed != null) borrowed.second
             else NextCoreLocalIntentStore(database, tokens, sessions).captureDisplayedRoundsInTransaction()

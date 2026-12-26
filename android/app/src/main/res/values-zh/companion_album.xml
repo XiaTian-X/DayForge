@@ -1,0 +1,31 @@
+<resources>
+    <string name="album_title">纪念册</string>
+    <string name="album_sample">虚构挑战，仅供试搭。退出此场景即重置，不写入账户。</string>
+    <string name="album_off">选择完整档或简洁档后，可试用示例纪念册。</string>
+    <string name="album_round">%1$s · 第 %2$d 轮</string>
+    <string name="album_progress">%1$s\n本轮达标 %2$d 天，目标 %3$d 天</string>
+    <string name="album_in_progress">进行中</string>
+    <string name="album_decide">待选择是否结束</string>
+    <string name="album_failed">本轮未达标</string>
+    <string name="album_confirmed">已确认完成</string>
+    <string name="album_corrected">已更正，暂不符合条件</string>
+    <string name="album_missing">暂时读不到本轮记录</string>
+    <string name="album_confirm">确认完成</string>
+    <string name="album_continue">继续追踪一天</string>
+    <string name="album_day">增加一个达标日</string>
+    <string name="album_undo">撤回一天</string>
+    <string name="album_fail">模拟本轮失败</string>
+    <string name="album_restart">重新挑战</string>
+    <string name="album_switch">换到%1$s</string>
+    <string name="album_empty">纪念册还空着。达标并确认完成后，这一轮才会入册。</string>
+    <string name="album_leaf">叶形书签</string>
+    <string name="album_try">试戴</string>
+    <string name="album_remove">取下</string>
+    <string name="album_position">小猫把它别在书封上，小熊猫把它系在本子侧边。其他形象可在册内查看。</string>
+    <string name="album_wearing">正在试戴叶形书签</string>
+    <string name="album_recheck">%1$s · %5$s\n确认时达标 %2$d 天，原目标 %3$d 天。复核后达标 %4$d 天。</string>
+    <string name="album_valid">符合书签领取条件</string>
+    <string name="album_restore">恢复一天</string>
+    <string name="album_hide">模拟读不到记录</string>
+    <string name="album_read">恢复读取</string>
+</resources>

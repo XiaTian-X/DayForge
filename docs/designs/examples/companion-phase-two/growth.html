@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>成长试演 · DayForge</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="growth.css">
+    <script defer src="growth.js"></script>
+    <script defer src="growth-view.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到成长试演</a>
+<header class="masthead">
+    <div class="masthead-inner">
+        <a class="brand" href="index.html" aria-label="DayForge 伙伴试演台首页"><span class="brand-mark" aria-hidden="true"></span>DayForge</a>
+        <nav class="site-nav" aria-label="试演切换"><a href="index.html">操作试演</a><a href="growth.html" aria-current="page">成长试演</a></nav>
+    </div>
+</header>
+<main class="page" id="main" tabindex="-1">
+    <div class="intro"><div>
+        <h1>成长试演</h1>
+        <p class="lede">用「下一步」试演虚构记录，或点选步骤，直接查看当时的书签。</p>
+    </div></div>
+    <noscript>请在浏览器中启用 JavaScript，以操作本地试演。</noscript>
+    <div class="desk">
+        <section class="notebook" aria-labelledby="subject">
+            <div class="ribbon" id="ribbon" aria-hidden="true"></div>
+            <h2 id="subject">四日饮水挑战</h2>
+            <p id="secondary" class="secondary"></p>
+            <div class="reading"><h3 id="metric">本轮达标日</h3>
+                <p class="number"><strong id="value"></strong> <span id="unit"></span></p>
+                <p id="detail"></p><p id="parent-result" hidden></p></div>
+            <div class="illustration" aria-hidden="true"><img id="growth-art" src="art/cat-acting.svg#ready" alt=""></div>
+            <div class="bookmark"><span class="swatch" aria-hidden="true"></span><strong id="pose"></strong></div>
+        </section>
+        <section class="control" aria-labelledby="steps">
+            <h2 id="steps">查看过程</h2>
+            <label for="scenario">试演情境</label>
+            <select id="scenario"></select>
+            <ol id="sequence" aria-label="步骤"></ol>
+            <div class="reason" aria-live="polite" aria-atomic="true"><strong id="effect"></strong><p id="reason"></p></div>
+            <div class="buttons"><button id="prev" type="button">上一步</button><button id="next" type="button">下一步</button></div>
+        </section>
+    </div>
+</main>
+</body>
+</html>

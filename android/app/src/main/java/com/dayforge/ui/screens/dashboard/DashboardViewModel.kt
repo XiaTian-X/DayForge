@@ -1,5 +1,7 @@
 package com.dayforge.ui.screens.dashboard
 
+import com.dayforge.ui.CompletionDeliveryTiming
+import com.dayforge.ui.CompletionDeliveryTiming.Stage
 import com.dayforge.ui.progressReadSource
 import com.dayforge.domain.service.HabitCompletionOutcome
 import com.dayforge.ui.companion.CompanionAttempt
@@ -81,7 +83,8 @@ class DashboardViewModel internal constructor(
     metricOverviewProvider: MetricOverviewProvider?,
     dashboardReadRepository: com.dayforge.data.repository.DashboardReadRepository? = null,
     private val countActions: com.dayforge.domain.service.CountActionGate? = null,
-    private val databaseHost: com.dayforge.data.local.DatabaseRuntimeHost? = null
+    private val databaseHost: com.dayforge.data.local.DatabaseRuntimeHost? = null,
+    private val deliveryTiming: CompletionDeliveryTiming? = null
 ) : ViewModel() {
     private val fixedHabitRepository = habitRepository
     private val habitRepository: HabitRepository get() = databaseHost?.boundGraph()?.habitRepository ?: requireNotNull(fixedHabitRepository)
@@ -107,10 +110,11 @@ class DashboardViewModel internal constructor(
         completionCoordinator: HabitCompletionCoordinator, deletionCoordinator: HabitDeletionCoordinator,
         dashboardTimeWindowTicker: DashboardTimeWindowTicker, lifecycleCoordinator: HabitLifecycleCoordinator,
         timerCoordinator: HabitTimerCoordinator, preferencesManager: PreferencesManager,
-        linkedMetricCoordinator: LinkedMetricCoordinator, countActions: com.dayforge.domain.service.CountActionGate
+        linkedMetricCoordinator: LinkedMetricCoordinator, countActions: com.dayforge.domain.service.CountActionGate,
+        deliveryTiming: java.util.Optional<CompletionDeliveryTiming> = java.util.Optional.empty()
     ) : this(context, null, completionCoordinator, deletionCoordinator, null, dashboardTimeWindowTicker,
         lifecycleCoordinator, timerCoordinator, null, null, preferencesManager, null, null,
-        linkedMetricCoordinator, null, null, countActions, databaseHost)
+        linkedMetricCoordinator, null, null, countActions, databaseHost, deliveryTiming.orElse(null))
 
 
     internal val fixedGraphConstruction: Boolean get() = databaseHost == null
@@ -453,6 +457,9 @@ class DashboardViewModel internal constructor(
      * Per METRIC-09: Users should be prompted to record linked metrics after checking in.
      * Per D-15 to D-19: Dialog shows linked metrics, supports inline recording, and "never ask again".
      */
+    internal fun observeRemoteTimerEnd(original: DatabaseObjectSelection, source: com.dayforge.domain.model.TimerActionAuthority) =
+        com.dayforge.domain.service.observeCompanionRemoteEnd(databaseHost, original, source)
+
     internal val timerTerminals = databaseHost?.observe { it.nextTimerWriter.terminalResults }
         ?: kotlinx.coroutines.flow.emptyFlow()
     private val timerStopEntries = com.dayforge.ui.metrics.TimerStopEntries(context, viewModelScope, databaseHost, linkedMetricCoordinator)
@@ -928,6 +935,7 @@ class DashboardViewModel internal constructor(
                 reportWriteRefusal = failure != null && databaseHost != null,
                 checkIdentity = displayed?.checkActionIdentity
             )
+            if (feedback != null) deliveryTiming?.await(feedback.order, Stage.BEFORE_PUBLICATION)
             if (outcome.rejectedBeforeWrite && failure != null) failure.rejected(context, ::showCompletionError)
             else feedback?.check(outcome)
             if (publishCompletionFollowUp(outcome, displayed?.habit, prompt)) return@launchCompletion
@@ -956,8 +964,11 @@ class DashboardViewModel internal constructor(
     fun undoCompletion(completionId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null,
         feedback: CompanionAttempt? = null, displayed: HabitWithStats? =
             habitsWithStats.value.firstOrNull { it.lastCompletionId == completionId }) {
-        if (databaseHost != null && !acceptsRenderedInput(selection?.id ?: -1L, selection)) return
-        if (displayed == null || displayed.lastCompletionId != completionId) return
+        if ((databaseHost != null && !acceptsRenderedInput(selection?.id ?: -1L, selection)) ||
+            displayed == null || displayed.lastCompletionId != completionId) {
+            feedback?.endSourceCheck()
+            return
+        }
         val authority = displayed.oneTimeStatus?.authority
         val checkIdentity = displayed.checkActionIdentity
         val original = CompletionFailureFeedback(completionFeedbackPage, selection?.publication, feedback)
@@ -975,6 +986,8 @@ class DashboardViewModel internal constructor(
             }
             return
         }
+        // This fallback has no companion callback.
+        feedback?.endSourceCheck()
         launchCompletion(displayed.habit.id, displayed.countActionIdentity, displayed.habit.habitType == HabitType.COUNTING, selection = selection) {
             check(displayed.habit.appearance == null || displayed.habit.completionPolicy != "recurring" ||
                 displayed.habit.habitType != HabitType.CHECK_IN || checkIdentity != null) { "CHECK_ACTION_REQUIRED" }
@@ -1035,20 +1048,31 @@ class DashboardViewModel internal constructor(
     val countButtonFrame = countButtonModels.frames
     val fixedCountButtonModels = countButtonModels.fixedState
 
-    private fun countObserver(habitId: Long, identity: com.dayforge.domain.model.CountActionIdentity?, feedback: CompanionAttempt?) =
-        feedback?.countObserver(identity, countActions) {
+    private fun countObserver(original: HabitWithStats, feedback: CompanionAttempt?): ((com.dayforge.domain.service.CountLocalFact) -> Unit)? {
+        val source = original.progressReadSource() ?: return null
+        val habitId = original.habit.id
+        return feedback?.countObserver(original.countActionIdentity, countActions,
+            unfilteredIdentity = {
+                val sources = checkSources.value
+                if (habitId in sources) sources[habitId] == source.identity
+                else habitsWithStats.value.firstOrNull { it.habit.id == habitId }?.let {
+                    source.matches(it.habit, it.countActionIdentity, it.checkActionIdentity)
+                } == true
+            }) {
             habitsWithStats.value.firstOrNull { it.habit.id == habitId }?.countActionIdentity
         }
+    }
 
     private suspend fun acceptCountButtonResult(habitUuid: String,
         receipt: com.dayforge.data.repository.CountCommandReceipt?,
-        original: com.dayforge.data.local.DatabaseEpochPublication?, companion: com.dayforge.ui.CountCompanionAttempt? = null, feedback: CompanionAttempt? = null): Boolean {
+        original: com.dayforge.data.local.DatabaseEpochPublication?, companion: com.dayforge.ui.CountCompanionAttempt? = null, feedback: CompanionAttempt? = null,
+        addition: HabitCompletionOutcome? = null): Boolean {
         if (receipt == null) return true
         val model = com.dayforge.ui.CountButtonModel.committed(receipt)
         if (!countButtonModels.accept(habitUuid, model, original)) return false
         // The button has accepted this command. A later delivery failure cannot undo that result.
         companion?.committed(model)
-        feedback?.count(model)
+        feedback?.count(model, receipt.factUuid, addition?.recordedCountId, addition?.followUp)
         if (!receipt.requiresMetricFollowUp) com.dayforge.domain.service.afterCommittedAction {
             completionCoordinator.acknowledgeCountResultDelivery(receipt)
         }
@@ -1075,13 +1099,17 @@ class DashboardViewModel internal constructor(
         val operation: suspend () -> Unit = operation@{
             try {
                 if (isCount) (identity?.habitUuid ?: selection?.uuid)?.let { countButtonModels.begin(it, sourceEpoch) }
+                if (feedback != null) deliveryTiming?.await(feedback.order, Stage.BEFORE_SOURCE)
                 val admitted: suspend () -> Unit = {
                     withRenderedInput(habitId, selection, sourceEpoch) { verifiedHabit ->
                         companion?.admitted()
                         if (failure == null) feedback?.admitted() else failure.admit()
+                        if (feedback != null) deliveryTiming?.await(feedback.order, Stage.ADMITTED) { expected -> feedback.admissionFor(expected) }
                         val reader = dashboardReadRepository
-                        if (timing == null || reader == null) block(verifiedHabit)
-                        else reader.withInteractiveReadPriority { block(verifiedHabit) }
+                        com.dayforge.ui.companion.withCompletionOrigin(feedback, companion) {
+                            if (timing == null || reader == null) block(verifiedHabit)
+                            else reader.withInteractiveReadPriority { block(verifiedHabit) }
+                        }
                     }
                 }
                 // Include source admission and its UUID check in the original operation trace.
@@ -1101,6 +1129,7 @@ class DashboardViewModel internal constructor(
         }
         if (isCount && countActions != null) {
             if (identity == null || countActions.launch(viewModelScope, identity, operation) == null) {
+                feedback?.endSourceCheck()
                 viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
                     if (identity == null) {
                         if (sourceEpoch != null) failure?.rejected(context, ::showCompletionError)
@@ -1111,7 +1140,9 @@ class DashboardViewModel internal constructor(
                     }
                 }
             }
-        } else completionActions.launch(viewModelScope, habitId, block = operation)
+        } else if (!completionActions.launch(viewModelScope, habitId, block = operation)) {
+            feedback?.endSourceCheck()
+        }
     }
 
     /**
@@ -1135,11 +1166,12 @@ class DashboardViewModel internal constructor(
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
             timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_INCREMENT, selection = selection, companion = companion, feedback = feedback, failure = original) {
             val identity = displayed.countActionIdentity
-            val onLocal = countObserver(habitId, identity, feedback)
+            val onLocal = countObserver(displayed, feedback)
             val outcome = if (onLocal == null) completionCoordinator.incrementCount(habitId, identity) { displayed.habit }
                 else completionCoordinator.incrementCount(habitId, identity, onLocal) { displayed.habit }
+            if (feedback != null) deliveryTiming?.await(feedback.order, Stage.BEFORE_PUBLICATION)
             if (countActions != null && displayed.countActionIdentity?.let(countActions::isCurrent) != true) return@launchCompletion
-            if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication, companion, feedback)) return@launchCompletion
+            if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication, companion, feedback, outcome)) return@launchCompletion
             feedback?.progress(outcome.followUp)
             if (publishCompletionFollowUp(outcome, displayed.habit, prompt, displayed.countActionIdentity)) return@launchCompletion
             outcome.goalProgress?.let { progress -> onGoalReached(displayed.habit, progress) }
@@ -1167,7 +1199,7 @@ class DashboardViewModel internal constructor(
         launchCompletion(habitId, displayed.countActionIdentity, isCount = true,
             timing = com.dayforge.domain.service.CompletionActionTiming.Operation.COUNT_DECREMENT, selection = selection, feedback = feedback, failure = original) {
             val identity = displayed.countActionIdentity
-            val onLocal = countObserver(habitId, identity, feedback)
+            val onLocal = countObserver(displayed, feedback)
             val outcome = completionCoordinator.decrementCount(habitId, identity, onLocal)
             if (countActions != null && displayed.countActionIdentity?.let(countActions::isCurrent) != true) return@launchCompletion
             if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication, feedback = feedback)) return@launchCompletion

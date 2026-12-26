@@ -214,10 +214,12 @@ class HabitRepository @Inject constructor(
         val reader = requireNotNull(widgetFactReader) { "FACT_READER_REQUIRED" }
         val before = reader.authorizeCompletion(snapshot.claim)
         val expected = requireNotNull(before.value)
-        val successor = mutate(expected, requireNotNull(before.authority)) { habit ->
+        val goal = CompanionGoalCapture.begin(expected, snapshot.claim.roundHead, complete)
+        val successor = mutate(expected, requireNotNull(before.authority), goal = goal) { habit ->
             val view = reader.requireCompletionInTransaction(snapshot.claim)
             check(habit.completionPolicy == "recurring" && habit.targetCycles != null &&
                 view.targetProgress >= habit.targetCycles) { "COMPLETION_GOAL_CHANGED" }
+            goal?.review(view)
             if (complete) habitDao.updateIsActive(habit.id, false)
             else if (habit.failMode == FailMode.STRICT) habitDao.updateFailMode(habit.id, FailMode.LOOSE)
             val current = requireNotNull(habitDao.getVisibleHabitById(habit.id))
@@ -327,13 +329,15 @@ class HabitRepository @Inject constructor(
         val reader = requireNotNull(widgetFactReader)
         val before = reader.authorize(claim)
         val expected = requireNotNull(before.value)
-        mutate(expected, before.authority) { habit ->
+        val goal = CompanionGoalCapture.begin(expected, claim.roundHead, complete)
+        mutate(expected, before.authority, goal = goal) { habit ->
             command?.let { requireNotNull(nextObjectEditor).requirePendingGoalInTransaction(it, habit.uuid) }
             val view = reader.requireInTransaction(claim)
             val progress = view.targetProgress
             check(habit.completionPolicy == "recurring" && habit.targetCycles != null && progress >= habit.targetCycles) {
                 "FACT_WIDGET_GOAL_CHANGED"
             }
+            goal?.review(view)
             if (complete) habitDao.updateIsActive(habit.id, false)
             else if (habit.failMode == FailMode.STRICT) habitDao.updateFailMode(habit.id, FailMode.LOOSE)
         }
@@ -349,13 +353,14 @@ class HabitRepository @Inject constructor(
         val writer = requireNotNull(timerWriter)
         val captured = writer.authorizeGoal(claim)
         val expected = requireNotNull(captured.value)
-        mutate(expected, requireNotNull(captured.authority)) { habit ->
+        val goal = CompanionGoalCapture.begin(expected, claim.source.challengeHead, complete)
+        mutate(expected, requireNotNull(captured.authority), goal = goal) { habit ->
             val access = writer.requireCompletionAccessInTransaction(claim.source, "structure.write")
             if (stopSessionUuid == null) {
-                check(writer.completionInTransaction(habit.id, claim.source, claim.displayedPlan).goalReached) { "TIMER_GOAL_CHANGED" }
+                check(writer.completionInTransaction(habit.id, claim.source, claim.displayedPlan, goal).goalReached) { "TIMER_GOAL_CHANGED" }
             } else {
                 check(stopSessionUuid == claim.source.sessionUuid) { "TIMER_GOAL_CHANGED" }
-                writer.resolveStopGoalInTransaction(stopSessionUuid, habit.uuid, claim)
+                writer.resolveStopGoalInTransaction(stopSessionUuid, habit.uuid, claim, goal)
             }
             if (complete) habitDao.updateIsActive(habit.id, false)
             else if (habit.failMode == FailMode.STRICT) habitDao.updateFailMode(habit.id, FailMode.LOOSE)
@@ -1335,9 +1340,9 @@ class HabitRepository @Inject constructor(
     private suspend fun <T> mutate(expected: HabitEntity, authority: ObjectEditAuthority? = null,
         structural: Boolean = true, countIdentity: com.dayforge.domain.model.CountActionIdentity? = null,
         checkIdentity: com.dayforge.domain.model.CheckActionIdentity? = null, command: NextObjectEditor.CountAttempt? = null,
-        commit: suspend (HabitEntity) -> T): T {
+        goal: CompanionGoalCapture? = null, commit: suspend (HabitEntity) -> T): T {
         if (expected.appearance != null && nextObjectEditor != null) {
-            return nextObjectEditor.mutateHabit(expected, authority, countIdentity, checkIdentity, command, commit)
+            return nextObjectEditor.mutateHabit(expected, authority, countIdentity, checkIdentity, command, goal, commit)
         }
         check(checkIdentity == null) { "CHECK_ACTION_EXPIRED" }
         check(authority == null) { "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED" }

@@ -26,37 +26,33 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/** Drives the real rounds transport and guarded Room page commit with an independently responding HTTPS peer. */
-@RunWith(AndroidJUnit4::class)
-class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
-    private val cursorFault = NextRoundCursorIgnoreFault(expectedAcceptances = 1L)
-    private var endFault: NextSyncDeferredCommitFault? = null
-    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, endFault ?: cursorFault) } }
+/** A controlled second installation on the authenticated test TLS transport.
+ * The protocol and companion window tests share the exact same account, page and terminal fixtures. */
+abstract class RemoteTimerRoundFixture : NextCoreRequestFixture() {
+    internal val codec = Json { encodeDefaults = true }
+    internal val session get() = id(20)
+    internal val peerDevice get() = id(88)
+    internal val observation get() = id(87)
+    internal val end get() = Instant.ofEpochMilli(millis + 60_000).toString()
+    internal lateinit var http: NextSyncHttp
+    internal lateinit var socket: MaterialSocketServer
+    internal lateinit var startCommand: TimerCommandEntity
+    @Volatile internal var publishCompletion = false
+    @Volatile internal var removal: SyncV2Change? = null
+    @Volatile internal var deliveredPage: RoundSyncPullResponse? = null
+    internal val statusEntered = CountDownLatch(1)
+    internal val releaseStatus = CountDownLatch(1)
+    @Volatile internal var holdStatus = false
+    @Volatile internal var publishedStatus: RoundActiveTimerResponse? = null
 
-    private val codec = Json { encodeDefaults = true }
-    private val session get() = id(20)
-    private val peerDevice get() = id(88)
-    private val observation get() = id(87)
-    private val end get() = Instant.ofEpochMilli(millis + 60_000).toString()
-    private lateinit var http: NextSyncHttp
-    private lateinit var socket: MaterialSocketServer
-    private lateinit var startCommand: TimerCommandEntity
-    @Volatile private var publishCompletion = false
-    @Volatile private var removal: SyncV2Change? = null
-    @Volatile private var deliveredPage: RoundSyncPullResponse? = null
-    private val statusEntered = CountDownLatch(1)
-    private val releaseStatus = CountDownLatch(1)
-    @Volatile private var holdStatus = false
-    @Volatile private var publishedStatus: RoundActiveTimerResponse? = null
-
-    private fun remoteMetadata(extra: SyncV2Change? = null): ChallengeMetadata {
+    internal fun remoteMetadata(extra: SyncV2Change? = null): ChallengeMetadata {
         val head = initialChallengeRoundHead(timerHabit.uuid)
         return requireNotNull(fixtureRoundMetadata).copy(births = listOf(
             ChallengeBirth("timer_session", session, head), ChallengeBirth("activity_event", session, head)) +
             listOfNotNull(extra?.takeIf { it.entityType == "activity_event" }?.let { ChallengeBirth("activity_event", it.entityUuid, head) }))
     }
 
-    private fun namedStatus(): RoundActiveTimerResponse {
+    internal fun namedStatus(): RoundActiveTimerResponse {
         val metadata = remoteMetadata()
         val terminal = TimerSessionResponse(session, timerHabit.uuid, "completed", peerDevice, 2, 3, 4, time,
             end, end, "Asia/Shanghai", false, 60, 180, 60_000, end, session)
@@ -64,7 +60,7 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
     }
 
     /** The status follows the fact page. This activity has since restarted and unrelated facts exist. */
-    private fun laterAccountStatus(): RoundActiveTimerResponse {
+    internal fun laterAccountStatus(): RoundActiveTimerResponse {
         val original = namedStatus()
         val previous = original.checkpoints.single { it.head.activityUuid == timerHabit.uuid }
         val other = original.checkpoints.single { it.head.activityUuid == habit.uuid }
@@ -83,7 +79,7 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
             births = listOf(original.births.last()) + added + original.births.first())
     }
 
-    private fun facts(): List<SyncV2Change> {
+    internal fun facts(): List<SyncV2Change> {
         fun row(seq: Long, type: String, id: String, fields: JsonObject) = SyncV2Change(seq, type, id, "upsert", 1,
             JsonObject(fields + buildJsonObject {
                 put("public_id", id); put("revision", 1); put("created_at", end); put("updated_at", end); put("deleted_at", JsonNull)
@@ -104,7 +100,7 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         }))
     }
 
-    private fun revert(): SyncV2Change {
+    internal fun revert(): SyncV2Change {
         val id = id(92)
         val earlier = facts().last()
         val body = JsonObject(earlier.payload - "day_allocations" + buildJsonObject {
@@ -115,7 +111,7 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         return earlier.copy(sequence = 23, entityUuid = id, payload = body)
     }
 
-    private suspend fun parentTombstone(): SyncV2Change {
+    internal suspend fun parentTombstone(): SyncV2Change {
         val prior = requireNotNull(db.syncOutboxDao().getState("plan_node", timerHabit.uuid))
         val body = JsonObject(Json.parseToJsonElement(requireNotNull(prior.payloadJson)).jsonObject + buildJsonObject {
             put("revision", prior.revision + 1); put("updated_at", end); put("deleted_at", end)
@@ -146,24 +142,24 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         else -> error("Unexpected route ${input.path}")
     }
 
-    private suspend fun openRounds() {
+    internal suspend fun openRounds() {
         register()
         val pair = channel(::respond)
         http = pair.first; socket = pair.second
         establishFixtureRounds(http)
     }
 
-    private suspend fun initialize() {
+    internal suspend fun initialize() {
         openRounds()
         startCommand = start()
         val timers = NextTimerRequestStore(db, tokens, sessions, sender(http))
         assertEquals(NextOperationAcceptance.COMMITTED, timers.sendAndAccept(access(), startCommand.commandId))
     }
 
-    private fun runtime() = NextSyncRuntime(db, tokens, sessions, http, preferences)
-    private fun statusRequests() = socket.requests.count { it.path == "/api/v2/timers/rounds/session/$session" }
+    internal fun runtime() = NextSyncRuntime(db, tokens, sessions, http, preferences)
+    internal fun statusRequests() = socket.requests.count { it.path == "/api/v2/timers/rounds/session/$session" }
 
-    private suspend fun exactReplay(expected: NextSyncStateEntity, page: RoundSyncPullResponse): NextSyncStateEntity {
+    internal suspend fun exactReplay(expected: NextSyncStateEntity, page: RoundSyncPullResponse): NextSyncStateEntity {
         val once = OneTimeLocalIntentStore(db, tokens, sessions, preferences)
         val timers = NextTimerRequestStore(db, tokens, sessions, sender(http))
         val merge = NextSyncMergeStore(db, tokens, sessions, OneTimeAcceptedEventStore(db, tokens, sessions, once), timers)
@@ -171,14 +167,14 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         return try { merge.page(access(), expected, page) } finally { assertEquals(before, socket.requests.size) }
     }
 
-    private suspend fun original() = db.withTransaction {
+    internal suspend fun original() = db.withTransaction {
         val sql = db.openHelper.writableDatabase
         listOf("next_request_origins", "next_transmissions", "next_acceptances").map {
             requireNotNull(NextRequestSql.rowHash(sql, it, "kind=? AND requestId=?", arrayOf(NEXT_TIMER, startCommand.commandId)))
         }
     }
 
-    private suspend fun assertUncommitted() = db.withTransaction {
+    internal suspend fun assertUncommitted() = db.withTransaction {
         assertEquals(20L, db.nextSyncStateDao().rows().single().cursor)
         assertNull(db.metricLogDao().getLogByUuid(observation))
         assertNull(db.syncOutboxDao().getState("metric_observation", observation))
@@ -187,6 +183,15 @@ class RemoteTimerRoundPullTest : NextCoreRequestFixture() {
         assertTrue(db.timeLogDao().getDayAllocations(session).isEmpty())
         assertNull(RemoteTimerTerminalStorage(db).read(session))
     }
+
+}
+
+/** Drives the real rounds transport and guarded Room page commit with an independently responding HTTPS peer. */
+@RunWith(AndroidJUnit4::class)
+class RemoteTimerRoundPullTest : RemoteTimerRoundFixture() {
+    private val cursorFault = NextRoundCursorIgnoreFault(expectedAcceptances = 1L)
+    private var endFault: NextSyncDeferredCommitFault? = null
+    init { storage.isolatedBuilder = { buildDiagnosticFaultDatabase(it, endFault ?: cursorFault) } }
 
     @Test fun authenticatedMixedPageUsesOneStatusWithoutPriorControlLostAndSurvivesOfflineColdRead() = runBlocking<Unit> {
         initialize()

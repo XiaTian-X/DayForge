@@ -7,6 +7,10 @@ import com.dayforge.data.local.dao.TimeLogDao
 import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitType
+import com.dayforge.data.repository.GoalDayFrame
+import com.dayforge.data.repository.GoalDayReader
+import com.dayforge.domain.model.TodayGrowth
+import com.dayforge.domain.model.challengeFor
 import com.dayforge.domain.service.FailureChecker
 import com.dayforge.domain.service.ScheduleValidator
 import com.dayforge.domain.service.StreakCalculator
@@ -35,7 +39,8 @@ class NestedHabitTreeBuilder @Inject constructor(
     private val timerWriter: com.dayforge.data.repository.NextTimerWriter? = null,
     private val countHistoryReader: com.dayforge.data.repository.CountHistoryReader? = null,
     private val checkHistoryReader: com.dayforge.data.repository.CheckHistoryReader? = null,
-    private val countActions: com.dayforge.data.repository.CountActionReader? = null
+    private val countActions: com.dayforge.data.repository.CountActionReader? = null,
+    private val goalDayReader: GoalDayReader? = null
 ) {
 
     suspend fun build(
@@ -45,8 +50,9 @@ class NestedHabitTreeBuilder @Inject constructor(
         val children = withContext(Dispatchers.IO) {
             habitDao.getChildrenByParentUuid(parentHabit.uuid).first()
         }
+        val frame = goalDayReader?.read(parentHabit, children)
         val childrenWithStats = children.map { child ->
-            calculateChildStats(child, completions)
+            calculateChildStats(child, completions, frame)
         }
         val sortedChildren = childrenWithStats.sortedByDescending {
             it.habit.isActive && it.isCheckInAllowed
@@ -72,23 +78,43 @@ class NestedHabitTreeBuilder @Inject constructor(
             0
         }
 
+        val completed = checkInAllowedChildren.count { it.completedToday }
         ParentHabitWithChildren(
             habit = parentHabit,
             children = sortedChildren,
-            completedChildren = checkInAllowedChildren.count { it.completedToday },
+            completedChildren = completed,
             totalChildren = checkInAllowedChildren.size,
             totalChildrenIncludingNonCheckInDays = sortedChildren.size,
             isCheckInAllowed = parentIsCheckInAllowed,
             nextCheckInDate = parentNextCheckInDate,
-            dayProgress = dayProgress
+            dayProgress = dayProgress,
+            todayGrowth = frame?.workPage(parentHabit, sortedChildren, checkInAllowedChildren, completed)
         )
     }
         .filter { it.habit.habitType == HabitType.GOAL || it.totalChildren > 0 }
         .sortedByDescending { it.habit.isActive && it.isCheckInAllowed }
 
+    private fun GoalDayFrame.workPage(parent: HabitEntity, children: List<ChildHabitWithStats>,
+        eligible: List<ChildHabitWithStats>, done: Int): TodayGrowth? {
+        val eligibleIds = eligible.mapTo(hashSetOf()) { it.habit.uuid }
+        val roster = children.map { stats ->
+            val child = stats.habit
+            if (child.completionPolicy != "one_and_done") {
+                // The card's original schedule calculation samples today's clock. Only
+                // combine results when it agrees with this parent snapshot's date and zone.
+                if (stats.isCheckInAllowed != ScheduleValidator.isCheckInAllowedOnDate(
+                        child.schedule, child.createdAt, time.toLocalDate(), time.zone)) return null
+            }
+            verifiedMember(child, child.uuid in eligibleIds, stats.completedToday) ?: return null
+        }
+        return TodayGrowth(parent, done, eligible.size, time.toLocalDate(), time.zone.id, roster)
+            .takeIf { it.current(parent) }
+    }
+
     private suspend fun calculateChildStats(
         child: HabitEntity,
-        completions: List<CompletionEntity>
+        completions: List<CompletionEntity>,
+        frame: GoalDayFrame?
     ): ChildHabitWithStats {
         if (child.completionPolicy == "one_and_done") {
             val status = requireNotNull(oneTimeRepository).read(child.id, child.uuid)
@@ -97,8 +123,11 @@ class NestedHabitTreeBuilder @Inject constructor(
                 isCheckInAllowed = true, oneTimeStatus = status)
         }
         if (child.habitType == HabitType.COUNTING && child.appearance != null) {
-            val history = requireNotNull(countHistoryReader) { "COUNT_READER_REQUIRED" }.read(child)
+            val zone = frame?.time?.zone ?: ZoneId.systemDefault()
+            val history = frame?.counts?.getValue(child.id)
+                ?: requireNotNull(countHistoryReader) { "COUNT_READER_REQUIRED" }.read(child)
             val allowed = ScheduleValidator.isCheckInAllowedToday(child.schedule, child.createdAt)
+            val failed = com.dayforge.domain.service.FailureCheckerUtils.countHasFailed(child, history)
             return ChildHabitWithStats(child, history.completedToday,
                 history.todayQuantity.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                 history.completions.filter { it.recordedLocalDate == history.today.toString() }.maxByOrNull { it.id }?.id,
@@ -109,12 +138,14 @@ class NestedHabitTreeBuilder @Inject constructor(
                 isCheckInAllowed = allowed && history.todayPolicy != null,
                 nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(child.schedule, child.createdAt),
                 targetProgress = if (child.targetCycles == null) 0 else history.qualifiedDates.size,
-                hasFailed = com.dayforge.domain.service.FailureCheckerUtils.countHasFailed(child, history), countHistory = history)
+                hasFailed = failed, countHistory = history,
+                challengeGrowth = history.summary.challengeFor(child, zone, failed))
         }
         if (child.habitType == HabitType.CHECK_IN && child.appearance != null) {
             val reader = requireNotNull(checkHistoryReader) { "CHECK_READER_REQUIRED" }
             val time = java.time.ZonedDateTime.now()
-            val projection = reader.readProjection(child, time.toLocalDate(), time.zone, time.toInstant().toEpochMilli())
+            val projection = frame?.checks?.getValue(child.id)
+                ?: reader.readProjection(child, time.toLocalDate(), time.zone, time.toInstant().toEpochMilli())
             // The old activity-rate helper samples its current day/zone after the read. Its window
             // depends on that day, not the sub-day instant; crossing that boundary retains the full path.
             if (projection.today == DateTimeUtils.today() && projection.zoneId == ZoneId.systemDefault().id) {
@@ -125,7 +156,8 @@ class NestedHabitTreeBuilder @Inject constructor(
                     card.currentStreak, card.bestStreak, activityRate = card.activityRate, isCheckInAllowed = allowed,
                     nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(child.schedule, child.createdAt),
                     targetProgress = if (child.targetCycles == null) 0 else projection.qualifiedDayCount,
-                    hasFailed = projection.hasFailed, checkActionIdentity = projection.actionIdentity)
+                    hasFailed = projection.hasFailed, checkActionIdentity = projection.actionIdentity,
+                    challengeGrowth = projection.challengeFor(child))
             }
             val history = reader.read(child, projection.today)
             val allowed = ScheduleValidator.isCheckInAllowedToday(child.schedule, child.createdAt)
@@ -143,7 +175,7 @@ class NestedHabitTreeBuilder @Inject constructor(
         }
         if (child.habitType == HabitType.TIMER && child.appearance != null) {
             val writer = requireNotNull(timerWriter)
-            val display = writer.statusDisplaySnapshot(child)
+            val display = (if (frame == null) writer.statusDisplaySnapshot(child) else frame.timers.getValue(child.id))
                 ?: return ChildHabitWithStats(child, false, 0, null, 0, 0, isCheckInAllowed = false)
             val projection = display.projection
             if (projection.today == DateTimeUtils.today() && projection.zoneId == ZoneId.systemDefault().id) {
@@ -154,7 +186,8 @@ class NestedHabitTreeBuilder @Inject constructor(
                     isCheckInAllowed = allowed,
                     nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(child.schedule, child.createdAt),
                     targetProgress = if (child.targetCycles == null) 0 else projection.qualifiedDayCount,
-                    hasFailed = projection.hasFailed, timerAuthority = display.authority)
+                    hasFailed = projection.hasFailed, timerAuthority = display.authority,
+                    challengeGrowth = projection.challengeFor(child))
             }
             // Preserve the original complete calculation if the read crossed a day/zone boundary.
             val snapshot = writer.statusSnapshot(child)

@@ -1,0 +1,7 @@
+<resources>
+    <string name="companion_pair_writing">%1$s、%2$s · 正在保存</string>
+    <string name="companion_pair_saved">%1$s、%2$s · 都已保存在本机</string>
+    <plurals name="companion_pending_sources">
+        <item quantity="other">还有 %1$d 项正在处理</item>
+    </plurals>
+</resources>

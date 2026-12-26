@@ -9,8 +9,10 @@
     <string name="companion_selection">%1$s × %2$s · %3$s</string>
     <string name="companion_panda">小熊猫</string>
     <string name="companion_quiet">安静口吻</string>
-    <string name="companion_damaged">%1$s 无法读取，暂用内置版本显示。</string>
+    <string name="companion_damaged">%1$s 无法读取。可以更换搭配或关闭伙伴。</string>
     <string name="companion_display">展示档位</string>
+    <string name="companion_autonomous_motion">自主小动作</string>
+    <string name="companion_autonomous_motion_summary">应用后，伙伴偶尔会做个无声的小动作。随时可以提问或操作。</string>
     <string name="companion_install_before_apply">先安装试搭中的包，再应用这套搭配。</string>
     <string name="companion_apply">应用到当前账户</string>
     <string name="companion_disable">为当前账户关闭</string>
@@ -42,6 +44,7 @@
     <string name="trial_count_two">喝水 · 已记 2 杯</string>
     <string name="trial_count_down">倒计数 · 还剩 2 次</string>
     <string name="trial_no_change">本次数量未变</string>
+    <string name="trial_timer_name">自习</string>
     <string name="trial_timer_run">自习 · 计时中</string>
     <string name="trial_timer_pause">自习 · 已暂停</string>
     <string name="trial_timer_resume">自习 · 已继续</string>
@@ -57,10 +60,8 @@
     <string name="trial_reading">阅读打卡</string>
     <string name="trial_water">喝水计数</string>
     <string name="trial_focus">专注计时</string>
-    <string name="trial_milestone_line">这一步走到了！</string>
-    <string name="trial_saved_line">记好了。</string>
     <string name="trial_brisk">收到！</string>
-    <string name="trial_focused">我拿好笔了。</string>
+    <string name="trial_focused">我在看着这一笔。</string>
     <string name="trial_gentle">慢慢来。</string>
     <string name="trial_light">试浅色</string>
     <string name="trial_dark">试深色</string>

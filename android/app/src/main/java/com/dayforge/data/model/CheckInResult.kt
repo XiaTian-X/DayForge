@@ -29,7 +29,9 @@ sealed class CheckInResult {
         val followUp: com.dayforge.data.repository.WidgetFactSnapshot? = null,
         /** Historical actual-END receipt only; current numbers above retain their original read proof. */
         val command: com.dayforge.data.repository.CountCommandReceipt? = null,
-        val checkChange: CheckFactChange? = null
+        val checkChange: CheckFactChange? = null,
+        /** Exact row returned by a count increment. The latest visible row may be a later input. */
+        val recordedCountId: Long? = null
     ) : CheckInResult()
 
     /**

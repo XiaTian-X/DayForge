@@ -29,10 +29,17 @@ internal data class CompanionForm(
     val appearance: CompanionSlot = CompanionSlot(catalog.selection?.appearance),
     val personality: CompanionSlot = CompanionSlot(catalog.selection?.personality),
     val mode: CompanionMode = catalog.selection?.mode ?: CompanionMode.FULL,
+    val autonomousMotion: Boolean = catalog.selection?.autonomousMotion ?: false,
+    val cast: CompanionCast = catalog.selection?.cast ?: CompanionCast(),
     val generation: Long = catalog.generation,
     val picker: CompanionPicker? = null, val busy: Boolean = false, val notice: Notice? = null
 ) {
     enum class Notice { INSTALLED, APPLIED, REMOVED, FAILED, RECHECK, DISABLED, VERSION, CONFLICT, DAMAGED, LIMIT }
+    val canChooseMotion get() = mode == CompanionMode.FULL && cast.actor != null &&
+        appearance.entry == null && appearance.frozen == null
+    val canApply get() = appearance.frozen == null && personality.frozen == null &&
+        (appearance.entry != null || cast.actor != null) && (personality.entry != null || cast.temperament != null) &&
+        listOfNotNull(appearance.entry, personality.entry).none { it in catalog.damaged }
     fun slot(kind: CompanionKind) = if (kind == CompanionKind.APPEARANCE) appearance else personality
     fun withSlot(kind: CompanionKind, slot: CompanionSlot) =
         if (kind == CompanionKind.APPEARANCE) copy(appearance = slot) else copy(personality = slot)
@@ -107,8 +114,20 @@ internal class CompanionSettingsViewModel(
         if (form.busy || form.picker != null || (entry != null && (entry.kind != kind || entry !in form.catalog.entries))) return
         replace(form, form.withSlot(kind, CompanionSlot(entry)).copy(notice = null))
     }
+    fun chooseActor(form: CompanionForm, actor: CompanionActor) {
+        if (!form.busy && form.picker == null)
+            replace(form, form.copy(appearance = CompanionSlot(), cast = form.cast.withActor(actor), notice = null))
+    }
+    fun chooseTemperament(form: CompanionForm, temperament: CompanionTemperament) {
+        if (!form.busy && form.picker == null)
+            replace(form, form.copy(personality = CompanionSlot(), cast = form.cast.withTemperament(temperament), notice = null))
+    }
     fun mode(form: CompanionForm, mode: CompanionMode) {
         if (!form.busy && form.picker == null) replace(form, form.copy(mode = mode, notice = null))
+    }
+    fun motion(form: CompanionForm, enabled: Boolean) {
+        if (!form.busy && form.picker == null && form.canChooseMotion)
+            replace(form, form.copy(autonomousMotion = enabled, notice = null))
     }
     fun receive(ticket: CompanionPicker, uri: Uri?, failed: Boolean = false) {
         val form = (state.value as? CompanionSettingsState.Editing)?.form ?: return
@@ -123,6 +142,27 @@ internal class CompanionSettingsViewModel(
         }
     }
 
+    val hasJournal get() = library.memories != null
+
+    // Keep the database observer in the model. Only publish results for the
+    // original screen on the main dispatcher, outside Compose's frame clock.
+    fun openJournal(access: CompanionLibraryAccess,
+        update: (MemoryPage?) -> Unit): kotlinx.coroutines.Job = viewModelScope.launch {
+        val feed = requireNotNull(library.memories)
+        feed.pages(access, onlyIfWorn = false).collect { page ->
+            if (access.isLive() && (state.value as? CompanionSettingsState.Editing)?.form?.access === access)
+                update(page?.takeIf { it.readable() })
+        }
+    }
+
+    fun wear(form: CompanionForm, page: com.dayforge.data.companion.MemoryPage, on: Boolean) {
+        if (page.access !== form.access || !page.live()) return
+        launch(form) {
+            requireNotNull(library.memories).choose(page, on)
+            it
+        }
+    }
+
     fun install(form: CompanionForm, kind: CompanionKind) {
         val frozen = form.slot(kind).frozen ?: return
         launch(form) {
@@ -131,9 +171,10 @@ internal class CompanionSettingsViewModel(
         }
     }
     fun apply(form: CompanionForm) {
-        if (form.appearance.frozen != null || form.personality.frozen != null) return
+        if (!form.canApply) return
         launch(form) {
-            library.apply(form.access, form.generation, form.appearance.entry, form.personality.entry, form.mode)
+            library.apply(form.access, form.generation, form.appearance.entry, form.personality.entry, form.mode,
+                autonomousMotion = form.autonomousMotion.takeIf { form.canChooseMotion }, cast = form.cast)
             CompanionForm(form.access, library.catalog(form.access), form.legacyCount, notice = CompanionForm.Notice.APPLIED)
         }
     }

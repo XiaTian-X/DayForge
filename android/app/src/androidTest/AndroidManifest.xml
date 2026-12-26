@@ -34,4 +34,28 @@
         android:targetProcesses="com.dayforge.testbed"
         android:functionalTest="true"
         android:handleProfiling="false" />
+    <instrumentation
+        android:name="com.dayforge.CompanionJournalProcessDriver"
+        android:targetPackage="com.dayforge.testbed"
+        android:targetProcesses="com.dayforge.testbed"
+        android:functionalTest="true"
+        android:handleProfiling="false" />
+    <instrumentation
+        android:name="com.dayforge.CompanionContinuityProcessDriver"
+        android:targetPackage="com.dayforge.testbed"
+        android:targetProcesses="com.dayforge.testbed"
+        android:functionalTest="true"
+        android:handleProfiling="false" />
+    <instrumentation
+        android:name="com.dayforge.CompanionLongReadingDriver"
+        android:targetPackage="com.dayforge.testbed"
+        android:targetProcesses="com.dayforge.testbed"
+        android:functionalTest="true"
+        android:handleProfiling="false" />
+    <instrumentation
+        android:name="com.dayforge.CompanionPressureDriver"
+        android:targetPackage="com.dayforge.testbed"
+        android:targetProcesses="com.dayforge.testbed"
+        android:functionalTest="true"
+        android:handleProfiling="false" />
 </manifest>

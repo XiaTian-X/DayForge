@@ -18,6 +18,7 @@ import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitWithStats
 import com.dayforge.domain.model.ActiveTimerState
 import com.dayforge.domain.model.CardColorStyle
+import com.dayforge.ui.companion.KanbanReceiptSource
 import com.dayforge.ui.companion.companionBounds
 import com.dayforge.ui.components.HabitCard
 import com.dayforge.ui.components.LinkedMetricInfo
@@ -85,56 +86,59 @@ fun KanbanColumn(
                     items(habits) { habitWithStats ->
                         val habit = habitWithStats.habit
 
-                        // KANBAN-09: HabitCard unchanged, all existing parameters passed
-                        HabitCard(
-                            sourceEpoch = habitWithStats.sourceEpoch,
-                            columnTitle = title,
-                            habit = habit,
-                            cardColorStyle = cardColorStyle,
-                            onClick = { onHabitClick(habit.id) },
-                            onDelete = { onDelete(habit) },
-                            onEdit = { onEdit(habit.id) },
-                            currentStreak = habitWithStats.currentStreak,
-                            bestStreak = habitWithStats.bestStreak,
-                            activityRate = habitWithStats.activityRate,
-                            completed = habitWithStats.completedForDisplay,
-                            actionsEnabled = habitWithStats.oneTimeStatus?.canChange ?: true,
-                            undoAvailable = habitWithStats.lastCompletionId != null,
-                            todayCount = habitWithStats.todayCount,
-                            countHistory = habitWithStats.countHistory,
-                            countSummary = habitWithStats.countSummary,
-                            countDisplay = habitWithStats.countDisplay,
-                            onCheckIn = { onCheckIn(habit.id) },
-                            onUndo = { onUndo(habit.id, habitWithStats.lastCompletionId) },
-                            onIncrement = { onIncrement(habit.id) },
-                            onDecrement = { onDecrement(habit.id) },
-                            // Timer state - KANBAN-08: stays in original column
-                            activeTimer = activeTimer,
-                            onTimerStart = { onTimerStart(habit.id, habit.targetValue) },
-                            onTimerPause = onTimerPause,
-                            onTimerResume = onTimerResume,
-                            onTimerStop = onTimerStop,
-                            // Metric prompt
-                            showMetricPrompt = pendingMetricHabits.contains(habit.id),
-                            onRecordMetrics = { onRecordMetrics(habit.id) },
-                            // Linked metrics
-                            linkedMetrics = linkedMetricsByHabit[habit.id] ?: emptyList(),
-                            onMetricClick = onMetricClick,
-                            // Check-in validation
-                            isCheckInAllowed = habitWithStats.isCheckInAllowed,
-                            nextCheckInDate = habitWithStats.nextCheckInDate,
-                            // Target progress
-                            targetProgress = habitWithStats.targetProgress,
-                            // Failure/goal status
-                            hasFailed = habitWithStats.hasFailed,
-                            isGoalCompleted = habitWithStats.isGoalCompleted,
-                            // Reactivation
-                            onReactivation = { onReactivation(habit.id) },
-                            // Slot progress
-                            slotProgress = habitWithStats.slotProgress,
-                            // Reduced padding for Kanban column cards
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                        KanbanReceiptSource(habitWithStats) { input ->
+                            // KANBAN-09: HabitCard unchanged, all existing parameters passed
+                            HabitCard(
+                                sourceEpoch = habitWithStats.sourceEpoch,
+                                challengeGrowth = habitWithStats.challengeGrowth,
+                                columnTitle = title,
+                                habit = habit,
+                                cardColorStyle = cardColorStyle,
+                                onClick = { onHabitClick(habit.id) },
+                                onDelete = { onDelete(habit) },
+                                onEdit = { onEdit(habit.id) },
+                                currentStreak = habitWithStats.currentStreak,
+                                bestStreak = habitWithStats.bestStreak,
+                                activityRate = habitWithStats.activityRate,
+                                completed = habitWithStats.completedForDisplay,
+                                actionsEnabled = habitWithStats.oneTimeStatus?.canChange ?: true,
+                                undoAvailable = habitWithStats.lastCompletionId != null,
+                                todayCount = habitWithStats.todayCount,
+                                countHistory = habitWithStats.countHistory,
+                                countSummary = habitWithStats.countSummary,
+                                countDisplay = habitWithStats.countDisplay,
+                                onCheckIn = { input { onCheckIn(habit.id) } },
+                                onUndo = { input { onUndo(habit.id, habitWithStats.lastCompletionId) } },
+                                onIncrement = { input { onIncrement(habit.id) } },
+                                onDecrement = { input { onDecrement(habit.id) } },
+                                // Timer state - KANBAN-08: stays in original column
+                                activeTimer = activeTimer,
+                                onTimerStart = { onTimerStart(habit.id, habit.targetValue) },
+                                onTimerPause = onTimerPause,
+                                onTimerResume = onTimerResume,
+                                onTimerStop = onTimerStop,
+                                // Metric prompt
+                                showMetricPrompt = pendingMetricHabits.contains(habit.id),
+                                onRecordMetrics = { onRecordMetrics(habit.id) },
+                                // Linked metrics
+                                linkedMetrics = linkedMetricsByHabit[habit.id] ?: emptyList(),
+                                onMetricClick = onMetricClick,
+                                // Check-in validation
+                                isCheckInAllowed = habitWithStats.isCheckInAllowed,
+                                nextCheckInDate = habitWithStats.nextCheckInDate,
+                                // Target progress
+                                targetProgress = habitWithStats.targetProgress,
+                                // Failure/goal status
+                                hasFailed = habitWithStats.hasFailed,
+                                isGoalCompleted = habitWithStats.isGoalCompleted,
+                                // Reactivation
+                                onReactivation = { onReactivation(habit.id) },
+                                // Slot progress
+                                slotProgress = habitWithStats.slotProgress,
+                                // Reduced padding for Kanban column cards
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }

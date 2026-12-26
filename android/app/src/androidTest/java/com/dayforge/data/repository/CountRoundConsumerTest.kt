@@ -138,6 +138,9 @@ class CountRoundConsumerTest : NextObjectEditorFixture() {
     @Test fun sameDayRestartResetsOnlyQuantitiesAndKeepsOriginalDayPolicyBeforeAndAfterAck() = runBlocking<Unit> {
         val http = initialize()
         val old = fact(800, 10); accept(http, old)
+        val first = requireNotNull(calculator().calculate(current()).challengeGrowth)
+        assertEquals(initial(habit.uuid).head, first.roundHead)
+        assertEquals(1, first.days); assertEquals(3, first.target)
         val original = db.nextRequestDao().origin(NEXT_OPERATION,
             db.openHelper.readableDatabase.query("SELECT requestId FROM next_request_origins WHERE intentJson LIKE ?",
                 arrayOf("%${old.uuid}%")).use { assertTrue(it.moveToFirst()); it.getString(0) })!!
@@ -147,10 +150,14 @@ class CountRoundConsumerTest : NextObjectEditorFixture() {
         assertEquals(CountDayPolicy(10, false), empty.todayPolicy)
         assertEquals(0L, empty.todayQuantity); assertNull(empty.firstDate); assertFalse(empty.completedToday)
         assertFalse(FailureCheckerUtils.countHasFailed(current().copy(targetCycles = 3, failMode = FailMode.STRICT), empty))
+        val next = requireNotNull(calculator().calculate(current()).challengeGrowth)
+        assertEquals(restart().head, next.roundHead)
+        assertEquals(0, next.days); assertEquals(3, next.target)
         val fresh = fact(801, 3)
         assertEquals(listOf(fresh.uuid), history().completions.map { it.uuid })
         assertEquals(3L, history().todayQuantity); assertTrue(history().qualifiedDates.isEmpty())
         accept(http, fresh); storage.reopen()
+        assertEquals(next, calculator().calculate(current()).challengeGrowth)
         assertEquals(3L, history().todayQuantity); assertEquals(CountDayPolicy(10, false), history().todayPolicy)
         assertEquals(listOf(3, 10), db.completionDao().getByHabitOnce(habit.id).map { it.value }.sorted())
         assertEquals(original, db.nextRequestDao().origin(NEXT_OPERATION, original.requestId))

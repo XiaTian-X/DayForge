@@ -7,16 +7,19 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavBackStackEntry
@@ -105,14 +108,29 @@ private fun Form(form: CompanionForm, model: CompanionSettingsViewModel) {
     if (selection == null) {
         Text(stringResource(if (form.legacyCount) R.string.companion_legacy_enabled else R.string.companion_inactive))
     } else {
-        Text(stringResource(R.string.companion_selection, selection.appearance?.label() ?: stringResource(R.string.companion_panda),
-            selection.personality?.label() ?: stringResource(R.string.companion_quiet), modeLabel(selection.mode)))
+        Text(stringResource(R.string.companion_selection, selection.appearance?.label() ?: stringResource(selection.cast.actor.label()),
+            selection.personality?.label() ?: stringResource(selection.cast.temperament.label()), modeLabel(selection.mode)))
+        Text(stringResource(R.string.companion_slot_sources,
+            stringResource(if (selection.appearance == null) R.string.companion_builtin else R.string.companion_imported),
+            stringResource(if (selection.personality == null) R.string.companion_builtin else R.string.companion_imported)),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     catalog.damaged.forEach { Text(stringResource(R.string.companion_damaged, it.label()), color = MaterialTheme.colorScheme.error) }
 
-    val image = material(form.access, form.appearance, model)
-    val personality = material(form.access, form.personality, model)
-    CompanionTrial(image, personality, form.mode)
+    var imageRequest by remember { mutableIntStateOf(0) }
+    var voiceRequest by remember { mutableIntStateOf(0) }
+    val image = key(imageRequest) { trialMaterial(form, CompanionKind.APPEARANCE, model::material) }
+    val personality = key(voiceRequest) { trialMaterial(form, CompanionKind.PERSONALITY, model::material) }
+    CompanionJournal(form, model)
+    CompanionTrial(image, personality, form.cast, form.mode, form.canChooseMotion && form.autonomousMotion)
+    if (image == TrialMaterial.Unavailable || personality == TrialMaterial.Unavailable) {
+        TextButton(onClick = {
+            if (image == TrialMaterial.Unavailable) imageRequest++
+            if (personality == TrialMaterial.Unavailable) voiceRequest++
+        }, enabled = enabled, modifier = Modifier.testTag("trial-load-again")) {
+            Text(stringResource(R.string.companion_retry))
+        }
+    }
     for (kind in CompanionKind.entries) SlotPicker(kind, form, model, enabled)
     Text(stringResource(R.string.companion_display), style = MaterialTheme.typography.titleMedium)
     Column {
@@ -122,11 +140,27 @@ private fun Form(form: CompanionForm, model: CompanionSettingsViewModel) {
                 label = { Text(label) }, enabled = enabled)
         }
     }
-    val ready = form.appearance.frozen == null && form.personality.frozen == null
+    if (form.canChooseMotion) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("companion-autonomous-motion")
+            .toggleable(value = form.autonomousMotion, enabled = enabled, role = Role.Switch,
+                onValueChange = { model.motion(form, it) }).padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.companion_autonomous_motion), style = MaterialTheme.typography.bodyLarge)
+                Text(stringResource(R.string.companion_autonomous_motion_summary), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = form.autonomousMotion, onCheckedChange = null, enabled = enabled)
+        }
+    }
+    val ready = form.canApply && image.available && personality.available
     Button({ model.apply(form) }, enabled = enabled && ready, modifier = Modifier.fillMaxWidth().testTag("companion-apply")) {
         Text(stringResource(R.string.companion_apply))
     }
-    if (!ready) Text(stringResource(R.string.companion_install_before_apply), style = MaterialTheme.typography.bodySmall)
+    if (form.appearance.frozen != null || form.personality.frozen != null) {
+        Text(stringResource(R.string.companion_install_before_apply), style = MaterialTheme.typography.bodySmall)
+    }
     OutlinedButton({ model.disable(form) }, enabled = enabled && selection?.mode != CompanionMode.OFF,
         modifier = Modifier.fillMaxWidth().testTag("companion-disable")) { Text(stringResource(R.string.companion_disable)) }
     if (form.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -146,19 +180,21 @@ private fun Form(form: CompanionForm, model: CompanionSettingsViewModel) {
     }
 }
 
-@Composable
-private fun material(access: CompanionLibraryAccess, slot: CompanionSlot, model: CompanionSettingsViewModel): CompanionCandidate? {
-    // Replacing a slot clears its old pixels in this same composition, including while disk I/O is pending.
-    return key(access, slot) {
-        val result by produceState(slot.frozen, access, slot) {
-            try { value = model.material(access, slot) }
-            catch (failure: Exception) {
-                if (failure is CancellationException) throw failure
-                value = null
-            }
-        }
-        result?.takeIf { access.isLive() }
-    }
+private fun CompanionActor?.label() = when (this) {
+    CompanionActor.PANDA -> R.string.companion_panda
+    CompanionActor.CAT -> R.string.companion_cat
+    null -> R.string.companion_unknown_builtin
+}
+
+private fun CompanionTemperament?.label() = when (this) {
+    CompanionTemperament.QUIET -> R.string.companion_quiet
+    CompanionTemperament.CALM -> R.string.companion_calm
+    CompanionTemperament.HURRIED -> R.string.companion_hurried
+    CompanionTemperament.PLAYFUL -> R.string.companion_playful
+    CompanionTemperament.GENTLE -> R.string.companion_gentle
+    CompanionTemperament.TACITURN -> R.string.companion_taciturn
+    CompanionTemperament.SHY -> R.string.companion_shy
+    null -> R.string.companion_unknown_builtin
 }
 
 private fun CompanionEntry.label() = "$name · r$revision"
@@ -169,11 +205,12 @@ private fun modeLabel(mode: CompanionMode) = stringResource(when (mode) {
     CompanionMode.OFF -> R.string.companion_off
 })
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SlotPicker(kind: CompanionKind, form: CompanionForm, model: CompanionSettingsViewModel, enabled: Boolean) {
     val image = kind == CompanionKind.APPEARANCE
     val title = stringResource(if (image) R.string.companion_appearance else R.string.companion_personality)
-    val builtin = stringResource(if (image) R.string.companion_panda else R.string.companion_quiet)
+    val builtin = stringResource(if (image) form.cast.actor.label() else form.cast.temperament.label())
     val draft = form.slot(kind)
     var removing by remember(form.access) { mutableStateOf<CompanionEntry?>(null) }
     Card(Modifier.fillMaxWidth()) {
@@ -185,11 +222,31 @@ private fun SlotPicker(kind: CompanionKind, form: CompanionForm, model: Companio
                 Text(stringResource(R.string.companion_features, frozen.formatVersion, frozen.features.sorted().joinToString(", ")))
                 Button({ model.install(form, kind) }, enabled = enabled) { Text(stringResource(R.string.companion_install)) }
             }
+            Text(stringResource(R.string.companion_builtin), style = MaterialTheme.typography.labelMedium)
+            val local = frozen == null && draft.entry == null
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (image) {
+                    for (actor in CompanionActor.entries) {
+                        FilterChip(selected = local && form.cast.actor == actor, onClick = { model.chooseActor(form, actor) },
+                            label = { Text(stringResource(actor.label())) }, enabled = enabled,
+                            modifier = Modifier.testTag("companion-actor-${actor.name}"))
+                    }
+                } else {
+                    for (temperament in CompanionTemperament.entries) {
+                        FilterChip(selected = local && form.cast.temperament == temperament,
+                            onClick = { model.chooseTemperament(form, temperament) },
+                            label = { Text(stringResource(temperament.label())) }, enabled = enabled,
+                            modifier = Modifier.testTag("companion-temperament-${temperament.name}"))
+                    }
+                }
+            }
             OutlinedButton({ model.pick(form, kind) }, enabled = enabled,
                 modifier = Modifier.testTag(if (image) "companion-pick-appearance" else "companion-pick-personality")) {
                 Text(stringResource(if (image) R.string.companion_import_image else R.string.companion_import_personality))
             }
-            TextButton({ model.choose(form, kind, null) }, enabled = enabled) { Text(builtin) }
+            if (form.catalog.entries.any { it.kind == kind }) {
+                Text(stringResource(R.string.companion_imported), style = MaterialTheme.typography.labelMedium)
+            }
             form.catalog.entries.filter { it.kind == kind }.forEach { entry ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     TextButton({ model.choose(form, kind, entry) }, Modifier.weight(1f), enabled = enabled) { Text(entry.label()) }

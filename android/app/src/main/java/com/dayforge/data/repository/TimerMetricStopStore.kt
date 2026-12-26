@@ -31,7 +31,7 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
     }
 
     suspend fun capture(habitId: Long, stop: TimerCommandEntity, source: TimerActionAuthority?,
-        widget: LegacyWidgetTimerClaim?, origin: TimerStopOrigin) {
+        widget: LegacyWidgetTimerClaim?, origin: TimerStopOrigin, observeGrowth: Boolean = false): TimerGrowthEvidence? {
         check(db.inTransaction() && stop.commandType == "stop")
         val habit = requireNotNull(db.habitDao().getHabitById(habitId))
         val log = requireNotNull(db.timeLogDao().getTimeLogByUuid(stop.sessionUuid))
@@ -44,9 +44,11 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
             source.storageId == storage && source.sessionUuid == stop.sessionUuid && source.nextSequence == stop.sequence)
         if (legacy != null) check(legacy.session() == access.session && legacy.deviceId == access.device &&
             legacy.storageId == storage && legacy.habitUuid == habit.uuid)
+        val zone = java.time.ZoneId.systemDefault()
+        val settled = if (habit.targetCycles != null && source != null) history.completedInTransaction(habit, source) else null
         val goal = if (habit.targetCycles == null) false else {
-            val progress = if (source != null) history.completedInTransaction(habit, source).qualifiedDates.size
-                else db.timeLogDao().getTargetMetDayCount(habitId, habit.targetValue * 60)
+            val progress = settled?.qualifiedDates?.size
+                ?: db.timeLogDao().getTargetMetDayCount(habitId, habit.targetValue * 60)
             progress >= habit.targetCycles
         }
         val pending = db.habitMetricLinkDao().getLinksByHabitSync(habitId).any { it.isActive && it.promptOnComplete }
@@ -63,6 +65,21 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
             if (pending) "pending" else "inactive", null)
         dao.insert(row)
         check(dao.get(stop.sessionUuid) == row && owner() == access)
+        if (!observeGrowth || source == null) return null
+        return try {
+            when {
+                settled?.roundHead != null -> TimerGrowthProof.from(habit, source, settled,
+                    db.timeLogDao().getDayAllocations(stop.sessionUuid), zone)
+                habit.targetCycles == null && habit.parentHabitId != null -> TimerDayContribution.from(
+                    habit, source, db.timeLogDao().getDayAllocations(stop.sessionUuid), zone)
+                else -> null
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            android.util.Log.w("TimerFeedback", "Optional day attribution unavailable", failure)
+            null
+        }
     }
 
     private fun owns(row: TimerMetricStopEntity, access: Owner, storage: String?): Boolean =
@@ -133,7 +150,7 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
     }
 
     suspend fun requireCurrent(row: TimerMetricStopEntity, permission: Boolean,
-        goalDecision: TimerCompletionFollowUpClaim? = null): TimerMetricStop {
+        goalDecision: TimerCompletionFollowUpClaim? = null, goal: CompanionGoalCapture? = null): TimerMetricStop {
         check(db.inTransaction() && replica.isOpenWhileAccountLocked()) { "TIMER_REPLICA_CHANGED" }
         val access = requireNotNull(owner())
         check(owns(row, access, LocalReplicaIdentity.readInTransaction(db))) { "TIMER_FOLLOW_UP_STALE_ACCOUNT" }
@@ -157,6 +174,7 @@ internal class TimerMetricStopStore(private val db: HabitDatabase, private val t
                 val view = TimerCompletionSnapshot(habit, completed.qualifiedDates.size, TimerCompletionFollowUpClaim.displayed(habit, source))
                 check(habit.appearance != null && habit.completionPolicy == "recurring" &&
                     view.claim == goalDecision && view.goalReached) { "TIMER_GOAL_CHANGED" }
+                goal?.reviewTimer(habit, completed)
             }
         }
         check(owner() == access)

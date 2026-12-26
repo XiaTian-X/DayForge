@@ -412,14 +412,14 @@ class NextObjectEditor @Inject constructor(
     internal suspend fun <T> mutateHabit(expected: HabitEntity, authority: ObjectEditAuthority? = null,
         countIdentity: com.dayforge.domain.model.CountActionIdentity? = null,
         checkIdentity: com.dayforge.domain.model.CheckActionIdentity? = null, command: CountAttempt? = null,
-        commit: suspend (HabitEntity) -> T): T {
+        goal: CompanionGoalCapture? = null, commit: suspend (HabitEntity) -> T): T {
         try {
         val issued = command?.let { it as? IssuedCountAttempt ?: error("COMMAND_FOREIGN_ATTEMPT") }
         issued?.let { require(it.owner === this && it.committed == null); CountCommandInputs.requireOriginalSelection(it.input, it.authority) }
         val ticket = issued?.authority ?: authority ?: requireNotNull(habit(expected.id).authority) { "OBJECT_WRITE_TICKET_REQUIRED" }
         check(ticket.type == "plan_node" && ticket.uuid == expected.uuid &&
             ticket.original == NextStructureMapper.writePlan(expected)) { "OBJECT_WRITE_CHANGED_RELOAD_REQUIRED" }
-        return write(ticket, command = issued) { originalHabitMutation(expected, ticket, countIdentity, checkIdentity, commit) }
+        return write(ticket, command = issued, goal = goal) { originalHabitMutation(expected, ticket, countIdentity, checkIdentity, commit) }
         } finally { command?.let { releaseUnexecuted(it) } }
     }
 
@@ -535,7 +535,11 @@ class NextObjectEditor @Inject constructor(
     }
 
     private suspend fun <T> write(ticket: ObjectEditAuthority, prepareMetricSourceRead: Boolean = false,
-        command: IssuedCountAttempt? = null, commit: suspend () -> T): T {
+        command: IssuedCountAttempt? = null, goal: CompanionGoalCapture? = null, commit: suspend () -> T): T {
+        if (goal != null) {
+            check(command == null && !prepareMetricSourceRead)
+            return producer.writeConfirmedGoal(requireNotNull(ticket.rounds), goal, commit)
+        }
         if (command != null) {
             require(command.owner === this && command.authority === ticket && command.committed == null)
             val result = producer.writeCommand(ticket.session, ticket.rounds, commands, command.ticket, prepareMetricSourceRead, commit)

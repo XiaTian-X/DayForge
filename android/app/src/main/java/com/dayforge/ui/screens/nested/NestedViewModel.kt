@@ -1,5 +1,7 @@
 package com.dayforge.ui.screens.nested
 
+import com.dayforge.ui.CompletionDeliveryTiming
+import com.dayforge.ui.CompletionDeliveryTiming.Stage
 import com.dayforge.ui.progressReadSource
 import com.dayforge.domain.service.HabitCompletionOutcome
 import com.dayforge.ui.companion.CompanionAttempt
@@ -73,7 +75,8 @@ data class ChildHabitWithStats(
     val countActionIdentity: com.dayforge.domain.model.CountActionIdentity? = countHistory?.actionIdentity,
     val checkActionIdentity: com.dayforge.domain.model.CheckActionIdentity? = null,
     val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null,
-    val progressReadGeneration: Long = 0L
+    val progressReadGeneration: Long = 0L,
+    val challengeGrowth: com.dayforge.domain.model.ChallengeGrowth? = null
 ) {
     val actualTodayCount: Long get() = countHistory?.todayQuantity ?: todayCount.toLong()
     val displayTargetValue: Int get() = countHistory?.todayPolicy?.targetValue ?: habit.targetValue
@@ -103,7 +106,8 @@ data class ParentHabitWithChildren(
     val isCheckInAllowed: Boolean = true,   // True for Daily schedule, calculated for Weekly/Monthly/Custom
     val nextCheckInDate: LocalDate? = null, // Null if check-in allowed today, otherwise next valid check-in date
     val dayProgress: Int = 0,  // Days since creation (for GOAL type display "第 X 天 / 共 Y 天")
-    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null
+    val sourceEpoch: com.dayforge.data.local.DatabaseEpochPublication? = null,
+    val todayGrowth: com.dayforge.domain.model.TodayGrowth? = null
 )
 
 /**
@@ -131,7 +135,8 @@ class NestedViewModel internal constructor(
     private val lifecycleCoordinator: HabitLifecycleCoordinator,
     private val timerCoordinator: HabitTimerCoordinator,
     private val countActions: com.dayforge.domain.service.CountActionGate? = null,
-    private val databaseHost: com.dayforge.data.local.DatabaseRuntimeHost? = null
+    private val databaseHost: com.dayforge.data.local.DatabaseRuntimeHost? = null,
+    private val deliveryTiming: CompletionDeliveryTiming? = null
 ) : ViewModel() {
     private val fixedOverviewReads by lazy {
         com.dayforge.data.repository.OverviewReadRepository(requireNotNull(timeLogDao), habitDao)
@@ -147,9 +152,10 @@ class NestedViewModel internal constructor(
         completionCoordinator: HabitCompletionCoordinator, deletionCoordinator: HabitDeletionCoordinator,
         preferencesManager: PreferencesManager, metricCoordinator: LinkedMetricCoordinator,
         lifecycleCoordinator: HabitLifecycleCoordinator, timerCoordinator: HabitTimerCoordinator,
-        countActions: com.dayforge.domain.service.CountActionGate
+        countActions: com.dayforge.domain.service.CountActionGate,
+        deliveryTiming: java.util.Optional<CompletionDeliveryTiming> = java.util.Optional.empty()
     ) : this(context, null, null, null, null, completionCoordinator, deletionCoordinator,
-        preferencesManager, metricCoordinator, lifecycleCoordinator, timerCoordinator, countActions, databaseHost)
+        preferencesManager, metricCoordinator, lifecycleCoordinator, timerCoordinator, countActions, databaseHost, deliveryTiming.orElse(null))
 
 
     internal val fixedGraphConstruction: Boolean get() = databaseHost == null
@@ -284,6 +290,9 @@ class NestedViewModel internal constructor(
     /**
      * State for the post-check-in dialog.
      */
+    internal fun observeRemoteTimerEnd(original: DatabaseObjectSelection, source: com.dayforge.domain.model.TimerActionAuthority) =
+        com.dayforge.domain.service.observeCompanionRemoteEnd(databaseHost, original, source)
+
     internal val timerTerminals = databaseHost?.observe { it.nextTimerWriter.terminalResults }
         ?: kotlinx.coroutines.flow.emptyFlow()
     private val timerStopEntries = com.dayforge.ui.metrics.TimerStopEntries(context, viewModelScope, databaseHost, metricCoordinator)
@@ -408,6 +417,7 @@ class NestedViewModel internal constructor(
                 reportWriteRefusal = failure != null && databaseHost != null,
                 checkIdentity = displayed?.checkActionIdentity
             )
+            if (feedback != null) deliveryTiming?.await(feedback.order, Stage.BEFORE_PUBLICATION)
             if (outcome.rejectedBeforeWrite && failure != null) failure.rejected(context, ::showCompletionError)
             else feedback?.check(outcome)
             if (publishCompletionFollowUp(outcome, displayedHabit, prompt)) return@launchCompletion
@@ -424,8 +434,11 @@ class NestedViewModel internal constructor(
     fun undoCompletion(completionId: Long, selection: com.dayforge.data.local.DatabaseObjectSelection? = null,
         feedback: CompanionAttempt? = null, displayed: ChildHabitWithStats? =
             topLevelHabitsWithChildren.value.asSequence().flatMap { it.children.asSequence() }.firstOrNull { it.lastCompletionId == completionId }) {
-        if (databaseHost != null && !acceptsRenderedInput(selection?.id ?: -1L, selection)) return
-        if (displayed == null || displayed.lastCompletionId != completionId) return
+        if ((databaseHost != null && !acceptsRenderedInput(selection?.id ?: -1L, selection)) ||
+            displayed == null || displayed.lastCompletionId != completionId) {
+            feedback?.endSourceCheck()
+            return
+        }
         val authority = displayed.oneTimeStatus?.authority
         val checkIdentity = displayed.checkActionIdentity
         val original = CompletionFailureFeedback(completionFeedbackPage, selection?.publication, feedback)
@@ -443,6 +456,8 @@ class NestedViewModel internal constructor(
             }
             return
         }
+        // This fallback has no companion callback.
+        feedback?.endSourceCheck()
         launchCompletion(displayed.habit.id, displayed.countActionIdentity, displayed.habit.habitType == HabitType.COUNTING, selection = selection) {
             check(displayed.habit.appearance == null || displayed.habit.completionPolicy != "recurring" ||
                 displayed.habit.habitType != HabitType.CHECK_IN || checkIdentity != null) { "CHECK_ACTION_REQUIRED" }
@@ -510,11 +525,12 @@ class NestedViewModel internal constructor(
 
     private suspend fun acceptCountButtonResult(habitUuid: String,
         receipt: com.dayforge.data.repository.CountCommandReceipt?,
-        original: com.dayforge.data.local.DatabaseEpochPublication?, feedback: CompanionAttempt? = null): Boolean {
+        original: com.dayforge.data.local.DatabaseEpochPublication?, feedback: CompanionAttempt? = null,
+        addition: HabitCompletionOutcome? = null): Boolean {
         if (receipt == null) return true
         val model = com.dayforge.ui.CountButtonModel.committed(receipt)
         if (!countButtonModels.accept(habitUuid, model, original)) return false
-        feedback?.count(model)
+        feedback?.count(model, receipt.factUuid, addition?.recordedCountId, addition?.followUp)
         if (!receipt.requiresMetricFollowUp) com.dayforge.domain.service.afterCommittedAction {
             completionCoordinator.acknowledgeCountResultDelivery(receipt)
         }
@@ -540,9 +556,11 @@ class NestedViewModel internal constructor(
         val operation: suspend () -> Unit = operation@{
             try {
                 if (isCount) (identity?.habitUuid ?: selection?.uuid)?.let { countButtonModels.begin(it, sourceEpoch) }
+                if (feedback != null) deliveryTiming?.await(feedback.order, Stage.BEFORE_SOURCE)
                 val admitted: suspend () -> Unit = { withRenderedInput(habitId, selection, sourceEpoch) { habit ->
                     if (failure == null) feedback?.admitted() else failure.admit()
-                    block(habit)
+                    if (feedback != null) deliveryTiming?.await(feedback.order, Stage.ADMITTED) { expected -> feedback.admissionFor(expected) }
+                    com.dayforge.ui.companion.withCompletionOrigin(feedback, null) { block(habit) }
                 } }
                 if (timing == null) admitted()
                 else com.dayforge.domain.service.CompletionActionTiming.withOperation(timing, admitted)
@@ -560,6 +578,7 @@ class NestedViewModel internal constructor(
         }
         if (isCount && countActions != null) {
             if (identity == null || countActions.launch(viewModelScope, identity, operation) == null) {
+                feedback?.endSourceCheck()
                 viewModelScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
                     if (identity == null) {
                         if (sourceEpoch != null) failure?.rejected(context, ::showCompletionError)
@@ -570,7 +589,9 @@ class NestedViewModel internal constructor(
                     }
                 }
             }
-        } else completionActions.launch(viewModelScope, habitId, block = operation)
+        } else if (!completionActions.launch(viewModelScope, habitId, block = operation)) {
+            feedback?.endSourceCheck()
+        }
     }
 
     /**
@@ -593,8 +614,10 @@ class NestedViewModel internal constructor(
             val onLocal = countObserver(habitId, identity, feedback)
             val outcome = if (onLocal == null) completionCoordinator.incrementCount(habitId, identity) { displayed.habit }
                 else completionCoordinator.incrementCount(habitId, identity, onLocal) { displayed.habit }
+            if (feedback != null) deliveryTiming?.await(feedback.order, Stage.BEFORE_PUBLICATION)
             if (countActions != null && displayed.countActionIdentity?.let(countActions::isCurrent) != true) return@launchCompletion
-            if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication, feedback = feedback)) return@launchCompletion
+            if (!acceptCountButtonResult(displayed.habit.uuid, outcome.command, selection?.publication,
+                    feedback = feedback, addition = outcome)) return@launchCompletion
             feedback?.progress(outcome.followUp)
             if (publishCompletionFollowUp(outcome, displayed.habit, prompt, displayed.countActionIdentity)) return@launchCompletion
             outcome.goalProgress?.let { progress -> onGoalReached(displayed.habit, progress) }

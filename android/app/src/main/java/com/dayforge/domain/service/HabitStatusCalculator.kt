@@ -8,6 +8,7 @@ import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.local.entity.TimeLogEntity
 import com.dayforge.data.model.HabitType
 import com.dayforge.data.model.HabitWithStats
+import com.dayforge.domain.model.challengeFor
 import com.dayforge.util.DateTimeUtils
 import kotlinx.coroutines.flow.first
 import java.time.Instant
@@ -81,7 +82,8 @@ class HabitStatusCalculator @Inject constructor(
                     isCheckInAllowed = allowed,
                     nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(habit.schedule, habit.createdAt),
                     targetProgress = if (habit.targetCycles == null) 0 else projection.qualifiedDayCount,
-                    hasFailed = projection.hasFailed, timerAuthority = display.authority)
+                    hasFailed = projection.hasFailed, timerAuthority = display.authority,
+                    challengeGrowth = projection.challengeFor(habit))
             }
             val snapshot = writer.statusSnapshot(habit)
             // A stale display is not permission to publish lifetime progress; wait for its row Flow.
@@ -134,6 +136,7 @@ class HabitStatusCalculator @Inject constructor(
         time: java.time.ZonedDateTime): HabitWithStats {
         check(summary.today == time.toLocalDate()) { "DISPLAY_DATE_CHANGED" }
         val allowed = ScheduleValidator.isCheckInAllowedOnDate(habit.schedule, habit.createdAt, summary.today, time.zone)
+        val failed = FailureCheckerUtils.countHasFailed(habit, summary, time.zone)
         return HabitWithStats(habit, summary.completedToday,
             summary.todayQuantity.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
             summary.todayLatestCompletionId,
@@ -144,8 +147,8 @@ class HabitStatusCalculator @Inject constructor(
             isCheckInAllowed = allowed && summary.todayPolicy != null,
             nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(habit.schedule, habit.createdAt, summary.today, time.zone),
             targetProgress = if (habit.targetCycles == null) 0 else summary.qualifiedDates.size,
-            hasFailed = FailureCheckerUtils.countHasFailed(habit, summary, time.zone), countSummary = summary,
-            countActionIdentity = summary.actionIdentity)
+            hasFailed = failed, countSummary = summary, countActionIdentity = summary.actionIdentity,
+            challengeGrowth = summary.challengeFor(habit, time.zone, failed))
     }
 
     internal fun projectCountDisplay(habit: HabitEntity, projection: com.dayforge.domain.model.CountDisplayProjection,
@@ -159,7 +162,8 @@ class HabitStatusCalculator @Inject constructor(
             isCheckInAllowed = allowed && projection.todayPolicy != null,
             nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(habit.schedule, habit.createdAt, projection.today, time.zone),
             targetProgress = if (habit.targetCycles == null) 0 else projection.qualifiedDayCount,
-            hasFailed = projection.hasFailed, countActionIdentity = projection.actionIdentity, countDisplay = projection)
+            hasFailed = projection.hasFailed, countActionIdentity = projection.actionIdentity, countDisplay = projection,
+            challengeGrowth = projection.challengeFor(habit))
     }
 
     internal fun projectCheckDisplay(habit: HabitEntity, projection: com.dayforge.domain.model.CheckDisplayProjection,
@@ -173,13 +177,15 @@ class HabitStatusCalculator @Inject constructor(
             isCheckInAllowed = allowed,
             nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(habit.schedule, habit.createdAt, projection.today, time.zone),
             targetProgress = if (habit.targetCycles == null) 0 else projection.qualifiedDayCount,
-            hasFailed = projection.hasFailed, checkActionIdentity = projection.actionIdentity)
+            hasFailed = projection.hasFailed, checkActionIdentity = projection.actionIdentity,
+            challengeGrowth = projection.challengeFor(habit))
     }
 
     internal fun projectCheck(habit: HabitEntity, history: com.dayforge.domain.model.CheckHistory,
         time: java.time.ZonedDateTime): HabitWithStats {
         check(history.today == time.toLocalDate()) { "DISPLAY_DATE_CHANGED" }
         val allowed = ScheduleValidator.isCheckInAllowedOnDate(habit.schedule, habit.createdAt, history.today, time.zone)
+        val failed = FailureCheckerUtils.checkHasFailed(habit, history, time.zone)
         return HabitWithStats(habit, history.completedToday,
             history.todayQuantity.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
             history.todayCompletions.maxByOrNull { it.id }?.id,
@@ -189,8 +195,8 @@ class HabitStatusCalculator @Inject constructor(
                 history.qualifiedDates.toList(), time.toInstant().toEpochMilli(), time.zone), isCheckInAllowed = allowed,
             nextCheckInDate = if (allowed) null else ScheduleValidator.getNextCheckInDate(habit.schedule, habit.createdAt, history.today, time.zone),
             targetProgress = if (habit.targetCycles == null) 0 else history.qualifiedDates.size,
-            hasFailed = FailureCheckerUtils.checkHasFailed(habit, history, time.zone),
-            checkActionIdentity = history.actionIdentity)
+            hasFailed = failed, checkActionIdentity = history.actionIdentity,
+            challengeGrowth = history.challengeFor(habit, time.zone, failed))
     }
 
     /**

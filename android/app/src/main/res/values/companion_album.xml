@@ -1,0 +1,31 @@
+<resources>
+    <string name="album_title">Keepsake album</string>
+    <string name="album_sample">Fictional rounds. Nothing is saved. Leaving this scene resets it.</string>
+    <string name="album_off">Choose Full or Compact to try the sample album.</string>
+    <string name="album_round">%1$s · Round %2$d</string>
+    <string name="album_progress">%1$s\nDays on target · %2$d (goal %3$d)</string>
+    <string name="album_in_progress">In progress</string>
+    <string name="album_decide">Awaiting your choice</string>
+    <string name="album_failed">Ended short of the goal</string>
+    <string name="album_confirmed">Completion confirmed</string>
+    <string name="album_corrected">Corrected · No longer eligible</string>
+    <string name="album_missing">Round details unavailable</string>
+    <string name="album_confirm">Confirm completion</string>
+    <string name="album_continue">Track one more day</string>
+    <string name="album_day">Add a day on target</string>
+    <string name="album_undo">Undo one day</string>
+    <string name="album_fail">Simulate a failed round</string>
+    <string name="album_restart">Try again</string>
+    <string name="album_switch">Switch to %1$s</string>
+    <string name="album_empty">The album is empty. Reach the goal and confirm completion to add a keepsake.</string>
+    <string name="album_leaf">Leaf bookmark</string>
+    <string name="album_try">Try on</string>
+    <string name="album_remove">Take off</string>
+    <string name="album_position">The cat wears it on the cover, the red panda on the side of the notebook. Other looks keep it in the album.</string>
+    <string name="album_wearing">Wearing the sample leaf bookmark</string>
+    <string name="album_recheck">%1$s · %5$s\nDays at confirmation %2$d (goal %3$d) · Days after review %4$d</string>
+    <string name="album_valid">Eligible for the leaf</string>
+    <string name="album_restore">Restore one day</string>
+    <string name="album_hide">Simulate missing records</string>
+    <string name="album_read">Read again</string>
+</resources>

@@ -1,0 +1,37 @@
+<resources>
+    <string name="node_first">首日签</string>
+    <string name="node_half">半程签</string>
+    <string name="node_reached">目标页</string>
+    <string name="node_part">今日夹签</string>
+    <string name="node_all">今日这叠卡</string>
+    <string name="node_cat_check_calm">收笔，理好%1$s。</string>
+    <string name="node_cat_check_hurried">笔没掉！扶住%1$s啦！</string>
+    <string name="node_cat_check_playful">笔尖碰一碰%1$s。</string>
+    <string name="node_cat_check_gentle">我把笔放在%1$s旁。</string>
+    <string name="node_cat_check_shy">收好笔了……给你看%1$s。</string>
+    <string name="node_panda_check_calm">本上记一笔，理好%1$s。</string>
+    <string name="node_panda_check_hurried">抱稳本子！还有%1$s！</string>
+    <string name="node_panda_check_playful">猜猜本子里藏着谁？%1$s！</string>
+    <string name="node_panda_check_gentle">我托好本子上的%1$s。</string>
+    <string name="node_panda_check_shy">从本子后探个头……是%1$s。</string>
+    <string name="node_cat_count_calm">拨一颗珠，理好%1$s。</string>
+    <string name="node_cat_count_hurried">珠子别跑！还有%1$s！</string>
+    <string name="node_cat_count_playful">嗒！算珠碰见%1$s。</string>
+    <string name="node_cat_count_gentle">在%1$s边，轻轻拨一颗珠。</string>
+    <string name="node_cat_count_shy">算珠轻响……是%1$s。</string>
+    <string name="node_panda_count_calm">本子上点一下，理好%1$s。</string>
+    <string name="node_panda_count_hurried">点一下！稳住，%1$s！</string>
+    <string name="node_panda_count_playful">爪印来找%1$s玩啦。</string>
+    <string name="node_panda_count_gentle">在%1$s边，轻轻点一下。</string>
+    <string name="node_panda_count_shy">本上小小一点……%1$s。</string>
+    <string name="node_cat_timer_calm">放平沙漏，理好%1$s。</string>
+    <string name="node_cat_timer_hurried">沙漏放稳！接住%1$s！</string>
+    <string name="node_cat_timer_playful">沙粒挨着%1$s歇一歇。</string>
+    <string name="node_cat_timer_gentle">我把沙漏轻放在%1$s边。</string>
+    <string name="node_cat_timer_shy">沙漏旁边……是%1$s。</string>
+    <string name="node_panda_timer_calm">合好本子，留好%1$s。</string>
+    <string name="node_panda_timer_hurried">赶紧合本！夹住%1$s啦！</string>
+    <string name="node_panda_timer_playful">本子抱住%1$s啦！</string>
+    <string name="node_panda_timer_gentle">我把%1$s轻轻收进本子。</string>
+    <string name="node_panda_timer_shy">本子合上了……留着%1$s。</string>
+</resources>

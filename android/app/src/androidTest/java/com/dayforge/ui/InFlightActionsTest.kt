@@ -14,8 +14,8 @@ class InFlightActionsTest {
         val actions = InFlightActions()
         val release = CompletableDeferred<Unit>()
         val events = mutableListOf<Int>()
-        actions.launch(backgroundScope, 1) { events += 1; release.await(); events += 2 }
-        actions.launch(backgroundScope, 1) { fail("Duplicate must not queue") }
+        assertTrue(actions.launch(backgroundScope, 1) { events += 1; release.await(); events += 2 })
+        assertFalse(actions.launch(backgroundScope, 1) { fail("Duplicate must not queue") })
         actions.launch(backgroundScope, 1) { fail("Delete must not overlap submission") }
         runCurrent()
         assertEquals(listOf(1), events)
@@ -52,7 +52,7 @@ class InFlightActionsTest {
         actions.launch(scope, 1) { writes++ }; runCurrent(); assertEquals(2, writes)
         actions.launch(scope, 2) { awaitCancellation() }; runCurrent()
         scope.cancel(); runCurrent(); assertTrue(actions.active.value.isEmpty())
-        actions.launch(scope, 3) { fail("Cancelled scope cannot write") }
+        assertFalse(actions.launch(scope, 3) { fail("Cancelled scope cannot write") })
         runCurrent(); assertTrue(actions.active.value.isEmpty())
     }
 }

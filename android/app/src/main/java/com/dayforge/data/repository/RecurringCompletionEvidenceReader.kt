@@ -5,6 +5,7 @@ import androidx.room.withTransaction
 import com.dayforge.data.local.HabitDatabase
 import com.dayforge.data.local.TokenManager
 import com.dayforge.data.local.businessDate
+import com.dayforge.data.local.entity.CompletionEntity
 import com.dayforge.data.local.entity.HabitEntity
 import com.dayforge.data.model.HabitType
 import com.dayforge.domain.model.CountDayPolicy
@@ -62,9 +63,24 @@ internal class RecurringCompletionEvidenceReader(
         scope: ReplicaFactRecoveryReadScope): RecurringCompletionEvidence =
         readEvidenceInTransaction(expected, today, true, scope)
 
+    /** Ordinary display authorization only. The presentation layer never receives these
+     * facts, and neither a later plan edit nor a new round can change their verified birth.
+     */
+    internal class Retained(val policies: Map<LocalDate, CountDayPolicy>,
+        val byRound: Map<ChallengeRoundHead, List<CompletionEntity>>)
+
+    internal suspend fun retainedInTransaction(expected: HabitEntity, today: LocalDate,
+        scope: RecurringDisplayReadScope): Retained {
+        val retained = mutableMapOf<ChallengeRoundHead, MutableList<CompletionEntity>>()
+        val proof = readEvidenceInTransaction(expected, today, false, displayScope = scope, retainedByRound = retained)
+        checkNotNull(proof.roundHead)
+        return Retained(proof.policies, retained)
+    }
+
     private suspend fun readEvidenceInTransaction(expected: HabitEntity, today: LocalDate, recovery: Boolean,
         recoveryScope: ReplicaFactRecoveryReadScope? = null,
-        displayScope: RecurringDisplayReadScope? = null): RecurringCompletionEvidence {
+        displayScope: RecurringDisplayReadScope? = null,
+        retainedByRound: MutableMap<ChallengeRoundHead, MutableList<CompletionEntity>>? = null): RecurringCompletionEvidence {
         check(database.inTransaction()) { "COUNT_READ_TRANSACTION_REQUIRED" }
         val timing = HistoryAuditTiming(HistoryAuditTiming.Kind.COMPLETION)
         check(recoveryScope == null || recovery)
@@ -79,7 +95,7 @@ internal class RecurringCompletionEvidenceReader(
         if (!recovery && habit.uuid == expected.uuid && habit != expected)
             throw HabitReadSnapshotChanged("COUNT_ACTIVITY_CHANGED")
         check(habit == expected && habit.appearance != null &&
-            (if (recovery) habit.habitType != HabitType.GOAL else habit.habitType in setOf(HabitType.COUNTING, HabitType.CHECK_IN)) &&
+            (if (recovery || retainedByRound != null) habit.habitType != HabitType.GOAL else habit.habitType in setOf(HabitType.COUNTING, HabitType.CHECK_IN)) &&
             habit.completionPolicy == "recurring") { "COUNT_ACTIVITY_CHANGED" }
         val store = NextCountDayStore(database)
         val policies = store.readForHabit(habit).associate { day ->
@@ -124,7 +140,7 @@ internal class RecurringCompletionEvidenceReader(
         // enforce their immutable quantities/day rules and cannot hide corruption behind a new head.
         val originals = RecurringCompletionFactEvidence(database).verify(habit, facts, policies, access.session.authentication.userId)
         timing.mark(HistoryAuditTiming.Stage.FACT_PROOF)
-        val (head, visible) = selectRound(habit, facts, originals, rounds)
+        val (head, visible) = selectRound(habit, facts, originals, rounds, retainedByRound)
         timing.mark(HistoryAuditTiming.Stage.SELECT_ROUND)
         val retained = if (recovery) facts else visible
         val unknown = retained.mapTo(linkedSetOf()) { it.businessDate }.filterTo(linkedSetOf()) { it in unbound }
@@ -138,17 +154,18 @@ internal class RecurringCompletionEvidenceReader(
         }
         timing.mark(HistoryAuditTiming.Stage.EXIT_AUTH)
         return RecurringCompletionEvidence(today, policies, unknown, retained, head,
-            if (!recovery && habit.habitType == HabitType.COUNTING)
+            if (!recovery && retainedByRound == null && habit.habitType == HabitType.COUNTING)
                 com.dayforge.domain.model.CountActionIdentity(access.session, habit.id, habit.uuid,
                     access.capturedDeviceId, NextStructureMapper.writePlan(habit), head) else null,
-            if (!recovery && habit.habitType == HabitType.CHECK_IN)
+            if (!recovery && retainedByRound == null && habit.habitType == HabitType.CHECK_IN)
                 com.dayforge.domain.model.CheckActionIdentity(access.session, habit.id, habit.uuid,
                     access.capturedDeviceId, NextStructureMapper.writePlan(habit), head) else null)
     }
 
     /** Accepted births or the actual NEW source, never dates, appearance or the current target. */
     private suspend fun selectRound(habit: HabitEntity, facts: List<com.dayforge.data.local.entity.CompletionEntity>,
-        originals: Map<String, RecurringCompletionOriginal>, scope: NextRoundWriteScope?):
+        originals: Map<String, RecurringCompletionOriginal>, scope: NextRoundWriteScope?,
+        retainedByRound: MutableMap<ChallengeRoundHead, MutableList<CompletionEntity>>?):
         Pair<ChallengeRoundHead?, List<com.dayforge.data.local.entity.CompletionEntity>> {
         if (scope == null) return null to facts
         val index = scope.completionRounds
@@ -196,6 +213,7 @@ internal class RecurringCompletionEvidenceReader(
                 }
                 requireNotNull(source.context.head)
             }
+            retainedByRound?.getOrPut(birth) { mutableListOf() }?.add(fact)
             if (birth == head) selected += fact
         }
         return head to selected

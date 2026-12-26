@@ -15,10 +15,11 @@ internal class InFlightActions {
     private val mutable = MutableStateFlow<Set<Long>>(emptySet())
     val active = mutable.asStateFlow()
 
-    fun launch(scope: CoroutineScope, key: Long, block: suspend () -> Unit) {
+    /** True when this submission started. A refused block has no finally of its own. */
+    fun launch(scope: CoroutineScope, key: Long, block: suspend () -> Unit): Boolean {
         val started = android.os.SystemClock.elapsedRealtime()
         val job = synchronized(jobs) {
-            if (key in jobs) return
+            if (key in jobs) return false
             val next = scope.launch(start = CoroutineStart.LAZY) { block() }
             jobs[key] = next
             mutable.value = jobs.keys.toSet()
@@ -34,6 +35,6 @@ internal class InFlightActions {
             }
             next
         }
-        job.start()
+        return job.start()
     }
 }

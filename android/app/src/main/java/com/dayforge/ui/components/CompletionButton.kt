@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
 import com.dayforge.R
 import com.dayforge.ui.companion.onVisibleReceiptDraw
+import com.dayforge.ui.companion.companionReceiptSlot
+import com.dayforge.ui.companion.ownsCompanionReceipt
 import com.dayforge.data.model.HabitType
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
@@ -81,8 +83,8 @@ enum class TimerState {
  * Supports distinct UI for habit types:
  * - CHECK_IN: Shows "打卡" button, tap to complete. When completed, shows clickable
  *   "已完成" row - tap to undo.
- * - COUNTING: Shows [-] X/Y [+] layout with increment/decrement buttons.
- *   Minus button disabled when count is 0. Completed badge shown when count >= target.
+ * - COUNTING: One check-in action. Count-up displays progress. Countdown displays
+ *   the remaining amount and replaces the action with a completed label at zero.
  * - TIMER: Shows timer controls with states:
  *   - RUNNING: Pause button, "MM:SS / X分钟", Stop button
  *   - PAUSED: Resume button, "MM:SS / X分钟 (已暂停)", Stop button
@@ -103,8 +105,8 @@ enum class TimerState {
  * @param isCountdown Whether this is a countdown timer (true) or countup timer (false)
  * @param onCheckIn Callback when user taps check-in button (with value for counting)
  * @param onUndo Callback when user taps undo (clicking completed area for check-in)
- * @param onIncrement Callback for + button in counting habits
- * @param onDecrement Callback for - button in counting habits
+ * @param onIncrement Records a count-up check-in.
+ * @param onDecrement Records a countdown check-in, reducing the remaining amount.
  * @param onTimerStart Callback to start the timer
  * @param onTimerPause Callback to pause the timer
  * @param onTimerResume Callback to resume the timer
@@ -159,6 +161,15 @@ fun CompletionButton(
         MaterialTheme.colorScheme.onPrimary
     }
 
+    // A keyboard or accessibility activation can reach these controls without a
+    // pointer event. Interrupt the optional pose before dispatch, even on refusal.
+    val timerVisit = if (habitType == HabitType.TIMER) com.dayforge.ui.companion.currentInquiryVisit() else null
+    fun timerAction(action: () -> Unit) {
+        if (busy) return
+        timerVisit?.restartQuietInterval()
+        action()
+    }
+
     val countState = if (habitType != HabitType.COUNTING) null else when {
         busy -> stringResource(R.string.widget_count_processing)
         countCommandModel?.kind == com.dayforge.ui.CountButtonModel.Kind.SAVED_ADD -> stringResource(R.string.count_action_saved_add)
@@ -169,12 +180,14 @@ fun CompletionButton(
     val actionState = if (busy && habitType != HabitType.COUNTING)
         stringResource(R.string.metric_submission_processing) else countState
     val countReceipt = if (countHabitUuid != null && !busy && habitType == HabitType.COUNTING &&
-        countCommandModel?.kind == com.dayforge.ui.CountButtonModel.Kind.SAVED_ADD)
+        countCommandModel != null)
         com.dayforge.ui.companion.currentCompanionVisit()?.cardStatus(countHabitUuid) else null
-    val receiptDraw = if (countReceipt != null && countCommandModel != null)
-        Modifier.onVisibleReceiptDraw { countReceipt.countButtonDrawn(countCommandModel) } else Modifier
+    val receiptDraw = if (countReceipt != null && countCommandModel != null && !countReceipt.headerClaimed &&
+        ownsCompanionReceipt(countReceipt)) Modifier.companionReceiptSlot(countReceipt).onVisibleReceiptDraw {
+            if (!countReceipt.headerClaimed) countReceipt.countButtonDrawn(countCommandModel)
+        } else Modifier
     val checkReceipt = if (habitType == HabitType.CHECK_IN && countHabitUuid != null)
-        com.dayforge.ui.companion.currentCompanionVisit()?.cardStatus(countHabitUuid) else null
+        com.dayforge.ui.companion.currentCompanionVisit()?.buttonStatus(countHabitUuid) else null
     val target = when {
         // 1. TIMER 运行中/暂停中 - 最高优先级，不中断计时
         habitType == HabitType.TIMER && timerState == TimerState.RUNNING -> "timer_running"
@@ -245,7 +258,7 @@ fun CompletionButton(
                         modifier = Modifier.height(48.dp)
                     ) {
                         // Pause button
-                        FilledIconButton(onClick = { if (!busy) onTimerPause() }, enabled = !busy, modifier = Modifier.offset(x = (-4).dp)) {
+                        FilledIconButton(onClick = { timerAction(onTimerPause) }, enabled = !busy, modifier = Modifier.offset(x = (-4).dp)) {
                             Icon(
                                 imageVector = Icons.Default.Pause,
                                 contentDescription = stringResource(R.string.action_pause)
@@ -263,7 +276,7 @@ fun CompletionButton(
                         )
 
                         // Stop button
-                        FilledIconButton(onClick = { if (!busy) onTimerStop() }, enabled = !busy) {
+                        FilledIconButton(onClick = { timerAction(onTimerStop) }, enabled = !busy) {
                             Icon(
                                 imageVector = Icons.Default.Stop,
                                 contentDescription = stringResource(R.string.action_stop)
@@ -310,7 +323,7 @@ fun CompletionButton(
                         modifier = Modifier.height(48.dp)
                     ) {
                         // Resume button
-                        FilledIconButton(onClick = { if (!busy) onTimerResume() }, enabled = !busy, modifier = Modifier.offset(x = (-4).dp)) {
+                        FilledIconButton(onClick = { timerAction(onTimerResume) }, enabled = !busy, modifier = Modifier.offset(x = (-4).dp)) {
                             Icon(
                                 imageVector = Icons.Default.PlayArrow,
                                 contentDescription = stringResource(R.string.action_resume)
@@ -328,7 +341,7 @@ fun CompletionButton(
                         )
 
                         // Stop button
-                        FilledIconButton(onClick = { if (!busy) onTimerStop() }, enabled = !busy) {
+                        FilledIconButton(onClick = { timerAction(onTimerStop) }, enabled = !busy) {
                             Icon(
                                 imageVector = Icons.Default.Stop,
                                 contentDescription = stringResource(R.string.action_stop)
@@ -355,7 +368,7 @@ fun CompletionButton(
                         modifier = Modifier.height(48.dp)
                     ) {
                         // Start button
-                        FilledIconButton(onClick = { if (!busy) onTimerStart() }, enabled = !busy, modifier = Modifier.offset(x = (-4).dp)) {
+                        FilledIconButton(onClick = { timerAction(onTimerStart) }, enabled = !busy, modifier = Modifier.offset(x = (-4).dp)) {
                             Icon(
                                 imageVector = Icons.Default.PlayArrow,
                                 contentDescription = stringResource(R.string.action_start_timer)

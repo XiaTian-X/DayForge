@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>操作试演 · DayForge 伙伴试演台</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="engine.js"></script>
+  <script defer src="cast.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到试演台</a>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <a class="brand" href="index.html" aria-label="DayForge 伙伴试演台首页"><span class="brand-mark" aria-hidden="true"></span>DayForge</a>
+      <nav class="site-nav" aria-label="试演切换">
+        <a href="index.html" aria-current="page">操作试演</a>
+        <a href="growth.html">成长试演</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page" id="main" tabindex="-1">
+    <div class="intro">
+      <div>
+        <p class="eyebrow">打卡伙伴 · 二期分镜</p>
+        <h1>伙伴试演台</h1>
+        <p class="lede">阅读到一半，记一次拉伸和一杯水。你可以让两笔一起等，也可以先问问伙伴。</p>
+      </div>
+      <button type="button" id="reset" class="reset-button"><span aria-hidden="true">↺</span> 重置试演</button>
+    </div>
+
+    <noscript>请在浏览器中启用 JavaScript，以操作本地试演。</noscript>
+    <div class="worktable">
+      <section class="panel stage-panel" aria-labelledby="stage-title">
+        <div class="panel-heading">
+          <h2 id="stage-title">伙伴舞台</h2>
+          <div class="stage-tools">
+            <button class="text-button" type="button" id="blind-toggle" aria-pressed="false">盲看动作</button>
+            <label class="switch-label"><input id="static-mode" type="checkbox"> 静态演出</label>
+          </div>
+        </div>
+        <div class="scene">
+          <span class="scene-label" id="stage-label">守候阅读</span>
+          <div class="cast-frame"><img id="cast-image" alt="" width="184" height="184" hidden></div>
+          <span class="scene-floor" aria-hidden="true"></span>
+        </div>
+        <div class="direction">
+          <p id="description"></p>
+          <p id="aside" class="aside"></p>
+          <p class="blind-result" id="blind-result" hidden></p>
+          <p id="blind-hint" hidden>用同一造型走一遍双笔待存，再切换甲、乙观察姿势。退出后可核对性格。</p>
+        </div>
+        <div class="casting" id="casting">
+          <label for="character">形象<select id="character"></select></label>
+          <label for="personality">性格<select id="personality"></select></label>
+        </div>
+        <div class="blind-controls" id="blind-controls" role="group" aria-label="对照表演" hidden>
+          <button type="button" id="blind-a" aria-pressed="true">甲</button>
+          <button type="button" id="blind-b" aria-pressed="false">乙</button>
+        </div>
+      </section>
+
+      <section class="panel business-panel" aria-labelledby="business-title">
+        <div class="panel-heading">
+          <h2 id="business-title">来源卡片</h2>
+          <span class="panel-caption">虚构业务输入</span>
+        </div>
+        <div id="source-cards"></div>
+      </section>
+
+      <section class="panel receipt-panel" aria-labelledby="receipt-title">
+        <div class="receipt-heading">
+          <h2 id="receipt-title">回执控制台</h2>
+          <p>先操作来源卡，再为每笔选择回执并送达。等待多久都由你决定。</p>
+        </div>
+        <div class="receipt-rows" id="receipt-rows"></div>
+      </section>
+    </div>
+    <footer class="page-footer">
+      <p>离线试演使用虚构数据，刷新后从头开始。</p>
+      <a href="../../2026-12-02-companion-phase-two.md">二期交互设计 <span aria-hidden="true">↗</span></a>
+    </footer>
+  </main>
+  <div id="announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

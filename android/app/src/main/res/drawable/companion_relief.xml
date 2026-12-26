@@ -1,0 +1,68 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+
+    <group android:name="seated">
+        <path android:fillColor="#CA613C" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M28,86 C13,88 4,80 7,68 C8,61 17,61 22,66 C15,66 18,76 31,72 Z" />
+        <path android:fillColor="#8B432F"
+            android:pathData="M9,65 Q13,62 18,65 L15,70 Q12,68 7,69 Z M8,76 Q14,71 19,73 L22,78 Q14,77 11,81 Z" />
+        <path android:fillColor="#A54A30" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M24,86 Q24,69 34,58 L64,59 Q75,72 73,86 Q51,93 24,86 Z" />
+    </group>
+
+    <group android:name="head" android:pivotX="49" android:pivotY="53" android:rotation="-4" android:translateY="1">
+        <path android:fillColor="#CA613C" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M20,42 Q11,29 17,12 Q21,4 38,17 Q48,12 58,17 Q75,3 81,11 Q88,24 79,40 Q83,47 78,51 L81,53 L73,58 Q66,68 49,68 Q32,68 24,60 L17,55 L20,51 Q14,46 20,42 Z" />
+        <path android:fillColor="#FFE6BF"
+            android:pathData="M20,30 Q15,17 20,11 Q25,8 35,20 Q27,19 20,30 Z M64,20 Q74,8 78,11 Q83,16 77,30 Q73,20 64,20 Z" />
+        <path android:fillColor="#FFE6BF"
+            android:pathData="M20,48 Q23,38 33,40 Q40,43 43,50 Q45,54 48,55 Q52,53 57,46 Q69,35 76,44 Q81,52 71,59 Q62,66 49,65 Q32,66 24,58 Z" />
+        <path android:fillColor="#FFE6BF"
+            android:pathData="M29,32 Q32,25 38,27 Q42,29 39,32 Q36,31 31,34 Z M59,31 Q58,27 63,26 Q69,26 71,32 Q65,30 61,33 Z" />
+        <path android:fillColor="@android:color/transparent" android:strokeColor="#583126" android:strokeWidth="2.5"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M27,43 Q32,36 38,42 M60,42 Q66,36 71,43" />
+        <path android:fillColor="#CA613C" android:fillAlpha="0.45"
+            android:pathData="M24,49 Q29,45 35,49 Q30,53 24,49 Z M63,49 Q69,45 75,49 Q69,53 63,49 Z" />
+        <path android:fillColor="#583126"
+            android:pathData="M44,46 Q48,43 53,46 Q52,50 48,50 Q45,49 44,46 Z" />
+        <path android:fillColor="@android:color/transparent" android:strokeColor="#583126" android:strokeWidth="2.2"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M42,52 Q48,60 55,52" />
+    </group>
+
+    <group android:name="scarf">
+        <path android:fillColor="#347465" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M33,63 Q45,69 65,61 L63,67 Q46,74 33,68 Z" />
+        <path android:fillColor="#347465" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M62,67 Q70,63 72,66 L69,73 L65,70 L64,77 L59,69 Z" />
+    </group>
+
+    <group android:name="closed_journal">
+        <path android:fillColor="#347465" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M25,81 L31,72 Q32,70 35,70 L65,70 Q67,70 68,72 L74,81 L73,90 L29,90 Q22,90 25,81 Z" />
+        <path android:fillColor="#FFE6BF"
+            android:pathData="M29,83 L73,83 L72,88 L29,88 Q25,85 29,83 Z" />
+        <path android:fillColor="@android:color/transparent" android:strokeColor="#583126" android:strokeWidth="1.5"
+            android:strokeLineCap="round" android:pathData="M29,82 L73,82" />
+        <path android:fillColor="#A54A30" android:pathData="M58,84 L64,84 L64,93 L61,91 L58,93 Z" />
+    </group>
+
+    <group android:name="folded_paws">
+        <path android:fillColor="#744130" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M29,65 Q23,67 25,73 Q28,79 41,79 C49,79 49,70 42,70 Q33,70 29,65 Z" />
+        <path android:fillColor="#744130" android:strokeColor="#583126" android:strokeWidth="1.8"
+            android:strokeLineCap="round" android:strokeLineJoin="round"
+            android:pathData="M69,65 Q75,67 73,73 Q70,79 57,79 C49,79 49,70 56,70 Q65,70 69,65 Z" />
+    </group>
+</vector>
