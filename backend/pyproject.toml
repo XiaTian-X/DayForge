@@ -16,7 +16,7 @@ dependencies = [
     "python-multipart==0.0.34",
     # Dependabot resolves each group in declaration order. Update SQLModel
     # before the SQLAlchemy version constrained by its current upper bound.
-    "sqlmodel==0.0.50",
+    "sqlmodel==0.0.56",
     "sqlalchemy[asyncio]==2.1.10",
     "uvicorn[standard]==0.54.0",
 ]
